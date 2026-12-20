@@ -5845,15 +5845,16 @@ fn child_failed_without_its_words_is_no_assertion() {
     }
 }
 
-/// #374, review run 2: Node's prefix counts where Node's message starts:
-/// at the start of the message or the text, after `Error: ` (the error's
-/// name, also inside `[Error: ` and `cause: Error: `), and after a quote
-/// that opens a matcher's or an `assert`'s value, whatever comes before
-/// the quote. Anywhere else, inside a
-/// sentence, after another error's name, in another case or without its
-/// colon and space it stays an assertion: a product's `Command failed for
-/// 2 workspace(s)` and execa's `Command failed with exit code 1: ` are not
-/// Node's prefix.
+/// #374, review runs 2 and 3: Node's prefix counts where Node's message
+/// starts: at the start of the message or the text, after `Error: ` (the
+/// error's name, also inside `[Error: ` and `cause: Error: `), after a
+/// quote that opens a matcher's or an `assert`'s value, whatever comes
+/// before the quote, and after `: ` or a line break, where a test's own
+/// helper puts it (review run 3). Anywhere else, inside a sentence with no
+/// colon before it, after another error's name, in another case or
+/// without its colon and space it stays an assertion: a product's
+/// `Command failed for 2 workspace(s)` and execa's `Command failed with
+/// exit code 1: ` are not Node's prefix.
 #[test]
 fn child_failed_prefix_is_anchored() {
     let with = |text: &str| failure(Some("AssertionError"), Some("expected 1 to be 2"), text);
@@ -5868,17 +5869,31 @@ fn child_failed_prefix_is_anchored() {
         "Input:'Error: Command failed: cat x'",
         "got'Command failed: cat x'",
         "got\"Command failed: cat x\"",
+        "\nCommand failed: cat x",
+        "setup\nCommand failed: cat x",
+        "\r\nCommand failed: cat x",
+        "x: Command failed: cat x",
+        "fixture step failed: Command failed: cat x",
+        "'fixture step failed: Command failed: cat x'",
+        "error: Command failed: cat x",
+        "ERROR: Command failed: cat x",
+        "Error: x: Command failed: cat x",
+        "AssertionError: x: Command failed: cat x",
+        "x : Command failed: cat x",
     ] {
         assert_eq!(failure_ended(&with(text)), Ended::Other, "{text:?}");
     }
     for text in [
         "Deploy Command failed: cat x",
-        "\nCommand failed: cat x",
         "XCommand failed: cat x",
         "AssertionError: Command failed: cat x",
         "TypeError: Command failed: cat x",
-        "error: Command failed: cat x",
-        "ERROR: Command failed: cat x",
+        "\nAssertionError: Command failed: cat x",
+        "x: AssertionError: Command failed: cat x",
+        "xError: Command failed: cat x",
+        "_Error: Command failed: cat x",
+        "x:Command failed: cat x",
+        "x;Command failed: cat x",
         "Error:Command failed: cat x",
         "Error:  Command failed: cat x",
         "`Command failed: cat x`",
@@ -5913,6 +5928,105 @@ fn child_failed_reads_message_and_text() {
         "\n\n+ Received:\n\"Error: Command failed: cat boneli-absent.txt\"\n",
     );
     assert_eq!(failure_ended(&in_text), Ended::Other, "the text only");
+}
+
+// #374, review run 3: a test's own helper that puts Node's message inside
+// a sentence of its own, the ordinary rethrow with context
+// (`` throw new Error(`fixture step failed: ${e.message}`) ``) or a header
+// line before it (`` `setup\n${e.message}` ``), with the child's standard
+// error inherited. The prefix then follows `: ` or a line break. The
+// vectors are real ones, as the reader gives them, from the report of
+// vitest 4.1.12 on node:24 (no network, `CI=true`); stacks as vitest
+// writes them.
+
+/// The four wrapped forms of review run 3: thrown, inside
+/// `.not.toThrow()` (a script the base lacks), as a header line, and
+/// inside Node's `assert.doesNotThrow`.
+fn child_wrapped_errors() -> Vec<(&'static str, CaseFailure)> {
+    vec![
+        (
+            "a wrapped rethrow, thrown",
+            failure(
+                Some("Error"),
+                Some("fixture step failed: Command failed: cat fixture.txt"),
+                "\nError: fixture step failed: Command failed: cat fixture.txt\n \u{276f} run \
+                 t/wrap.test.js:9:21\n \u{276f} t/wrap.test.js:15:36\n            ",
+            ),
+        ),
+        (
+            "a wrapped rethrow inside not.toThrow",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected [Function] to not throw an error but 'Error: fixture step failed: \
+                     Command f\u{2026}' was thrown",
+                ),
+                "\nAssertionError: expected [Function] to not throw an error but 'Error: fixture \
+                 step failed: Command f\u{2026}' was thrown\n\n- Expected:\nundefined\n\n+ \
+                 Received:\n\"Error: fixture step failed: Command failed: sh ./gen.sh\"\n\n \
+                 \u{276f} t/wrap.test.js:34:80\n            ",
+            ),
+        ),
+        (
+            "a header line before Node's message, thrown",
+            failure(
+                Some("Error"),
+                Some("setup Command failed: cat fixture.txt"),
+                "\nError: setup\nCommand failed: cat fixture.txt\n \u{276f} \
+                 t/wrap.test.js:48:21\n            ",
+            ),
+        ),
+        (
+            "a wrapped rethrow inside assert.doesNotThrow",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "Got unwanted exception. Actual message: \"fixture step failed: Command \
+                     failed: cat fixture.txt\"",
+                ),
+                "\nAssertionError: Got unwanted exception.\nActual message: \"fixture step \
+                 failed: Command failed: cat fixture.txt\"\n\nsimple\n\n \u{276f} \
+                 t/wrap.test.js:55:49\n            ",
+            ),
+        ),
+    ]
+}
+
+/// #374, review run 3: Node's message inside a helper's own sentence holds
+/// no code and no word of the rule, only the prefix after `: ` or a line
+/// break; it reads "other", so its file is `Errored`, and R and C that hold
+/// it judge no fix even when A and A' pass: a fix of the test plus the
+/// fixture or the script no longer passes.
+#[test]
+fn child_failed_inside_a_sentence_is_no_assertion() {
+    let p = rel(REPRO);
+    let passed = report(
+        ExitStatus::Code(0),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+        ],
+    );
+    for (what, failure) in child_wrapped_errors() {
+        let held = |s: &str| {
+            failure.text.contains(s) || failure.message.as_deref().is_some_and(|m| m.contains(s))
+        };
+        assert!(
+            !SYSTEM_ERROR_CODES
+                .iter()
+                .chain(SYSTEM_ERROR_PHRASES.iter())
+                .any(|w| held(w)),
+            "{what}: holds a code or a word"
+        );
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        let r = one_failure(failure);
+        assert_eq!(file_status(&r, &p), TestStatus::Errored, "{what}");
+        assert_eq!(
+            fix_status(&r, &r, FixRuns::Ran(&passed, &passed), &p),
+            TestStatus::Unknown,
+            "{what}"
+        );
+    }
 }
 
 /// #374, review run 2, measured controls: a product's sentences that hold

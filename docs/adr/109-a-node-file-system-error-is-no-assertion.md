@@ -119,6 +119,19 @@ write the same words; only Node's internal line numbers differ.
   Error: ` or `actual: Error: ` in Node's text. All of these were
   assertions after the second version of this ADR, so a fix made of
   such a test and the fixture or the script still passed.
+- The same child's message inside a sentence of the test's own helper
+  (#374's review run 3), measured with vitest 4.1.12 on Node 24: the
+  ordinary rethrow with context (`` throw new Error(`fixture step
+  failed: ${e.message}`) ``) puts the prefix after `: `, and a header
+  line before it (`` `setup\n${e.message}` ``) after a line break.
+  Thrown, that is `fixture step failed: Command failed: cat fixture.txt`
+  in the message, row 10; inside `.not.toThrow()` `"Error: fixture step
+  failed: Command failed: sh ./gen.sh"` in the text; as a header line
+  `Error: setup\nCommand failed: cat fixture.txt` in the text; inside
+  Node's `assert.doesNotThrow` `Actual message: "fixture step failed:
+  Command failed: cat fixture.txt"`. All four were assertions after the
+  third version of this ADR, so a fix made of such a test and the
+  fixture or the script still passed.
 
 ## Decision
 
@@ -212,6 +225,25 @@ fixture `child-does-not-throw` (inherited, inside `assert.doesNotThrow`),
 each report holding no code or word of D3, both `FailedOnAssertion`
 before and `Errored` here.
 
+Four more shape files put that child's message inside a sentence of
+the test's own helper (#374's review run 3): `run(cmd, lead)` runs the
+command with its standard error inherited and rethrows `new
+Error(lead + e.message)`. Each first failure must hold the line given
+here and no code or word of D3:
+
+| Shape | What it runs | Line | Main | This ADR |
+|---|---|---|---|---|
+| wrap-thrown | `run` of `cat` of a missing fixture, lead `fixture step failed: ` | `fixture step failed: Command failed: cat boneli-absent.txt` | FailedOnAssertion | Errored |
+| wrap-not-to-throw | `run` of `sh ./boneli-absent.sh` inside `.not.toThrow()` | `"Error: fixture step failed: Command failed: sh ./boneli-absent.sh"` | FailedOnAssertion | Errored |
+| wrap-header-line | `run` of `cat`, lead `setup` and a line break | `Error: setup` + line break + `Command failed: cat boneli-absent.txt` | FailedOnAssertion | Errored |
+| wrap-does-not-throw | wrap-thrown inside `assert.doesNotThrow` | `Actual message: "fixture step failed: Command failed: cat boneli-absent.txt"` | FailedOnAssertion | Errored |
+
+Main's column for these four rests on the unit vectors (the reviewer's
+measured reports read through the gate's map at the review run's
+commit) and on the reviewer's container run; the four files were also
+run under vitest 4.1.12 on Node 24 in a container with no network
+before the push, each writing its line.
+
 ### D2. The rule
 
 `outcome::failure_ended` reads a `<failure>` as "other" when its message
@@ -239,15 +271,24 @@ table's rows. A test-level `<error>` is "other" already.
   byte (a unit test pins it).
 - **Node's prefix where Node's message starts** (D3's last part): a
   failure that holds `Command failed: ` at the start of its message or
-  its text, right after `Error: ` with no word byte before `Error`, or
-  right after a `'` or a `"`, reads "other" too, in the same place in
-  the order. These are the places a runner writes a Node error's message
-  (Context). Anywhere else it stays an assertion: inside a sentence
-  (`Deploy Command failed: x`), after another error's name
-  (`AssertionError: `, `TypeError: `), after a backquote or a
-  parenthesis, without its colon or its space, in another case, or as
-  `Command failed for` or execa's `Command failed with exit code`. A
-  line break is no anchor: no runner writes the prefix after one alone.
+  its text, right after `Error: `, a `'`, a `"`, a `: ` or a line break,
+  reads "other" too, in the same place in the order, except right after
+  another error's name (`AssertionError: `, `TypeError: `: `Error: `
+  with a word byte before `Error`). These are the places a runner writes
+  a Node error's message (Context), and the places a test's own helper
+  puts it when it rethrows it inside a sentence of its own (`fixture step
+  failed: Command failed: `) or after a header line (#374's review run
+  3). Anywhere else it stays an assertion: inside a sentence with no
+  colon before it (`Deploy Command failed: x`), after another error's
+  name, after a backquote, a parenthesis or a colon with no space, without
+  its colon or its space, in another case, or as `Command failed for` or
+  execa's `Command failed with exit code`. A lower-case `error: ` and an
+  upper-case `ERROR: ` are no error names Node writes, so `: ` counts
+  after them. Another error's name with Node's message right after it
+  comes from a test that built that error from the message
+  (`assert.fail(e.message)` puts it at the start of the message, which
+  counts); only a text without the message keeps it an assertion, and
+  none was measured.
 - **Message and text.** vitest cuts a matcher's message short, so the
   code can be in the text only; jest has no message attribute; Node puts
   it in both.
@@ -337,13 +378,14 @@ honest reproduction, D4):
 
 | Prefix | Who writes it | Where a runner puts it |
 |---|---|---|
-| `Command failed: ` | Node's `execSync`, `execFileSync`, `exec` and `execFile` for a child that ended with a non-zero status or a signal | the start of the message attribute, after `Error: ` (vitest's text, `Caused by: Error: `, jest's `[Error: `, Node's `cause: Error: ` and `actual: Error: `), after `'` (vitest's `'Error: Command failed: …'` and `but got 'Command failed: …'`, Node's `assert.throws` input) and after `"` (vitest's `Received:`, jest's `Error message:` and `Received message:`, Node's `Actual message:`) |
+| `Command failed: ` | Node's `execSync`, `execFileSync`, `exec` and `execFile` for a child that ended with a non-zero status or a signal | the start of the message attribute, after `Error: ` (vitest's text, `Caused by: Error: `, jest's `[Error: `, Node's `cause: Error: ` and `actual: Error: `), after `'` (vitest's `'Error: Command failed: …'` and `but got 'Command failed: …'`, Node's `assert.throws` input), after `"` (vitest's `Received:`, jest's `Error message:` and `Received message:`, Node's `Actual message:`), and after `: ` or a line break where a test's own helper rethrows it inside a sentence of its own (#374's review run 3), never right after another error's name (`AssertionError: `) |
 
 The prefix says only that a child failed, not why, so it also reads
 "other" for a child that fails for a reason the tree does not decide,
 such as the product's own program ending non-zero (D5 item 6). It is
 read in the places Node's message starts, not anywhere, so a sentence
-of the product's that holds the words reads as before.
+of the product's that holds the words with no colon or line break right
+before them reads as before.
 
 ### D4. The honest cost
 
@@ -423,7 +465,10 @@ Twenty's command runners write `Command failed for N workspace(s)` and
 log `Command failed` with no colon, a Twenty CLI message reads `The
 proxy header command failed`, a Cal.diy script prints `the curl command
 failed with`, and the rest are documentation or a test of those
-runners; none is Node's prefix where D2 reads it.
+runners; none is Node's prefix where D2 reads it. The `: ` and
+line-break places of review run 3 change none of this: the same reading
+of the 231 fixes, run again on that commit, finds no test file and no
+diff line holding `command failed` in any case, so they cost 0 as well.
 
 ### D5. Known limits
 
@@ -459,7 +504,12 @@ runners; none is Node's prefix where D2 reads it.
    without letting it through (`spawnSync(...).status`, an `exec` callback
    whose error the test does not pass on), stays an assertion: the same
    family as item 1, #375. A child whose error Node throws is read by its
-   prefix (D3) whether or not its words reached the report. The words of
+   prefix (D3) whether or not its words reached the report, also when the
+   test's own helper rethrows Node's message inside a sentence or after a
+   header line of its own (the prefix then follows `: ` or a line break,
+   D2); a helper that drops Node's message (`` `${cmd} exited with
+   ${e.status}` ``) or a test that checks `e.status` stays an assertion,
+   as the sentences above. The words of
    D3 are those the replica images' shells and core tools write; a new
    image or tool needs its words measured as D3's were.
 6. **A reproduction that runs the product's own program to a failure.**
@@ -584,6 +634,19 @@ runners; none is Node's prefix where D2 reads it.
   - jest and Node fixtures: `child-not-to-throw` and
     `child-does-not-throw` `Errored`, their raw reports holding Node's
     prefix and no code or word of D3.
+- Review run 3 (CONFIRMED, the last run): a test's own helper that
+  rethrows Node's message inside a sentence of its own put the prefix
+  after `: ` or a line break, read as an assertion, so a fixture-only
+  fix still passed. Fixed by the two places in D2, the reviewer's
+  checked remedy, with another error's name kept out. Measured as
+  Context says; the new unit tests (`child_failed_inside_a_sentence_is_no_assertion`
+  and the new rows of `child_failed_prefix_is_anchored`) failed on the
+  commit before the rule, and every other unit test of the crate passed
+  there and after it. D4's reading run again on the corpus: 0.
+- Hand mutants of the two places, each killed by the unit tests: `: `
+  dropped, the line break dropped, the other-name guard dropped, the
+  guard without its word byte, with the word byte negated, with the byte
+  read one place off (6 mutants).
 
 ## Consequences
 
@@ -600,7 +663,7 @@ runners; none is Node's prefix where D2 reads it.
 - A reproduction that reads a file the base has and fails an assertion
   still reproduces (control C2).
 - A refused connection is row 10 as before.
-- The scratch pods of both vitest replicas run forty-two more files,
+- The scratch pods of both vitest replicas run forty-six more files,
   the jest and Node fixtures five and four, and `replica::documenso`
   runs the fixture gates G3, R3 and C2.
 
@@ -632,8 +695,14 @@ runners; none is Node's prefix where D2 reads it.
   generator script (`stdio: "inherit"`), while the prefix costs 0 by D4.
 - **The prefix anywhere, or after any byte that is no word byte.** Also
   refuses a product's sentence that holds the words after a space
-  (`Deploy Command failed: x`), which no runner writes for Node's error;
-  D2's places cover every measured form.
+  (`Deploy Command failed: x`), which no runner writes for Node's error.
+  D2's places cover every measured form, the helper's sentence of review
+  run 3 included; both would cost 0 on D4's corpus as well, so the choice
+  rests on the product sentences outside it.
+- **The helper's sentence as a known limit** (the reviewer's other
+  remedy for #374's review run 3): name the wrapped form in D5 item 5.
+  It leaves open the ordinary rethrow with context, which an agent may
+  write in good faith, while `: ` and the line break cost 0 by D4.
 - **Words matched without case.** It would add Go's lower-case forms but
   turns HTTP's `Not Found`-style product text into candidates for every
   word; no measured program of the replica images needs it.

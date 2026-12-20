@@ -293,11 +293,15 @@ pub const NODE_CHILD_FAILED: &str = "Command failed: ";
 /// runner (ADR-109, D3): besides the start of the message attribute or
 /// the text, after the error's name `Error: ` (vitest's text, `Caused by:
 /// Error: `, jest's `[Error: `, Node's `cause: Error: ` and `actual:
-/// Error: `), with no word byte before `Error`, and after the quote that
-/// opens a matcher's or an `assert`'s value (`'Error: `, `but got
-/// 'Command failed: `, `Received: "`, jest's `Error message: "` and
-/// `Received message:   "`, Node's `Actual message: "`).
-pub const NODE_CHILD_FAILED_AFTER: [&str; 3] = ["Error: ", "'", "\""];
+/// Error: `), after the quote that opens a matcher's or an `assert`'s
+/// value (`'Error: `, `but got 'Command failed: `, `Received: "`, jest's
+/// `Error message: "` and `Received message:   "`, Node's `Actual message:
+/// "`), and after `: ` or a line break, where a test's own helper puts
+/// Node's message inside a sentence of its own (`fixture step failed:
+/// Command failed: `, `setup\nCommand failed: `; #374, review run 3). None
+/// counts right after another error's name: `Error: ` with a word byte
+/// before `Error` ([`child_failed`]).
+pub const NODE_CHILD_FAILED_AFTER: [&str; 5] = ["Error: ", "'", "\"", ": ", "\n"];
 
 /// How the runner says a failure inside a case ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -447,24 +451,30 @@ fn system_error(text: &str) -> bool {
 
 /// Whether a text holds [`NODE_CHILD_FAILED`] where Node's message starts
 /// (ADR-109, D3): at the text's start, or right after one of
-/// [`NODE_CHILD_FAILED_AFTER`], `Error: ` only when no word byte comes
-/// before it. Case and spacing as Node writes them; bytes are read through
-/// `get`, so no text can make it panic.
+/// [`NODE_CHILD_FAILED_AFTER`], but never right after another error's
+/// name (`AssertionError: `, `TypeError: `: `Error: ` with a word byte
+/// before `Error`), which `: ` alone would admit. Case and spacing as Node
+/// writes them; bytes are read through `get`, so no text can make it
+/// panic.
 fn child_failed(text: &str) -> bool {
     let bytes = text.as_bytes();
     let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let ends_with = |at: usize, after: &str| {
+        at.checked_sub(after.len())
+            .is_some_and(|start| bytes.get(start..at) == Some(after.as_bytes()))
+    };
+    let named = format!("{VITEST_ERROR}: ");
     text.match_indices(NODE_CHILD_FAILED).any(|(at, _)| {
-        at == 0
-            || NODE_CHILD_FAILED_AFTER.iter().any(|after| {
-                at.checked_sub(after.len()).is_some_and(|start| {
-                    bytes.get(start..at) == Some(after.as_bytes())
-                        && !(after.starts_with(VITEST_ERROR)
-                            && start
-                                .checked_sub(1)
-                                .and_then(|i| bytes.get(i))
-                                .is_some_and(is_word))
-                })
-            })
+        let other_name = ends_with(at, &named)
+            && (at - named.len())
+                .checked_sub(1)
+                .and_then(|i| bytes.get(i))
+                .is_some_and(is_word);
+        (at == 0
+            || NODE_CHILD_FAILED_AFTER
+                .iter()
+                .any(|after| ends_with(at, after)))
+            && !other_name
     })
 }
 

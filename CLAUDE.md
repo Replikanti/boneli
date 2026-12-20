@@ -783,8 +783,8 @@ custom snapshot resolver, counts only (#354, ADR-104), and on a vitest
 replica its scratch pod also runs twenty snapshot shapes
 (`snapshot_shapes.rs`), each judged by the gate's own map and its first
 failure's raw form pinned (a snapshot vitest does not have and one that
-differs, ADR-104 D1) and forty-two file-system error shapes
-(`system_error_shapes.rs`, #374, ADR-109 D1, twenty-four of them about a
+differs, ADR-104 D1) and forty-six file-system error shapes
+(`system_error_shapes.rs`, #374, ADR-109 D1, twenty-eight of them about a
 child process), each judged the same way;
 the driver fails on them after the replica's gate calls, so one run
 shows both. It runs the gates' base-link rule on the

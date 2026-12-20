@@ -4772,4 +4772,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the text, after `Error: `, after an opening quote); a product's
   `Command failed for ...` and execa's `Command failed with exit code`
   stay assertions. Eight more vitest shapes, six of them `Errored`, and
-  one more in each of the jest and Node fixtures.
+  one more in each of the jest and Node fixtures. The prefix also counts
+  after `: ` and after a line break, where a test's own helper rethrows
+  Node's message inside a sentence of its own (`fixture step failed:
+  Command failed: ...`) or after a header line, but not right after
+  another error's name (`AssertionError: `); four more vitest shapes, all
+  `Errored`.

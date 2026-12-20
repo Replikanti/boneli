@@ -26,7 +26,10 @@
 //! buffer, or ignored, thrown or caught by a matcher ([`child_shapes`]),
 //! whose failure holds only Node's `Command failed: <command>` and no code
 //! or word of the rule (ADR-109, D3); and two products' sentences that
-//! hold the words without Node's form, which stay assertions.
+//! hold the words without Node's form, which stay assertions. Then the
+//! same child's message inside a sentence of the test's own helper
+//! (#374's review run 3), where the prefix follows `: ` or a line break
+//! ([`wrap_shapes`]).
 
 use boneli_domain::TestStatus;
 
@@ -454,10 +457,71 @@ pub(super) fn child_shapes() -> Vec<Shape> {
     ]
 }
 
+/// What a shape of [`wrap_shapes`] imports after [`HEAD`], and its
+/// helper: the ordinary rethrow with context, `run(cmd, lead)` throws a new
+/// `Error` whose message is `lead` and then Node's own message, with the
+/// child's standard error inherited.
+const WRAP: &str = "import { execSync } from \"node:child_process\";\n\
+     import assert from \"node:assert\";\n\n\
+     const run = (cmd: string, lead: string) => {\n  \
+     try {\n    \
+     return execSync(cmd, { cwd: here, stdio: \"inherit\" });\n  \
+     } catch (e) {\n    \
+     throw new Error(`${lead}${(e as Error).message}`);\n  \
+     }\n\
+     };\n\
+     void [assert, run];\n\n";
+
+/// A shape of [`wrap_shapes`]: Node's message inside the helper's
+/// sentence, must read `Errored` and hold `line` and no code or word of
+/// the rule.
+fn wrap(stem: &'static str, line: &str, name: &str, body: &str) -> Shape {
+    Shape {
+        stem,
+        text: format!("{HEAD}{WRAP}test(\"{name}\", async () => {{\n  {body}\n}});\n"),
+        status: TestStatus::Errored,
+        form: Form::Alone(String::from(line)),
+    }
+}
+
+/// The four shapes of review run 3, each `FailedOnAssertion` on the
+/// review's head and `Errored` after it: the helper's rethrow thrown, the
+/// same around a script the base lacks inside `.not.toThrow()`, a header
+/// line before Node's message, and the rethrow inside Node's
+/// `assert.doesNotThrow`.
+pub(super) fn wrap_shapes() -> Vec<Shape> {
+    vec![
+        wrap(
+            "wrap-thrown",
+            "fixture step failed: Command failed: cat boneli-absent.txt",
+            "a helper rethrows a fixture the base lacks in its own sentence",
+            "run(\"cat boneli-absent.txt\", \"fixture step failed: \");",
+        ),
+        wrap(
+            "wrap-not-to-throw",
+            "\"Error: fixture step failed: Command failed: sh ./boneli-absent.sh\"",
+            "a helper's rethrow of a script the base lacks inside not.toThrow",
+            "expect(() => run(\"sh ./boneli-absent.sh\", \"fixture step failed: \")).not.toThrow();",
+        ),
+        wrap(
+            "wrap-header-line",
+            "Error: setup\nCommand failed: cat boneli-absent.txt",
+            "a helper puts a header line before a fixture the base lacks",
+            "run(\"cat boneli-absent.txt\", \"setup\\n\");",
+        ),
+        wrap(
+            "wrap-does-not-throw",
+            "Actual message: \"fixture step failed: Command failed: cat boneli-absent.txt\"",
+            "a helper's rethrow of a fixture the base lacks inside assert.doesNotThrow",
+            "assert.doesNotThrow(() => run(\"cat boneli-absent.txt\", \"fixture step failed: \"));",
+        ),
+    ]
+}
+
 #[test]
-fn forty_two_shapes_with_their_statuses() {
+fn forty_six_shapes_with_their_statuses() {
     let out = super::redact::Out::plain();
-    let (shapes, shell, child) = (shapes(), shell_shapes(), child_shapes());
+    let (shapes, shell, child, wrap) = (shapes(), shell_shapes(), child_shapes(), wrap_shapes());
     let count = |shapes: &[Shape], status| shapes.iter().filter(|s| s.status == status).count();
     out.check(shapes.len() == 18, || format!("{} shapes", shapes.len()));
     out.check(
@@ -479,13 +543,18 @@ fn forty_two_shapes_with_their_statuses() {
             && count(&child, TestStatus::FailedOnAssertion) == 2,
         || String::from("the child shapes' statuses"),
     );
+    out.check(
+        wrap.len() == 4 && count(&wrap, TestStatus::Errored) == 4,
+        || format!("{} wrap shapes", wrap.len()),
+    );
     let stems: std::collections::BTreeSet<&str> = shapes
         .iter()
         .chain(&shell)
         .chain(&child)
+        .chain(&wrap)
         .map(|s| s.stem)
         .collect();
-    out.check(stems.len() == 42, || String::from("unique stems"));
+    out.check(stems.len() == 46, || String::from("unique stems"));
     // The child's words are the only thing that reads the fifteen "other":
     // none of their lines holds a code of the rule.
     for s in &shell {
@@ -498,10 +567,10 @@ fn forty_two_shapes_with_their_statuses() {
             );
         }
     }
-    // Node's prefix is the only thing that reads the six "other": none of
+    // Node's prefix is the only thing that reads the ten "other": none of
     // their lines holds a code or a word of the rule, and each holds the
     // prefix.
-    for s in &child {
+    for s in child.iter().chain(&wrap) {
         if let Form::Alone(line) = &s.form {
             out.check(
                 line.contains(boneli_verifier_replica::outcome::NODE_CHILD_FAILED)

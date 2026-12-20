@@ -3593,13 +3593,15 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     };
     // The file-system error shapes (#374), vitest only, with no support
     // file: what they read is not there. Then the same differences met by
-    // a child process (#374's review run 1), and by a child whose standard
-    // error never reaches the error (review run 2).
+    // a child process (#374's review run 1), by a child whose standard
+    // error never reaches the error (review run 2), and by that child's
+    // message inside a sentence of the test's own helper (review run 3).
     let system_shapes = match runner {
         Runner::Vitest => system_error_shapes::shapes()
             .into_iter()
             .chain(system_error_shapes::shell_shapes())
             .chain(system_error_shapes::child_shapes())
+            .chain(system_error_shapes::wrap_shapes())
             .collect(),
         Runner::Jest => Vec::new(),
     };
