@@ -3975,7 +3975,7 @@
    "title": "fix(gates): a vitest reproduction failing on a missing fixture (ENOENT) must not read as an assertion",
    "epic": null,
    "order": 156,
-   "state": "pr-review",
+   "state": "stopped",
    "owner": "0a9a1d21",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3983,8 +3983,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 384,
-   "note": "PR #384 open",
-   "updated_at": "2026-12-19T17:25:37+00:00",
+   "note": "STOP 2 on PR #384: review run 2 finding (child stderr not in message), operator picks remedy",
+   "updated_at": "2026-12-20T07:13:13+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [],
@@ -4042,14 +4042,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T02:27:53+00:00",
-   "issue": 370,
-   "from": "pr-review",
-   "to": "done",
-   "by": "80bf9b4c",
-   "note": null
-  },
   {
    "at": "2026-12-19T02:30:13+00:00",
    "issue": 354,
@@ -4441,6 +4433,14 @@
    "to": "pr-review",
    "by": "aaca5fc2",
    "note": "PR 4 of 6 open (#388: BuildCase, CaseRigs seam, replay corpus); QA and review run 1 next"
+  },
+  {
+   "at": "2026-12-20T07:13:13+00:00",
+   "issue": 374,
+   "from": "pr-review",
+   "to": "stopped",
+   "by": "0a9a1d21",
+   "note": "STOP 2 on PR #384: review run 2 finding (child stderr not in message), operator picks remedy"
   }
  ],
  "open": [
@@ -4473,7 +4473,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-20T05:33:52+00:00",
+ "updated_at": "2026-12-20T07:13:13+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
