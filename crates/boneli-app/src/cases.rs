@@ -1062,11 +1062,14 @@ mod tests {
             t.upstream = Some(good.to_string());
             assert!(t.assemble().is_ok(), "{good:?}");
         }
-        // Each component from 1 to `MAX_UPSTREAM_PART` bytes.
-        let long = "w".repeat(MAX_UPSTREAM_PART);
-        assert!(upstream_form(&format!("{long}/{long}")));
-        refused(&format!("{long}w/widgets"));
-        refused(&format!("acme/{long}w"));
+        // Each component from 1 to 255 bytes, written as numbers so a
+        // changed constant is seen (QA of #16 part 4, N14).
+        assert_eq!(MAX_UPSTREAM_PART, 255);
+        let at = "w".repeat(255);
+        let over = "w".repeat(256);
+        assert!(upstream_form(&format!("{at}/{at}")));
+        refused(&format!("{over}/widgets"));
+        refused(&format!("acme/{over}"));
         refused("/");
     }
 

@@ -320,7 +320,11 @@ error:
   names `base.upstream` with a fixed detail, never the value. A limit of
   the rule: a forge whose paths have more levels (`group/subgroup/name`)
   is named by its last two components, so a ticket that names only the
-  group's part of the path is not caught by it. The upstream is given to
+  group's part of the path is not caught by it. A second limit: the
+  owner may not hold a `.`, which GitLab groups and Gitea or Forgejo
+  owners may, so a real case whose upstream owner (or last subgroup)
+  holds a dot cannot be written yet; the rule fails closed (review run 3
+  of part 4; part 5 relaxes it). The upstream is given to
   `Hidden::new` as the last of its canaries by
   `CaseText::assemble`, so L10 scans for it whether or not the author
   listed it, and L10 on it is what catches a link to that repository on
@@ -1115,9 +1119,17 @@ declared checks) is no input's fault. The same test injects a port
 fault at every port call each of the two makes before its first pod,
 the calls taken from a run that stops at that pod, and requires no
 origin and no pod; the port sites it reached must be every one the
-source names there, and each early return of the source before the
-first pod is in a table with its decision and reason, so a new call or
-a new return fails until it is decided (review run 2 and QA of part 4).
+source names there. It also reads the source of both calls up to their
+first pod (and of the helpers `declared` and `commands`) line by line,
+string contents removed, and takes as an exit every line that holds a
+`return`, an `Err(` that is not part of a method's name, or a `?`
+operator, and the last line of each helper, its tail; each such line
+is in a table with its decision and reason, a refusal marked `Workload`
+exactly when the table says so. A new port call or a new early return
+written in one of those forms fails until it is decided (review run 2,
+QA and review run 3 of part 4, whose one-line match arm `None => return
+Err(..)` the first scan missed). A return built another way, a macro
+that expands to one, say, is not seen.
 `apply` and `with_files` answer an author's diff that does not apply and
 a host fault with the same `GitError::Failed`, so both are taken as the
 author's (`DoesNotApply`, `OracleNotPlaced`): a host fault there is
@@ -1183,8 +1195,10 @@ and lint and typecheck pass or are not configured). With the replica
 verifier (ADR-065, ADR-074) that is: the oracle fails on an assertion in
 the pre-check's pod, in pod T on both runs and in pod T2 of each gate,
 passes in pod F on both runs and in F2, keeps every previously green case
-green, and the code checks pass, all twice; and the patch policy admitted
-the validation patch in step 5. The record keeps the pre-check's status and both
+green, and the code checks pass, all twice; and in step 5 the patch
+policy admitted the original fix by every rule and the validation patch
+is within its three size limits (D6, step 5); the oracle's own content
+is not the policy's. The record keeps the pre-check's status and both
 gates' checks.
 
 **Repetition bounds**, for an oracle whose outcome is a coin that fails
@@ -1398,9 +1412,9 @@ on the base, so validation refuses the case.
   bound, key, step order and failure path of `BuildCase`, of the scan's
   cap, of `touched_lines`, of `[base] upstream`, of the verifier's
   `Workload` marks and of the corpus's verifier was switched off by
-  hand, one at a time, 153 breaks after the second review and QA of
+  hand, one at a time, 157 breaks after the third review and QA of
   part 4 (the author's, the reviews' and QA's); the pull request of part
-  4 lists each with the tests that failed. 145 went red, 8 stay green,
+  4 lists each with the tests that failed. 148 went red, 9 stay green,
   each equivalent, unreachable or no finding: checking `base.message`
   alone (the commit text built after the three single-key checks fails
   on the same message and names the same key), `Canaries::new` with the
@@ -1412,8 +1426,8 @@ on the base, so validation refuses the case.
   elsewhere (unreachable: a real case without an upstream is refused
   first), the corpus verifier's `any` for `all` and its unchanged status
   kept (the oracle is one change; the gate fails on the test first), and
-  the change-file rule before the branch-name rule, which no id of the
-  grammar reaches. Of the nine orders between a step and the one before it, five
+  the change-file rule before the branch-name rule or the branch-name
+  rule before the commit text, which no id of the grammar reaches. Of the nine orders between a step and the one before it, five
   cannot be broken, since the step takes what the one before it made
   (the rules of step 2 need the case read, the oracle needs `B0`,
   leakage needs the patches, the rig needs the pushed base, the record

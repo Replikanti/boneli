@@ -78,7 +78,7 @@ A diff whose context lines are longer is regenerated with less context
 | `[ticket] source` | string | `github`, `gitlab`, `jira` or `sentry` |
 | `[ticket] title` | string | not blank, at most 256 bytes |
 | `[base] repository` | string | not blank: the case repository the source commit is fetched from |
-| `[base] upstream` | string | the upstream repository's name as a ticket writes it, exactly `owner/name`: the owner of ASCII letters, digits, `-` and `_`, the name of those and `.`, not `.` or `..` and not ending in `.git` (in any ASCII case), each 1 to 255 bytes; no scheme, no host, no slash at either end (`acme/widgets`, not `https://github.com/acme/widgets` or `acme/widgets.git`). For a forge whose paths have more levels (`group/subgroup/widgets`) write the last two components (`subgroup/widgets`). A real case must have it, an injected one may. A hidden value: the visible text must not hold it, in any ASCII case, whether or not `[leakage] canaries` lists it; a refusal names `base.upstream` and never shows the value |
+| `[base] upstream` | string | the upstream repository's name as a ticket writes it, exactly `owner/name`: the owner of ASCII letters, digits, `-` and `_`, the name of those and `.`, not `.` or `..` and not ending in `.git` (in any ASCII case), each 1 to 255 bytes; no scheme, no host, no slash at either end (`acme/widgets`, not `https://github.com/acme/widgets` or `acme/widgets.git`). For a forge whose paths have more levels (`group/subgroup/widgets`) write the last two components (`subgroup/widgets`). An owner that holds a `.` (a GitLab group, a Gitea or Forgejo owner may) is refused, so a real case from such an upstream cannot be written yet. A real case must have it, an injected one may. A hidden value: the visible text must not hold it, in any ASCII case, whether or not `[leakage] canaries` lists it; a refusal names `base.upstream` and never shows the value |
 | `[base] commit` | string | the source commit's id |
 | `[base] name`, `email`, `message` | strings | the base commit's author and message; `BuildCase` holds them to the Git port's commit rules |
 | `[replica] file` | string | one file name in the case directory: 1 to 255 bytes, no `/`, not starting with `.`, none of `case.toml`, `ticket.md`, `fix.diff`, `injection.diff`, `built.toml`, `oracle` |
@@ -226,7 +226,10 @@ naming the key or the index and never a hidden value:
    the rest; `fix.diff`); then the fix with the oracle added, the patch
    the fix gate takes, over one of the policy's three size limits
    (1,000 changed lines, 25 files, 42,000 bytes), named `fix.diff and
-   oracle.file` with the limit and what each takes of it: a debugger's
+   oracle.file`. The refusal names the limit crossed; for files it also
+   gives the count with the oracle, and for every limit the fix's own
+   files and lines and the oracle's lines and bytes, but no byte count
+   of the fix, since the policy stops counting at a limit: a debugger's
    fix and its test are judged together, so a fix that leaves no room
    for a test of the oracle's size cannot be delivered. The oracle's own
    content is not held to the policy: an upstream test file with an

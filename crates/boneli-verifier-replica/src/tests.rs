@@ -13592,6 +13592,12 @@ fn input_refusals_are_the_workloads() {
             '-',
             GIT,
         ),
+        (
+            "fix.rs",
+            "Err(unreadable) => {",
+            '-',
+            "a match pattern on the port's answer, no return; the return is the next row",
+        ),
         ("fix.rs", "return Err(input_refused(failure(", 'W', RULE),
         (
             "fix.rs",
@@ -13639,6 +13645,12 @@ fn input_refusals_are_the_workloads() {
         ("fix.rs", "return Err(failure(", '-', ADAPTER),
         (
             "fix.rs",
+            ".collect())",
+            '-',
+            "the tail of `declared`: `Ok` of the listed checks, no failure",
+        ),
+        (
+            "fix.rs",
             "runner_paths::check_config_names(\"the fix\", &fix_patch).map_err(input_refused)?;",
             'W',
             RULE,
@@ -13656,6 +13668,12 @@ fn input_refusals_are_the_workloads() {
             PORT,
         ),
         ("fix.rs", "return Err(failure(", '-', ADAPTER),
+        (
+            "fix.rs",
+            "Ok(commands)",
+            '-',
+            "the tail of `commands`: `Ok`, no failure",
+        ),
         (
             "fix.rs",
             ")?);",
@@ -13736,20 +13754,71 @@ fn input_refusals_are_the_workloads() {
             "let ((b_checks",
         ),
     ];
-    let mut found: Vec<(&str, &str)> = Vec::new();
-    for (file, body) in bodies {
-        for line in body.lines().map(str::trim) {
-            if line.starts_with("//")
-                || line.starts_with("fn ")
-                || line.starts_with("pub(crate) fn ")
-            {
+    // A line is an exit when its code (string contents removed, so a
+    // `{e:?}` or a `?` in a message is no operator) holds a `return`, an
+    // `Err(` that is not a method's name (`map_err(`), or a `?` operator;
+    // and the last line of a helper's body, its tail expression, is one
+    // too (review run 3 of #16 part 4: a one-line match arm
+    // `None => return Err(..)` was not seen).
+    let code_of = |line: &str| {
+        let mut code = String::new();
+        let (mut in_str, mut escaped) = (false, false);
+        for c in line.chars() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_str = false;
+                    code.push(c);
+                }
                 continue;
             }
-            if line.ends_with('?')
-                || line.contains("?;")
-                || line.contains("?)")
-                || line.starts_with("return Err(")
-            {
+            if c == '"' {
+                in_str = true;
+            }
+            code.push(c);
+        }
+        code
+    };
+    let exits = |code: &str| {
+        let bytes = code.as_bytes();
+        let word = |i: usize| bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_';
+        let returns = code
+            .match_indices("return")
+            .any(|(i, _)| (i == 0 || !word(i - 1)) && (i + 6 == bytes.len() || !word(i + 6)));
+        let errs = code
+            .match_indices("Err(")
+            .any(|(i, _)| i == 0 || !word(i - 1));
+        let tries = code.match_indices('?').any(|(i, _)| {
+            matches!(
+                bytes.get(i + 1),
+                None | Some(b';' | b')' | b',' | b'.' | b' ')
+            )
+        });
+        returns || errs || tries
+    };
+    let mut found: Vec<(&str, &str)> = Vec::new();
+    for (file, body) in bodies {
+        let helper = body.starts_with("fn ");
+        let lines: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .collect();
+        let tail = if helper {
+            lines
+                .iter()
+                .rposition(|l| *l != "}" && *l != ")" && *l != "})")
+        } else {
+            None
+        };
+        for (i, line) in lines.iter().enumerate() {
+            if line.starts_with("fn ") || line.starts_with("pub(crate) fn ") {
+                continue;
+            }
+            if exits(&code_of(line)) || tail == Some(i) {
                 found.push((file, line));
             }
         }
