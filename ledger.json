@@ -4202,25 +4202,35 @@
     "env-builder"
    ],
    "manual": false
+  },
+  {
+   "issue": 403,
+   "title": "BuildCase: run the verifier's pod-less rules before the first push",
+   "epic": null,
+   "order": 166,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-20T23:15:21+00:00",
+   "priority": "P3",
+   "size": "medium",
+   "deps": [
+    16
+   ],
+   "xdeps": [],
+   "areas": [
+    "bench"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T18:36:51+00:00",
-   "issue": 292,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-19T18:37:14+00:00",
-   "issue": 382,
-   "from": "ready",
-   "to": "claimed",
-   "by": "0a12ed2f",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-19T19:08:39+00:00",
    "issue": 382,
@@ -4604,6 +4614,22 @@
    "to": "implementing",
    "by": "aaca5fc2",
    "note": "PR 5 of 6 merged (#394: RunBench, scoring, round aggregate); PR 6 next (end to end on real adapters, by-hand build, ADR accepted)"
+  },
+  {
+   "at": "2026-12-20T23:15:21+00:00",
+   "issue": 403,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-20T23:15:21+00:00",
+   "issue": 403,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4637,10 +4663,11 @@
   393,
   396,
   397,
-  398
+  398,
+  403
  ],
  "xopen": [],
- "updated_at": "2026-12-20T23:06:38+00:00",
+ "updated_at": "2026-12-20T23:15:21+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
