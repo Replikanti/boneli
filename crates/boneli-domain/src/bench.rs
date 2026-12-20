@@ -25,10 +25,10 @@ use crate::values::Citation;
 /// Why a case of a round is not scored (ADR-100, D9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Exclusion {
-    /// The case has no build record.
-    NotBuilt,
     /// A source changed since the build record was written.
     Stale,
+    /// The case has no build record.
+    NotBuilt,
     /// A set-A case whose fix did not land after the model's training
     /// cutoff (on the cutoff day included), or the round names no cutoff.
     BeforeCutoff,
@@ -38,20 +38,24 @@ pub enum Exclusion {
     /// case, the case's sources changed since it did, or the round has no
     /// calibration.
     Uncalibrated,
-    /// The rig failed on the runner's side twice.
-    Void,
-    /// The rig failed on the case's side.
-    Broken,
     /// The original fix is over the round's patch limits, or the fix with
     /// the oracle is over their three size limits.
     OverLimits,
+    /// The rig failed on the case's side.
+    Broken,
+    /// The rig failed on the runner's side twice.
+    Void,
 }
 
 impl Exclusion {
-    /// Every exclusion, in the order a case is judged and printed.
+    /// Every exclusion, in the order a case is judged and printed: a case
+    /// two of them meet is counted under the earlier one. No case meets
+    /// both of the first two (a case without a build record cannot be
+    /// stale) or both of the last two (`Void` needs two failures on the
+    /// runner's side, and one on the case's side is `Broken`).
     pub const ALL: [Exclusion; 8] = [
-        Exclusion::NotBuilt,
         Exclusion::Stale,
+        Exclusion::NotBuilt,
         Exclusion::BeforeCutoff,
         Exclusion::Contaminated,
         Exclusion::Uncalibrated,
@@ -63,14 +67,14 @@ impl Exclusion {
     /// The exclusion's name in the aggregate.
     pub fn name(self) -> &'static str {
         match self {
-            Exclusion::NotBuilt => "not-built",
             Exclusion::Stale => "stale",
+            Exclusion::NotBuilt => "not-built",
             Exclusion::BeforeCutoff => "before-cutoff",
             Exclusion::Contaminated => "contaminated",
             Exclusion::Uncalibrated => "uncalibrated",
-            Exclusion::Void => "void",
-            Exclusion::Broken => "broken",
             Exclusion::OverLimits => "over-limits",
+            Exclusion::Broken => "broken",
+            Exclusion::Void => "void",
         }
     }
 }
@@ -82,18 +86,24 @@ pub enum Unscorable {
     /// A call the scoring makes failed: the run log, the evidence, the
     /// case repository or the verifier.
     Call,
+    /// A patch of the run (its test or its fix) did not apply to the tree
+    /// scoring puts it on. The git port's `Failed` does not say whether the
+    /// patch or the host is at fault, so neither is named.
+    Apply,
     /// The agent's reproduction test is no new file on the fixed tree (the
-    /// original fix holds a file at its path or beside it).
+    /// original fix holds a file at its path or beside it), as the change
+    /// the applied test makes shows.
     TestPath,
     /// The agent's fix holds a file at, above or beneath the oracle's path
-    /// whose content is not the oracle's.
+    /// that is not the run's own reproduction test.
     OraclePath,
 }
 
 impl Unscorable {
     /// Every kind, in printing order.
-    pub const ALL: [Unscorable; 3] = [
+    pub const ALL: [Unscorable; 4] = [
         Unscorable::Call,
+        Unscorable::Apply,
         Unscorable::TestPath,
         Unscorable::OraclePath,
     ];
@@ -102,6 +112,7 @@ impl Unscorable {
     pub fn name(self) -> &'static str {
         match self {
             Unscorable::Call => "call",
+            Unscorable::Apply => "apply",
             Unscorable::TestPath => "test-path",
             Unscorable::OraclePath => "oracle-path",
         }
@@ -460,7 +471,7 @@ pub struct RoundAggregate {
     /// The rates per category.
     pub by_category: [(Category, Rates); 4],
     /// Per metric, every unscorable kind with its count.
-    pub unscorable: [(Metric, [(Unscorable, usize); 3]); 4],
+    pub unscorable: [(Metric, [(Unscorable, usize); 4]); 4],
     /// Every run end that occurred, ascending, with its count.
     pub ends: Vec<(RunEnd, usize)>,
     /// The median number of verified citations per scored run.
@@ -659,11 +670,11 @@ mod tests {
     /// match, so a new variant does not compile until it is in the chain.
     fn every_exclusion() -> Vec<Exclusion> {
         let mut all = Vec::new();
-        let mut next = Some(Exclusion::NotBuilt);
+        let mut next = Some(Exclusion::Stale);
         while let Some(e) = next {
             next = match e {
-                Exclusion::NotBuilt => Some(Exclusion::Stale),
-                Exclusion::Stale => Some(Exclusion::BeforeCutoff),
+                Exclusion::Stale => Some(Exclusion::NotBuilt),
+                Exclusion::NotBuilt => Some(Exclusion::BeforeCutoff),
                 Exclusion::BeforeCutoff => Some(Exclusion::Contaminated),
                 Exclusion::Contaminated => Some(Exclusion::Uncalibrated),
                 Exclusion::Uncalibrated => Some(Exclusion::OverLimits),
@@ -681,7 +692,8 @@ mod tests {
         let mut next = Some(Unscorable::Call);
         while let Some(u) = next {
             next = match u {
-                Unscorable::Call => Some(Unscorable::TestPath),
+                Unscorable::Call => Some(Unscorable::Apply),
+                Unscorable::Apply => Some(Unscorable::TestPath),
                 Unscorable::TestPath => Some(Unscorable::OraclePath),
                 Unscorable::OraclePath => None,
             };
@@ -848,6 +860,15 @@ mod tests {
             })
         );
         assert_eq!(spread(&[]), None);
+        // Ten values, as literals: the 5th and the 9th.
+        assert_eq!(
+            spread(&[10, 9, 8, 7, 6, 5, 4, 3, 2, 1]),
+            Some(Spread {
+                median: 5,
+                p90: 9,
+                sum: 55
+            })
+        );
     }
 
     fn score(set: CaseSet, category: Category, hits: bool, cost: u64) -> CaseScore {
@@ -935,6 +956,7 @@ mod tests {
             "unscorable fix oracle-path 1\n",
             "unscorable reproduction test-path 1\n",
             "unscorable reproduction call 0\n",
+            "unscorable fix apply 0\n",
             "end delivered 2\n",
             "end job-failed awaiting FixWritten 1\n",
             "verified-citations median 0\n",
@@ -962,7 +984,7 @@ mod tests {
         );
         let expected = "round a\\x5cb\\x0ac\nagent oracle\nmodel \\xc3\\xa9\n\
 cases 1 scored 1 excluded 0\n\
-excluded not-built 0\nexcluded stale 0\nexcluded before-cutoff 0\n\
+excluded stale 0\nexcluded not-built 0\nexcluded before-cutoff 0\n\
 excluded contaminated 0\nexcluded uncalibrated 0\nexcluded over-limits 0\n\
 excluded broken 0\nexcluded void 0\n";
         let text = agg.render();
@@ -998,6 +1020,221 @@ excluded broken 0\nexcluded void 0\n";
             assert!(first < second, "{pair:?}");
         }
     }
+
+    /// Printable ASCII is as it is and every other ASCII byte escaped: both
+    /// ends of the range as literals, then every byte.
+    #[test]
+    fn a_name_prints_printable_ascii_only() {
+        for (name, printed) in [
+            ("\x1f", "\\x1f"),
+            ("\x20", " "),
+            ("\x7e", "~"),
+            ("\x7f", "\\x7f"),
+        ] {
+            assert_eq!(escaped_name(name), printed, "{name:?}");
+        }
+        for b in 0u8..=0x7F {
+            let name = String::from(char::from(b));
+            let printable = b == b' ' || b.is_ascii_graphic();
+            let raw = printable && b != b'\\';
+            let expected = if raw {
+                name.clone()
+            } else {
+                alloc::format!("\\x{b:02x}")
+            };
+            assert_eq!(escaped_name(&name), expected, "{b:#04x}");
+        }
+    }
+
+    /// The whole render of a round that has every set, category, exclusion,
+    /// unscorable kind and run end. The round is generated from the enums'
+    /// lists, with counts that differ within each group of lines, so a line
+    /// left out, moved or given another line's count changes the text; a
+    /// new variant adds a line the text below lacks.
+    #[test]
+    fn render_of_every_kind_is_pinned_whole() {
+        // The k-th run end (from 0) ends k + 1 runs.
+        let ends: Vec<RunEnd> = RunEnd::all()
+            .iter()
+            .enumerate()
+            .flat_map(|(k, end)| core::iter::repeat_n(*end, k + 1))
+            .collect();
+        let mut left = Metric::ALL.map(|m| {
+            // Metric m's kind k is unscorable 4m + k + 1 times.
+            let m = m as usize;
+            Unscorable::ALL.map(|kind| (kind, 4 * m + kind as usize + 1))
+        });
+        let mut scores = Vec::new();
+        // Walked from the last end to the first: the order of the `end`
+        // lines is the aggregate's own.
+        for (n, end) in ends.iter().rev().enumerate() {
+            let mut mark = |metric: Metric| {
+                let m = metric as usize;
+                if n % [2, 3, 5, 7][m] == 0 {
+                    return Mark::Hit;
+                }
+                match left[m].iter_mut().find(|(_, n)| *n > 0) {
+                    Some((kind, n)) => {
+                        *n -= 1;
+                        Mark::Unscorable(*kind)
+                    }
+                    None => Mark::Miss,
+                }
+            };
+            let value = u64::try_from(n + 1).unwrap_or_default();
+            scores.push(CaseScore {
+                set: match n {
+                    0..95 => CaseSet::A,
+                    95..210 => CaseSet::B,
+                    _ => CaseSet::C,
+                },
+                category: match n % 17 {
+                    0..2 => Category::Code,
+                    2..5 => Category::Data,
+                    5..10 => Category::Configuration,
+                    _ => Category::Runtime,
+                },
+                end: *end,
+                reproduction: mark(Metric::Reproduction),
+                file: mark(Metric::File),
+                span: mark(Metric::Span),
+                verified: n / 10,
+                fix: mark(Metric::Fix),
+                cost_micro_usd: value,
+                duration_ms: 10 * value,
+            });
+        }
+        assert!(left.iter().flatten().all(|(_, n)| *n == 0), "{left:?}");
+        // The k-th exclusion (from 0) excludes k + 1 cases.
+        let excluded: Vec<Exclusion> = every_exclusion()
+            .iter()
+            .enumerate()
+            .flat_map(|(k, e)| core::iter::repeat_n(*e, k + 1))
+            .collect();
+        let mut probed = Vec::new();
+        for (k, set) in SETS.iter().enumerate() {
+            // Set k: k + 1 hits, 4 more probed without one, 2 unprobed.
+            probed.extend(core::iter::repeat_n((*set, Some(true)), k + 1));
+            probed.extend(core::iter::repeat_n((*set, Some(false)), 4));
+            probed.extend(core::iter::repeat_n((*set, None), 2));
+        }
+        let agg = RoundAggregate::of(NAMES, &scores, &excluded, &probed);
+        // The counts of one group differ, so no two lines can trade places
+        // or counts unseen.
+        let distinct = |counts: Vec<usize>| {
+            for (k, n) in counts.iter().enumerate() {
+                assert!(*n > 0 && !counts[k + 1..].contains(n), "{counts:?}");
+            }
+        };
+        let hits = |rates: &Rates| rates.iter().map(|(_, r)| r.hits).collect::<Vec<_>>();
+        distinct(hits(&agg.rates));
+        distinct(agg.by_set.iter().flat_map(|(_, r)| hits(r)).collect());
+        distinct(agg.by_category.iter().map(|(_, r)| r[0].1.of).collect());
+        for (_, rates) in &agg.by_category {
+            distinct(hits(rates));
+        }
+        distinct(agg.excluded.iter().map(|(_, n)| *n).collect());
+        distinct(agg.ends.iter().map(|(_, n)| *n).collect());
+        assert_eq!(agg.render(), WHOLE_ROUND);
+    }
+
+    /// What that round prints, worked out from how it is made, not taken
+    /// from the renderer.
+    const WHOLE_ROUND: &str = "\
+round r1\n\
+agent measured\n\
+model m\n\
+cases 442 scored 406 excluded 36\n\
+excluded stale 1\n\
+excluded not-built 2\n\
+excluded before-cutoff 3\n\
+excluded contaminated 4\n\
+excluded uncalibrated 5\n\
+excluded over-limits 6\n\
+excluded broken 7\n\
+excluded void 8\n\
+reproduction 203 of 406\n\
+localization-file 136 of 406\n\
+localization-span 82 of 406\n\
+fix 58 of 406\n\
+set A reproduction 48 of 95\n\
+set A localization-file 32 of 95\n\
+set A localization-span 19 of 95\n\
+set A fix 14 of 95\n\
+set B reproduction 57 of 115\n\
+set B localization-file 38 of 115\n\
+set B localization-span 23 of 115\n\
+set B fix 16 of 115\n\
+set C reproduction 98 of 196\n\
+set C localization-file 66 of 196\n\
+set C localization-span 40 of 196\n\
+set C fix 28 of 196\n\
+category Code reproduction 24 of 48\n\
+category Code localization-file 16 of 48\n\
+category Code localization-span 10 of 48\n\
+category Code fix 8 of 48\n\
+category Data reproduction 36 of 72\n\
+category Data localization-file 24 of 72\n\
+category Data localization-span 14 of 72\n\
+category Data fix 10 of 72\n\
+category Configuration reproduction 60 of 120\n\
+category Configuration localization-file 40 of 120\n\
+category Configuration localization-span 24 of 120\n\
+category Configuration fix 17 of 120\n\
+category Runtime reproduction 83 of 166\n\
+category Runtime localization-file 56 of 166\n\
+category Runtime localization-span 34 of 166\n\
+category Runtime fix 23 of 166\n\
+unscorable reproduction call 1\n\
+unscorable reproduction apply 2\n\
+unscorable reproduction test-path 3\n\
+unscorable reproduction oracle-path 4\n\
+unscorable localization-file call 5\n\
+unscorable localization-file apply 6\n\
+unscorable localization-file test-path 7\n\
+unscorable localization-file oracle-path 8\n\
+unscorable localization-span call 9\n\
+unscorable localization-span apply 10\n\
+unscorable localization-span test-path 11\n\
+unscorable localization-span oracle-path 12\n\
+unscorable fix call 13\n\
+unscorable fix apply 14\n\
+unscorable fix test-path 15\n\
+unscorable fix oracle-path 16\n\
+end delivered 1\n\
+end needs-information 2\n\
+end gate-failed 3\n\
+end budget-exceeded 4\n\
+end job-failed awaiting TicketReceived 5\n\
+end job-failed awaiting TriageFinished 6\n\
+end job-failed awaiting QuestionsPosted 7\n\
+end job-failed awaiting ReproductionWritten 8\n\
+end job-failed awaiting ReproductionChecked 9\n\
+end job-failed awaiting RootCauseProposed 10\n\
+end job-failed awaiting CitationsChecked 11\n\
+end job-failed awaiting FixWritten 12\n\
+end job-failed awaiting PatchChecked 13\n\
+end job-failed awaiting FixVerified 14\n\
+end job-failed awaiting PullRequestOpened 15\n\
+end job-failed awaiting JobFailed 16\n\
+end invalid-agent-output awaiting TicketReceived 17\n\
+end invalid-agent-output awaiting TriageFinished 18\n\
+end invalid-agent-output awaiting QuestionsPosted 19\n\
+end invalid-agent-output awaiting ReproductionWritten 20\n\
+end invalid-agent-output awaiting ReproductionChecked 21\n\
+end invalid-agent-output awaiting RootCauseProposed 22\n\
+end invalid-agent-output awaiting CitationsChecked 23\n\
+end invalid-agent-output awaiting FixWritten 24\n\
+end invalid-agent-output awaiting PatchChecked 25\n\
+end invalid-agent-output awaiting FixVerified 26\n\
+end invalid-agent-output awaiting PullRequestOpened 27\n\
+end invalid-agent-output awaiting JobFailed 28\n\
+verified-citations median 20\n\
+cost median 203 p90 366 sum 82621 micro-usd\n\
+duration median 2030 p90 3660 sum 826210 ms\n\
+contamination set A 1 hit of 5 probed of 7 cases\n\
+contamination set B 2 hit of 6 probed of 8 cases\n\
+contamination set C 3 hit of 7 probed of 9 cases\n";
 
     #[test]
     fn aggregate_names_no_case() {

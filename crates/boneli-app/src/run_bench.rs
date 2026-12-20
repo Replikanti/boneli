@@ -46,10 +46,11 @@ use core::fmt;
 
 use boneli_domain::case_text::Canaries;
 use boneli_domain::{
-    Budget, CaseId, CaseKind, CaseScore, CaseSet, Citation, CommitSha, Date, EntryKind, EventKind,
-    Exclusion, LeakRefusal, Mark, Outcome, Patch, PatchLimits, PatchVerdict, PatchViolation,
-    Probed, RoundAggregate, RoundNames, RunEnd, RunEvent, RunId, Stage, TestStatus, Unscorable,
-    Visible, findings, fix_mark, leakage, localization, patch_policy, reproduction_mark,
+    Budget, CaseId, CaseKind, CaseScore, CaseSet, Change, Citation, CommitSha, Date, Entry,
+    EntryKind, EventKind, EvidenceRef, Exclusion, LeakRefusal, Mark, Outcome, Patch, PatchLimits,
+    PatchVerdict, PatchViolation, Probed, RoundAggregate, RoundNames, RunEnd, RunEvent, RunId,
+    Stage, TestStatus, Unscorable, Visible, findings, fix_mark, leakage, localization,
+    patch_policy, reproduction_mark,
 };
 
 use crate::build_case::{Side, Withheld, overlaps};
@@ -102,7 +103,10 @@ impl RoundAgent {
 
 /// The cases an oracle round scored on every metric, each at the stamp it
 /// was read with. Made only by [`RoundReport::calibration`] of an oracle
-/// round, so a measured round cannot be handed one by hand.
+/// round, from what that round scored: a report has no public field or
+/// constructor, so neither a `Calibration` nor the report it comes from
+/// can be made or rewritten by hand (ADR-100, D9). Which host the oracle
+/// round ran on and when are the root's duty, not this type's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Calibration {
     cases: Vec<(CaseId, SourceStamp)>,
@@ -157,18 +161,45 @@ pub enum CaseResult {
 }
 
 /// A round's result: the aggregate, and each case with its result for the
-/// operator. Only [`RoundAggregate::render`] may be published.
+/// operator. Only [`RoundAggregate::render`] may be published. Made only
+/// by [`RunBench::run`] and read only through its accessors, so its
+/// calibration is the one the round scored (ADR-100, D9). Rewriting a
+/// report's results does not compile:
+///
+/// ```compile_fail
+/// fn rewrite(report: &mut boneli_app::RoundReport, hit: &boneli_app::CaseResult) {
+///     for (_, result) in &mut report.cases {
+///         *result = hit.clone();
+///     }
+/// }
+/// ```
+///
+/// Reading them does:
+///
+/// ```
+/// fn read(report: &boneli_app::RoundReport) -> usize {
+///     report.cases().len()
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoundReport {
-    /// The counts.
-    pub aggregate: RoundAggregate,
-    /// Each case id of the set, ascending, with its result.
-    pub cases: Vec<(CaseId, CaseResult)>,
+    aggregate: RoundAggregate,
+    cases: Vec<(CaseId, CaseResult)>,
     agent: RoundAgent,
     stamps: Vec<(CaseId, SourceStamp)>,
 }
 
 impl RoundReport {
+    /// The counts.
+    pub fn aggregate(&self) -> &RoundAggregate {
+        &self.aggregate
+    }
+
+    /// Each case id of the set, ascending, with its result.
+    pub fn cases(&self) -> &[(CaseId, CaseResult)] {
+        &self.cases
+    }
+
     /// The calibration of an oracle round: every case it scored a hit on
     /// all four marks, at its stamp. `None` for any other round.
     pub fn calibration(&self) -> Option<Calibration> {
@@ -869,7 +900,7 @@ impl RunBench<'_> {
         score.fix = fix_mark(delivered, || {
             let fix = fix.ok_or(Unscorable::Call)?;
             let fix = self.evidence.get(fix).map_err(|_| Unscorable::Call)?;
-            self.fix_with_oracle(rig, built, prepared, &fix)
+            self.fix_with_oracle(rig, built, prepared, &fix, test)
         });
         Ok(Attempt::Scored(run.id().clone(), score))
     }
@@ -883,23 +914,7 @@ impl RunBench<'_> {
         prepared: &Prepared,
         test: &[u8],
     ) -> Result<TestStatus, Unscorable> {
-        let placed = match self.git.apply(&prepared.fixed, test) {
-            Ok(placed) => placed,
-            Err(GitError::Failed { .. }) => return Err(Unscorable::TestPath),
-            Err(_) => return Err(Unscorable::Call),
-        };
-        let patch = self
-            .git
-            .patch_between(&prepared.fixed, &placed)
-            .map_err(|_| Unscorable::Call)?
-            .map_err(|_| Unscorable::Call)?;
-        let one_new_file = match patch.changes.as_slice() {
-            [one] => {
-                one.before.is_none() && one.after.as_ref().map(|e| e.kind) == Some(EntryKind::File)
-            }
-            _ => false,
-        };
-        if !one_new_file {
+        if self.new_file(&prepared.fixed, test)?.is_none() {
             return Err(Unscorable::TestPath);
         }
         rig.verifier()
@@ -907,36 +922,59 @@ impl RunBench<'_> {
             .map_err(|_| Unscorable::Call)
     }
 
+    /// The one new regular file, its path and entry, that `patch` makes on
+    /// `tree`, or `None` when the change it makes there is anything else.
+    fn new_file(
+        &self,
+        tree: &CheckoutId,
+        patch: &[u8],
+    ) -> Result<Option<(String, Entry)>, Unscorable> {
+        let placed = self.git.apply(tree, patch).map_err(apply_failure)?;
+        let change = self
+            .git
+            .patch_between(tree, &placed)
+            .map_err(|_| Unscorable::Call)?
+            .map_err(|_| Unscorable::Call)?;
+        Ok(added_file(&change))
+    }
+
     /// The agent's fix with the oracle added, judged by the fix gate with
     /// the oracle as the test. A file of the fix at, above or beneath the
-    /// oracle's path that is not the oracle itself is `OraclePath`.
+    /// oracle's path is `OraclePath`, but one: a file at exactly that path
+    /// that is the run's own reproduction test, the one its stored log
+    /// names (`test`) as it lands on the base, which the oracle replaces
+    /// (ADR-100, D8).
     fn fix_with_oracle(
         &self,
         rig: &dyn CaseRig,
         built: &Built,
         prepared: &Prepared,
         fix: &[u8],
+        test: Option<&EvidenceRef>,
     ) -> Result<boneli_domain::FixChecks, Unscorable> {
-        let fixed = self
-            .git
-            .apply(&prepared.base, fix)
-            .map_err(|_| Unscorable::Call)?;
+        let fixed = self.git.apply(&prepared.base, fix).map_err(apply_failure)?;
         let patch = self
             .git
             .patch_between(&prepared.base, &fixed)
             .map_err(|_| Unscorable::Call)?
             .map_err(|_| Unscorable::Call)?;
-        let (path, oracle) = &prepared.oracle;
-        let collides = patch.changes.iter().any(|change| {
-            let own = change.path == path.as_str()
-                && change
-                    .after
-                    .as_ref()
-                    .is_some_and(|e| e.kind == EntryKind::File && e.data == *oracle);
-            !own && overlaps(&change.path, path.as_str())
-        });
-        if collides {
-            return Err(Unscorable::OraclePath);
+        let (path, _) = &prepared.oracle;
+        for change in &patch.changes {
+            if !overlaps(&change.path, path.as_str()) {
+                continue;
+            }
+            // Only the run's own test, as the logged test lands on the
+            // base, is replaced: same path, same entry.
+            let own = match test {
+                Some(test) if change.path == path.as_str() => {
+                    let test = self.evidence.get(test).map_err(|_| Unscorable::Call)?;
+                    self.new_file(&prepared.base, &test)?
+                }
+                _ => None,
+            };
+            if !is_own_test(change, own.as_ref()) {
+                return Err(Unscorable::OraclePath);
+            }
         }
         let with_oracle = self
             .git
@@ -953,6 +991,39 @@ impl RunBench<'_> {
         rig.verifier()
             .verify_fix(&built.base, &diff, &prepared.oracle_diff)
             .map_err(|_| Unscorable::Call)
+    }
+}
+
+/// The one new regular file `patch` adds, its path and entry, or `None`
+/// for any other patch: no change or several, a path the tree already
+/// holds, a removal, or an executable, a symlink or a gitlink, as the
+/// replica verifier requires of a test (ADR-065, D4).
+fn added_file(patch: &Patch) -> Option<(String, Entry)> {
+    match patch.changes.as_slice() {
+        [one] if one.before.is_none() => match &one.after {
+            Some(entry) if entry.kind == EntryKind::File => Some((one.path.clone(), entry.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `change`, at the oracle's path, is the run's own test `own`:
+/// the same path and the same entry, its kind included.
+fn is_own_test(change: &Change, own: Option<&(String, Entry)>) -> bool {
+    own.is_some_and(|(path, entry)| *path == change.path && change.after.as_ref() == Some(entry))
+}
+
+/// The unscorable kind of a failed `Git::apply` of a run's patch, from the
+/// error's variant alone (ADR-100, D8): `Failed` can be the patch's or the
+/// host's, so it is `Apply`; the others name a commit, a checkout or a
+/// branch of the runner's own calls, so they are `Call`.
+fn apply_failure(error: GitError) -> Unscorable {
+    match error {
+        GitError::Failed { .. } => Unscorable::Apply,
+        GitError::UnknownCommit | GitError::UnknownCheckout | GitError::BranchExists => {
+            Unscorable::Call
+        }
     }
 }
 
@@ -1023,6 +1094,154 @@ mod tests {
         CaseResult::Scored {
             run: RunId::new(String::from("run-1")),
             score,
+        }
+    }
+
+    /// Every entry kind, each listed by the one before it in an exhaustive
+    /// match, so a new kind does not compile until it is in the chain.
+    fn every_entry_kind() -> Vec<EntryKind> {
+        let mut all = Vec::new();
+        let mut next = Some(EntryKind::File);
+        while let Some(kind) = next {
+            next = match kind {
+                EntryKind::File => Some(EntryKind::Executable),
+                EntryKind::Executable => Some(EntryKind::Symlink),
+                EntryKind::Symlink => Some(EntryKind::Gitlink),
+                EntryKind::Gitlink => None,
+            };
+            all.push(kind);
+        }
+        all
+    }
+
+    fn entry(kind: EntryKind, data: &str) -> Entry {
+        Entry {
+            kind,
+            data: Vec::from(data.as_bytes()),
+        }
+    }
+
+    fn change(path: &str, before: Option<Entry>, after: Option<Entry>) -> Change {
+        Change {
+            path: String::from(path),
+            before,
+            after,
+        }
+    }
+
+    /// A test patch is one new regular file or nothing (ADR-100, D8): the
+    /// kinds are generated, so a new one is judged here too.
+    #[test]
+    fn a_test_is_one_new_regular_file() {
+        let patch = |changes: Vec<Change>| Patch {
+            changes,
+            base_links: Vec::new(),
+        };
+        let file = || Some(entry(EntryKind::File, "t"));
+        for kind in every_entry_kind() {
+            let expected = match kind {
+                EntryKind::File => Some((String::from("test/a.js"), entry(kind, "t"))),
+                EntryKind::Executable | EntryKind::Symlink | EntryKind::Gitlink => None,
+            };
+            let added = patch(vec![change("test/a.js", None, Some(entry(kind, "t")))]);
+            assert_eq!(added_file(&added), expected, "{kind:?}");
+        }
+        for (what, changes) in [
+            ("no change", vec![]),
+            (
+                "two new files",
+                vec![
+                    change("test/a.js", None, file()),
+                    change("test/b.js", None, file()),
+                ],
+            ),
+            (
+                "a changed file",
+                vec![change(
+                    "test/a.js",
+                    Some(entry(EntryKind::File, "o")),
+                    file(),
+                )],
+            ),
+            ("a removed file", vec![change("test/a.js", file(), None)]),
+        ] {
+            assert_eq!(added_file(&patch(changes)), None, "{what}");
+        }
+    }
+
+    /// Only the logged test itself, same path, kind and bytes, is the
+    /// run's own test: every other shape at the oracle's path stays the
+    /// agent's work, which the oracle must not replace (ADR-100, D8).
+    #[test]
+    fn only_the_logged_test_is_replaced() {
+        let path = "test/sum.test.js";
+        let own = (String::from(path), entry(EntryKind::File, "t"));
+        for kind in every_entry_kind() {
+            for data in ["t", "x"] {
+                let there = change(path, None, Some(entry(kind, data)));
+                let expected = kind == EntryKind::File && data == "t";
+                assert_eq!(is_own_test(&there, Some(&own)), expected, "{kind:?} {data}");
+                assert!(
+                    !is_own_test(&there, None),
+                    "{kind:?} {data}: no logged test"
+                );
+            }
+        }
+        let removed = change(path, Some(entry(EntryKind::File, "t")), None);
+        assert!(!is_own_test(&removed, Some(&own)));
+        let elsewhere = (String::from("test/b.js"), entry(EntryKind::File, "t"));
+        let there = change(path, None, Some(entry(EntryKind::File, "t")));
+        assert!(!is_own_test(&there, Some(&elsewhere)), "a copy of the test");
+    }
+
+    /// The line a control quotes is the one the citation rule reads: split
+    /// on `\n`, one `\r` before it dropped, and no line past the last.
+    #[test]
+    fn a_quoted_line_is_read_as_the_citation_rule_reads_it() {
+        let rows: [(&[u8], u32, Option<&str>); 12] = [
+            (b"a\r\nb\r\n", 1, Some("a")),
+            (b"a\r\nb\r\n", 2, Some("b")),
+            (b"a\r\nb\r\n", 3, None),
+            (b"a\r\nb\r", 2, Some("b")),
+            (b"a\r\r\n", 1, Some("a\r")),
+            (b"a\rb\n", 1, Some("a\rb")),
+            (b"a\nb", 2, Some("b")),
+            (b"a\n\n", 2, Some("")),
+            (b"a\n", 0, None),
+            (b"a\n", u32::MAX, None),
+            (b"", 1, None),
+            (b"\xff\nb\n", 1, None),
+        ];
+        for (file, line, expected) in rows {
+            assert_eq!(
+                line_of(file, line).as_deref(),
+                expected,
+                "line {line} of {file:?}"
+            );
+        }
+    }
+
+    /// Each `Git::apply` error gets the kind its variant proves and no
+    /// more (ADR-100, D8): `Failed` can be the patch's or the host's.
+    #[test]
+    fn apply_failures_are_classed_by_variant() {
+        let every = [
+            GitError::Failed {
+                detail: String::from("x"),
+            },
+            GitError::UnknownCommit,
+            GitError::UnknownCheckout,
+            GitError::BranchExists,
+        ];
+        for error in every {
+            // A new variant does not compile until it is listed here.
+            let expected = match &error {
+                GitError::Failed { .. } => Unscorable::Apply,
+                GitError::UnknownCommit => Unscorable::Call,
+                GitError::UnknownCheckout => Unscorable::Call,
+                GitError::BranchExists => Unscorable::Call,
+            };
+            assert_eq!(apply_failure(error.clone()), expected, "{error:?}");
         }
     }
 

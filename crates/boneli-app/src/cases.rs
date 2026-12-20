@@ -411,9 +411,13 @@ const UPSTREAM_FORM: &str = "not `owner/name`: two components of ASCII letters, 
 /// neither starts nor ends with `.` (so it is not `.` or `..` either) and
 /// holds none of the leak scan's forge host names
 /// ([`FORGE_HOSTS`](boneli_domain::case_text::FORGE_HOSTS)) in any ASCII
-/// case, since an owner of `github.com` is a host written where the owner
-/// goes; the name is not `.` or `..` and does not end in `.git` in any
-/// ASCII case (L10 matches in any). So no scheme, no host the scan knows,
+/// case, wherever in the owner it stands: at the start
+/// (`github.com.example`) and as the whole owner it is a host written
+/// where the owner goes, at the end (`acme.github.io`) a name under one,
+/// and in the middle it cannot be told from either; the scan finds a host
+/// at all three too (L3), so a ticket that names such an owner is refused
+/// whatever this value is. The name is not `.` or `..` and does not end in
+/// `.git` in any ASCII case (L10 matches in any). So no scheme, no host the scan knows,
 /// no leading or trailing slash: L10 scans for the value as written, and a
 /// URL or a `.git` suffix would never match a ticket that names
 /// `owner/name`. A forge with more levels in a path is named by its last
@@ -1061,12 +1065,18 @@ mod tests {
         ] {
             refused(bad);
         }
-        // Every forge host of the scan, as written, in upper case and as a
-        // part of the owner; the second-level name alone passes.
+        // Every forge host of the scan, as written, in upper case and at
+        // the end of the owner; the second-level name alone passes.
         for host in FORGE_HOSTS {
             refused(&format!("{host}/widgets"));
             refused(&format!("{}/widgets", host.to_ascii_uppercase()));
             refused(&format!("acme.{host}/widgets"));
+            // At the start and in the middle of the owner too, whatever
+            // follows it.
+            refused(&format!("{host}.evil/widgets"));
+            refused(&format!("{host}munity/widgets"));
+            refused(&format!("acme.{host}.evil/widgets"));
+            refused(&format!("acme-{}-x/widgets", host.to_ascii_uppercase()));
             let (second, _) = host.split_once('.').unwrap_or((host, ""));
             assert!(upstream_form(&format!("{second}/widgets")), "{host}");
         }

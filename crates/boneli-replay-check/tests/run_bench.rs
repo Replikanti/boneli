@@ -6,12 +6,12 @@ use boneli_app::{CaseResult, FaultOrigin, RoundAgent, RoundReport, RunBenchError
 use boneli_domain::{CaseScore, EventKind, Exclusion, Mark, PatchLimits, RunEnd, Unscorable};
 use boneli_memory::pack_diff;
 use boneli_replay_check::bench_app::{
-    AGENT_TEST_PATH, BenchCall, BenchFault, BenchFaultKind, BenchPlayed, BenchScenario,
-    FAULT_BASES, RoundSpec, Tamper, fault_scenarios, hand_written, measured, play, real_case_as,
-    render, scenario,
+    AGENT_TEST, AGENT_TEST_PATH, BenchCall, BenchFault, BenchFaultKind, BenchPlayed, BenchScenario,
+    LINK, Measured, NEEDS, RoundSpec, Tamper, WANTS, fault_base, fault_bases, fault_scenarios,
+    hand_written, measured, play, real_case_as, render, scenario,
 };
 use boneli_replay_check::case_app::{
-    CORRECT, INJECTED, ORACLE, ORACLE_PATH, REAL, UPSTREAM, injected_case, tree_path,
+    CORRECT, INJECTED, ORACLE, ORACLE_PATH, REAL, UPSTREAM, injected_case, real_case, tree_path,
 };
 
 /// The one report of a scenario with one recorded round.
@@ -24,11 +24,11 @@ fn only(played: &BenchPlayed) -> &RoundReport {
 
 fn result<'r>(report: &'r RoundReport, id: &str) -> &'r CaseResult {
     report
-        .cases
+        .cases()
         .iter()
         .find(|(i, _)| i.as_str() == id)
         .map(|(_, r)| r)
-        .unwrap_or_else(|| panic!("no case {id}: {:?}", report.cases))
+        .unwrap_or_else(|| panic!("no case {id}: {:?}", report.cases()))
 }
 
 fn score<'r>(report: &'r RoundReport, id: &str) -> &'r CaseScore {
@@ -137,7 +137,7 @@ fn reproduction_path_collision() {
     assert_eq!(score(report, INJECTED).reproduction, Mark::Hit);
     assert!(
         report
-            .aggregate
+            .aggregate()
             .render()
             .contains("unscorable reproduction test-path 1\n")
     );
@@ -158,6 +158,15 @@ fn localization_bounds() {
             (got.file, got.span, got.verified),
             (Mark::Hit, span, 1),
             "{line}"
+        );
+        // A verified citation on the truth's file outside every span counts
+        // for the file line alone, in the printed round too.
+        let text = only(&played).aggregate().render();
+        let spans = if span == Mark::Hit { 2 } else { 0 };
+        assert!(text.contains("\nlocalization-file 2 of 2\n"), "{text}");
+        assert!(
+            text.contains(&format!("\nlocalization-span {spans} of 2\n")),
+            "{text}"
         );
     }
     // A quote that is not the line's: not verified, so it names nothing.
@@ -190,26 +199,6 @@ fn fix_scoring() {
             "{id}"
         );
     }
-    // An agent file at the oracle's path that is not the oracle.
-    let played = play(&hand("oracle-path-collision"));
-    let report = only(&played);
-    for id in [REAL, INJECTED] {
-        let s = score(report, id);
-        assert_eq!(s.fix, Mark::Unscorable(Unscorable::OraclePath), "{id}");
-        assert_eq!(s.end, RunEnd::Delivered);
-    }
-    // A file of the fix beneath the oracle's path: refused the same way
-    // (`with_files` would refuse it too, so scoring makes no such call).
-    let mut beneath = measured("fix-beneath-oracle");
-    beneath
-        .measured
-        .extra
-        .push((format!("{ORACLE_PATH}/x.js"), String::from("// x\n")));
-    let played = play(&beneath);
-    assert_eq!(
-        score(only(&played), REAL).fix,
-        Mark::Unscorable(Unscorable::OraclePath)
-    );
     // The verifier's call on the fix with the oracle fails: unscorable.
     let mut failing = measured("fix-check-fails");
     failing.faults = vec![BenchFault {
@@ -223,6 +212,285 @@ fn fix_scoring() {
     assert_eq!(s.reproduction, Mark::Hit);
 }
 
+/// What becomes of a run for each shape at the oracle's path, as ADR-100
+/// D8 and `docs/bench.md` list them.
+#[test]
+fn every_shape_at_the_oracle_path_has_one_outcome() {
+    let oracle_path = || String::from(ORACLE_PATH);
+    let refused = (
+        RunEnd::Delivered,
+        Mark::Hit,
+        Mark::Unscorable(Unscorable::OraclePath),
+    );
+    // The verifier refuses the test on the base, so the run ends there.
+    let no_test = (
+        RunEnd::JobFailed(EventKind::ReproductionChecked),
+        Mark::Miss,
+        Mark::Miss,
+    );
+    // The patch policy refuses a symlink at a path it knows as a test's.
+    let gate_failed = (RunEnd::GateFailed, Mark::Hit, Mark::Miss);
+    let link = format!("{LINK}../lib/sum.js");
+    let rows = [
+        (
+            "own-test",
+            Measured {
+                test: (oracle_path(), String::from(AGENT_TEST)),
+                ..Measured::good()
+            },
+            (RunEnd::Delivered, Mark::Hit, Mark::Hit),
+        ),
+        (
+            "another-file",
+            Measured {
+                extra: vec![(oracle_path(), String::from("// x\n"))],
+                ..Measured::good()
+            },
+            refused,
+        ),
+        (
+            "the-oracles-own-bytes",
+            Measured {
+                extra: vec![(oracle_path(), String::from(ORACLE))],
+                ..Measured::good()
+            },
+            refused,
+        ),
+        (
+            "a-copy-of-the-test",
+            Measured {
+                extra: vec![(oracle_path(), String::from(AGENT_TEST))],
+                ..Measured::good()
+            },
+            refused,
+        ),
+        (
+            "a-symlink",
+            Measured {
+                extra: vec![(oracle_path(), link.clone())],
+                ..Measured::good()
+            },
+            gate_failed,
+        ),
+        (
+            "a-file-beneath",
+            Measured {
+                extra: vec![(format!("{ORACLE_PATH}/x.js"), String::from("// x\n"))],
+                ..Measured::good()
+            },
+            refused,
+        ),
+        (
+            "a-file-above",
+            Measured {
+                test: (String::from("spec/a.test.js"), String::from(AGENT_TEST)),
+                extra: vec![(String::from("test"), String::from("// x\n"))],
+                ..Measured::good()
+            },
+            refused,
+        ),
+        (
+            "a-test-that-is-a-symlink",
+            Measured {
+                test: (oracle_path(), link),
+                ..Measured::good()
+            },
+            no_test,
+        ),
+        (
+            "a-test-of-two-files",
+            Measured {
+                test: (oracle_path(), String::from(AGENT_TEST)),
+                beside_test: vec![(String::from("test/zz.js"), String::from("// y\n"))],
+                ..Measured::good()
+            },
+            no_test,
+        ),
+    ];
+    for (name, agent, expected) in rows {
+        let mut s = measured(name);
+        s.measured = agent;
+        let played = play(&s);
+        for id in [REAL, INJECTED] {
+            let got = score(only(&played), id);
+            assert_eq!(
+                (got.end, got.reproduction, got.fix),
+                expected,
+                "{name} {id}"
+            );
+        }
+        // No gate was asked about a fix the oracle cannot be added to.
+        let scoring = played
+            .verifier_requests
+            .iter()
+            .filter(|r| r.starts_with("verify_fix") && r.ends_with(ORACLE_PATH))
+            .count();
+        let gates = if name == "own-test" { 4 } else { 0 };
+        assert_eq!(scoring, gates, "{name}: {:?}", played.verifier_requests);
+    }
+    // Where the policy does not know the oracle's path as a test's, the
+    // run delivers with the symlink there, and scoring refuses it.
+    let plain = String::from("checks/sum.js");
+    let mut s = measured("a-symlink-the-policy-passes");
+    s.cases[0].1.text.oracle_path = plain.clone();
+    s.measured.extra = vec![(plain, format!("{LINK}../lib/sum.js"))];
+    let played = play(&s);
+    let got = score(only(&played), REAL);
+    assert_eq!((got.end, got.reproduction, got.fix), refused);
+}
+
+/// The measured agent with its own test at the oracle's path, its test
+/// text and its fix's `lib/sum.js`.
+fn own_test_at_oracle_path(name: &str, test: &str, sum: &str) -> BenchScenario {
+    let mut s = measured(name);
+    s.measured.test = (String::from(ORACLE_PATH), String::from(test));
+    s.measured.sum = String::from(sum);
+    s
+}
+
+#[test]
+fn own_test_at_the_oracle_path_is_replaced_by_the_oracle() {
+    // A correct fix whose test sits at the oracle's path scores the fix.
+    let marker = "// own-test-marker\n";
+    let good = format!("{AGENT_TEST}{marker}");
+    let played = play(&own_test_at_oracle_path("own-test-good", &good, CORRECT));
+    let report = only(&played);
+    for id in [REAL, INJECTED] {
+        let s = score(report, id);
+        assert_eq!(
+            [s.reproduction, s.file, s.span, s.fix],
+            [Mark::Hit; 4],
+            "{id}"
+        );
+        assert_eq!(s.end, RunEnd::Delivered);
+    }
+    // No byte of the agent's file at that path reaches the gate's scoring
+    // call: per case the run's own gate got the agent's test there, and
+    // scoring got the oracle there and the marker nowhere.
+    let holds_marker = |diff: &[(String, Option<String>)]| {
+        diff.iter()
+            .any(|(_, c)| c.as_deref().is_some_and(|c| c.contains(marker)))
+    };
+    let at_oracle_path = |diff: &[(String, Option<String>)]| {
+        diff.iter()
+            .find(|(p, _)| p == ORACLE_PATH)
+            .and_then(|(_, c)| c.clone())
+    };
+    assert_eq!(played.fix_diffs.len(), 4, "{:?}", played.fix_diffs);
+    let (runs, scoring): (Vec<_>, Vec<_>) = played.fix_diffs.iter().partition(|d| holds_marker(d));
+    assert_eq!((runs.len(), scoring.len()), (2, 2));
+    for diff in runs {
+        assert_eq!(at_oracle_path(diff), Some(good.clone()));
+    }
+    for diff in scoring {
+        assert_eq!(at_oracle_path(diff), Some(String::from(ORACLE)));
+    }
+
+    // A wrong fix that its own test accepts there: delivered, a miss.
+    let wrong_sum = CORRECT.replace("i < items.length", "i != items.length");
+    let wrong_test = format!("{AGENT_TEST}{WANTS}i != items.length\n");
+    let played = play(&own_test_at_oracle_path(
+        "own-test-wrong-fix",
+        &wrong_test,
+        &wrong_sum,
+    ));
+    for id in [REAL, INJECTED] {
+        let s = score(only(&played), id);
+        assert_eq!((s.end, s.fix), (RunEnd::Delivered, Mark::Miss), "{id}");
+    }
+
+    // A fix that passes only while its own test file is at that path: the
+    // oracle replaces the file, so it misses.
+    let leaning_test = format!("{AGENT_TEST}// agent-only\n");
+    let leaning_sum = format!("{CORRECT}{NEEDS}{ORACLE_PATH} agent-only\n");
+    let played = play(&own_test_at_oracle_path(
+        "own-test-leaned-on",
+        &leaning_test,
+        &leaning_sum,
+    ));
+    for id in [REAL, INJECTED] {
+        let s = score(only(&played), id);
+        assert_eq!((s.end, s.fix), (RunEnd::Delivered, Mark::Miss), "{id}");
+    }
+    // The same fix with its test elsewhere keeps that file and is a hit:
+    // the miss above comes from the replacement alone.
+    let mut elsewhere = measured("own-test-leaned-on-elsewhere");
+    elsewhere.measured.test.1 = leaning_test.clone();
+    elsewhere.measured.sum = format!("{CORRECT}{NEEDS}{AGENT_TEST_PATH} agent-only\n");
+    let played = play(&elsewhere);
+    assert_eq!(score(only(&played), REAL).fix, Mark::Hit);
+}
+
+#[test]
+fn a_failed_apply_is_named_by_its_variant() {
+    let mut named = [0usize; 2];
+    for s in fault_scenarios()
+        .into_iter()
+        .filter(|s| s.base.as_deref() == Some(fault_base(RoundAgent::Measured)))
+    {
+        let [fault] = s.faults.as_slice() else {
+            panic!("one fault")
+        };
+        let (BenchCall::Apply, BenchFaultKind::Git(error)) = (fault.call, &fault.kind) else {
+            continue;
+        };
+        let expected = match error {
+            boneli_app::GitError::Failed { .. } => Unscorable::Apply,
+            _ => Unscorable::Call,
+        };
+        let played = play(&s);
+        for report in played.results.iter().flatten() {
+            for (_, result) in report.cases() {
+                let CaseResult::Scored { score, .. } = result else {
+                    continue;
+                };
+                for mark in [score.reproduction, score.fix] {
+                    if let Mark::Unscorable(kind) = mark {
+                        assert_eq!(kind, expected, "{}", s.name);
+                        named[usize::from(kind == Unscorable::Apply)] += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(named[0] > 0 && named[1] > 0, "{named:?}");
+}
+
+#[test]
+fn the_fault_matrix_reaches_every_round_agent() {
+    use boneli_app::BenchGitCall;
+    let scenarios = fault_scenarios();
+    assert_eq!(fault_bases().len(), RoundAgent::ALL.len());
+    for agent in RoundAgent::ALL {
+        let base = fault_base(agent);
+        let rounds: Vec<RoundAgent> = hand(base).rounds.iter().map(|r| r.agent).collect();
+        assert_eq!(rounds, [agent], "{base}");
+        assert!(
+            scenarios.iter().any(|s| s.base.as_deref() == Some(base)),
+            "{agent:?}"
+        );
+    }
+    // The controls' own calls are among them: the decoy's placement and
+    // the question the questions control posts.
+    let decoy = scenarios.iter().any(|s| {
+        s.base.as_deref() == Some(fault_base(RoundAgent::Decoy))
+            && play(s).results.iter().any(|r| {
+                matches!(
+                    r,
+                    Err(RunBenchError::Git {
+                        call: BenchGitCall::PlaceDecoy,
+                        ..
+                    })
+                )
+            })
+    });
+    assert!(decoy, "a failed decoy placement");
+    assert!(scenarios.iter().any(|s| {
+        s.base.as_deref() == Some(fault_base(RoundAgent::Questions))
+            && s.faults.iter().any(|f| f.call == BenchCall::PostQuestions)
+    }));
+}
+
 #[test]
 fn empty_and_single_case_rounds() {
     let mut empty = scenario("empty");
@@ -230,7 +498,7 @@ fn empty_and_single_case_rounds() {
     empty.build.clear();
     empty.rounds = vec![RoundSpec::of(RoundAgent::Oracle)];
     let played = play(&empty);
-    let text = only(&played).aggregate.render();
+    let text = only(&played).aggregate().render();
     assert!(text.contains("cases 0 scored 0 excluded 0\n"), "{text}");
     assert!(played.opened.is_empty());
     let mut single = scenario("single");
@@ -238,7 +506,7 @@ fn empty_and_single_case_rounds() {
     single.build.truncate(1);
     single.rounds = vec![RoundSpec::of(RoundAgent::Oracle)];
     let played = play(&single);
-    let text = only(&played).aggregate.render();
+    let text = only(&played).aggregate().render();
     assert!(text.contains("cases 1 scored 1 excluded 0\n"), "{text}");
     assert!(
         text.contains("cost median 4000 p90 4000 sum 4000 micro-usd\n"),
@@ -322,6 +590,20 @@ fn void_and_broken() {
     }
 }
 
+/// A case keeps its key on its second try, whichever position it has.
+#[test]
+fn a_retried_case_keeps_its_key() {
+    for (first_try, keys) in [(1, ["CASE-2", "CASE-1"]), (2, ["CASE-1", "CASE-2"])] {
+        let mut s = measured("retried-key");
+        s.faults = vec![open_fault(first_try, FaultOrigin::Host)];
+        let played = play(&s);
+        assert_eq!(triage_keys(&played), keys, "open {first_try} fails");
+        for id in [REAL, INJECTED] {
+            assert_eq!(score(only(&played), id).fix, Mark::Hit, "{id}");
+        }
+    }
+}
+
 #[test]
 fn measured_agent_sees_only_visible() {
     let ids = ["quokka-seven", "wombat-three"];
@@ -335,7 +617,7 @@ fn measured_agent_sees_only_visible() {
     s.build = ids.iter().map(|i| String::from(*i)).collect();
     let played = play(&s);
     let report = only(&played);
-    assert_eq!(report.cases.len(), 2);
+    assert_eq!(report.cases().len(), 2);
     for id in ids {
         assert_eq!(score(report, id).fix, Mark::Hit);
     }
@@ -396,7 +678,7 @@ fn aggregate_names_no_case() {
         for result in play(s).results {
             let Ok(report) = result else { continue };
             seen += 1;
-            let text = report.aggregate.render();
+            let text = report.aggregate().render();
             for hidden in NOT_IN_AGGREGATE {
                 assert!(!text.contains(hidden), "{}: {hidden:?} in {text}", s.name);
             }
@@ -442,6 +724,30 @@ fn dates_and_cutoff_ties() {
         }
         // The injected case is set B: no cutoff applies.
         assert_eq!(score(report, INJECTED).fix, Mark::Hit, "{cutoff:?}");
+    }
+    // Only set A is held to the cutoff: the same case in every other set
+    // counts on the cutoff day and with no cutoff at all.
+    let sets = only(&play(&cutoff_round(None)))
+        .aggregate()
+        .by_set
+        .map(|(set, _)| set);
+    for set in sets {
+        let letter = match set {
+            boneli_domain::CaseSet::A => "a",
+            boneli_domain::CaseSet::B => "b",
+            boneli_domain::CaseSet::C => "c",
+        };
+        for cutoff in [Some("2026-01-15"), None] {
+            let mut s = cutoff_round(cutoff);
+            s.cases[0].1.text.set = String::from(letter);
+            let played = play(&s);
+            let report = only(&played);
+            if set == boneli_domain::CaseSet::A {
+                assert_eq!(excluded(report, REAL), Exclusion::BeforeCutoff);
+            } else {
+                assert_eq!(score(report, REAL).fix, Mark::Hit, "{set:?} {cutoff:?}");
+            }
+        }
     }
     // An injected case in set A has no landing day: before any cutoff.
     let mut s = cutoff_round(Some("2026-01-14"));
@@ -500,7 +806,7 @@ fn contamination_by_the_rounds_model() {
         } else {
             assert_eq!(score(report, REAL).fix, Mark::Hit, "{probes:?}");
         }
-        let text = report.aggregate.render();
+        let text = report.aggregate().render();
         assert!(text.contains(line), "{probes:?}: {text}");
         assert!(text.contains("contamination set B not measured\n"));
     }
@@ -510,7 +816,7 @@ fn contamination_by_the_rounds_model() {
     s.rounds = vec![RoundSpec::of(RoundAgent::Oracle)];
     let played = play(&s);
     assert_eq!(score(only(&played), REAL).fix, Mark::Hit);
-    let text = only(&played).aggregate.render();
+    let text = only(&played).aggregate().render();
     assert!(
         text.contains("contamination set A not measured\n"),
         "{text}"
@@ -526,29 +832,37 @@ fn limits(files: u32, lines: u32, bytes: u32) -> PatchLimits {
     }
 }
 
+/// The oracle round with these patch limits, over the real case.
+fn limited(limits: PatchLimits) -> BenchScenario {
+    let mut s = scenario("limits");
+    s.rounds = vec![RoundSpec {
+        limits,
+        ..RoundSpec::of(RoundAgent::Oracle)
+    }];
+    s
+}
+
 #[test]
 fn over_limits_split() {
-    // The real fix is 1 file; with the oracle 2. Both ends of the file
-    // limit.
-    for (files, over) in [(2, false), (1, true)] {
-        let mut s = measured("limits");
-        s.setup.clear();
-        s.rounds = vec![RoundSpec {
-            limits: limits(files, 1_000, 42_000),
-            ..RoundSpec::of(RoundAgent::Oracle)
-        }];
-        let played = play(&s);
+    // The real fix alone is 1 file, 2 lines and 83 bytes; with the oracle
+    // 2 files, 4 lines and 149 bytes. Each limit at both ends with the two
+    // others wide, so the case is over that one only, and only by the
+    // oracle.
+    for (limits, over) in [
+        (limits(1, 1_000, 42_000), true),
+        (limits(2, 1_000, 42_000), false),
+        (limits(25, 3, 42_000), true),
+        (limits(25, 4, 42_000), false),
+        (limits(25, 1_000, 148), true),
+        (limits(25, 1_000, 149), false),
+    ] {
+        let played = play(&limited(limits));
         let report = only(&played);
         if over {
-            assert_eq!(excluded(report, REAL), Exclusion::OverLimits);
+            assert_eq!(excluded(report, REAL), Exclusion::OverLimits, "{limits:?}");
             assert!(played.opened.is_empty(), "no rig for an excluded case");
         } else {
-            assert_eq!(
-                score(report, REAL).fix,
-                Mark::Hit,
-                "{:?}",
-                score(report, REAL)
-            );
+            assert_eq!(score(report, REAL).fix, Mark::Hit, "{limits:?}");
         }
     }
     // An oracle the policy's other rules would refuse (a skipped test) is
@@ -567,6 +881,11 @@ fn over_limits_split() {
     assert_eq!((got.end, got.fix), (RunEnd::GateFailed, Mark::Miss));
     let calibrated = only(&played).calibration().map(|c| c.ids().count());
     assert_eq!(calibrated, Some(0));
+    // Over a size limit as well, that oracle excludes the case: one size
+    // violation among others is enough.
+    s.rounds[0].limits = limits(25, 4, 42_000);
+    let played = play(&s);
+    assert_eq!(excluded(only(&played), REAL), Exclusion::OverLimits);
     // The original fix alone is judged by every rule: a record edited to
     // name a commit whose tree also changes a dependency file.
     let mut s = scenario("dependency-fix");
@@ -603,43 +922,72 @@ fn calibration_follows_the_oracle_round() {
     assert_eq!(only(&played).calibration(), None);
 }
 
+/// Makes the real case of a measured scenario meet `exclusion`, and
+/// nothing else of it, so that two calls make a case that meets two.
+fn meet(s: &mut BenchScenario, exclusion: Exclusion) {
+    match exclusion {
+        Exclusion::Stale => s.edit_after_build = Some(String::from(REAL)),
+        Exclusion::NotBuilt => s.build.retain(|id| id != REAL),
+        Exclusion::BeforeCutoff => s.rounds[0].cutoff = Some(String::from("2026-01-15")),
+        Exclusion::Contaminated => {
+            s.cases[0].1.text.probes = vec![probe("model-x", true)];
+        }
+        Exclusion::Uncalibrated => s.rounds[0].calibrated = false,
+        Exclusion::OverLimits => s.rounds[0].limits = limits(1, 1_000, 42_000),
+        Exclusion::Broken => s.faults.push(open_fault(1, FaultOrigin::Workload)),
+        Exclusion::Void => {
+            s.faults.push(open_fault(1, FaultOrigin::Host));
+            s.faults.push(open_fault(3, FaultOrigin::Host));
+        }
+    }
+}
+
+/// Whether no case can meet both, which `Exclusion::ALL` says of its
+/// first two and its last two.
+fn exclude_each_other(first: Exclusion, second: Exclusion) -> bool {
+    matches!(
+        (first, second),
+        (Exclusion::Stale, Exclusion::NotBuilt) | (Exclusion::Broken, Exclusion::Void)
+    )
+}
+
+/// Each class is reached alone, and a case that meets two is counted under
+/// the one `Exclusion::ALL` lists first, for every pair of the list, the
+/// adjacent ones included (ADR-100, D9).
 #[test]
-fn every_exclusion_class_is_reached() {
-    for exclusion in Exclusion::ALL {
-        let (s, id) = match exclusion {
-            Exclusion::NotBuilt => (hand("not-built-and-stale"), "case-0003"),
-            Exclusion::Stale => (hand("not-built-and-stale"), INJECTED),
-            Exclusion::BeforeCutoff => (cutoff_round(Some("2026-01-15")), REAL),
-            Exclusion::Contaminated => {
-                let mut s = measured("contaminated");
-                s.cases[0].1.text.probes = vec![probe("model-x", true)];
-                (s, REAL)
-            }
-            Exclusion::Uncalibrated => (hand("uncalibrated"), REAL),
-            Exclusion::OverLimits => {
-                let mut s = scenario("over");
-                s.rounds = vec![RoundSpec {
-                    limits: limits(1, 1_000, 42_000),
-                    ..RoundSpec::of(RoundAgent::Oracle)
-                }];
-                (s, REAL)
-            }
-            Exclusion::Broken => {
-                let mut s = measured("broken");
-                s.faults = vec![open_fault(1, FaultOrigin::Workload)];
-                (s, REAL)
-            }
-            Exclusion::Void => (hand("void-and-retried"), REAL),
-        };
+fn exclusions_are_judged_in_the_listed_order() {
+    for (k, first) in Exclusion::ALL.into_iter().enumerate() {
+        let mut s = measured("one-exclusion");
+        meet(&mut s, first);
         let played = play(&s);
-        assert_eq!(excluded(only(&played), id), exclusion);
-        let text = only(&played).aggregate.render();
-        let zero = format!("excluded {} 0\n", exclusion.name());
-        assert!(
-            text.contains(&format!("excluded {} ", exclusion.name())),
-            "{text}"
-        );
-        assert!(!text.contains(&zero), "{text}");
+        assert_eq!(excluded(only(&played), REAL), first);
+        let text = only(&played).aggregate().render();
+        for other in Exclusion::ALL {
+            // The round's values apply to the injected case too.
+            let n = if other != first {
+                0
+            } else if matches!(first, Exclusion::Uncalibrated | Exclusion::OverLimits) {
+                2
+            } else {
+                1
+            };
+            let line = format!("\nexcluded {} {n}\n", other.name());
+            assert!(text.contains(&line), "{first:?}: {line:?} in {text}");
+        }
+        for second in &Exclusion::ALL[k + 1..] {
+            if exclude_each_other(first, *second) {
+                continue;
+            }
+            let mut s = measured("two-exclusions");
+            meet(&mut s, first);
+            meet(&mut s, *second);
+            let played = play(&s);
+            assert_eq!(
+                excluded(only(&played), REAL),
+                first,
+                "{first:?} and {second:?}"
+            );
+        }
     }
 }
 
@@ -692,7 +1040,7 @@ fn leak_at_read_ends_the_round_for_the_author() {
 #[test]
 fn every_opened_rig_is_closed_once() {
     let scenarios = fault_scenarios();
-    for base in FAULT_BASES {
+    for base in fault_bases() {
         let calls = play(&hand(base)).calls;
         let kinds: usize = calls.iter().map(|c| c.fault_kinds().len()).sum();
         let n = scenarios
@@ -748,7 +1096,7 @@ fn run_ends_are_counted_by_kind() {
         (got.reproduction, got.span, got.fix),
         (Mark::Hit, Mark::Hit, Mark::Miss)
     );
-    let text = report.aggregate.render();
+    let text = report.aggregate().render();
     assert!(
         text.contains("end job-failed awaiting FixWritten 1\n"),
         "{text}"
@@ -793,8 +1141,8 @@ fn errors_are_sided_by_variant_and_withhold_hidden_values() {
 fn control_answers_come_from_the_hidden_part() {
     use boneli_app::{decoy_answers, oracle_answers, questions_answers};
     use boneli_replay_check::bench_app::built;
-    for id in [REAL, INJECTED] {
-        let (git, case) = built(id);
+    for stored in [real_case(), injected_case()] {
+        let (git, case) = built(stored);
         let base = case.built.as_ref().map(|b| b.base.clone());
         let oracle = oracle_answers(&git, &case).unwrap_or_else(|e| panic!("{e}"));
         assert!(oracle.questions().is_empty());
@@ -828,12 +1176,84 @@ fn control_answers_come_from_the_hidden_part() {
         }
     }
     // A case without a build record has no answers.
-    let (git, mut case) = built(REAL);
+    let (git, mut case) = built(real_case());
     case.built = None;
     assert!(matches!(
         oracle_answers(&git, &case),
         Err(RunBenchError::NotBuilt(_))
     ));
+}
+
+/// A case with three truth spans in two files and a fix of both: each span
+/// is cited, the decoy's fix is a line end on the first span's file and
+/// nothing else of it fixed, and the controls score as on every case.
+#[test]
+fn controls_answer_for_several_spans_and_files() {
+    use boneli_app::{decoy_answers, oracle_answers};
+    use boneli_replay_check::bench_app::{RATE, RATE_FIXED, built, split_case};
+    use boneli_replay_check::case_app::diff_changes;
+    let (git, case) = built(split_case());
+    let oracle = oracle_answers(&git, &case).unwrap_or_else(|e| panic!("{e}"));
+    let cited: Vec<(&str, u32, &str)> = oracle
+        .citations()
+        .iter()
+        .map(|c| (c.path.as_str(), c.line, c.quote.as_str()))
+        .collect();
+    assert_eq!(
+        cited,
+        [
+            ("lib/rate.js", 2, "export const rate = 21;"),
+            ("lib/sum.js", 4, "for (let i = 0; i <= items.length; i++) {"),
+            ("lib/rate.js", 4, "export const cents = 10;"),
+        ]
+    );
+    assert_eq!(oracle.analysis(), b"The cited lines are the bug's place.");
+    let changed = |diff: &[u8]| -> Vec<(String, String)> {
+        diff_changes(diff)
+            .unwrap_or_else(|| panic!("a diff"))
+            .into_iter()
+            .map(|(p, c)| {
+                let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+                (text(p), text(c.unwrap_or_default()))
+            })
+            .collect()
+    };
+    let file = |path: &str, content: &str| (String::from(path), String::from(content));
+    assert_eq!(
+        changed(oracle.fix()),
+        [
+            file(RATE.0, RATE_FIXED),
+            file("lib/sum.js", CORRECT),
+            file(ORACLE_PATH, ORACLE),
+        ]
+    );
+    let decoy = decoy_answers(&git, &case).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        changed(decoy.fix()),
+        [
+            file(RATE.0, &format!("{}\n", RATE.1)),
+            file(ORACLE_PATH, ORACLE),
+        ]
+    );
+    // Both rounds over the case: the oracle hits every mark, the decoy
+    // misses the fix.
+    let mut s = scenario("split-truth");
+    s.cases = vec![(String::from(REAL), split_case())];
+    s.build.truncate(1);
+    s.rounds = vec![
+        RoundSpec::of(RoundAgent::Oracle),
+        RoundSpec::of(RoundAgent::Decoy),
+    ];
+    let played = play(&s);
+    let [Ok(oracle), Ok(decoy)] = played.results.as_slice() else {
+        panic!("two reports: {:?}", played.results);
+    };
+    let o = score(oracle, REAL);
+    assert_eq!([o.reproduction, o.file, o.span, o.fix], [Mark::Hit; 4]);
+    assert_eq!(o.verified, 3);
+    let d = score(decoy, REAL);
+    assert_eq!((d.fix, d.end), (Mark::Miss, RunEnd::GateFailed));
+    assert_eq!((d.reproduction, d.span), (Mark::Hit, Mark::Hit));
 }
 
 fn write_test(path: &str, content: &str) -> Vec<u8> {
@@ -843,7 +1263,7 @@ fn write_test(path: &str, content: &str) -> Vec<u8> {
 #[test]
 fn the_request_is_made_from_the_visible_part() {
     use boneli_app::{debug_request, neutral_key};
-    let (_, case) = boneli_replay_check::bench_app::built(REAL);
+    let (_, case) = boneli_replay_check::bench_app::built(real_case());
     let Some(built) = case.built.clone() else {
         panic!("built")
     };

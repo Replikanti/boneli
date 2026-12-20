@@ -1,7 +1,7 @@
 //! The `RunBench` corpus (ADR-100, D8 and D9; ADR-004, D7): invented
 //! cases built by `BuildCase` on the in-memory adapters, then rounds of
 //! `RunBench` over them, each hand-written scenario and, for every port
-//! call the bases in [`FAULT_BASES`] make, one scenario per way that call
+//! call the bases in [`fault_bases`] make, one scenario per way that call
 //! can fail. [`render`] prints every played scenario, which the replay
 //! gate compares across processes.
 //!
@@ -10,8 +10,10 @@
 //! where that matters here (a test must be one new file, a fix must hold
 //! the test unchanged and change something beside it, a citation is
 //! compared with its line). Its test passes when the tree's `lib/sum.js`
-//! has the correct loop bound, fails on an assertion when it has the
-//! buggy one, and errors otherwise. The agent ([`BenchAgent`]) answers
+//! has the correct loop bound (or the text a test line [`WANTS`]) and
+//! every file a [`NEEDS`] line of it names holds that line's text, fails
+//! on an assertion when it has the buggy one, and errors otherwise. The
+//! agent ([`BenchAgent`]) answers
 //! from fixed answers, the measured ones or a control's, and records every
 //! request it gets. Every case here is invented; none is a real
 //! benchmark case.
@@ -25,11 +27,11 @@ use boneli_app::{
     FixRequest, Forge, ForgeRef, Git, GitError, Ids, JobFailure, PullRequest, RelativePath,
     RepoUrl, ReproductionRequest, RigFailure, RootCauseReport, RootCauseRequest, Round, RoundAgent,
     RoundReport, RunBench, RunBenchError, RunLog, RunStart, SourceStamp, StoreError, TreeFiles,
-    TreePath, TriageReport, TriageRequest, Verifier, WorkspaceChanges, Written,
+    TreePath, TriageReport, TriageRequest, TruthText, Verifier, WorkspaceChanges, Written,
 };
 use boneli_domain::{
-    Budget, CaseId, Citation, CitationStatus, CommitSha, Date, EvidenceRef, FixChecks, Patch,
-    PatchLimits, RunEvent, RunId, TestStatus, Ticket, TriageVerdict, UnreadablePath,
+    Budget, CaseId, Citation, CitationStatus, CommitSha, Date, EntryKind, EvidenceRef, FixChecks,
+    Patch, PatchLimits, RunEvent, RunId, TestStatus, Ticket, TriageVerdict, UnreadablePath,
 };
 use boneli_memory::{
     GitCommit, MemoryCase, MemoryCases, MemoryEventStore, MemoryEvidence, MemoryGit, SequentialIds,
@@ -41,7 +43,7 @@ use crate::app::{
 };
 use crate::case_app::{
     CORRECT, INJECTED, ORACLE_PATH, REAL, REPO, case_id, commits, diff_changes, every_cases_error,
-    holds_test, injected_case, passing, real_case, sha, tree_path, without_the_test, write_diff,
+    holds_test, injected_case, passing, real_case, sha, tree_path, without_the_test,
 };
 
 /// The path of the measured agent's reproduction test.
@@ -55,10 +57,62 @@ expect(sum([1, 1])).toBe(2);\n";
 /// case's fixed tree with a changed `package.json`.
 pub const DEPENDENCY_FIXED: &str = "4444444444444444444444444444444444444444";
 
-/// The case repository's commits: the corpus's two and
-/// [`DEPENDENCY_FIXED`].
+/// A commit of the case repository that only [`split_case`] uses: the
+/// buggy tree with [`RATE`] beside it.
+pub const SPLIT_SOURCE: &str = "5555555555555555555555555555555555555555";
+
+/// The path and content of the second module of [`split_case`].
+pub const RATE: (&str, &str) = (
+    "lib/rate.js",
+    "// The tax rate of a list.\n\
+export const rate = 21;\n\
+// Rounds to cents.\n\
+export const cents = 10;\n",
+);
+
+/// [`RATE`] as the case's fix leaves it.
+pub const RATE_FIXED: &str = "// The tax rate of a list.\n\
+export const rate = 0.21;\n\
+// Rounds to cents.\n\
+export const cents = 100;\n";
+
+/// A real case whose fix changes two files and whose truth is three
+/// spans, two in the first of them: the spans and files of a case are
+/// more than one, and the oracle tests the second file alone, so a decoy
+/// made from the fixed tree would pass.
+pub fn split_case() -> MemoryCase {
+    let mut case = real_case();
+    case.text.commit = String::from(SPLIT_SOURCE);
+    let span = |path: &str, line: u32, label: &str| TruthText {
+        path: String::from(path),
+        start: line,
+        end: line,
+        label: String::from(label),
+    };
+    case.text.truth = vec![
+        span(RATE.0, 2, "rate"),
+        span("lib/sum.js", 4, "loop bound"),
+        span(RATE.0, 4, "cents"),
+    ];
+    case.fix = Some(pack_diff(&[
+        (tree_path(RATE.0), Some(RATE_FIXED.as_bytes().to_vec())),
+        (tree_path("lib/sum.js"), Some(CORRECT.as_bytes().to_vec())),
+    ]));
+    case
+}
+
+/// The case repository's commits: the corpus's two, [`DEPENDENCY_FIXED`]
+/// and [`SPLIT_SOURCE`].
 pub fn repository() -> Vec<GitCommit> {
     let mut all = commits();
+    let source = all[0].clone();
+    let mut files = source.files;
+    files.insert(tree_path(RATE.0), RATE.1.as_bytes().to_vec());
+    all.push(GitCommit {
+        sha: sha(SPLIT_SOURCE),
+        files,
+        ..source
+    });
     all.push(GitCommit {
         repo: RepoUrl::new(String::from(REPO)),
         sha: sha(DEPENDENCY_FIXED),
@@ -289,8 +343,12 @@ pub struct Measured {
     /// The citation's path, line and quote; its commit is the request's
     /// base.
     pub citation: (String, u32, String),
+    /// Extra files its test adds, beside the test itself.
+    pub beside_test: Vec<(String, String)>,
     /// Extra files its fix writes, beside `lib/sum.js` and its test.
     pub extra: Vec<(String, String)>,
+    /// The `lib/sum.js` its fix writes.
+    pub sum: String,
 }
 
 impl Measured {
@@ -303,29 +361,33 @@ impl Measured {
                 4,
                 String::from("  for (let i = 0; i <= items.length; i++) {"),
             ),
+            beside_test: Vec::new(),
             extra: Vec::new(),
+            sum: String::from(CORRECT),
         }
     }
 
     /// Its answers as a control's are: the test, the analysis, the
     /// citation at `base` and the fix with the test.
     fn answers(&self, base: &CommitSha) -> Answers {
-        let mut files = vec![
-            (String::from("lib/sum.js"), String::from(CORRECT)),
-            self.test.clone(),
-        ];
+        let pack = |mut files: Vec<(String, String)>| {
+            files.sort();
+            files.dedup_by(|a, b| a.0 == b.0);
+            pack_diff(
+                &files
+                    .iter()
+                    .map(|(p, c)| (tree_path(p), Some(c.as_bytes().to_vec())))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut test = vec![self.test.clone()];
+        test.extend(self.beside_test.iter().cloned());
+        let mut files = test.clone();
+        files.push((String::from("lib/sum.js"), self.sum.clone()));
         files.extend(self.extra.iter().cloned());
-        files.sort();
-        files.dedup_by(|a, b| a.0 == b.0);
-        let fix = pack_diff(
-            &files
-                .iter()
-                .map(|(p, c)| (tree_path(p), Some(c.as_bytes().to_vec())))
-                .collect::<Vec<_>>(),
-        );
         Answers {
             questions: Vec::new(),
-            test: write_diff(&self.test.0, &self.test.1),
+            test: pack(test),
             analysis: b"The loop runs one past the end.".to_vec(),
             citations: vec![Citation {
                 path: self.citation.0.clone(),
@@ -333,7 +395,7 @@ impl Measured {
                 sha: base.clone(),
                 quote: self.citation.2.clone(),
             }],
-            fix,
+            fix: pack(files),
         }
     }
 }
@@ -410,6 +472,8 @@ pub struct BenchPlayed {
     /// Every request the verifier got: the call, the commit and the
     /// test's path.
     pub verifier_requests: Vec<String>,
+    /// Every diff `verify_fix` got.
+    pub fix_diffs: Vec<FixDiff>,
     /// The run logs, in the order the runs were created.
     pub logs: Vec<(RunId, RunLog)>,
 }
@@ -570,8 +634,22 @@ impl Git for RecordingGit<'_> {
         a: &CheckoutId,
         b: &CheckoutId,
     ) -> Result<Result<Patch, UnreadablePath>, GitError> {
-        self.recorder
-            .git(BenchCall::PatchBetween, || self.inner.patch_between(a, b))
+        let patch = self
+            .recorder
+            .git(BenchCall::PatchBetween, || self.inner.patch_between(a, b))?;
+        Ok(patch.map(|mut patch| {
+            for change in &mut patch.changes {
+                for side in [&mut change.before, &mut change.after] {
+                    if let Some(entry) = side
+                        && let Some(target) = entry.data.strip_prefix(LINK.as_bytes())
+                    {
+                        entry.data = target.to_vec();
+                        entry.kind = EntryKind::Symlink;
+                    }
+                }
+            }
+            patch
+        }))
     }
     fn push(
         &self,
@@ -584,6 +662,11 @@ impl Git for RecordingGit<'_> {
     }
 }
 
+/// What a file of the corpus starts with to stand for a symlink to the
+/// text after it: the memory adapter's trees hold files only, so the
+/// recording git reports such a file as a symlink in every patch.
+pub const LINK: &str = "symlink to: ";
+
 /// How the corpus's sum test fares on a tree.
 fn status_on(tree: &Tree, test: &[u8]) -> TestStatus {
     if !test.windows(4).any(|w| w == b"sum(") {
@@ -594,13 +677,40 @@ fn status_on(tree: &Tree, test: &[u8]) -> TestStatus {
         .cloned()
         .unwrap_or_default();
     let holds = |needle: &[u8]| sum.windows(needle.len()).any(|w| w == needle);
-    if holds(b"i < items.length") {
+    let wants = marked(test, WANTS).unwrap_or_else(|| String::from("i < items.length"));
+    let needs_hold = String::from_utf8_lossy(&sum).lines().all(|line| {
+        let Some((path, text)) = line.strip_prefix(NEEDS).and_then(|r| r.split_once(' ')) else {
+            return true;
+        };
+        tree.get(&tree_path(path))
+            .is_some_and(|f| f.windows(text.len()).any(|w| w == text.as_bytes()))
+    });
+    if holds(wants.as_bytes()) && needs_hold {
         TestStatus::Passed
     } else if holds(b"i <= items.length") {
         TestStatus::FailedOnAssertion
     } else {
         TestStatus::Errored
     }
+}
+
+/// A diff `verify_fix` got, as its changes: each path and its content
+/// after (`None`: removed), lossy UTF-8.
+pub type FixDiff = Vec<(String, Option<String>)>;
+
+/// A test line `// wants: <text>`: the test passes only when `lib/sum.js`
+/// holds that text (by default the correct loop bound).
+pub const WANTS: &str = "// wants: ";
+
+/// A `lib/sum.js` line `// needs: <path> <text>`: a test of it passes only
+/// while the file at `<path>` holds `<text>`, as a fix that reads its own
+/// test file would.
+pub const NEEDS: &str = "// needs: ";
+
+fn marked(file: &[u8], prefix: &str) -> Option<String> {
+    String::from_utf8_lossy(file)
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix).map(String::from))
 }
 
 fn refused(detail: &str) -> JobFailure {
@@ -613,6 +723,7 @@ pub struct Judge<'a> {
     git: &'a MemoryGit,
     recorder: &'a Recorder,
     requests: &'a Mutex<Vec<String>>,
+    fix_diffs: &'a Mutex<Vec<FixDiff>>,
 }
 
 impl Judge<'_> {
@@ -630,7 +741,9 @@ impl Judge<'_> {
 
     fn test_file(test: &[u8]) -> Result<(Vec<u8>, Vec<u8>), JobFailure> {
         match diff_changes(test).as_deref() {
-            Some([(path, Some(content))]) => Ok((path.clone(), content.clone())),
+            Some([(path, Some(content))]) if !content.starts_with(LINK.as_bytes()) => {
+                Ok((path.clone(), content.clone()))
+            }
             _ => Err(refused("the test is not one new file")),
         }
     }
@@ -693,6 +806,14 @@ impl Verifier for Judge<'_> {
         test: &[u8],
     ) -> Result<FixChecks, JobFailure> {
         self.note("verify_fix", base, test);
+        let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        lock(self.fix_diffs).push(
+            diff_changes(diff)
+                .unwrap_or_default()
+                .iter()
+                .map(|(p, c)| (lossy(p), c.as_deref().map(lossy)))
+                .collect(),
+        );
         self.recorder.job(BenchCall::VerifyFix, || {
             let mut tree = self.tree(base)?;
             let (test_path, content) = Judge::test_file(test)?;
@@ -826,6 +947,7 @@ struct Rigs<'a> {
     measured: Measured,
     agent_requests: &'a Mutex<Vec<String>>,
     verifier_requests: &'a Mutex<Vec<String>>,
+    fix_diffs: &'a Mutex<Vec<FixDiff>>,
     opened: Mutex<Vec<(String, Option<String>)>>,
     closed: Mutex<usize>,
 }
@@ -899,6 +1021,7 @@ impl CaseRigs for Rigs<'_> {
                 git: self.git,
                 recorder: self.recorder,
                 requests: self.verifier_requests,
+                fix_diffs: self.fix_diffs,
             },
             agent: BenchAgent {
                 answers,
@@ -1021,12 +1144,14 @@ pub fn play(scenario: &BenchScenario) -> BenchPlayed {
     };
     let agent_requests = Mutex::new(Vec::new());
     let verifier_requests = Mutex::new(Vec::new());
+    let fix_diffs = Mutex::new(Vec::new());
     let rigs = Rigs {
         git: &git.inner,
         recorder: &recorder,
         measured: scenario.measured.clone(),
         agent_requests: &agent_requests,
         verifier_requests: &verifier_requests,
+        fix_diffs: &fix_diffs,
         opened: Mutex::new(Vec::new()),
         closed: Mutex::new(0),
     };
@@ -1111,6 +1236,7 @@ pub fn play(scenario: &BenchScenario) -> BenchPlayed {
     *lock(&cases.tamper) = scenario.tamper;
     lock(&agent_requests).clear();
     lock(&verifier_requests).clear();
+    lock(&fix_diffs).clear();
     lock(&rigs.opened).clear();
     *lock(&rigs.closed) = 0;
     *lock(&recorder.active) = true;
@@ -1129,6 +1255,7 @@ pub fn play(scenario: &BenchScenario) -> BenchPlayed {
         closed,
         agent_requests: lock(&agent_requests).clone(),
         verifier_requests: lock(&verifier_requests).clone(),
+        fix_diffs: lock(&fix_diffs).clone(),
         logs: events.inner.logs().into_iter().skip(setup_logs).collect(),
     }
 }
@@ -1157,7 +1284,7 @@ pub fn render(scenarios: &[BenchScenario]) -> String {
             for result in &played.results {
                 match result {
                     Ok(report) => {
-                        let _ = writeln!(out, "{:?}", report.cases);
+                        let _ = writeln!(out, "{:?}", report.cases());
                     }
                     Err(error) => {
                         let _ = writeln!(out, "{error:?}");
@@ -1168,7 +1295,7 @@ pub fn render(scenarios: &[BenchScenario]) -> String {
         for (k, result) in played.results.iter().enumerate() {
             match result {
                 Ok(report) => {
-                    let _ = write!(out, "aggregate {k}\n{}", report.aggregate.render());
+                    let _ = write!(out, "aggregate {k}\n{}", report.aggregate().render());
                 }
                 Err(error) => {
                     let _ = writeln!(out, "display {k}: {error}");
@@ -1218,6 +1345,10 @@ pub fn hand_written() -> Vec<BenchScenario> {
     ];
     let mut oracle = scenario("oracle-round");
     oracle.rounds = vec![RoundSpec::of(RoundAgent::Oracle)];
+    let mut decoy = scenario("decoy-round");
+    decoy.rounds = vec![RoundSpec::of(RoundAgent::Decoy)];
+    let mut questions = scenario("questions-round");
+    questions.rounds = vec![RoundSpec::of(RoundAgent::Questions)];
     let mut unbuilt = measured("not-built-and-stale");
     unbuilt.build = vec![String::from(REAL), String::from(INJECTED)];
     unbuilt
@@ -1233,6 +1364,8 @@ pub fn hand_written() -> Vec<BenchScenario> {
     leak.tamper = Some(Tamper::LeakyBody);
     leak.setup = Vec::new();
     leak.rounds = vec![RoundSpec::of(RoundAgent::Oracle)];
+    // The measured agent's own test at the oracle's path: its fix holds
+    // that test there, the oracle replaces it and the fix is scored.
     let mut collision = measured("oracle-path-collision");
     collision.measured.test = (String::from(ORACLE_PATH), String::from(AGENT_TEST));
     let mut void = measured("void-and-retried");
@@ -1250,6 +1383,8 @@ pub fn hand_written() -> Vec<BenchScenario> {
     ];
     vec![
         oracle,
+        decoy,
+        questions,
         controls,
         measured("measured-round"),
         unbuilt,
@@ -1267,16 +1402,31 @@ pub fn real_case_as(id: &str) -> MemoryCase {
     case
 }
 
-/// The hand-written scenarios the fault matrix varies.
-pub const FAULT_BASES: [&str; 2] = ["oracle-round", "measured-round"];
+/// The hand-written scenario whose one recorded round is `agent`'s, which
+/// the fault matrix varies for it.
+pub fn fault_base(agent: RoundAgent) -> &'static str {
+    match agent {
+        RoundAgent::Oracle => "oracle-round",
+        RoundAgent::Decoy => "decoy-round",
+        RoundAgent::Questions => "questions-round",
+        RoundAgent::Measured => "measured-round",
+    }
+}
 
-/// One scenario per way each recorded call of the [`FAULT_BASES`] can
+/// The hand-written scenarios the fault matrix varies: one per round
+/// agent, in the order of `RoundAgent::ALL`.
+pub fn fault_bases() -> Vec<&'static str> {
+    RoundAgent::ALL.iter().map(|a| fault_base(*a)).collect()
+}
+
+/// One scenario per way each recorded call of the [`fault_bases`] can
 /// fail.
 pub fn fault_scenarios() -> Vec<BenchScenario> {
+    let bases = fault_bases();
     let mut out = Vec::new();
     for base in hand_written()
         .into_iter()
-        .filter(|s| FAULT_BASES.contains(&s.name.as_str()))
+        .filter(|s| bases.contains(&s.name.as_str()))
     {
         let calls = play(&base).calls;
         let mut seen: Vec<BenchCall> = Vec::new();
@@ -1407,13 +1557,13 @@ pub fn render_errors() -> String {
     out
 }
 
-/// A case of [`scenario`] built by `BuildCase`, read back, with the case
-/// repository it was built into: for the control answers' own tests.
-pub fn built(id: &str) -> (MemoryGit, Case) {
+/// `case` built by `BuildCase`, read back, with the case repository it
+/// was built into: for the control answers' own tests.
+pub fn built(case: MemoryCase) -> (MemoryGit, Case) {
     let recorder = Recorder::default();
     let store = MemoryCases::new();
-    store.put(REAL, real_case());
-    store.put(INJECTED, injected_case());
+    let id = case.text.id.clone();
+    store.put(&id, case);
     let cases = RecordingCases {
         inner: store,
         recorder: &recorder,
@@ -1424,12 +1574,14 @@ pub fn built(id: &str) -> (MemoryGit, Case) {
         recorder: &recorder,
     };
     let requests = Mutex::new(Vec::new());
+    let fix_diffs = Mutex::new(Vec::new());
     let rigs = Rigs {
         git: &git.inner,
         recorder: &recorder,
         measured: Measured::good(),
         agent_requests: &requests,
         verifier_requests: &requests,
+        fix_diffs: &fix_diffs,
         opened: Mutex::new(Vec::new()),
         closed: Mutex::new(0),
     };
@@ -1440,10 +1592,10 @@ pub fn built(id: &str) -> (MemoryGit, Case) {
         rigs: &rigs,
         clock: &clock,
     };
-    let result = builder.run(&case_id(id));
+    let result = builder.run(&case_id(&id));
     assert!(result.is_ok(), "build {id}: {result:?}");
     let case = cases
-        .read(&case_id(id))
+        .read(&case_id(&id))
         .unwrap_or_else(|e| panic!("read {id}: {e}"));
     (git.inner, case)
 }

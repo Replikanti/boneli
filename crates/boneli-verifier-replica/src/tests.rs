@@ -15793,29 +15793,31 @@ fn build_case_inputs_pass_the_real_fix_gate() {
 /// What `RunBench` hands the verifier to score a run (ADR-100, D8; #16
 /// part 5) on the real verifier: `RunBench` runs one round on in-memory
 /// adapters over [`sum_case`], built by `BuildCase`, with an agent whose
-/// test is the harness's reproduction test at a path of its own and whose
-/// fix is the case's fix alone, and a rig whose verifier records what it
-/// is handed. The scoring calls are the same for every round agent: the
-/// agent's test on the fixed commit, and the agent's fix with the oracle
-/// added against the oracle's diff. Both then go through `ReplicaVerifier`
-/// on the pod-less harness: the test is one new file there and passes,
-/// and the fix with the oracle passes the fix gate, which requires the
-/// test it is handed to be in the diff unchanged.
+/// fix holds its own test, as every fix a run delivers does (the fix gate
+/// requires it), and a rig whose verifier records what it is handed. The
+/// scoring calls are the same for every round agent: the agent's test on
+/// the fixed commit, and the agent's fix with the oracle added against
+/// the oracle's diff. Two shapes: the agent's test at a path of its own,
+/// so the scoring diff is the agent's test, its fix and the oracle; and
+/// the agent's test at the oracle's path, which the oracle replaces, so
+/// the scoring diff is the fix and the oracle and holds no byte of the
+/// agent's test. Each then goes through `ReplicaVerifier` on the pod-less
+/// harness: the test is one new file on the fixed commit and passes, and
+/// the fix with the oracle passes the fix gate, which requires the test
+/// it is handed to be in the diff unchanged.
 #[test]
 fn run_bench_scoring_inputs_pass_the_real_verifier() {
     use boneli_app::{
         BuildCase, CaseResult, CaseRig, CaseRigs, CaseView, Cases, ControlAnswers, JobFailure,
         RigFailure, RootCauseReport, Round, RoundAgent, RunBench, TriageReport, Written,
     };
-    use boneli_domain::{Budget, Mark, Transcript, TriageVerdict};
+    use boneli_domain::{Budget, Mark, Transcript, TriageVerdict, Unscorable};
     use boneli_memory::{
         AgentScript, MemoryAgent, MemoryCases, MemoryEventStore, MemoryEvidence, MemoryForge,
         Response, SequentialIds, StepClock,
     };
 
     const AGENT_TEST: &str = "test/mine.test.js";
-    let agent_test = add(AGENT_TEST, &repro_bytes());
-    let fix_alone = pack_diff(&[(tree_path("lib/sum.js"), Some(FIXED_SUM.to_vec()))]);
 
     /// Records every input; the test passes on `fixed` and fails on an
     /// assertion elsewhere, every citation is verified, every fix passes.
@@ -15886,157 +15888,235 @@ fn run_bench_scoring_inputs_pass_the_real_verifier() {
             Ok(Box::new(Rig(self)))
         }
     }
-    let written = |content: Vec<u8>| {
-        Response::Answer(Written {
-            content,
-            cost_micro_usd: 1,
-            transcript: Transcript::NotProduced,
+    /// What one round over [`sum_case`] handed the recording verifier.
+    struct Scored {
+        base: CommitSha,
+        fixed: CommitSha,
+        reproduction: Vec<(CommitSha, Vec<u8>)>,
+        fixes: Vec<(Vec<u8>, Vec<u8>)>,
+    }
+
+    /// Builds the case, runs one round whose agent writes `agent_test`
+    /// and `fix`, and requires a hit on every mark but the fix, which must
+    /// be `fix_mark`.
+    fn score_shape(agent_test: &[u8], fix: &[u8], fix_mark: Mark) -> Scored {
+        let written = |content: Vec<u8>| {
+            Response::Answer(Written {
+                content,
+                cost_micro_usd: 1,
+                transcript: Transcript::NotProduced,
+            })
+        };
+        let git = MemoryGit::new(vec![GitCommit {
+            repo: RepoUrl::new(String::from(REPO)),
+            sha: sha(BASE),
+            files: Gate::new().base_tree(),
+        }]);
+        let cases = MemoryCases::new();
+        cases.put("case-0001", sum_case());
+        let id = boneli_domain::CaseId::parse("case-0001").expect("id");
+        // `BuildCase` validates on a rig whose verifier passes everything.
+        let builder_rigs = Rigs {
+            verifier: Recorded::default(),
+            agent: MemoryAgent::new(AgentScript::default()),
+            forge: MemoryForge::new(),
+        };
+        let clock = StepClock::new(1_000, 10);
+        BuildCase {
+            cases: &cases,
+            git: &git,
+            rigs: &builder_rigs,
+            clock: &clock,
+        }
+        .run(&id)
+        .expect("built on the recording rig");
+        let built = cases
+            .read(&id)
+            .ok()
+            .and_then(|case| case.built)
+            .expect("a build record");
+        // `BuildCase` pushed the base as a commit of the case repository;
+        // the harness's git holds the same tree at `BASE`.
+        assert_eq!(
+            git.fetch_base(&RepoUrl::new(String::from(REPO)), &built.base)
+                .and_then(|checkout| git.snapshot(&checkout))
+                .map(|bytes| unpack_tree(&bytes).ok()),
+            Ok(Some(Gate::new().base_tree()))
+        );
+        let rigs = Rigs {
+            verifier: Recorded {
+                fixed: Some(built.fixed.clone()),
+                ..Recorded::default()
+            },
+            agent: MemoryAgent::new(AgentScript {
+                triage: vec![Response::Answer(TriageReport {
+                    verdict: TriageVerdict::Ready,
+                    cost_micro_usd: 1,
+                    transcript: Transcript::NotProduced,
+                })],
+                write_reproduction: vec![written(agent_test.to_vec())],
+                analyze_root_cause: vec![Response::Answer(RootCauseReport {
+                    analysis: b"The sum adds one.".to_vec(),
+                    citations: vec![Citation {
+                        sha: built.base.clone(),
+                        ..citation("lib/sum.js", 1, "module.exports = (a, b) => a + b + 1;")
+                    }],
+                    cost_micro_usd: 1,
+                    transcript: Transcript::NotProduced,
+                })],
+                write_fix: vec![written(fix.to_vec())],
+            }),
+            forge: MemoryForge::new(),
+        };
+        let events = MemoryEventStore::new();
+        let evidence = MemoryEvidence::new();
+        let ids = SequentialIds::new();
+        let report = RunBench {
+            cases: &cases,
+            git: &git,
+            rigs: &rigs,
+            events: &events,
+            evidence: &evidence,
+            clock: &clock,
+            ids: &ids,
+        }
+        .run(&Round {
+            label: String::from("real-verifier"),
+            agent: RoundAgent::Oracle,
+            model: String::from("model-x"),
+            cutoff: None,
+            budget: Budget {
+                cost_micro_usd: 1_000_000,
+                duration_ms: 1_000_000,
+            },
+            patch_limits: PatchLimits::DEFAULT,
+            calibration: None,
         })
-    };
-    let gate = Gate::new();
-    let git = MemoryGit::new(vec![GitCommit {
-        repo: RepoUrl::new(String::from(REPO)),
-        sha: sha(BASE),
-        files: gate.base_tree(),
-    }]);
-    let cases = MemoryCases::new();
-    cases.put("case-0001", sum_case());
-    let id = boneli_domain::CaseId::parse("case-0001").expect("id");
-    // `BuildCase` validates on a rig whose verifier passes everything.
-    let builder_rigs = Rigs {
-        verifier: Recorded::default(),
-        agent: MemoryAgent::new(AgentScript::default()),
-        forge: MemoryForge::new(),
-    };
-    let clock = StepClock::new(1_000, 10);
-    BuildCase {
-        cases: &cases,
-        git: &git,
-        rigs: &builder_rigs,
-        clock: &clock,
+        .unwrap_or_else(|e| panic!("{e}"));
+        let [(_, CaseResult::Scored { score, .. })] = report.cases() else {
+            panic!("one scored case: {:?}", report.cases());
+        };
+        assert_eq!(
+            [score.reproduction, score.file, score.span, score.fix],
+            [Mark::Hit, Mark::Hit, Mark::Hit, fix_mark],
+            "{score:?}"
+        );
+        Scored {
+            base: built.base,
+            fixed: built.fixed,
+            reproduction: lock(&rigs.verifier.reproduction).clone(),
+            fixes: lock(&rigs.verifier.fixes).clone(),
+        }
     }
-    .run(&id)
-    .expect("built on the recording rig");
-    let built = cases
-        .read(&id)
-        .ok()
-        .and_then(|case| case.built)
-        .expect("a build record");
-    let (base, fixed) = (built.base, built.fixed);
-    let rigs = Rigs {
-        verifier: Recorded {
-            fixed: Some(fixed.clone()),
-            ..Recorded::default()
-        },
-        agent: MemoryAgent::new(AgentScript {
-            triage: vec![Response::Answer(TriageReport {
-                verdict: TriageVerdict::Ready,
-                cost_micro_usd: 1,
-                transcript: Transcript::NotProduced,
-            })],
-            write_reproduction: vec![written(agent_test.clone())],
-            analyze_root_cause: vec![Response::Answer(RootCauseReport {
-                analysis: b"The sum adds one.".to_vec(),
-                citations: vec![Citation {
-                    sha: base.clone(),
-                    ..citation("lib/sum.js", 1, "module.exports = (a, b) => a + b + 1;")
-                }],
-                cost_micro_usd: 1,
-                transcript: Transcript::NotProduced,
-            })],
-            write_fix: vec![written(fix_alone.clone())],
-        }),
-        forge: MemoryForge::new(),
-    };
 
-    let events = MemoryEventStore::new();
-    let evidence = MemoryEvidence::new();
-    let ids = SequentialIds::new();
-    let report = RunBench {
-        cases: &cases,
-        git: &git,
-        rigs: &rigs,
-        events: &events,
-        evidence: &evidence,
-        clock: &clock,
-        ids: &ids,
+    /// The test on the fixed commit through `ReplicaVerifier`: one new
+    /// file at `path`, passing.
+    fn passes_on_fixed(fixed: &CommitSha, path: &str, test: &[u8]) {
+        let mut fixed_tree = Gate::new().base_tree();
+        fixed_tree.insert(tree_path("lib/sum.js"), FIXED_SUM.to_vec());
+        let fixed_git = TestGit {
+            inner: MemoryGit::new(vec![GitCommit {
+                repo: RepoUrl::new(String::from(REPO)),
+                sha: fixed.clone(),
+                files: fixed_tree,
+            }]),
+            faults: GitFaults::default(),
+            calls: Mutex::new(Vec::new()),
+        };
+        let v = verifier(
+            fixed_git,
+            TreeReplica::new(&["setup/vitest.ts"]).serving(Ok(green(&[
+                (path, "passes first"),
+                (path, "fails on the bug"),
+            ]))),
+        );
+        let status = v
+            .check_reproduction(fixed, test)
+            .unwrap_or_else(|f| panic!("{}", f.detail()));
+        assert_eq!(status, TestStatus::Passed);
     }
-    .run(&Round {
-        label: String::from("real-verifier"),
-        agent: RoundAgent::Oracle,
-        model: String::from("model-x"),
-        cutoff: None,
-        budget: Budget {
-            cost_micro_usd: 1_000_000,
-            duration_ms: 1_000_000,
-        },
-        patch_limits: PatchLimits::DEFAULT,
-        calibration: None,
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
-    let [(_, CaseResult::Scored { score, .. })] = report.cases.as_slice() else {
-        panic!("one scored case: {:?}", report.cases);
-    };
-    assert_eq!(
-        [score.reproduction, score.file, score.span, score.fix],
-        [Mark::Hit; 4],
-        "{score:?}"
-    );
 
+    // The agent's test at a path of its own: its fix holds it, and the
+    // scoring diff holds the test, the fix and the oracle.
+    let agent_test = add(AGENT_TEST, &repro_bytes());
+    let fix = pack_diff(&[
+        (tree_path("lib/sum.js"), Some(FIXED_SUM.to_vec())),
+        (tree_path(AGENT_TEST), Some(repro_bytes())),
+    ]);
+    let got = score_shape(&agent_test, &fix, Mark::Hit);
     // The run's calls, then the scoring's: the test on the base, then on
     // the fixed commit; the fix with the test, then with the oracle.
-    let reproduction = lock(&rigs.verifier.reproduction).clone();
     assert_eq!(
-        reproduction,
+        got.reproduction,
         vec![
-            (base.clone(), agent_test.clone()),
-            (fixed.clone(), agent_test.clone())
+            (got.base.clone(), agent_test.clone()),
+            (got.fixed.clone(), agent_test.clone())
         ]
     );
-    let fixes = lock(&rigs.verifier.fixes).clone();
-    assert_eq!(fixes.len(), 2);
-    assert_eq!(fixes[0], (fix_alone.clone(), agent_test.clone()));
-    let (with_oracle, oracle) = fixes[1].clone();
+    assert_eq!(got.fixes.len(), 2);
+    assert_eq!(got.fixes[0], (fix.clone(), agent_test.clone()));
+    let (with_oracle, oracle) = got.fixes[1].clone();
     assert_eq!(oracle, repro_test());
-
-    // The test on the fixed commit: one new file, passing.
-    let mut fixed_tree = gate.base_tree();
-    fixed_tree.insert(tree_path("lib/sum.js"), FIXED_SUM.to_vec());
-    let fixed_git = TestGit {
-        inner: MemoryGit::new(vec![GitCommit {
-            repo: RepoUrl::new(String::from(REPO)),
-            sha: fixed.clone(),
-            files: fixed_tree,
-        }]),
-        faults: GitFaults::default(),
-        calls: Mutex::new(Vec::new()),
-    };
-    let v = verifier(
-        fixed_git,
-        TreeReplica::new(&["setup/vitest.ts"]).serving(Ok(green(&[
-            (AGENT_TEST, "passes first"),
-            (AGENT_TEST, "fails on the bug"),
-        ]))),
-    );
-    let status = v
-        .check_reproduction(&fixed, &reproduction[1].1)
-        .unwrap_or_else(|f| panic!("{}", f.detail()));
-    assert_eq!(status, TestStatus::Passed);
-
-    // The fix with the oracle passes the fix gate. `BuildCase` pushed the
-    // base as a commit of the case repository; the harness's git holds
-    // the same tree at `BASE`.
+    passes_on_fixed(&got.fixed, AGENT_TEST, &got.reproduction[1].1);
+    let gate = Gate::new().fixing(AGENT_TEST, Some(&repro_bytes()));
     assert_eq!(
-        git.fetch_base(&RepoUrl::new(String::from(REPO)), &base)
-            .and_then(|checkout| git.snapshot(&checkout))
-            .map(|bytes| unpack_tree(&bytes).ok()),
-        Ok(Some(gate.base_tree()))
+        with_oracle,
+        pack_diff(&[
+            (tree_path("lib/sum.js"), Some(FIXED_SUM.to_vec())),
+            (tree_path(AGENT_TEST), Some(repro_bytes())),
+            (tree_path(REPRO), Some(repro_bytes())),
+        ]),
+        "the agent's test, its fix, the oracle"
     );
     let v = verifier_from(gate.git(), gate.replica(), gate.first_id);
     let checks = v
         .verify_fix(&sha(BASE), &with_oracle, &oracle)
         .unwrap_or_else(|f| panic!("{}", f.detail()));
     assert_eq!(fix_gate(&checks), GateOutcome::Pass, "{checks:?}");
+
+    // The agent's test at the oracle's path: the oracle replaces it, so
+    // the scoring diff is the fix and the oracle, and no byte of the
+    // agent's test reaches the gate.
+    let own: &[u8] = b"test('mine', () => { /* OWN-TEST-BYTES */ });\n";
+    let agent_test = add(REPRO, own);
+    let fix = pack_diff(&[
+        (tree_path("lib/sum.js"), Some(FIXED_SUM.to_vec())),
+        (tree_path(REPRO), Some(own.to_vec())),
+    ]);
+    let got = score_shape(&agent_test, &fix, Mark::Hit);
+    assert_eq!(got.fixes.len(), 2);
+    assert_eq!(got.fixes[0], (fix.clone(), agent_test.clone()));
+    let (with_oracle, oracle) = got.fixes[1].clone();
+    assert_eq!(oracle, repro_test());
+    assert!(
+        !with_oracle.windows(14).any(|w| w == b"OWN-TEST-BYTES"),
+        "the agent's test reached the gate"
+    );
+    passes_on_fixed(&got.fixed, REPRO, &got.reproduction[1].1);
+    let gate = Gate::new();
+    assert_eq!(with_oracle, gate.diff(), "the fix and the oracle");
+    let v = verifier_from(gate.git(), gate.replica(), gate.first_id);
+    let checks = v
+        .verify_fix(&sha(BASE), &with_oracle, &oracle)
+        .unwrap_or_else(|f| panic!("{}", f.detail()));
+    assert_eq!(fix_gate(&checks), GateOutcome::Pass, "{checks:?}");
+
+    // A file at the oracle's path that is not the run's test as it was
+    // written (this rig's verifier passes every fix, so the run delivers
+    // it): not replaced, the fix is unscorable and no gate is asked.
+    let other = pack_diff(&[
+        (tree_path("lib/sum.js"), Some(FIXED_SUM.to_vec())),
+        (
+            tree_path(REPRO),
+            Some(b"test('other', () => {});\n".to_vec()),
+        ),
+    ]);
+    let got = score_shape(
+        &agent_test,
+        &other,
+        Mark::Unscorable(Unscorable::OraclePath),
+    );
+    assert_eq!(got.fixes.len(), 1, "the run's own fix gate only");
 }
 
 /// The fix's pod-less rules run only in `verify_fix`, which `BuildCase`
