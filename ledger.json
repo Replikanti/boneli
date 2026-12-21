@@ -4157,16 +4157,16 @@
    "title": "replica(twenty): build-front-component-shared-dependencies flakes on arm64 (one sighting)",
    "epic": null,
    "order": 164,
-   "state": "pr-review",
-   "owner": "9d5873ef",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 401,
    "note": "scout NO-GO: one sighting (1/82 arm64, 0/83 x86_64); likely cause Twenty's 10 s esbuild limit; decision: note in twenty.toml and close, or wait",
-   "updated_at": "2026-12-20T19:41:40+00:00",
+   "updated_at": "2026-12-21T01:16:24+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4231,14 +4231,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T14:36:53+00:00",
-   "issue": 15,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "e187ff77",
-   "note": "PR A #297, port #317, PR B #311 merged. Laptop qualification passed 12-20 in performance mode (counted 258-284 s, Ready attempt 1). Benchmark runs need EPP performance + dispatcher paused. Next PR C."
-  },
   {
    "at": "2026-12-20T15:05:29+00:00",
    "issue": 16,
@@ -4630,6 +4622,14 @@
    "to": "implementing",
    "by": "dispatch",
    "note": "parked: one large task too many for its holder's profile; opens again when there is a place"
+  },
+  {
+   "at": "2026-12-21T01:16:24+00:00",
+   "issue": 398,
+   "from": "pr-review",
+   "to": "done",
+   "by": "9d5873ef",
+   "note": null
   }
  ],
  "open": [
@@ -4662,11 +4662,10 @@
   393,
   396,
   397,
-  398,
   403
  ],
  "xopen": [],
- "updated_at": "2026-12-21T00:58:42+00:00",
+ "updated_at": "2026-12-21T01:16:28+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
