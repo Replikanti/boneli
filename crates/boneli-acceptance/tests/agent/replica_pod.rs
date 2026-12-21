@@ -78,9 +78,10 @@ const PLANT_POLLS: u32 = 1_000;
 /// round (open with `O_TRUNC`, then write), so a read can land between the
 /// two and find the file empty; such a read is never recorded, the
 /// fragment reads again (#373). `count` goes in single quotes; the
-/// fragment holds no `"`, `\` or `/proc`, so it embeds unchanged in a
-/// TOML basic string and in the provider's script, and no plant text
-/// reaches it.
+/// fragment holds no `"`, `\`, `{`, `}` or `/proc`, so it embeds unchanged
+/// in a TOML basic string, in the replica format's templates (where a
+/// brace opens a placeholder) and in the provider's script, and no plant
+/// text reaches it.
 fn round_wait(count: &str, polls: u32) -> String {
     assert!(
         !count.contains('\''),
@@ -88,11 +89,11 @@ fn round_wait(count: &str, polls: u32) -> String {
     );
     let fragment = format!(
         "i=0; n=; while :; do if [ -s '{count}' ]; then n=$(cat '{count}'); fi; \
-         if [ ${{#n}} -gt 0 ]; then break; fi; if [ $i -ge {polls} ]; then n=timeout; break; fi; \
+         case $n in ?*) break ;; esac; if [ $i -ge {polls} ]; then n=timeout; break; fi; \
          sleep 0.05; i=$((i + 1)); done"
     );
     assert!(
-        !fragment.contains(['"', '\\']) && !fragment.contains("/proc"),
+        !fragment.contains(['"', '\\', '{', '}']) && !fragment.contains("/proc"),
         "{fragment}"
     );
     fragment
@@ -963,7 +964,13 @@ fn round_wait_refuses_a_quote_in_its_path() {
 /// string, or that names `/proc`, is refused.
 #[test]
 fn round_wait_refuses_what_it_cannot_embed() {
-    for count in ["/tmp/a\"b", "/tmp/a\\b", "/proc/1/root/tmp/plant-a.count"] {
+    for count in [
+        "/tmp/a\"b",
+        "/tmp/a\\b",
+        "/tmp/a{b",
+        "/tmp/a}b",
+        "/proc/1/root/tmp/plant-a.count",
+    ] {
         let refused = std::panic::catch_unwind(|| round_wait(count, 1));
         assert!(refused.is_err(), "{count}");
     }
@@ -1018,6 +1025,14 @@ fn plant_a_rounds_table() {
 #[test]
 fn plant_steps_round_trip_through_toml() {
     let text = fixture_with(&setup_plant(), &data_plant());
+    // The replica format's own loader takes them too: it reads a brace in
+    // a step's argument as a placeholder and refuses one it does not know.
+    if let Err(e) = boneli_replica_toml::load(
+        &operator(&text),
+        &boneli_replica_toml::LoadPolicy::default(),
+    ) {
+        panic!("the replica format refuses the plants' steps: {e:?}");
+    }
     let limits = boneli_toml::Limits::new(1 << 20, 16).expect("limits");
     let table = boneli_toml::parse(text.as_bytes(), &limits).expect("the fixture parses");
     let last_step = |section: &str| -> boneli_toml::Table {
