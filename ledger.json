@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "0080c58f",
    "pr": 311,
-   "note": "Rows 1-2 on 12-21 both void with 0 model cost: cal-diy void.host (other tabs' heavy runs mid-row), documenso void.port (agent pod has the fixture's 64 MiB workspace, harness bug). Fix PR in progress, then rerun rows 1-2 with open tabs holding heavy work.",
-   "updated_at": "2026-12-21T18:01:09+00:00",
+   "note": "Fix PR #414 (bench agent pod sized by the row snapshot) in QA + review; then rerun rows 1-2 (cal-diy, documenso) with open tabs holding heavy work.",
+   "updated_at": "2026-12-21T19:18:17+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4307,14 +4307,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-20T23:47:08+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "done",
-   "by": "cd2ea30c",
-   "note": "7 PRs merged (#341 #346 #353 #361 #369 #400 #402) + docs #399; live M0 held"
-  },
-  {
    "at": "2026-12-20T23:47:12+00:00",
    "issue": 33,
    "from": "blocked",
@@ -4705,6 +4697,14 @@
    "to": "done",
    "by": "e03f93f2",
    "note": null
+  },
+  {
+   "at": "2026-12-21T19:18:17+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "0080c58f",
+   "note": "Fix PR #414 (bench agent pod sized by the row snapshot) in QA + review; then rerun rows 1-2 (cal-diy, documenso) with open tabs holding heavy work."
   }
  ],
  "open": [
@@ -4739,7 +4739,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T19:03:29+00:00",
+ "updated_at": "2026-12-21T19:18:17+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
