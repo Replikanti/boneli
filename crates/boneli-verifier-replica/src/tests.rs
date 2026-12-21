@@ -18033,7 +18033,17 @@ fn base_check(
     Result<BaseCheck, String>,
     ReplicaVerifier<TestGit, TreeReplica, TestIds>,
 ) {
-    let v = verifier(gate.git(), replica);
+    base_check_on(gate.git(), replica)
+}
+
+fn base_check_on(
+    git: TestGit,
+    replica: TreeReplica,
+) -> (
+    Result<BaseCheck, String>,
+    ReplicaVerifier<TestGit, TreeReplica, TestIds>,
+) {
+    let v = verifier(git, replica);
     let got = v
         .check_base(&sha(BASE))
         .map_err(|f| String::from(f.detail()));
@@ -18067,6 +18077,7 @@ fn base_check_green() {
         v.git.calls(),
         vec![
             "fetch_base",
+            "patch_between checkout-1 checkout-1",
             "read test/excluded.test.js",
             "snapshot checkout-1",
             "files checkout-1",
@@ -18501,4 +18512,236 @@ fn base_check_agrees_with_pod_b() {
     // Only the all-green row passes: 1 of 3 baselines × 1 of 3 files ×
     // 1 of 9 check pairs.
     assert_eq!(red, 80);
+}
+
+/// `git` with the base's own links, the patch from the base (`checkout-1`)
+/// to itself, as `links`.
+fn base_links_git(gate: &Gate, links: Result<Patch, UnreadablePath>) -> TestGit {
+    let mut git = gate.git();
+    git.faults
+        .patch_to
+        .insert(String::from("checkout-1"), Ok(links));
+    git
+}
+
+/// A base link that may come back into the workspace (ADR-088) makes the
+/// base red: the gate refuses every fix on it before any pod (the
+/// fix-gate test above), and the base check names it with the gate's own
+/// detail. Pod B still runs, so its problems come with it.
+#[test]
+fn base_check_refuses_a_base_link_back_through_proc() {
+    let gate = Gate::new();
+    let git = base_links_git(&gate, patch(vec![], links_back_through_proc()));
+    let (got, v) = base_check_on(git, gate.replica());
+    let got = got.expect("pod B runs");
+    assert!(!got.green);
+    let [BaseProblem::BaseLinkRefused { detail }] = got.problems.as_slice() else {
+        panic!("{:?}", got.problems);
+    };
+    assert!(
+        detail.starts_with("the base: symlink 1 of the base, \"p/q/l\", leaves the workspace"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("no diff on this base can be judged"),
+        "{detail}"
+    );
+    assert_eq!(v.replica.opens(), 1);
+    assert_eq!(closes(&v.replica.calls()), 1);
+}
+
+/// A base link at a TypeScript configuration name is refused by the
+/// runner-path rule on every replica, and with a declared check by the
+/// code-check name rule too: both are named, in the gate's order. A link
+/// at a code-check configuration name only matters with a declared check.
+#[test]
+fn base_check_refuses_config_name_links() {
+    let gate = Gate::new();
+    let link = |path: &str, target: &[u8]| {
+        patch(
+            vec![],
+            vec![BaseLink {
+                path: String::from(path),
+                target: target.to_vec(),
+            }],
+        )
+    };
+    let tsconfig = || link("pkg/tsconfig.json", b"../tsconfig.base.json");
+    let (got, _) = base_check_on(base_links_git(&gate, tsconfig()), gate.replica());
+    let got = got.expect("pod B runs");
+    let [BaseProblem::BaseLinkRefused { detail }] = got.problems.as_slice() else {
+        panic!("{:?}", got.problems);
+    };
+    assert!(
+        detail.starts_with("the base: symlink 0 of the base is at a TypeScript configuration"),
+        "{detail}"
+    );
+    let (got, _) = base_check_on(
+        base_links_git(&gate, tsconfig()),
+        gate.replica().checking(&[CodeCheck::Lint]),
+    );
+    let got = got.expect("pod B runs");
+    let [
+        BaseProblem::BaseLinkRefused { detail: names },
+        BaseProblem::BaseLinkRefused { detail: checks },
+    ] = got.problems.as_slice()
+    else {
+        panic!("{:?}", got.problems);
+    };
+    assert!(names.contains("so a tool reads a target"), "{names}");
+    assert!(
+        checks.contains("so a code check reads a target"),
+        "{checks}"
+    );
+    let biome = || link("apps/web/biome.json", b"elsewhere");
+    let (got, _) = base_check_on(base_links_git(&gate, biome()), gate.replica());
+    assert!(got.expect("pod B runs").green);
+    let (got, _) = base_check_on(
+        base_links_git(&gate, biome()),
+        gate.replica().checking(&[CodeCheck::Lint]),
+    );
+    assert!(!got.expect("pod B runs").green);
+}
+
+/// A base whose links cannot be read (a path that is not UTF-8) is red:
+/// the gate refuses every test whose patch it cannot read. An error of the
+/// port is a failure of the check, before any pod.
+#[test]
+fn base_check_unreadable_links() {
+    let gate = Gate::new();
+    let git = base_links_git(&gate, Err(UnreadablePath::BaseLink { index: 0 }));
+    let (got, v) = base_check_on(git, gate.replica());
+    let got = got.expect("pod B runs");
+    assert_eq!(
+        got.problems,
+        vec![BaseProblem::BaseLinkRefused {
+            detail: String::from(
+                "the base: a path of the tree is not UTF-8 (BaseLink { index: 0 }), so no rule \
+                 of the gate can read a test or a fix on it"
+            ),
+        }]
+    );
+    assert_eq!(v.replica.opens(), 1);
+    let mut git = gate.git();
+    git.faults.patch = Some(Err(GitError::UnknownCheckout));
+    let (got, v) = base_check_on(git, gate.replica());
+    let detail = got.expect_err("the port's error");
+    assert!(detail.starts_with("patch_between (the base): "), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
+}
+
+/// The base check and the fix gate cannot drift on base links: on every
+/// set of base links below, with and without a declared check, the base
+/// check names a refused link exactly when the gate refuses a test and a
+/// fix that touch none of them before any pod, and with the gate's own
+/// detail (the diff's name aside). A link that leads to a runner path is
+/// refused only with a change on its way, so it leaves both green.
+#[test]
+fn base_check_agrees_with_the_gate_on_base_links() {
+    let gate = Gate::new();
+    let links = |list: &[(&str, &[u8])]| -> Vec<BaseLink> {
+        list.iter()
+            .map(|(path, target)| BaseLink {
+                path: String::from(*path),
+                target: target.to_vec(),
+            })
+            .collect()
+    };
+    let sets: Vec<(&str, Result<Vec<BaseLink>, UnreadablePath>)> = vec![
+        ("none", Ok(vec![])),
+        ("plain", Ok(links(&[("lib/link.js", b"sum.js")]))),
+        ("back through /proc", Ok(links_back_through_proc())),
+        ("ends in the root", Ok(links(&[("lib/up", b"../..")]))),
+        ("into /tmp", Ok(links(&[("lib/t", b"/tmp/x")]))),
+        ("above a runner path", Ok(links(&[("setup", b"elsewhere")]))),
+        (
+            "at a runner path",
+            Ok(links(&[("setup/vitest.ts", b"x.ts")])),
+        ),
+        (
+            "leads to a runner path",
+            Ok(links(&[("x/b", b"../setup/vitest.ts")])),
+        ),
+        ("macro name", Ok(links(&[("lib/x.macro.js", b"y.js")]))),
+        (
+            "tsconfig",
+            Ok(links(&[("pkg/tsconfig.json", b"../tsconfig.base.json")])),
+        ),
+        (
+            "jsconfig",
+            Ok(links(&[("jsconfig.json", b"cfg/jsconfig.json")])),
+        ),
+        ("swc", Ok(links(&[("a/.swcrc", b"../swc.json")]))),
+        ("biome", Ok(links(&[("apps/web/biome.json", b"elsewhere")]))),
+        (
+            "oxlint look-alike",
+            Ok(links(&[("a/x.oxlintrc.json", b"y")])),
+        ),
+        ("not UTF-8", Err(UnreadablePath::BaseLink { index: 0 })),
+    ];
+    let strip = |detail: &str| -> String {
+        ["the base: ", "the reproduction test: ", "the fix: "]
+            .iter()
+            .find_map(|p| detail.strip_prefix(p))
+            .unwrap_or(detail)
+            .to_owned()
+    };
+    let mut refused = 0;
+    for (what, set) in &sets {
+        for checks in [&[][..], &[CodeCheck::Lint][..]] {
+            let what = format!("{what}, checks {checks:?}");
+            let with = |changes: Vec<Change>| match set {
+                Ok(set) => patch(changes, set.clone()),
+                Err(unreadable) => Err(*unreadable),
+            };
+            let (base, _) = base_check_on(
+                base_links_git(&gate, with(vec![])),
+                gate.replica().checking(checks),
+            );
+            let base = base.expect(&what);
+            let mut git = gate.git();
+            git.faults.patch_to.insert(
+                String::from("checkout-2"),
+                Ok(with(vec![change(
+                    REPRO,
+                    None,
+                    Some(file_entry(EntryKind::File, &repro_bytes())),
+                )])),
+            );
+            git.faults.patch_to.insert(
+                String::from("checkout-3"),
+                Ok(with(vec![
+                    change(
+                        "lib/sum.js",
+                        Some(file_entry(EntryKind::File, base_files()[0].1)),
+                        Some(file_entry(EntryKind::File, FIXED_SUM)),
+                    ),
+                    change(
+                        REPRO,
+                        None,
+                        Some(file_entry(EntryKind::File, &repro_bytes())),
+                    ),
+                ])),
+            );
+            let (fix, v) = gate.verify_on(git, gate.replica().checking(checks));
+            let first = base.problems.iter().find_map(|p| match p {
+                BaseProblem::BaseLinkRefused { detail } => Some(detail),
+                _ => None,
+            });
+            match (&fix, first) {
+                (Ok(_), None) => assert!(base.green, "{what}: {:?}", base.problems),
+                (Err(gate_says), Some(base_says)) => {
+                    assert_eq!(v.replica.opens(), 0, "{what}");
+                    if set.is_ok() {
+                        assert_eq!(strip(gate_says), strip(base_says), "{what}");
+                    }
+                    refused += 1;
+                }
+                _ => panic!("{what}: gate {fix:?}, base {:?}", base.problems),
+            }
+        }
+    }
+    // Refused on every replica: /proc, root, /tmp, above, at, macro,
+    // tsconfig, jsconfig, swc, not UTF-8 (10 × 2); with a check: biome.
+    assert_eq!(refused, 21);
 }

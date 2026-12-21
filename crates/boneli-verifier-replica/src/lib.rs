@@ -59,9 +59,10 @@
 //!
 //! - **The base check** (#338, [`ReplicaVerifier::check_base`]): the fix
 //!   gate's pod B alone, through the gate's own code, before a run's first
-//!   paid job: a baseline that is not green, an excluded file that is not
-//!   clean or a declared check that is not clean on the base is named as a
-//!   [`BaseProblem`], since no fix on such a base can pass the gate.
+//!   paid job: a base link one of the gate's rules refuses, a baseline
+//!   that is not green, an excluded file that is not clean or a declared
+//!   check that is not clean on the base is named as a [`BaseProblem`],
+//!   since no fix on such a base can pass the gate.
 //!
 //! Every call fetches the base itself, so calls are stateless and none
 //! trusts an earlier one. The verifier spends no provider budget: every
@@ -152,8 +153,9 @@ impl<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized> ReplicaVerifier<G, R
     }
 
     /// The base check (#338, [`base`]): fetches `base`, runs the fix
-    /// gate's pod B on it through the gate's own code, and names every
-    /// reason no fix on this base could pass the gate. A composition root
+    /// gate's pod B on it and the gate's rules on its own links through
+    /// the gate's own code, and names every reason either gives that no
+    /// fix on this base could pass the gate. A composition root
     /// runs it before a run's first paid job; it is no job of the run and
     /// spends no provider budget.
     pub fn check_base(&self, base: &CommitSha) -> Result<BaseCheck, JobFailure> {

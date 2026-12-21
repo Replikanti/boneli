@@ -35,9 +35,10 @@
 //! exactly the declared checks each once, is a [`JobFailure`].
 //!
 //! Pod B and every read before it are [`pod_b`], which the base check
-//! (`ReplicaVerifier::check_base`, #338) runs alone, so the two never
-//! judge the base differently; the gate's own rules on the test and the
-//! fix run inside it ([`GateInputs`]), each at the point it always ran.
+//! (`ReplicaVerifier::check_base`, #338) runs alone, so the two judge pod
+//! B alike; the gate's own rules on the test and the fix run inside it
+//! ([`GateInputs`]), each at the point it always ran, and under the base
+//! check the same rules run on the base's own links ([`Inputs::Base`]).
 //!
 //! With a declared check, B and F come from `Replica::open_checked`, which
 //! runs every declared check at its time: one that needs no setup output
@@ -386,9 +387,24 @@ pub(crate) struct GateInputs<'a> {
     pub(crate) file: &'a RelativePath,
 }
 
+/// Whose pod B [`pod_b`] reads and runs.
+#[derive(Clone, Copy)]
+pub(crate) enum Inputs<'a> {
+    /// The fix gate's: each of its rules runs at the point [`GateInputs`]
+    /// names, and a refusal ends the gate before any pod.
+    Gate(&'a GateInputs<'a>),
+    /// The base check's: the base's own links, the patch from the base to
+    /// itself (no change, every base link), or none when a path of the
+    /// tree is not UTF-8. The gate's rules on base links, the runner-path
+    /// rule (D5) and, with a declared check, the code-check name rule
+    /// (ADR-075, D1), run on it at the same points; each refusal is kept
+    /// in [`PodB::refused`] and pod B still runs.
+    Base(Option<&'a Patch>),
+}
+
 /// Pod B and what was read to open it: one code path for the fix gate and
 /// the base check (`ReplicaVerifier::check_base`, #338), so the base check
-/// can never judge the base other than the gate does.
+/// judges pod B and the base's own links as the gate does.
 pub(crate) struct PodB {
     /// The runner paths (D5).
     pub(crate) runner: Vec<RelativePath>,
@@ -410,6 +426,10 @@ pub(crate) struct PodB {
     pub(crate) files: Vec<TestReport>,
     /// What pod B's open added and listed (ADR-079, R4; ADR-089, D3).
     pub(crate) added: OpenAdded,
+    /// Under [`Inputs::Base`], the refusals of the gate's rules on the
+    /// base's own links, in the gate's order; under [`Inputs::Gate`]
+    /// always empty, since a refusal there ends the gate.
+    pub(crate) refused: Vec<JobFailure>,
 }
 
 /// Reads pod B's inputs and runs pod B on the base: the runner paths, the
@@ -417,16 +437,23 @@ pub(crate) struct PodB {
 /// configuration's [`JobFailure`]), the declared checks and their
 /// commands, the base's snapshot and files, then pod B, opened through
 /// `open_checked` when a check is declared, with the baseline and each
-/// excluded file run alone. With `gate`, each of the fix gate's rules runs
-/// at the point [`GateInputs`] names, so its refusals come before any pod
-/// and in the order the gate always had.
+/// excluded file run alone. Under [`Inputs::Gate`], each of the fix
+/// gate's rules runs at the point [`GateInputs`] names, so its refusals
+/// come before any pod and in the order the gate always had; under
+/// [`Inputs::Base`], the same functions run on the base's own links at the
+/// same points, and their refusals are kept instead.
 pub(crate) fn pod_b<G: Git + ?Sized, R: Replica + ?Sized>(
     git: &G,
     replica: &R,
     prepared: &PreparedId,
     base: &CheckoutId,
-    gate: Option<&GateInputs<'_>>,
+    inputs: Inputs<'_>,
 ) -> Result<PodB, JobFailure> {
+    let gate = match inputs {
+        Inputs::Gate(gate) => Some(gate),
+        Inputs::Base(_) => None,
+    };
+    let mut refused = Vec::new();
     // What writes the report (D5), on both patches, before any pod.
     let runner = replica
         .runner_paths(prepared)
@@ -435,6 +462,9 @@ pub(crate) fn pod_b<G: Git + ?Sized, R: Replica + ?Sized>(
         runner_paths::check("the reproduction test", gate.test_patch, &runner)
             .map_err(input_refused)?;
         runner_paths::check("the fix", gate.fix_patch, &runner).map_err(input_refused)?;
+    }
+    if let Inputs::Base(Some(links)) = inputs {
+        refused.extend(runner_paths::check("the base", links, &runner).err());
     }
     // The excluded files, each a regular file at the base.
     let excluded: Vec<(String, RelativePath)> = replica
@@ -471,6 +501,9 @@ pub(crate) fn pod_b<G: Git + ?Sized, R: Replica + ?Sized>(
     } else {
         if let Some(gate) = gate {
             runner_paths::check_config_names("the fix", gate.fix_patch).map_err(input_refused)?;
+        }
+        if let Inputs::Base(Some(links)) = inputs {
+            refused.extend(runner_paths::check_config_names("the base", links).err());
         }
         commands(replica, prepared, &checks)?
     };
@@ -521,6 +554,7 @@ pub(crate) fn pod_b<G: Git + ?Sized, R: Replica + ?Sized>(
         baseline,
         files,
         added,
+        refused,
     })
 }
 
@@ -587,12 +621,13 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
         baseline: b_baseline,
         files: b_files,
         added: base_added,
+        refused: _,
     } = pod_b(
         git,
         replica,
         prepared,
         base,
-        Some(&GateInputs {
+        Inputs::Gate(&GateInputs {
             test_patch: &test_patch,
             fix_patch: &fix_patch,
             file: &file,

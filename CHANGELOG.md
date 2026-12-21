@@ -3660,15 +3660,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ADR-100 accepted, on both `oci-acceptance` legs.
 - Library pieces of `boneli debug` (#338 part 1):
   `ReplicaVerifier::check_base` runs the fix gate's pod B alone on a base,
-  through the gate's own code (`pod_b` in the verifier's `fix.rs`), and
-  names every reason no fix on it could pass: a baseline that is not
-  green, an excluded file that is not clean, a declared check that is not
-  clean (`BaseCheck`, `BaseProblem`, `CaseCounts`); a test pins that it
-  agrees with the gate on every base the verifier's suite scripts.
-  `boneli_app::previous_run` is the previous-run check of `DebugTicket`
-  on its own, so a composition root can refuse `--previous` before it
-  makes anything; `boneli_store_fs::MAX_PATCH_FILES` (324) is the most
-  changed files a patch verdict can name and still fit one log line.
+  and the gate's rules on the base's own links, through the gate's own
+  code (`pod_b` in the verifier's `fix.rs`), and names every reason
+  either gives that no fix on it could pass: a base link the gate refuses
+  (the runner-path rule, a link that may come back into the workspace,
+  the code-check name rule, a path that is not UTF-8), a baseline that is
+  not green, an excluded file that is not clean, a declared check that is
+  not clean (`BaseCheck`, `BaseProblem`, `CaseCounts`); tests pin that it
+  agrees with the gate on every base the verifier's suite scripts and on
+  15 sets of base links. The run's patch policy, which judges a fix before
+  the gate, is not part of it. `boneli_app::previous_run` is the
+  previous-run check of `DebugTicket` on its own, so a composition root
+  can refuse `--previous` before it makes anything;
+  `boneli_store_fs::MAX_PATCH_FILES` (324) is the most changed files a
+  patch verdict can name and still fit one log line by its violations per
+  change (a base with many malformed links can still make the line too
+  long, which fails the run closed on a store error).
 
 ### Changed
 

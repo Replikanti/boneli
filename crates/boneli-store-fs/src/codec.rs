@@ -98,13 +98,23 @@ pub const MAX_DEPTH: usize = 6;
 pub const MAX_VALUES: usize = 65_536;
 
 /// The most changed files a patch verdict can name and still fit one log
-/// line (ADR-023, D7; ADR-081, D5): a rejected `PatchChecked` is 17 values
-/// for the event and the size violation, plus at most 202 per change (134
-/// before ADR-081, plus 17 `SuppressesChecks` of 4 values each). So 324
-/// changes are 17 + 202 × 324 = 65,465 values, within [`MAX_VALUES`], and
-/// 325 are 65,667, above it: a verdict on more files could not be appended
-/// and the run would stop on a store error. A patch file limit above this
-/// bound is therefore refused by the CLI (#338).
+/// line by its violations per change (ADR-023, D7; ADR-081, D5): a
+/// rejected `PatchChecked` is 17 values for the event and the size
+/// violation, plus at most 202 per change (134 before ADR-081, plus 17
+/// `SuppressesChecks` of 4 values each). So 324 changes are
+/// 17 + 202 × 324 = 65,465 values, within [`MAX_VALUES`], and 325 are
+/// 65,667, above it: a verdict on more files could not be appended and the
+/// run would stop on a store error. A patch file limit above this bound is
+/// therefore refused by the CLI (#338).
+///
+/// The bound covers the violations per change only. The patch policy also
+/// names one `BaseLinkMalformed` per base link it cannot carry (ADR-018,
+/// D5), and their number is the base's, whatever the file limit: with a
+/// one-file fix, a base with 10,921 symlinks whose names hold a backslash
+/// gives a verdict whose line exceeds [`MAX_VALUES`] (measured at the
+/// review of #338 part 1). Such a verdict is not appended, so the run
+/// stops on a store error: it fails closed, and this bound does not keep
+/// it in one line.
 pub const MAX_PATCH_FILES: u32 = 324;
 
 /// The `format` of the header.
