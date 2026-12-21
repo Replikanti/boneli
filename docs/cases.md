@@ -364,12 +364,24 @@ gives from this checkout (`GIT_DIR` included) or beneath one, compared
 by device and inode. So a bare clone that this checkout is a worktree
 of, a separate git directory, another name or a bind mount of one, a
 `.git` gitfile or link to one, a `commondir` naming one and a linked
-worktree moved elsewhere count too. What lies inside the case's own git
-directory is not followed: a case repository whose `refs` or `objects`
-are links into this repository's git directory (git's
-`contrib/workdir/git-new-workdir` layout, or a bare-looking directory
-with such links) passes the rule, and the build's push writes into this
-repository. Do not name such a directory as a case repository.
+worktree moved elsewhere count too. Nor may a push to the case write
+into this repository through what lies inside the case's git
+directories (ADR-113): every directory beneath their `refs`, `objects`
+and `logs` is walked, through links, and compared by device and inode
+with those beneath this repository's, so git's
+`contrib/workdir/git-new-workdir` layout, a bare-looking directory with
+linked `refs`, `objects` or `logs`, a link one level down (`refs/heads`,
+`objects/pack`) and a bind mount of one are refused as this repository's
+git directory; so is a file linked beneath them (git appends to a linked
+reflog) and a `packed-refs` that is a link or a bind mount of this
+repository's (`git pack-refs`, which `gc` runs, writes through it). A
+case repository whose store is a link of its own passes. An
+`info/alternates` entry naming this repository's objects is allowed: a
+push only reads through it and writes its objects into the case's own
+store. A link there that resolves to nothing or loops, a directory the
+rule cannot list, or more than 100,000 directories beneath the three
+names is refused too ("a path git writes in a git directory cannot be
+read"), never skipped.
 The build reads each case once: the repository rule and `BuildCase`
 judge the same bytes, so a `case.toml` rewritten while an earlier case
 builds is not built from a repository no rule saw. The repository must hold the
