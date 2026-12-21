@@ -3650,6 +3650,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   on a full tmpfs). `oci-acceptance` runs both, also on PRs that touch
   `boneli-cases-toml` or the case and bench files of `boneli-app` and
   `boneli-domain`. `docs/cases.md`, "Building a case set by hand".
+  ADR-100 accepted, on both `oci-acceptance` legs.
 
 ### Changed
 

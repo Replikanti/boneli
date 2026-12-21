@@ -1243,7 +1243,8 @@ maps each case's number to its id. Its input and output rules
 `support::case::build_cases_with`, builds four synthetic cases three
 times and runs the oracle, decoy, questions and a scripted measured
 round over them in the sandbox target's `case::fixture_end_to_end`
-(230.7 s in a run of its own on the dev host), and `case::files::` run the case set's file
+(230.7 s in a run of its own on the dev host, 158.0 s and 220.7 s
+on the x86_64 and arm64 `oci-acceptance` legs), and `case::files::` run the case set's file
 adapter in a root of their own under `unshare -Urm` (a mount swapped
 over the root between its checks, mounts inside a set, a record written
 on a full tmpfs); `oci-acceptance` runs both. Variables, case

@@ -1,7 +1,7 @@
 # ADR-100: Benchmark cases and the bench harness
 
-- Status: proposed
-- Date: 2026-12-18
+- Status: accepted
+- Date: 2026-12-21
 
 #16, parts 1 to 6. The benchmark (ARCHITECTURE "Benchmark") runs
 the debugger over cases and scores it against a hidden part of each case.
@@ -1257,7 +1257,11 @@ with probability f, so a case that should not build:
 **Measured** on the fixture replica (`case::fixture_end_to_end`, one run
 on the x86_64 dev host on 2026-12-21): the pre-check took 1.4 to 2.0 s
 and each fix gate 8.8 to 10.7 s, against up to 2,425.5 s derived for a
-fix gate on a Cal.diy-sized replica (D6).
+fix gate on a Cal.diy-sized replica (D6). On the `oci-acceptance` legs of the part's pull request
+(run 50702559199, one run each) the pre-check took 1.1 to 1.3 s on
+x86_64 and 1.4 to 1.9 s on arm64, each fix gate 6.4 to 7.2 s and 7.6 to
+8.6 s, and a case's build 1.8 to 56.3 s and 2.6 to 85.3 s (the longest
+with the first prepare, 40.9 s and 67.4 s).
 
 **Why two fix gates.** One would admit a pod-wide coin at f³(1−f)²,
 at most (3/5)³(2/5)² ≈ 3.5 % (1 in 29). A third would lower 0.21 % to
@@ -1572,7 +1576,9 @@ the x86_64 dev host on 2026-12-21, warm image store): the oracle round
 over three built cases took 74.3 s, the decoy on one case 10.0 s, the
 questions control on one case 0.8 s (its prepare only, no verifier call)
 and a measured round with a scripted agent over two cases 14.8 s; one
-case's rig, from its open to its close, 0.7 to 26.0 s.
+case's rig, from its open to its close, 0.7 to 26.0 s. On the
+`oci-acceptance` legs (run 50702559199) the same rounds took 48.9, 6.6,
+0.8 and 12.2 s on x86_64 and 64.1, 10.1, 1.7 and 16.7 s on arm64.
 
 **What a failure leaves behind.** A round ends with an error only on a
 read error other than `Stale`, a leakage finding, a git failure while
@@ -1712,7 +1718,9 @@ test with private inputs named by variables, run by no workflow.
   prepare with the two image pulls, and 0.04 s when run again with both
   already built; in `case::fixture_end_to_end` the first pass over four
   cases (three built, one refused at the pre-check) took 129.4 s and the
-  two later passes 0.2 s each. A case on a Cal.diy-sized replica takes,
+  two later passes 0.2 s each; on the `oci-acceptance` legs (run
+  50702559199) 89.0 s on x86_64 and 126.8 s on arm64, the later passes
+  0.1 and 0.2 s, and the whole test 158.0 s and 220.7 s. A case on a Cal.diy-sized replica takes,
   derived and not measured, its prepare (the install took 85.1 to
   165.0 s, ADR-058, the seal 24.6 s on CI, ADR-064), the pre-check and
   two fix gates of up to 2,425.5 s each (D6), about 82 minutes beyond the
@@ -2019,6 +2027,9 @@ test with private inputs named by variables, run by no workflow.
   reached. Part 6's own rules, bounds, orders and leftovers were switched
   off by hand one at a time, 47 breaks: 46 failed a test, the one that
   passes is Q09; the pull request lists each with the tests that failed.
+  The ADR is accepted on both `oci-acceptance` legs of that pull request
+  (run 50702559199): `case::fixture_end_to_end` and the three
+  `case::files::` tests passed on x86_64 and on arm64.
 
 ## Alternatives considered
 
