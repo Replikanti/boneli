@@ -3925,7 +3925,7 @@
    "title": "Flaky acceptance test agent::replica_pod::no_process_reaches_the_writers: plant (a) never ran (arm64)",
    "epic": null,
    "order": 154,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "e7758ba1",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3934,7 +3934,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-21T00:05:29+00:00",
+   "updated_at": "2026-12-21T00:28:47+00:00",
    "priority": "P2",
    "size": "?",
    "deps": [],
@@ -4231,14 +4231,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T11:10:56+00:00",
-   "issue": 349,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #389 open"
-  },
   {
    "at": "2026-12-20T12:08:10+00:00",
    "issue": 16,
@@ -4630,6 +4622,14 @@
    "to": "plan-review",
    "by": "e7758ba1",
    "note": null
+  },
+  {
+   "at": "2026-12-21T00:28:47+00:00",
+   "issue": 373,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "e7758ba1",
+   "note": null
   }
  ],
  "open": [
@@ -4666,7 +4666,7 @@
   403
  ],
  "xopen": [],
- "updated_at": "2026-12-21T00:05:29+00:00",
+ "updated_at": "2026-12-21T00:28:47+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
