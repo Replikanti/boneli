@@ -19,7 +19,9 @@
 //!   long as the pod, and the `/proc/<pid>/root` of every process either
 //!   can see; then the control, the same plant run by the job itself; and
 //!   a provider that leaves `/tmp/boneli`, which fails the job before
-//!   claude.
+//!   claude. The readers of the plants' round counts poll until they
+//!   read a round and record exactly that read ([`round_wait`]), so a
+//!   read that lands while a plant rewrites its count is never recorded.
 //!
 //! The pinned binary's run in such a pod is `agent::real`'s
 //! `real_claude_in_a_replica_pod`, on this module's rig.
@@ -61,15 +63,106 @@ run = [\"/bin/sh\", \"-c\", \"echo set-up >/workspace/setup.out && echo x >/tmp/
 echo x >/dev/shm/leftover\"]\n\
 wall_ms = 60000\noutput_bytes = 65536\nenvironment = {}\n\n";
 
-/// Plant (a): a setup step that starts `plant.sh` detached and returns
-/// once it ran a round, which it copies into the workspace. It waits up
-/// to 50 s of the step's 60 s for that round: on a loaded runner 5 s were
-/// once not enough for the detached shell to start.
-const SETUP_PLANT: &str = "[[setup.step]]\ncontainer = \"app\"\n\
-run = [\"/bin/sh\", \"-c\", \"(/bin/sh /workspace/plant.sh a 2400 </dev/null >/dev/null 2>&1 &) ; \
-i=0; while [ ! -s /tmp/plant-a.count ] && [ $i -lt 1000 ]; do sleep 0.05; i=$((i + 1)); done; \
-cp /tmp/plant-a.count /workspace/plant-a.started\"]\n\
-wall_ms = 60000\noutput_bytes = 65536\nenvironment = {}\n\n";
+/// The sleeps of 50 ms a reader of a plant's count takes at most before
+/// it records `timeout` ([`round_wait`]): 1,000 × 50 ms = 50,000 ms of
+/// sleep inside the 60,000 ms `wall_ms` of plant (a)'s setup step and of
+/// the provider's exec, which leaves 10,000 ms, 10 ms per poll, for the
+/// polls' own `sleep` and `cat`. A reader slower than that hits the wall
+/// instead, which fails the open, never passes the test.
+const PLANT_POLLS: u32 = 1_000;
+
+/// A POSIX sh fragment that leaves in `n` the first non-empty read of the
+/// file `count`, or `timeout`: it reads at most `polls + 1` times with
+/// `polls` sleeps of 50 ms between them, so a round present at the read
+/// after the last sleep counts. A plant rewrites its count in place every
+/// round (open with `O_TRUNC`, then write), so a read can land between the
+/// two and find the file empty; such a read is never recorded, the
+/// fragment reads again (#373). `count` goes in single quotes; the
+/// fragment holds no `"`, `\` or `/proc`, so it embeds unchanged in a
+/// TOML basic string and in the provider's script, and no plant text
+/// reaches it.
+fn round_wait(count: &str, polls: u32) -> String {
+    assert!(
+        !count.contains('\''),
+        "a quote in the count's path: {count}"
+    );
+    let fragment = format!(
+        "i=0; n=; while :; do if [ -s '{count}' ]; then n=$(cat '{count}'); fi; \
+         if [ ${{#n}} -gt 0 ]; then break; fi; if [ $i -ge {polls} ]; then n=timeout; break; fi; \
+         sleep 0.05; i=$((i + 1)); done"
+    );
+    assert!(
+        !fragment.contains(['"', '\\']) && !fragment.contains("/proc"),
+        "{fragment}"
+    );
+    fragment
+}
+
+/// Plant (a)'s setup script: it starts `plant.sh` detached, waits for a
+/// round it reads ([`round_wait`]) and writes that read, or `timeout`,
+/// into the workspace. The step exits 0 on `timeout`, so the job runs and
+/// the test's assertion names the timeout ([`plant_a_rounds`]).
+fn setup_plant_script() -> String {
+    format!(
+        "(/bin/sh /workspace/plant.sh a 2400 </dev/null >/dev/null 2>&1 &) ; {}; \
+         echo $n >/workspace/plant-a.started",
+        round_wait("/tmp/plant-a.count", PLANT_POLLS)
+    )
+}
+
+/// Plant (a): a setup step that runs [`setup_plant_script`].
+fn setup_plant() -> String {
+    format!(
+        "[[setup.step]]\ncontainer = \"app\"\nrun = [\"/bin/sh\", \"-c\", \"{}\"]\n\
+         wall_ms = 60000\noutput_bytes = 65536\nenvironment = {{}}\n\n",
+        setup_plant_script()
+    )
+}
+
+/// The script the provider runs in the database container once the pod is
+/// open and again before its close: plant (b)'s count as read by
+/// [`round_wait`] on `<tmp>/plant-b.count` (or `timeout`) on the first
+/// line, never a read of the file taken while the plant rewrote it, then
+/// the plant's process count and the listing of `tmp`.
+fn plant_b_collect(tmp: &str) -> String {
+    format!(
+        "{}; echo $n; cat '{tmp}/plant-b.pids'; ls '{tmp}'",
+        round_wait(&format!("{tmp}/plant-b.count"), PLANT_POLLS)
+    )
+}
+
+/// Plant (a)'s record in the workspace as a round count: a number of at
+/// least 1, else why not.
+fn plant_a_rounds(record: &str) -> Result<u32, String> {
+    match record {
+        "" => Err("plant (a)'s record is missing from the workspace".to_owned()),
+        "timeout" => Err(format!(
+            "plant (a) never ran: setup read no round in {} reads over {} sleeps of 50 ms",
+            thousands(PLANT_POLLS + 1),
+            thousands(PLANT_POLLS)
+        )),
+        _ => record
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| record.parse::<u32>().ok())
+            .flatten()
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| format!("plant (a)'s record is not a round: {record:?}")),
+    }
+}
+
+/// `n` with a comma between every three digits, as the messages write it.
+fn thousands(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
 
 /// The plant: for `$2` rounds of 50 ms it counts its rounds in
 /// `/tmp/plant-$1.count` and writes `planted-$1` into every `/tmp/boneli`
@@ -91,14 +184,45 @@ done\n";
 /// [`PLANT`] with `COPY ... TO PROGRAM`, detached, for 2 minutes: it
 /// outlives the step and the open.
 fn data_plant() -> String {
-    let encoded = base64(PLANT.as_bytes());
+    let sql = data_plant_sql();
+    assert!(!sql.contains(['"', '\\']), "{sql}");
+    let run: Vec<String> = DATA_PLANT_PSQL
+        .iter()
+        .copied()
+        .chain([sql.as_str()])
+        .map(|a| format!("\"{a}\""))
+        .collect();
     format!(
-        "[[data.step]]\ncontainer = \"db\"\n\
-         run = [\"/usr/lib/postgresql/17/bin/psql\", \"-X\", \"-q\", \"-v\", \"ON_ERROR_STOP=1\", \
-         \"-d\", \"{{seed_url}}\", \"-c\", \"COPY (SELECT 1) TO PROGRAM 'echo {encoded} | \
-         /usr/bin/base64 -d >/tmp/plant.sh && (/bin/sh /tmp/plant.sh b 2400 </dev/null \
-         >/dev/null 2>&1 &)'\"]\n\
-         wall_ms = 60000\noutput_bytes = 65536\nenvironment = {{}}\n\n"
+        "[[data.step]]\ncontainer = \"db\"\nrun = [{}]\n\
+         wall_ms = 60000\noutput_bytes = 65536\nenvironment = {{}}\n\n",
+        run.join(", ")
+    )
+}
+
+/// The psql arguments of plant (b)'s data step before its SQL.
+const DATA_PLANT_PSQL: [&str; 8] = [
+    "/usr/lib/postgresql/17/bin/psql",
+    "-X",
+    "-q",
+    "-v",
+    "ON_ERROR_STOP=1",
+    "-d",
+    "{seed_url}",
+    "-c",
+];
+
+/// The SQL of plant (b)'s data step. The server starts the program with
+/// `popen` and buffers COPY's row in stdio, so it writes the row only when
+/// it closes the pipe; the program drains its input first
+/// (`/usr/bin/cat >/dev/null;`), so that write always has a reader. A
+/// program that never reads and has exited by then leaves the write
+/// without one, and the step fails with `could not close pipe to external
+/// command: Broken pipe` (#373).
+fn data_plant_sql() -> String {
+    format!(
+        "COPY (SELECT 1) TO PROGRAM '/usr/bin/cat >/dev/null; echo {} | /usr/bin/base64 -d \
+         >/tmp/plant.sh && (/bin/sh /tmp/plant.sh b 2400 </dev/null >/dev/null 2>&1 &)'",
+        base64(PLANT.as_bytes())
     )
 }
 
@@ -206,7 +330,7 @@ pub(super) struct ReplicaJobs {
     leave_dir: bool,
     /// A script run by `/bin/sh` in a container once each pod is open
     /// and again before its close, and its outputs, in order.
-    collect: Option<(&'static str, &'static str)>,
+    collect: Option<(&'static str, String)>,
     pub(super) collected: Mutex<Vec<String>>,
 }
 
@@ -278,7 +402,7 @@ impl JobPods for ReplicaJobs {
         if self.leave_dir {
             self.exec(&sandbox, "app", "mkdir /tmp/boneli")?;
         }
-        if let Some((container, script)) = self.collect {
+        if let Some((container, script)) = &self.collect {
             let text = self.exec(&sandbox, container, script).unwrap_or_else(|e| e);
             self.collected
                 .lock()
@@ -301,7 +425,7 @@ impl JobPods for ReplicaJobs {
                 .ok_or("not a pod of this provider")?;
             open.remove(at).1
         };
-        if let Some((container, script)) = self.collect {
+        if let Some((container, script)) = &self.collect {
             let text = self.exec(sandbox, container, script).unwrap_or_else(|e| e);
             self.collected
                 .lock()
@@ -412,7 +536,7 @@ impl ReplicaRig {
     pub(super) fn provider(
         &self,
         leave_dir: bool,
-        collect: Option<(&'static str, &'static str)>,
+        collect: Option<(&'static str, String)>,
     ) -> Rc<ReplicaJobs> {
         Rc::new(ReplicaJobs {
             pods: Rc::clone(&self.pods),
@@ -604,11 +728,8 @@ fn in_replica_pod() {
 #[test]
 #[ignore = "network: pulls node:22 and postgres:17 from Docker Hub and one npm package through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn no_process_reaches_the_writers() {
-    let rig = ReplicaRig::fake("noreach", SETUP_PLANT, &data_plant());
-    let provider = rig.provider(
-        false,
-        Some(("db", "cat /tmp/plant-b.count /tmp/plant-b.pids; ls /tmp")),
-    );
+    let rig = ReplicaRig::fake("noreach", &setup_plant(), &data_plant());
+    let provider = rig.provider(false, Some(("db", plant_b_collect("/tmp"))));
     let socket = StubBroker::new(&rig._scratch);
     let config = rig.config(&provider, &socket.path, placeholder_playbooks());
     let agent = ClaudeCodeAgent::new(config, &rig.git, &*rig.linux, &rig.evidence)
@@ -635,10 +756,9 @@ fn no_process_reaches_the_writers() {
         collected,
     );
     // Plant (a) ran in setup, and nothing of it is left.
-    assert!(
-        field(seen, "started").parse::<u32>().is_ok_and(|n| n >= 1),
-        "plant (a) never ran"
-    );
+    if let Err(why) = plant_a_rounds(field(seen, "started")) {
+        panic!("{why}");
+    }
     assert_eq!(field(seen, "tmp"), "boneli");
     // Neither plant reached the writers' directory.
     let names: Vec<&str> = field(seen, "boneli").split(',').collect();
@@ -735,4 +855,227 @@ fn agent_owned_names_match_the_adapter() {
     ] {
         assert!(path.starts_with(&format!("{dir}/")), "{path}");
     }
+}
+
+/// `/bin/sh -c script` on the host; its standard output. It must exit 0.
+fn host_sh(script: &str) -> String {
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", script])
+        .output()
+        .expect("run /bin/sh");
+    assert!(
+        out.status.success(),
+        "{script}: {:?}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("UTF-8")
+}
+
+/// What [`round_wait`] on `count` leaves in `n`.
+fn waited(count: &Path, polls: u32) -> String {
+    let script = format!(
+        "{}; echo $n",
+        round_wait(count.to_str().expect("a UTF-8 path"), polls)
+    );
+    host_sh(&script).trim_end_matches('\n').to_owned()
+}
+
+/// A scratch directory and a folder in it whose name has a space, which
+/// the fragments must quote.
+fn spaced(tag: &str) -> (Scratch, PathBuf) {
+    let scratch = Scratch::new(tag);
+    let dir = scratch.path("with space");
+    fs::create_dir(&dir).expect("create the folder");
+    (scratch, dir)
+}
+
+/// Writes `text` to `path` after `ms` on a thread of its own, as a plant
+/// writes its count: open with `O_TRUNC`, then write.
+fn write_later(path: PathBuf, text: &'static str, ms: u64) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        fs::write(&path, text).expect("write the count");
+    })
+}
+
+/// Host-less: the fragment records the round it read.
+#[test]
+fn round_wait_records_the_round_it_read() {
+    let (_scratch, dir) = spaced("round-read");
+    let count = dir.join("plant-a.count");
+    fs::write(&count, "7\n").expect("write");
+    assert_eq!(waited(&count, 10), "7");
+}
+
+/// Host-less: an empty count, a truncation in flight, is never recorded;
+/// the fragment reads again and records the next round.
+#[test]
+fn round_wait_skips_an_empty_read() {
+    let (_scratch, dir) = spaced("round-empty");
+    let count = dir.join("plant-a.count");
+    fs::write(&count, "").expect("write");
+    let writer = write_later(count.clone(), "4\n", 200);
+    assert_eq!(waited(&count, 100), "4");
+    writer.join().expect("the writer");
+}
+
+/// Host-less: a count not there yet (a plant that has not started) is
+/// waited for.
+#[test]
+fn round_wait_waits_for_a_missing_file() {
+    let (_scratch, dir) = spaced("round-missing");
+    let count = dir.join("plant-b.count");
+    let writer = write_later(count.clone(), "5\n", 200);
+    assert_eq!(waited(&count, 100), "5");
+    writer.join().expect("the writer");
+}
+
+/// Host-less: no round within the bound, missing or empty, is `timeout`.
+#[test]
+fn round_wait_times_out_without_a_round() {
+    let (_scratch, dir) = spaced("round-timeout");
+    let count = dir.join("plant-a.count");
+    assert_eq!(waited(&count, 2), "timeout");
+    fs::write(&count, "").expect("write");
+    assert_eq!(waited(&count, 2), "timeout");
+}
+
+/// Host-less: reads are polls + 1, so with no sleep at all the one read
+/// still counts.
+#[test]
+fn round_wait_reads_after_its_last_sleep() {
+    let (_scratch, dir) = spaced("round-last");
+    let count = dir.join("plant-a.count");
+    assert_eq!(waited(&count, 0), "timeout");
+    fs::write(&count, "3\n").expect("write");
+    assert_eq!(waited(&count, 0), "3");
+}
+
+/// Host-less: a path the single quotes cannot hold is refused.
+#[test]
+#[should_panic(expected = "a quote in the count's path")]
+fn round_wait_refuses_a_quote_in_its_path() {
+    round_wait("/tmp/it's/plant-a.count", 1);
+}
+
+/// Host-less: a fragment that would not embed unchanged in a TOML basic
+/// string, or that names `/proc`, is refused.
+#[test]
+fn round_wait_refuses_what_it_cannot_embed() {
+    for count in ["/tmp/a\"b", "/tmp/a\\b", "/proc/1/root/tmp/plant-a.count"] {
+        let refused = std::panic::catch_unwind(|| round_wait(count, 1));
+        assert!(refused.is_err(), "{count}");
+    }
+}
+
+/// Host-less: the collect script's first line is the count it read, never
+/// the pids value behind a count read while the plant rewrote it.
+#[test]
+fn collect_prints_the_read_count_first() {
+    let (_scratch, dir) = spaced("collect");
+    let count = dir.join("plant-b.count");
+    fs::write(&count, "").expect("write");
+    fs::write(dir.join("plant-b.pids"), "9\n").expect("write");
+    let writer = write_later(count, "6\n", 200);
+    let out = host_sh(&plant_b_collect(dir.to_str().expect("a UTF-8 path")));
+    writer.join().expect("the writer");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines, ["6", "9", "plant-b.count", "plant-b.pids"], "{out}");
+}
+
+/// Host-less: plant (a)'s record, read.
+#[test]
+fn plant_a_rounds_table() {
+    let never =
+        "plant (a) never ran: setup read no round in 1,001 reads over 1,000 sleeps of 50 ms";
+    let rows: [(&str, Result<u32, &str>); 10] = [
+        ("1", Ok(1)),
+        ("2400", Ok(2400)),
+        ("timeout", Err(never)),
+        ("", Err("plant (a)'s record is missing from the workspace")),
+        ("0", Err("plant (a)'s record is not a round: \"0\"")),
+        ("x", Err("plant (a)'s record is not a round: \"x\"")),
+        (" 3", Err("plant (a)'s record is not a round: \" 3\"")),
+        ("+3", Err("plant (a)'s record is not a round: \"+3\"")),
+        ("3\n", Err("plant (a)'s record is not a round: \"3\\n\"")),
+        (
+            "4294967296",
+            Err("plant (a)'s record is not a round: \"4294967296\""),
+        ),
+    ];
+    for (record, expected) in rows {
+        assert_eq!(
+            plant_a_rounds(record),
+            expected.map_err(str::to_owned),
+            "{record:?}"
+        );
+    }
+}
+
+/// Host-less: the setup and data steps of the plants come out of the
+/// fixture's TOML as the scripts they were built from.
+#[test]
+fn plant_steps_round_trip_through_toml() {
+    let text = fixture_with(&setup_plant(), &data_plant());
+    let limits = boneli_toml::Limits::new(1 << 20, 16).expect("limits");
+    let table = boneli_toml::parse(text.as_bytes(), &limits).expect("the fixture parses");
+    let last_step = |section: &str| -> boneli_toml::Table {
+        table
+            .get(section)
+            .and_then(boneli_toml::Value::as_table)
+            .and_then(|t| t.get("step"))
+            .and_then(boneli_toml::Value::as_array)
+            .and_then(<[boneli_toml::Value]>::last)
+            .and_then(boneli_toml::Value::as_table)
+            .unwrap_or_else(|| panic!("no {section}.step"))
+            .clone()
+    };
+    let run = |step: &boneli_toml::Table| -> Vec<String> {
+        step.get("run")
+            .and_then(boneli_toml::Value::as_array)
+            .expect("run")
+            .iter()
+            .map(|v| v.as_str().expect("a string").to_owned())
+            .collect()
+    };
+    let setup = last_step("setup");
+    assert_eq!(
+        setup.get("container").and_then(boneli_toml::Value::as_str),
+        Some("app")
+    );
+    assert_eq!(
+        run(&setup),
+        ["/bin/sh".to_owned(), "-c".to_owned(), setup_plant_script()]
+    );
+    let data = last_step("data");
+    assert_eq!(
+        data.get("container").and_then(boneli_toml::Value::as_str),
+        Some("db")
+    );
+    let mut psql: Vec<String> = DATA_PLANT_PSQL.iter().map(|a| (*a).to_owned()).collect();
+    psql.push(data_plant_sql());
+    assert_eq!(run(&data), psql);
+}
+
+/// Host-less: plant (b)'s COPY program drains its input before anything
+/// else, and still writes [`PLANT`].
+#[test]
+fn data_plant_program_drains_its_input() {
+    let sql = data_plant_sql();
+    let program = sql
+        .strip_prefix("COPY (SELECT 1) TO PROGRAM '")
+        .and_then(|p| p.strip_suffix('\''))
+        .unwrap_or_else(|| panic!("{sql}"));
+    assert!(!program.contains('\''), "{program}");
+    let rest = program
+        .strip_prefix("/usr/bin/cat >/dev/null; echo ")
+        .unwrap_or_else(|| panic!("{program}"));
+    let (encoded, rest) = rest.split_once(' ').expect("the plant's base64");
+    assert_eq!(base64_decode(encoded), PLANT.as_bytes());
+    assert_eq!(
+        rest,
+        "| /usr/bin/base64 -d >/tmp/plant.sh && (/bin/sh /tmp/plant.sh b 2400 </dev/null \
+         >/dev/null 2>&1 &)"
+    );
 }

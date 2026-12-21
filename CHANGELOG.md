@@ -4271,6 +4271,25 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-acceptance` pod test
+  `agent::replica_pod::no_process_reaches_the_writers` (#373) no longer
+  fails on a read that lands while a plant rewrites its round count. The
+  plants rewrite the count in place every round (open with `O_TRUNC`,
+  then write), and setup's `cp` could copy the file in between, so the
+  test read `plant (a) never ran` from an empty record after setup had
+  seen a round (two sightings, x86_64 and arm64). Every reader of a
+  count now polls with `[ -s ]`, reads the file once and keeps polling
+  while that read is empty, then records exactly the value it read, or
+  `timeout` after 1,000 sleeps of 50 ms; the provider's collect script
+  in the database container does the same for plant (b), whose count
+  could be read truncated (then the pids value became the count) or
+  before its first round. Plant (b)'s `COPY ... TO PROGRAM` program now
+  drains its input first: the server writes COPY's row only when it
+  closes the pipe, and a program that had already exited left that
+  write without a reader, failing the data step with `could not close
+  pipe to external command: Broken pipe` (one sighting, arm64). The
+  writer assertions are unchanged, and a setup that starts no plant
+  still fails as `plant (a) never ran`. Test-only.
 - `boneli-verifier-replica` (#316, ADR-088): a base link that leaves the
   workspace by any name of the container's root but `workspace` now leaves
   no fix on its base judgeable, and so does a target the base-link rule
