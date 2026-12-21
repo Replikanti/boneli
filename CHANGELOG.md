@@ -3707,15 +3707,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the production adapter of the `Tally` port. One socket `t<n>.sock` and
   one reading thread per session in a private directory the runner
   names (paths up to 107 bytes, an existing path refused and left as it
-  was); every connection read through `boneli_sys::init::receive` with
-  out-of-band bytes in line and passed descriptors closed; D12's line and
-  connection bounds; a cap of 16,777,216 bytes per session, past which
-  every connection and the listener close and the record is incomplete;
+  was); out-of-band bytes read in line; passed descriptors refused at
+  the listener where the kernel has `SO_PASSRIGHTS` (6.16), else read
+  with room for 253 and each set to abort on close (`SO_LINGER` 0 s) and
+  closed, so a lingering TCP socket a pod passes cannot hold the reader;
+  D12's line and connection bounds; caps of 16,777,216 bytes and 4,160
+  accepted connections per session, past which every connection and the
+  listener close and the record is incomplete;
   `close` bounded at 5,000 + 1,000 ms, after which the record is the lines
   read so far, marked incomplete; nothing ever written to a connection.
-  The `Tally` contract suite and fourteen adapter tests run in every
-  `cargo test`. `boneli_sys::init` gains `send_out_of_band` and
-  `send_with_descriptor` behind `test-seam`.
+  The `Tally` contract suite and eighteen adapter tests run in every
+  `cargo test`. `boneli_sys::init` gains `refuse_descriptors` and
+  `receive_closing_passed`, and `send_out_of_band`,
+  `send_with_descriptors` and `linger` behind `test-seam`.
 
 ### Changed
 

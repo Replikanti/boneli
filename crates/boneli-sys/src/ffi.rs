@@ -284,3 +284,30 @@ const _: () = assert!(core::mem::offset_of!(CredMessage, data) == CMSG_LEN_0);
 // SAFETY: CMSG_SPACE is pure arithmetic on its argument.
 const _: () =
     assert!(core::mem::size_of::<CredMessage>() == unsafe { libc::CMSG_SPACE(12) } as usize);
+
+/// `SCM_MAX_FD`, `include/net/scm.h`: the most descriptors one message
+/// carries, all its `SCM_RIGHTS` headers together (`scm_fp_copy`).
+pub(crate) const SCM_MAX_FD: usize = 253;
+
+/// `SO_PASSRIGHTS`, `include/uapi/asm-generic/socket.h` (Linux 6.16): 83
+/// on x86_64 and aarch64, which take the generic numbers; libc 0.2.191
+/// defines it for sparc only.
+pub(crate) const SO_PASSRIGHTS: libc::c_int = 83;
+
+/// The ancillary data of a [`crate::init::receive_closing_passed`]: one
+/// `struct cmsghdr` and room for [`SCM_MAX_FD`] descriptors with its
+/// padding, `CMSG_SPACE(253 * sizeof(int))` in all. With room for every
+/// descriptor a message can carry, the kernel installs them all instead
+/// of dropping the ones that find no room (`scm_detach_fds`), whose last
+/// close would then run in the reading thread with no say over it.
+#[repr(C, align(8))]
+pub(crate) struct RightsMessage {
+    pub hdr: libc::cmsghdr,
+    pub fds: [libc::c_int; SCM_MAX_FD + 1],
+}
+
+const _: () = assert!(core::mem::offset_of!(RightsMessage, fds) == CMSG_LEN_0);
+const _: () = assert!(
+    // SAFETY: CMSG_SPACE is pure arithmetic on its argument.
+    core::mem::size_of::<RightsMessage>() == unsafe { libc::CMSG_SPACE(4 * 253) } as usize
+);

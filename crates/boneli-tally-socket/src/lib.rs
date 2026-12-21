@@ -11,18 +11,27 @@
 //! - a connection's end is read before the next connection is accepted,
 //!   and a connection over [`MAX_TALLY_CONNECTIONS`] is accepted and closed
 //!   at once, its bytes never read, the record marked;
-//! - every connection is read through [`boneli_sys::init::receive`] with
+//! - the listener refuses passed descriptors
+//!   ([`boneli_sys::init::refuse_descriptors`], `SO_PASSRIGHTS` 0, Linux
+//!   6.16), so a writer that passes one fails in its own `sendmsg`; where
+//!   the kernel lacks the option, a descriptor passed with the bytes is set
+//!   to close at once and closed as it is read
+//!   ([`boneli_sys::init::receive_closing_passed`]);
+//! - every connection is read with
 //!   [`boneli_sys::init::inline_out_of_band`] on it, so an out-of-band byte
-//!   is an ordinary byte of the line and a descriptor passed with the bytes
-//!   is closed at once;
-//! - past [`MAX_TALLY_SESSION_BYTES`] the session stops reading, closes
-//!   every connection and its listener, and the record is incomplete;
+//!   is an ordinary byte of the line;
+//! - past [`MAX_TALLY_SESSION_BYTES`] read or [`MAX_TALLY_SESSION_ACCEPTS`]
+//!   connections accepted the session stops reading, closes every
+//!   connection and its listener, and the record is incomplete;
 //! - nothing is ever written to a connection (ADR-050, D5).
 //!
 //! `close` wakes the thread, which reads the backlog and the open
 //! connections for at most [`TALLY_CLOSE_WAIT_MS`]; `close` itself waits
 //! at most that plus [`CLOSE_MARGIN_MS`] and otherwise returns the lines
 //! read so far as an incomplete record, leaving the thread behind.
+//! Where descriptors are refused nothing a writer does can keep the
+//! thread past that bound; where they are not, a descriptor in flight
+//! inside a passed Unix socket still can (ADR-112, D1).
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod serve;
@@ -30,6 +39,7 @@ mod serve;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
+use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -58,15 +68,30 @@ use crate::serve::{Hooks, Shared};
 /// reading.
 pub const MAX_TALLY_SESSION_BYTES: usize = 16_777_216;
 
+/// The most connections one session accepts, held or closed over the
+/// cap: [`MAX_TALLY_LINES`] + [`MAX_TALLY_CONNECTIONS`], 4,160. Past it
+/// the session stops as past [`MAX_TALLY_SESSION_BYTES`] (ADR-112, D1). A
+/// complete record has at most 4,096 lines, and a planted case writes its
+/// line on a connection of its own, so a complete record needs at most
+/// 4,096 connections; the 64 more leave room for one held open with
+/// nothing written at each place of the connection cap. Without it a
+/// writer that connects and closes without a byte is never charged:
+/// about 90,000 such connections in 5 s cost the session's thread about
+/// 2.1 s of CPU, twice the writer's (review of #339 PR 1, measured).
+pub const MAX_TALLY_SESSION_ACCEPTS: u64 = (MAX_TALLY_LINES + MAX_TALLY_CONNECTIONS) as u64;
+
 /// The longest socket path: `sun_path` holds 108 bytes with its NUL.
 pub const MAX_SOCKET_BYTES: usize = 107;
 
 /// How much longer than [`TALLY_CLOSE_WAIT_MS`] `close` waits for the
 /// session's thread: time for a starved runner to schedule the thread's
 /// last round, the reason ADR-072 D12 gives for the 5 s itself. Past it
-/// the thread is left behind (ADR-112, D1): the last close of a descriptor
-/// a writer passed runs in the reader's thread, and a lingering TCP socket
-/// holds it for its linger time (ADR-062, D5 (c)).
+/// the thread is left behind (ADR-112, D1). What can hold it that long is
+/// the last close of a descriptor a writer passed, which runs in the
+/// reader's thread, and a lingering TCP socket can hold that for its
+/// linger time (ADR-062, D5 (c)): where the kernel refuses descriptors
+/// none arrives, and where it does not the ones read are aborted on
+/// close, but one in flight inside a passed Unix socket still can.
 pub const CLOSE_MARGIN_MS: u64 = 1_000;
 
 /// Where [`UnixTally`] makes its sockets.
@@ -170,6 +195,14 @@ impl UnixTally {
         listener
             .set_nonblocking(true)
             .map_err(|e| failed(format!("a non-blocking listener: {e}")))?;
+        // Before the session's path is handed out, so every connection
+        // inherits it, also one that writes before it is accepted.
+        // `Ok(false)` where the kernel lacks it: then the reads close what
+        // is passed.
+        if self.hooks.refuse_descriptors() {
+            boneli_sys::init::refuse_descriptors(listener.as_fd())
+                .map_err(|e| failed(format!("refusing passed descriptors: {e}")))?;
+        }
         let (wake, woken) =
             UnixStream::pair().map_err(|e| failed(format!("the wake-up pair: {e}")))?;
         woken

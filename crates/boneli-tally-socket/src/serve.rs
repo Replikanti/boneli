@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use boneli_app::{
     MAX_TALLY_CONNECTIONS, MAX_TALLY_LINE_BYTES, MAX_TALLY_LINES, TALLY_CLOSE_WAIT_MS, TallyRecord,
 };
-use boneli_sys::init::{Events, PollFd, inline_out_of_band, poll, receive};
+use boneli_sys::init::{Events, PollFd, inline_out_of_band, poll, receive_closing_passed};
 
-use crate::MAX_TALLY_SESSION_BYTES;
+use crate::{MAX_TALLY_SESSION_ACCEPTS, MAX_TALLY_SESSION_BYTES};
 
 /// How long one `poll` waits before the loop looks again: the wake-up byte
 /// of `close` ends a wait at once, so this only bounds a missed wake-up.
@@ -88,9 +88,24 @@ pub(crate) struct Hooks {
     /// the last close of a passed descriptor does (ADR-062, D5 (c)).
     #[cfg(test)]
     pub(crate) stall: Arc<std::sync::atomic::AtomicBool>,
+    /// When set, the listener takes passed descriptors even where the
+    /// kernel can refuse them, so a test on a new kernel reads them as an
+    /// older one does.
+    #[cfg(test)]
+    pub(crate) take_descriptors: bool,
 }
 
 impl Hooks {
+    /// Whether the listener refuses passed descriptors: always, outside
+    /// the tests.
+    pub(crate) fn refuse_descriptors(&self) -> bool {
+        #[cfg(test)]
+        if self.take_descriptors {
+            return false;
+        }
+        true
+    }
+
     fn before_read(&self) {
         #[cfg(test)]
         while self.stall.load(Ordering::SeqCst) {
@@ -160,8 +175,9 @@ impl Connection {
         }
     }
 
-    /// Reads what is there through `receive`, never more than one byte
-    /// past the session's cap: `read` counts the session's bytes so far.
+    /// Reads what is there through `receive_closing_passed`, which closes
+    /// a passed descriptor at once, never more than one byte past the
+    /// session's cap: `read` counts the session's bytes so far.
     pub(crate) fn read(&mut self, read: &mut usize, shared: &Shared, hooks: &Hooks) -> Read {
         let mut buf = [0u8; READ_BYTES];
         loop {
@@ -169,7 +185,7 @@ impl Connection {
             let room = (MAX_TALLY_SESSION_BYTES + 1)
                 .saturating_sub(*read)
                 .clamp(1, READ_BYTES);
-            match receive(self.stream.as_fd(), &mut buf[..room]) {
+            match receive_closing_passed(self.stream.as_fd(), &mut buf[..room]) {
                 Ok(None) => return Read::Open,
                 Ok(Some(got)) if got.len == 0 => {
                     self.end(&mut shared.kept());
@@ -178,6 +194,11 @@ impl Connection {
                 Ok(Some(got)) => {
                     *read += got.len;
                     let mut kept = shared.kept();
+                    if got.truncated {
+                        // The kernel closed the descriptors that found no
+                        // room itself, out of this read's rule.
+                        kept.complete = false;
+                    }
                     if *read > MAX_TALLY_SESSION_BYTES {
                         let keep = got.len - (*read - MAX_TALLY_SESSION_BYTES).min(got.len);
                         self.feed(&buf[..keep], &mut kept);
@@ -228,15 +249,32 @@ fn read_ready(found: &[Events], state: &mut State, shared: &Shared, hooks: &Hook
     flooded
 }
 
+/// What [`accept_one`] did.
+#[derive(Debug, PartialEq, Eq)]
+enum Accepted {
+    /// The backlog was empty, or the accept failed (the record marked).
+    None,
+    /// One connection was taken: held, or closed over the cap.
+    One,
+    /// One past [`MAX_TALLY_SESSION_ACCEPTS`]: the session stops.
+    Flooded,
+}
+
 /// Accepts one connection from the backlog: under the cap it is held,
 /// over it closed at once and the record marked. One at a time, so that
 /// the connections that ended before the next one connected are read
-/// first. `true` when one was taken.
-fn accept_one(listener: &UnixListener, state: &mut State, shared: &Shared) -> bool {
+/// first. Past [`MAX_TALLY_SESSION_ACCEPTS`] the connection is closed and
+/// the session floods, as past its byte cap.
+fn accept_one(listener: &UnixListener, state: &mut State, shared: &Shared) -> Accepted {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
-                shared.accepted.fetch_add(1, Ordering::SeqCst);
+                let count = shared.accepted.fetch_add(1, Ordering::SeqCst) + 1;
+                if count > MAX_TALLY_SESSION_ACCEPTS {
+                    shared.mark_incomplete();
+                    drop(stream);
+                    return Accepted::Flooded;
+                }
                 if state.open.len() >= MAX_TALLY_CONNECTIONS
                     || inline_out_of_band(stream.as_fd()).is_err()
                 {
@@ -245,13 +283,13 @@ fn accept_one(listener: &UnixListener, state: &mut State, shared: &Shared) -> bo
                 } else {
                     state.open.push(Connection::new(stream));
                 }
-                return true;
+                return Accepted::One;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Accepted::None,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => {
                 shared.mark_incomplete();
-                return false;
+                return Accepted::None;
             }
         }
     }
@@ -302,11 +340,15 @@ fn round(
         };
     }
     let wake = !found[n - 1].is_empty();
-    let accepted = !found[n - 2].is_empty() && accept_one(listener, state, shared);
+    let accepted = if found[n - 2].is_empty() {
+        Accepted::None
+    } else {
+        accept_one(listener, state, shared)
+    };
     Round {
-        accepted,
+        accepted: accepted == Accepted::One,
         wake,
-        flooded: false,
+        flooded: accepted == Accepted::Flooded,
     }
 }
 
@@ -327,7 +369,8 @@ fn wait_for_wake(woken: &UnixStream) {
 /// without a wait until the backlog, every connection made before
 /// `close`, is empty, and the connections are read until each has ended
 /// or [`TALLY_CLOSE_WAIT_MS`] has passed. A session that reads past
-/// [`MAX_TALLY_SESSION_BYTES`] closes every connection and its listener
+/// [`MAX_TALLY_SESSION_BYTES`] or accepts past
+/// [`MAX_TALLY_SESSION_ACCEPTS`] closes every connection and its listener
 /// at once and only waits for `close`. It returns once every connection
 /// and the listener are closed.
 pub(crate) fn serve(listener: UnixListener, woken: UnixStream, shared: &Shared, hooks: &Hooks) {
@@ -340,8 +383,10 @@ pub(crate) fn serve(listener: UnixListener, woken: UnixStream, shared: &Shared, 
     loop {
         let seen = round(&listener, &woken, &mut state, shared, hooks, TICK);
         if seen.flooded {
-            drop(state);
+            // The listener first: a writer that sees its connection end
+            // must find no listener behind it.
             drop(listener);
+            drop(state);
             wait_for_wake(&woken);
             return;
         }
