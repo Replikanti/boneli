@@ -262,10 +262,11 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   entries of (any directory above it owned by another user, or writable
   by group or others without the sticky bit, `OpenError::ShimAncestor`);
   or on a `noexec` mount. Install it root-owned with mode 0755 in a
-  root-owned directory such as `/usr/local/libexec/boneli`. Until a
-  release ships it (#32), build it from the repository with `cargo build
-  --release --locked -p boneli-shim --target <arch>-unknown-linux-musl`
-  (x86_64 or aarch64; `rustup target add` the target once). A command
+  root-owned directory such as `/usr/local/libexec/boneli`. A release
+  ships it in `boneli-<tag>-linux-<arch>-musl.tar.gz` (`docs/release.md`);
+  to build it from the repository instead, run `cargo build --release
+  --locked -p boneli-shim --target <arch>-unknown-linux-musl` (x86_64 or
+  aarch64; `rustup target add` the target once). A command
   runs through it as `/run/boneli/shim [--relay-output] [--forward
   <broker>=<port>]... -- <program> [<arg>...]`; it exits 125 for its own
   failure (not PID 1 of the exec, a missing broker socket, a mount that is

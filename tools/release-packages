@@ -1,4 +1,7 @@
-# Packages a release ships, one per line: each must be a workspace member
-# with a binary target, and never a test or tool root (tools/release-check.sh,
-# docs/release.md). The runner (#33) and the CLI (#32) join when they exist.
+# Packages a release ships in its glibc archives, one per line: each must be
+# a workspace member with a binary target, and never a test or tool root
+# (tools/release-check.sh, docs/release.md). The static musl archives have
+# their own list, tools/release-packages-musl. The runner (#33) joins when
+# it exists.
+boneli-cli
 boneli-egress

@@ -15,8 +15,10 @@ harness. Rust workspace, hexagonal architecture. Public repository
 - Work: GitHub issues, labelled `area::*`, `P1`–`P3`, `size::*`, `epic`,
   `needs-adr`. The pinned "Task ledger" issue lists them in processing order.
 - Releases: `docs/release.md` (versioning, the tag recipe, what ships:
-  `tools/release-packages`; ADR-019). `sh tools/test-release.sh` tests the
-  release tooling.
+  `tools/release-packages` for the glibc archives and
+  `tools/release-packages-musl` for the static musl ones; ADR-019,
+  ADR-111). `sh tools/test-release.sh` tests the release tooling; its
+  `notices_real_graph_shim_musl` needs both musl targets installed.
 
 ## Invariants
 

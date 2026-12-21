@@ -144,10 +144,11 @@ check release_notes_last_section
 
 # --- release-check.sh ------------------------------------------------------
 
-# A throwaway git repository with a cargo workspace of five members: a
-# binary, a library and the three test and tool roots by name, all at
+# A throwaway git repository with a cargo workspace of six members: two
+# binaries, a library and the three test and tool roots by name, all at
 # workspace version $1, and a release list of the remaining arguments (one
-# line each). Copies of the release scripts live in its tools/, so they act
+# line each). The musl list holds the lines of $musl_list (default: the
+# binary `shim`). Copies of the release scripts live in its tools/, so they act
 # on this workspace. Committed; origin/main points at that commit.
 ws="$tmp/ws"
 g() {
@@ -172,6 +173,7 @@ mkws() {
   printf '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n\n[workspace.package]\nversion = "%s"\nedition = "2021"\npublish = false\n' \
     "$version" > "$ws/Cargo.toml"
   member app bin
+  member shim bin
   member lib-only lib
   member boneli-replay-check bin
   member boneli-arch-check bin
@@ -182,6 +184,8 @@ mkws() {
   for p in "$@"; do
     printf '%s\n' "$p" >> "$ws/tools/release-packages"
   done
+  printf '# Packages a release ships as static musl binaries.\n%s\n' "${musl_list-shim}" \
+    > "$ws/tools/release-packages-musl"
   cp "$tools/release-check.sh" "$tools/release-notes.sh" "$ws/tools/"
   g init -q -b main
   g add -A
@@ -284,6 +288,54 @@ release_check_package_list_guard() {
   cmp -s "$out" "$tmp/want" || fail_msg "--bins printed: $(cat "$out")"
 }
 
+# The musl list takes the rules of the glibc list, and every mode checks
+# both (ADR-111, D2): a bad musl entry fails --packages and a tag too.
+release_check_musl_list_rules() {
+  # Missing, and empty (comments and blanks only).
+  mkws 0.1.0 app
+  g rm -q tools/release-packages-musl
+  for m in v0.1.0 --packages --bins --musl-packages --musl-bins; do
+    release_check "$m" || true
+    want_rc 1 || fail_msg "no musl list passed $m" || return 1
+    has "$err" "release-packages-musl" || return 1
+  done
+  musl_list='
+# nothing'
+  mkws 0.1.0 app
+  for m in v0.1.0 --packages --bins --musl-packages --musl-bins; do
+    release_check "$m" || true
+    want_rc 1 || fail_msg "empty musl list passed $m" || return 1
+  done
+  # Not a member, a library, each test or tool root, not a crate name.
+  for p in boneli-nope lib-only boneli-replay-check boneli-arch-check boneli-acceptance '-p' 'shim extra'; do
+    musl_list="shim
+$p"
+    mkws 0.1.0 app
+    for m in v0.1.0 --packages --bins --musl-packages --musl-bins; do
+      release_check "$m" || true
+      want_rc 1 || fail_msg "musl entry '$p' passed $m" || return 1
+      has "$err" "release-packages-musl" || return 1
+    done
+  done
+  unset musl_list
+  # A valid pair: each mode prints its own list.
+  mkws 0.1.0 app
+  release_check --musl-packages || true
+  want_rc 0 || return 1
+  printf 'shim\n' > "$tmp/want"
+  cmp -s "$out" "$tmp/want" || fail_msg "--musl-packages printed: $(cat "$out")" || return 1
+  release_check --musl-bins || true
+  want_rc 0 || return 1
+  cmp -s "$out" "$tmp/want" || fail_msg "--musl-bins printed: $(cat "$out")" || return 1
+  release_check --packages || true
+  want_rc 0 || return 1
+  printf 'app\n' > "$tmp/want"
+  cmp -s "$out" "$tmp/want" || fail_msg "--packages printed: $(cat "$out")" || return 1
+  release_check v0.1.0 || true
+  want_rc 0 || return 1
+  has "$out" "musl: shim"
+}
+
 check release_check_passes
 check release_check_rejects_version_mismatch
 check release_check_rejects_malformed_tag
@@ -292,6 +344,7 @@ check release_check_prerelease_not_equal_to_release
 check release_check_rejects_commit_off_main
 check release_check_rejects_missing_changelog_section
 check release_check_package_list_guard
+check release_check_musl_list_rules
 
 # --- third-party-notices.sh --------------------------------------------------
 
@@ -407,6 +460,27 @@ printf 'Apache text of the toolchain\n' > "$rustdoc/licenses/Apache-2.0.txt"
 printf 'MIT text of the toolchain\n' > "$rustdoc/licenses/MIT.txt"
 printf 'GPL text\n' > "$rustdoc/licenses/GPL-2.0-only.txt"
 rust_version=$(cd "$root" && rustc -V | cut -d' ' -f2)
+
+# The toolchain's self-contained musl for x86_64: a libc.a whose version.lo
+# holds the version string as musl's src/internal/version.c compiles it,
+# NUL-terminated next to other strings (ADR-111, D3).
+musl_libc() {
+  # $1: the version string of the fixture's libc.a, or "" for no version.lo.
+  dir="$sysroot/lib/rustlib/x86_64-unknown-linux-musl/lib/self-contained"
+  rm -rf "$dir" "$tmp/ar"
+  mkdir -p "$dir" "$tmp/ar"
+  printf 'an object\n' > "$tmp/ar/printf.lo"
+  if [ -n "$1" ]; then
+    { printf '\000\177'; printf '%s' "$1"; printf '\000GCC: (GNU) 9.4.0\000'; } > "$tmp/ar/version.lo"
+    (cd "$tmp/ar" && ar rc "$dir/libc.a" printf.lo version.lo)
+  else
+    (cd "$tmp/ar" && ar rc "$dir/libc.a" printf.lo)
+  fi
+}
+# The musl version the notices script pins (ADR-111, D3).
+musl_v=$(sed -n "s/^musl_version=//p" "$tools/third-party-notices.sh")
+[ -n "$musl_v" ] || { echo "FAIL: no musl_version= line in tools/third-party-notices.sh"; exit 1; }
+musl_libc "$musl_v"
 
 # The tree as cargo prints it: members with their path, repeats marked
 # (*), a proc macro, a blank line between two roots.
@@ -613,6 +687,116 @@ check notices_two_versions
 check notices_deterministic_order
 check notices_excludes_members_and_dev
 
+# --- musl notices (ADR-111, D3) ---------------------------------------------
+
+musl_copyright="$tools/licenses/musl-$musl_v-COPYRIGHT"
+notices_musl() {
+  # $1: file with `cargo tree` output; $2: the script (default: the real one).
+  run env NOTICES_CRATES="$1" NOTICES_METADATA="$meta" NOTICES_SYSROOT="$sysroot" \
+    sh "${2:-$tools/third-party-notices.sh}" x86_64-unknown-linux-musl boneli-shim
+}
+# A copy of the notices script next to a copy of the vendored file, so a
+# case can break the file without touching the repository.
+notices_copy() {
+  rm -rf "$tmp/nt"
+  mkdir -p "$tmp/nt/tools/licenses"
+  cp "$tools/third-party-notices.sh" "$tmp/nt/tools/"
+  cp "$musl_copyright" "$tmp/nt/tools/licenses/"
+}
+
+musl_notices_carry_musls_copyright() {
+  notices_musl "$tree_ok" || true
+  want_rc 0 || return 1
+  cp "$out" "$tmp/notices"
+  has_line "$tmp/notices" "Target: x86_64-unknown-linux-musl" || return 1
+  has_line "$tmp/notices" "musl $musl_v" || return 1
+  has_line "$tmp/notices" "License: MIT" || return 1
+  copy_of musl "$musl_v" COPYRIGHT "$tmp/notices" > "$tmp/copy" || fail_msg "no copy of musl's COPYRIGHT" || return 1
+  cmp -s "$tmp/copy" "$musl_copyright" || fail_msg "musl's COPYRIGHT is not verbatim" || return 1
+  # The crates and the standard library are there as for glibc.
+  has_line "$tmp/notices" "rust-std $rust_version" || return 1
+  has_line "$tmp/notices" "alpha 1.0.0" || return 1
+  # Its header comes right after the standard library, before the crates.
+  grep -xE '[A-Za-z_-]+ [0-9.]+' "$tmp/notices" | head -n 3 > "$tmp/headers"
+  printf 'rust-std %s\nmusl %s\nZeta 1.0.0\n' "$rust_version" "$musl_v" > "$tmp/want"
+  cmp -s "$tmp/headers" "$tmp/want" || fail_msg "headers: $(tr '\n' ' ' < "$tmp/headers")"
+}
+
+musl_notices_fail_on_changed_copyright() {
+  # One byte changed: the pin breaks.
+  notices_copy
+  f="$tmp/nt/tools/licenses/musl-$musl_v-COPYRIGHT"
+  sed '1s/MIT/BSD/' "$musl_copyright" > "$f"
+  cmp -s "$f" "$musl_copyright" && { fail_msg "the fixture changed nothing"; return 1; }
+  notices_musl "$tree_ok" "$tmp/nt/tools/third-party-notices.sh" || true
+  want_rc 1 || return 1
+  has "$err" "musl-$musl_v-COPYRIGHT" || return 1
+  test ! -s "$out" || fail_msg "wrote notices with a changed COPYRIGHT" || return 1
+  # Missing.
+  rm "$f"
+  notices_musl "$tree_ok" "$tmp/nt/tools/third-party-notices.sh" || true
+  want_rc 1 || return 1
+  has "$err" "musl-$musl_v-COPYRIGHT" || return 1
+  test ! -s "$out" || fail_msg "wrote notices without musl's COPYRIGHT" || return 1
+  # A symlink to the right bytes is never read.
+  ln -s "$musl_copyright" "$f"
+  notices_musl "$tree_ok" "$tmp/nt/tools/third-party-notices.sh" || true
+  want_rc 1 || return 1
+  test ! -s "$out" || fail_msg "read a symlinked COPYRIGHT" || return 1
+  # The unchanged copy passes, so the cases above failed for the file.
+  rm "$f"
+  cp "$musl_copyright" "$f"
+  notices_musl "$tree_ok" "$tmp/nt/tools/third-party-notices.sh" || true
+  want_rc 0
+}
+
+musl_notices_fail_on_toolchain_version() {
+  # The toolchain's musl is another version than the vendored file's.
+  musl_libc 9.9.9
+  notices_musl "$tree_ok" || true
+  musl_libc "$musl_v"
+  want_rc 1 || return 1
+  has "$err" "9.9.9" || return 1
+  test ! -s "$out" || fail_msg "wrote notices for another musl" || return 1
+  # No version in libc.a.
+  musl_libc ""
+  notices_musl "$tree_ok" || true
+  musl_libc "$musl_v"
+  want_rc 1 || return 1
+  test ! -s "$out" || fail_msg "wrote notices without a musl version" || return 1
+  # No libc.a at all.
+  mv "$sysroot/lib/rustlib/x86_64-unknown-linux-musl/lib/self-contained/libc.a" "$tmp/libc.a"
+  notices_musl "$tree_ok" || true
+  mv "$tmp/libc.a" "$sysroot/lib/rustlib/x86_64-unknown-linux-musl/lib/self-contained/libc.a"
+  want_rc 1 || return 1
+  has "$err" "libc.a" || return 1
+  # A musl target the script has no rule for.
+  run env NOTICES_CRATES="$tree_ok" NOTICES_METADATA="$meta" NOTICES_SYSROOT="$sysroot" \
+    sh "$tools/third-party-notices.sh" armv7-unknown-linux-musleabihf boneli-shim || true
+  want_rc 1 || return 1
+  has "$err" "armv7-unknown-linux-musleabihf"
+}
+
+gnu_notices_never_carry_it() {
+  notices "$tree_ok" || true
+  want_rc 0 || return 1
+  hasnt_line "$out" "musl $musl_v" || return 1
+  hasnt "$out" "$(head -n 1 "$musl_copyright")" || return 1
+  # A glibc build does not read the file: a broken copy changes nothing.
+  notices_copy
+  printf 'broken\n' > "$tmp/nt/tools/licenses/musl-$musl_v-COPYRIGHT"
+  cp "$out" "$tmp/first"
+  run env NOTICES_CRATES="$tree_ok" NOTICES_METADATA="$meta" NOTICES_SYSROOT="$sysroot" \
+    sh "$tmp/nt/tools/third-party-notices.sh" x86_64-unknown-linux-gnu boneli-egress || true
+  want_rc 0 || return 1
+  cmp -s "$out" "$tmp/first" || fail_msg "the glibc notices changed with the musl file"
+}
+
+check musl_notices_carry_musls_copyright
+check musl_notices_fail_on_changed_copyright
+check musl_notices_fail_on_toolchain_version
+check gnu_notices_never_carry_it
+
 # The real dependency graph through cargo: the TLS stack of ADR-005 and
 # the egress binary. Names only, so a version bump keeps passing; a new
 # crate without a license file turns these red.
@@ -656,14 +840,37 @@ notices_real_graph_tls() {
   done
 }
 
+# Every package of the glibc list (the CLI and the egress), so a crate
+# without a license file under any of them turns `check` red.
 notices_real_graph_egress() {
-  real_notices x86_64-unknown-linux-gnu boneli-egress || true
+  pkgs=$(sh "$tools/release-check.sh" --packages) || fail_msg "release-check --packages failed" || return 1
+  # shellcheck disable=SC2086 # package names, checked by release-check
+  real_notices x86_64-unknown-linux-gnu $pkgs || true
   want_rc 0 || return 1
+  has_line "$out" "Packages: $(printf '%s' "$pkgs" | tr '\n' ' ')" || return 1
   grep -qE '^httparse [0-9]' "$out" || fail_msg "no header for httparse"
+}
+
+# The graph of the musl list (the shim) on both musl targets through cargo and the active
+# toolchain's own self-contained musl (both musl targets installed, as in
+# CI's `check` job): the toolchain's musl must be the vendored file's
+# version, or this turns red before a release does.
+notices_real_graph_shim_musl() {
+  pkgs=$(sh "$tools/release-check.sh" --musl-packages) || fail_msg "release-check --musl-packages failed" || return 1
+  for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+    # shellcheck disable=SC2086 # package names, checked by release-check
+    real_notices "$t" $pkgs || true
+    want_rc 0 || return 1
+    has_line "$out" "Target: $t" || return 1
+    grep -qE '^libc [0-9]' "$out" || fail_msg "no header for libc on $t" || return 1
+    copy_of musl "$musl_v" COPYRIGHT "$out" > "$tmp/copy" || fail_msg "no musl COPYRIGHT on $t" || return 1
+    cmp -s "$tmp/copy" "$tools/licenses/musl-$musl_v-COPYRIGHT" || fail_msg "musl COPYRIGHT not verbatim on $t" || return 1
+  done
 }
 
 check notices_real_graph_tls
 check notices_real_graph_egress
+check notices_real_graph_shim_musl
 
 # --- release-package.sh ------------------------------------------------------
 
@@ -812,8 +1019,105 @@ release_workflow_publish_gate_and_pins() {
   fi
 }
 
+
+# Checks the musl job `build-musl` of workflow $1: it builds the musl list,
+# runs the static check on every binary of that list, with the test's own
+# report asserted, before the notices and the package; nothing in the job
+# may go on after a failed step (ADR-111, D4). Prints what is wrong; exits
+# 1 then.
+musl_job_order() {
+  awk '
+    /^  build-musl:$/ { on = 1; next }
+    on && /^  [^ ]/ { on = 0 }
+    !on { next }
+    /continue-on-error/ { print FNR ": continue-on-error in the musl job"; bad = 1 }
+    /cargo build --release --locked --target "\$TARGET"/ && !build { build = FNR }
+    /release-check\.sh --musl-packages/ && !list { list = FNR }
+    /binary::shim_binary_is_static/ && !static { static = FNR }
+    /release-check\.sh --musl-bins/ && !bins { bins = FNR }
+    /\^test result: ok\\\. 1 passed; 0 failed; / && !report { report = FNR }
+    /tools\/third-party-notices\.sh/ && !notices { notices = FNR }
+    /tools\/release-package\.sh/ && !package { package = FNR }
+    # A step that may be skipped: only the tag guard has an `if:`.
+    /^      - / { step = $0 }
+    /^        if: / && step !~ /Guard the tag/ { print FNR ": a conditional step in the musl job: " step; bad = 1 }
+    END {
+      if (!build || !list || !static || !bins || !report || !notices || !package) {
+        print "missing: build " build ", list " list ", static check " static ", bins " bins ", report " report ", notices " notices ", package " package
+        exit 1
+      }
+      if (!(list < build && build < static && bins < static && static < report && report < notices && notices < package)) {
+        print "order: list " list ", build " build ", bins " bins ", static check " static ", report " report ", notices " notices ", package " package
+        exit 1
+      }
+      exit bad
+    }
+  ' "$1"
+}
+
+# A musl archive is packaged only after its binaries passed the static
+# check (ADR-111, D4).
+static_check_precedes_packaging() {
+  good="$tmp/musl-good.yml"
+  cat > "$good" <<'YAML'
+jobs:
+  build-musl:
+    steps:
+      - name: Guard the tag
+        if: github.ref_type == 'tag'
+        run: tools/release-check.sh "$TAG" "$GITHUB_SHA"
+      - name: Build
+        run: |
+          pkgs=$(tools/release-check.sh --musl-packages)
+          cargo build --release --locked --target "$TARGET" "$@"
+      - name: Static check
+        run: |
+          for b in $(tools/release-check.sh --musl-bins); do
+            cargo test -p boneli-shim -- --ignored --exact binary::shim_binary_is_static
+            grep -q '^test result: ok\. 1 passed; 0 failed; ' "$out"
+          done
+      - name: Third-party notices
+        run: tools/third-party-notices.sh "$TARGET" $pkgs
+      - name: Package
+        run: tools/release-package.sh x dist LICENSE n "$@"
+  publish:
+    steps:
+      - run: tools/release-package.sh is not in the musl job
+YAML
+  musl_job_order "$good" > /dev/null || fail_msg "the detector refused a good job: $(musl_job_order "$good")" || return 1
+  # Packaging before the static check; no static check; a skippable
+  # static check; a step that goes on after a failure; no report check.
+  sed -e "/run: tools\/release-package.sh x dist/d" \
+    -e "s/      - name: Static check/      - name: Package\n        run: tools\/release-package.sh x dist LICENSE n\n      - name: Static check/" \
+    "$good" > "$tmp/musl-bad1.yml"
+  grep -v 'binary::shim_binary_is_static' "$good" > "$tmp/musl-bad2.yml"
+  sed 's/      - name: Static check/      - name: Static check\n        if: false/' "$good" > "$tmp/musl-bad3.yml"
+  sed 's/      - name: Static check/      - name: Static check\n        continue-on-error: true/' "$good" > "$tmp/musl-bad4.yml"
+  grep -v 'test result: ok' "$good" > "$tmp/musl-bad5.yml"
+  for f in bad1 bad2 bad3 bad4 bad5; do
+    if musl_job_order "$tmp/musl-$f.yml" > /dev/null; then
+      fail_msg "the detector passed musl-$f"
+      return 1
+    fi
+  done
+  musl_job_order "$root/.github/workflows/release.yml" || fail_msg "release.yml's musl job"
+}
+
+# Publishing waits for all four archives, and its asset list names them;
+# a rehearsal checks the same list (ADR-111, D4 and D6).
+release_workflow_waits_for_musl() {
+  wf="$root/.github/workflows/release.yml"
+  for job in publish rehearsal; do
+    awk -v j="  $job:" '$0 == j { on = 1; next } on && /^  [^ ]/ { exit } on' "$wf" > "$tmp/job"
+    has_line "$tmp/job" "    needs: [build, build-musl]" || return 1
+    has "$tmp/job" "printf 'boneli-%s-linux-%s-musl.tar.gz" || return 1
+  done
+}
+
 check release_workflow_no_expression_in_run
 check release_workflow_publish_gate_and_pins
+check static_check_precedes_packaging
+check release_workflow_waits_for_musl
 
 # -----------------------------------------------------------------------------
 
