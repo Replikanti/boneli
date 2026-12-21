@@ -383,17 +383,29 @@ fn path_problems(path: &str, previous: Option<&str>) -> impl Iterator<Item = Cha
     .flatten()
 }
 
-/// Step 3 of [`patch_policy`]: every problem of the changes, then of the
-/// base links.
-fn validate(patch: &Patch) -> Vec<PatchViolation> {
+/// The base-link half of step 3 of [`patch_policy`]: a
+/// `BaseLinkMalformed` for every problem of every base link, in index
+/// order (out of order, the path rule, an empty target, NUL in the
+/// target). It reads only the base links, whatever the changes, and the
+/// policy refuses every patch that has one, so a base for which it is not
+/// empty admits no fix (ADR-013, D2; ADR-018, D5). One per problem, so its
+/// length is the base's: up to three per link.
+pub fn base_link_violations(base_links: &[BaseLink]) -> Vec<PatchViolation> {
     let mut base_problems = Vec::new();
     let mut previous: Option<&str> = None;
-    for (index, link) in patch.base_links.iter().enumerate() {
+    for (index, link) in base_links.iter().enumerate() {
         let problems = path_problems(&link.path, previous).chain(target_problems(&link.target));
         base_problems
             .extend(problems.map(|problem| PatchViolation::BaseLinkMalformed { index, problem }));
         previous = Some(&link.path);
     }
+    base_problems
+}
+
+/// Step 3 of [`patch_policy`]: every problem of the changes, then of the
+/// base links ([`base_link_violations`]).
+fn validate(patch: &Patch) -> Vec<PatchViolation> {
+    let base_problems = base_link_violations(&patch.base_links);
     // Matching a change against the base links needs them sorted and
     // well formed; when they are not, they are refused anyway.
     let base_ok = base_problems.is_empty();

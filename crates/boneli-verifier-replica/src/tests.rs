@@ -25,8 +25,8 @@ use boneli_domain::patch::patch_policy;
 use boneli_domain::{
     BaseLink, Change, CheckStatus, Citation, CitationStatus, CodeCheckFailure, CodeCheckStatus,
     CommitSha, Entry, EntryKind, FixCheck, FixChecks, GateFailure, GateOutcome, Misses,
-    NotConfiguredReason, Patch, PatchLimits, PatchVerdict, RunId, Sample, SwitchBasis, TestStatus,
-    UnknownCause, UnreadablePath,
+    NotConfiguredReason, Patch, PatchLimits, PatchVerdict, PatchViolation, RunId, Sample,
+    SwitchBasis, TestStatus, UnknownCause, UnreadablePath,
 };
 use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, unpack_tree};
 
@@ -36,7 +36,9 @@ use crate::outcome::{
     reproduces_alike,
 };
 use crate::previously_green::{Side, clean, previously_green};
-use crate::{BaseCheck, BaseProblem, CaseCounts, ReplicaVerifier, VerifierConfig};
+use crate::{
+    BaseCheck, BaseProblem, CaseCounts, MAX_NAMED_VIOLATIONS, ReplicaVerifier, VerifierConfig,
+};
 
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 const OTHER: &str = "89abcdef0123456789abcdef0123456789abcdef";
@@ -18628,6 +18630,172 @@ fn base_check_unreadable_links() {
     let detail = got.expect_err("the port's error");
     assert!(detail.starts_with("patch_between (the base): "), "{detail}");
     assert_eq!(v.replica.opens(), 0);
+}
+
+/// Base links named with a backslash, which the workspace carries but the
+/// path rule refuses (ADR-018, D5): the run's patch policy refuses every
+/// fix on such a base before the gate, so the base is red, with the
+/// policy's own violations, the first [`MAX_NAMED_VIOLATIONS`] named and
+/// the rest counted. Pod B still runs.
+#[test]
+fn base_check_refuses_backslash_named_links() {
+    assert_eq!(MAX_NAMED_VIOLATIONS, 32);
+    let gate = Gate::new();
+    let links = |n: usize| -> Vec<BaseLink> {
+        (0..n)
+            .map(|i| BaseLink {
+                path: format!("lib\\link{i:02}.js"),
+                target: b"sum.js".to_vec(),
+            })
+            .collect()
+    };
+    let policy = |n: usize| match patch_policy(
+        &Patch {
+            changes: vec![change(
+                "lib/sum.js",
+                Some(file_entry(EntryKind::File, base_files()[0].1)),
+                Some(file_entry(EntryKind::File, FIXED_SUM)),
+            )],
+            base_links: links(n),
+        },
+        &PatchLimits::DEFAULT,
+    ) {
+        PatchVerdict::Reject(violations) => violations,
+        pass @ PatchVerdict::Pass { .. } => panic!("{pass:?}"),
+    };
+    for (n, named, left_out) in [(1, 1, 0), (32, 32, 0), (33, 32, 1), (40, 32, 8)] {
+        let git = base_links_git(&gate, patch(vec![], links(n)));
+        let (got, v) = base_check_on(git, gate.replica());
+        let got = got.expect("pod B runs");
+        assert!(!got.green, "{n}");
+        let all = policy(n);
+        assert_eq!(all.len(), n, "{n}");
+        assert!(
+            all.iter()
+                .all(|v| matches!(v, PatchViolation::BaseLinkMalformed { .. })),
+            "{n}"
+        );
+        assert_eq!(
+            got.problems,
+            vec![BaseProblem::BaseLinksMalformed {
+                violations: all[..named].to_vec(),
+                left_out,
+            }],
+            "{n}"
+        );
+        assert_eq!(v.replica.opens(), 1, "{n}");
+    }
+}
+
+/// The base check and the patch policy cannot drift on base links: on
+/// every set of base links below (each path and target alone, and every
+/// ordered pair of paths), the base check's named and counted violations
+/// are exactly the `BaseLinkMalformed` violations the policy gives each
+/// fix on that base, and the base is red by them exactly when the policy
+/// refuses every such fix by them.
+#[test]
+fn base_check_agrees_with_the_patch_policy_on_base_links() {
+    let gate = Gate::new();
+    let paths = [
+        "a",
+        "b",
+        "lib\\x.js",
+        "",
+        ".",
+        "..",
+        "a//b",
+        "/abs",
+        "a/./b",
+        "a/",
+        ".git/x",
+    ];
+    let targets: [&[u8]; 3] = [b"x", b"", b"a\0b"];
+    let link = |path: &str, target: &[u8]| BaseLink {
+        path: String::from(path),
+        target: target.to_vec(),
+    };
+    let mut sets: Vec<Vec<BaseLink>> = vec![vec![]];
+    for path in paths {
+        for target in targets {
+            sets.push(vec![link(path, target)]);
+        }
+    }
+    for first in paths {
+        for second in paths {
+            sets.push(vec![link(first, b"x"), link(second, b"x")]);
+        }
+    }
+    let fixes = [
+        vec![change(
+            "lib/sum.js",
+            Some(file_entry(EntryKind::File, base_files()[0].1)),
+            Some(file_entry(EntryKind::File, FIXED_SUM)),
+        )],
+        vec![
+            change(
+                "lib/sum.js",
+                Some(file_entry(EntryKind::File, base_files()[0].1)),
+                Some(file_entry(EntryKind::File, FIXED_SUM)),
+            ),
+            change(
+                REPRO,
+                None,
+                Some(file_entry(EntryKind::File, &repro_bytes())),
+            ),
+        ],
+    ];
+    let (mut red, mut clean) = (0, 0);
+    for set in &sets {
+        let what = format!("{set:?}");
+        let (base, _) = base_check_on(
+            base_links_git(&gate, patch(vec![], set.clone())),
+            gate.replica(),
+        );
+        let base = base.expect(&what);
+        let named: Vec<PatchViolation> = base
+            .problems
+            .iter()
+            .find_map(|p| match p {
+                BaseProblem::BaseLinksMalformed {
+                    violations,
+                    left_out,
+                } => {
+                    assert_eq!(*left_out, 0, "{what}");
+                    Some(violations.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        for changes in &fixes {
+            let verdict = patch_policy(
+                &Patch {
+                    changes: changes.clone(),
+                    base_links: set.clone(),
+                },
+                &PatchLimits::DEFAULT,
+            );
+            let by_links: Vec<PatchViolation> = match &verdict {
+                PatchVerdict::Reject(violations) => violations
+                    .iter()
+                    .filter(|v| matches!(v, PatchViolation::BaseLinkMalformed { .. }))
+                    .cloned()
+                    .collect(),
+                PatchVerdict::Pass { .. } => Vec::new(),
+            };
+            assert_eq!(named, by_links, "{what}");
+        }
+        if named.is_empty() {
+            clean += 1;
+        } else {
+            assert!(!base.green, "{what}");
+            red += 1;
+        }
+    }
+    assert_eq!(sets.len(), 1 + 11 * 3 + 11 * 11);
+    // Clean: no link, each of the three paths the path rule takes (`a`,
+    // `b`, `.git/x`) alone with the plain target, and each pair of them in
+    // order (1 + 3 + 3).
+    assert_eq!((red, clean), (148, 7));
 }
 
 /// The base check and the fix gate cannot drift on base links: on every

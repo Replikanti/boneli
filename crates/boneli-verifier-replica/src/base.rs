@@ -21,6 +21,14 @@
 //!   every test and every fix before any pod. A path of the tree that is
 //!   not UTF-8 is one too: the gate refuses every test whose patch it
 //!   cannot read.
+//! - **Base links the patch policy refuses**
+//!   ([`BaseProblem::BaseLinksMalformed`]): the policy's own base-link
+//!   judgement, [`base_link_violations`] (a path the path rule refuses,
+//!   such as one holding a backslash, links out of order, an empty target
+//!   or NUL in it; ADR-013 D2, ADR-018 D5). The run's patch policy judges
+//!   every fix before the gate and refuses every patch with one, so no fix
+//!   on such a base reaches the gate. At most [`MAX_NAMED_VIOLATIONS`] are
+//!   named, the rest counted, since their number is the base's.
 //! - **The baseline not green** ([`BaseProblem::BaselineNotGreen`]): the
 //!   adapter's `green`, which is false for a failed or errored case and
 //!   below `min_passed` (ADR-058, D7). With it B gives the gate no
@@ -46,19 +54,28 @@
 //! one check names every problem above. The check spends no provider
 //! budget.
 //!
-//! It covers the gate only: the run's patch policy, which judges a fix
-//! before the gate and refuses every fix on a base with a link it cannot
-//! carry (`BaseLinkMalformed`, ADR-018 D5), is not the gate's and is not
-//! run here.
+//! Of the run's patch policy it runs the base-link half only: the rest of
+//! the policy judges the fix's changes, which no base decides.
 
 use boneli_app::{
     CaseOutcome, CheckoutId, CodeCheck, CodeCheckOutcome, Git, JobFailure, PreparedId,
     RelativePath, Replica, TestReport,
 };
+use boneli_domain::{PatchViolation, base_link_violations};
 
 use crate::fix::{Inputs, PodB, pod_b};
 use crate::previously_green::{Side, clean, reference};
 use crate::{failure, git_failure};
+
+/// The most patch-policy violations [`BaseProblem::BaseLinksMalformed`]
+/// names. Their number is the base's (up to three per link), so a list
+/// left whole could make a line of the run log too long to append (a
+/// verdict over 10,921 of them already is, `MAX_PATCH_FILES` in
+/// boneli-store-fs). One violation is at most 6 values in the run log's
+/// encoding of a violation, so 32 are at most 192 of its 65,536 values
+/// per line; such links have one cause the operator removes (a checkout
+/// with names the workspace cannot carry), which the first 32 show.
+pub const MAX_NAMED_VIOLATIONS: usize = 32;
 
 /// The number of cases per outcome in a report, over every suite's run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,6 +112,15 @@ pub enum BaseProblem {
         /// The refusal's detail.
         detail: String,
     },
+    /// The patch policy's base-link judgement refuses links of the base,
+    /// so it refuses every fix on this base before the gate.
+    BaseLinksMalformed {
+        /// The first [`MAX_NAMED_VIOLATIONS`] violations, in the policy's
+        /// order; each a `PatchViolation::BaseLinkMalformed`.
+        violations: Vec<PatchViolation>,
+        /// How many more the policy gives and this list leaves out.
+        left_out: usize,
+    },
     /// Pod B's baseline is not green.
     BaselineNotGreen,
     /// An excluded file, run alone in pod B, is not clean; the suite and
@@ -121,23 +147,29 @@ pub struct BaseCheck {
     pub green: bool,
     /// The baseline's cases per outcome.
     pub baseline: CaseCounts,
-    /// Every problem, in this order: the base links in the gate's order
-    /// (the runner-path rule, then the code-check name rule), the
-    /// baseline, the excluded files in the configuration's order, the
+    /// Every problem, in this order: the base links the patch policy
+    /// refuses, the base links in the gate's order (the runner-path rule,
+    /// then the code-check name rule), the baseline, the excluded files in the configuration's order, the
     /// declared checks lint first.
     pub problems: Vec<BaseProblem>,
 }
 
 /// The base check of a pod B already run: its problems, in
 /// [`BaseCheck::problems`]' order.
-pub(crate) fn judge(pod: &PodB) -> BaseCheck {
-    let mut problems: Vec<BaseProblem> = pod
-        .refused
-        .iter()
-        .map(|f| BaseProblem::BaseLinkRefused {
-            detail: String::from(f.detail()),
-        })
-        .collect();
+pub(crate) fn judge(pod: &PodB, policy: Vec<PatchViolation>) -> BaseCheck {
+    let mut problems = Vec::new();
+    if !policy.is_empty() {
+        let left_out = policy.len().saturating_sub(MAX_NAMED_VIOLATIONS);
+        let mut violations = policy;
+        violations.truncate(MAX_NAMED_VIOLATIONS);
+        problems.push(BaseProblem::BaseLinksMalformed {
+            violations,
+            left_out,
+        });
+    }
+    problems.extend(pod.refused.iter().map(|f| BaseProblem::BaseLinkRefused {
+        detail: String::from(f.detail()),
+    }));
     let side = Side {
         baseline: &pod.baseline,
         files: pod.files.iter().collect(),
@@ -170,8 +202,9 @@ pub(crate) fn judge(pod: &PodB) -> BaseCheck {
     }
 }
 
-/// Reads the base's own links, runs pod B on the checkout of the base
-/// with the gate's rules on them, and judges it.
+/// Reads the base's own links, judges them by the patch policy's
+/// base-link half, runs pod B on the checkout of the base with the gate's
+/// rules on them, and judges it.
 pub(crate) fn check<G: Git + ?Sized, R: Replica + ?Sized>(
     git: &G,
     replica: &R,
@@ -194,7 +227,10 @@ pub(crate) fn check<G: Git + ?Sized, R: Replica + ?Sized>(
             )),
         ),
     };
+    let policy = links
+        .as_ref()
+        .map_or_else(Vec::new, |links| base_link_violations(&links.base_links));
     let mut pod = pod_b(git, replica, prepared, base, Inputs::Base(links.as_ref()))?;
     pod.refused.splice(0..0, unreadable);
-    Ok(judge(&pod))
+    Ok(judge(&pod, policy))
 }

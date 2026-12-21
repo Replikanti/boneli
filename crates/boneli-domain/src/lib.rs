@@ -102,7 +102,8 @@ pub use gate::{
 };
 pub use patch::{
     BaseLink, Change, ChangeProblem, Entry, EntryKind, LinkProblem, NotText, Patch, PatchLimits,
-    PatchVerdict, PatchViolation, TestDisabling, UnreadablePath, patch_policy,
+    PatchVerdict, PatchViolation, TestDisabling, UnreadablePath, base_link_violations,
+    patch_policy,
 };
 pub use patch_directive::Directive;
 pub use patch_js::Marker;

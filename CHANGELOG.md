@@ -3661,15 +3661,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Library pieces of `boneli debug` (#338 part 1):
   `ReplicaVerifier::check_base` runs the fix gate's pod B alone on a base,
   and the gate's rules on the base's own links, through the gate's own
-  code (`pod_b` in the verifier's `fix.rs`), and names every reason
-  either gives that no fix on it could pass: a base link the gate refuses
-  (the runner-path rule, a link that may come back into the workspace,
-  the code-check name rule, a path that is not UTF-8), a baseline that is
-  not green, an excluded file that is not clean, a declared check that is
-  not clean (`BaseCheck`, `BaseProblem`, `CaseCounts`); tests pin that it
-  agrees with the gate on every base the verifier's suite scripts and on
-  15 sets of base links. The run's patch policy, which judges a fix before
-  the gate, is not part of it. `boneli_app::previous_run` is the
+  code (`pod_b` in the verifier's `fix.rs`), judges those links by the
+  patch policy's own base-link half (`boneli_domain::base_link_violations`,
+  which the policy now calls), and names every reason any of them gives
+  that no fix on it could pass: base links the patch policy refuses (at
+  most `MAX_NAMED_VIOLATIONS`, 32, named, the rest counted), a base link
+  the gate refuses (the runner-path rule, a link that may come back into
+  the workspace, the code-check name rule, a path that is not UTF-8), a
+  baseline that is not green, an excluded file that is not clean, a
+  declared check that is not clean (`BaseCheck`, `BaseProblem`,
+  `CaseCounts`); tests pin that it agrees with the gate on every base the
+  verifier's suite scripts and on 15 sets of base links, and with the
+  patch policy on 155 sets of base links. `boneli_app::previous_run` is the
   previous-run check of `DebugTicket` on its own, so a composition root
   can refuse `--previous` before it makes anything;
   `boneli_store_fs::MAX_PATCH_FILES` (324) is the most changed files a
