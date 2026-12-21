@@ -11,9 +11,8 @@ library pieces (`ReplicaVerifier::check_base`, `boneli_app::previous_run`,
 `boneli_store_fs::MAX_PATCH_FILES`). This ADR is proposed with part 2,
 which adds the configuration a debug run reads and makes `boneli check`
 read the GitHub App's key. Part 3 adds the command and the decisions it
-makes (D2 to D4 and D7 to D10, numbered now so the keys' decisions keep
-their numbers); part 4 adds the host tests and the live run, and accepts
-this ADR.
+makes (D2 to D4 and D7 to D10; the keys' decisions kept their numbers);
+part 4 adds the host tests and the live run, and accepts this ADR.
 
 ## Context
 
@@ -92,6 +91,87 @@ mint a token with `contents: write` (ADR-014 D5) for nothing. The first
 fetch of a run mints the token, so those are found before any agent job
 (part 3).
 
+**D2: The stages, one egress session and one set of job pods per job,
+and cleanup on every path.**
+
+`boneli debug --config <file> --replica <file> --ticket <file> --base
+<sha> [--previous <run>] [--dry-run]` runs, in this order:
+
+1. **seal**, **fetch**, **prepare**: as `boneli run` (ADR-106 D1), on the
+   same code, now shared (`stages.rs`), with one change: the tree fetched
+   and prepared is the one at `--base`, not the replica's
+   `[repository] commit` (D3).
+2. **base**: the base check (D3).
+3. **debug**: `DebugTicket` (ADR-002, ADR-004) on the real ports. Each of
+   the four agent calls runs inside an egress session of its own on
+   `egress::agent_allowlist()`, with job pods of its own on the prepared
+   layer (ADR-098), and an agent built for that session's socket. The
+   session ends when the call returns, and never under a live pod: the
+   pods the adapter left open are closed first.
+4. **cleanup**, on every path: job pods still open are closed, the
+   prepared and the binary's layers are released and the git root is
+   removed; then the summary is stored (D7).
+
+A job fails closed when what it ran on cannot be accounted for, and keeps
+whatever charge and transcript it had, so the budget counts what was
+paid: a session that does not open is a failure with no charge and
+`Transcript::NotRun` (no model ran); a job pod whose open failed is the
+cause of whatever the job gave, with the open's origin (ADR-087); a pod
+the adapter left open, and an egress log that is not whole for a job
+that answered, fail the job as the host's. The run never acts on an
+answer whose connections are unrecorded.
+
+The base check and the stages before it are no job of the run (ADR-002
+D3): they spend no provider budget and their time is outside
+`duration_ms` (D6). A failure names its stage (`seal`, `fetch`,
+`prepare`, `base`, `debug`) and its origin; `DebugTicketError`s are the
+runner's (the previous run is checked before anything is made, below),
+so `host`.
+`DebugTicket` records a `JobFailed` without an origin, so the CLI notes
+the origin of the last failed job or gate call and reports it beside the
+outcome (`agent` for a failure the adapter gave without one).
+
+`--previous` is checked before anything is made, against the same store
+the run will append to (`boneli_app::previous_run`): unknown, not ending
+with triage questions, about another ticket key, or not replaying, each
+is a `previous.error` with its reason and exit 2.
+
+**D3: The base check always runs, on `--base`, before any paid job.**
+
+After the prepare, the verifier's `check_base` (part 1) runs the fix
+gate's pod B alone on the base: the baseline, the excluded files, the
+declared code checks and the base links. A base it finds red ends the
+run at stage `base` as the workload's, before any agent job, so with no
+run log and nothing charged: on a red base no fix can pass the gate
+(ADR-065), so every job would be paid for nothing. It has no opt-out
+(operator at STOP 1): a red base is not a state a fix gate can judge.
+
+`--base` may be any commit the repository has (STOP 1): the ticket's
+bug is in some commit, which need not be the one the replica was written
+for. The replica's `[repository] commit` is reported beside it and used
+for nothing else; the base check is what says whether the replica
+carries that commit. The commands of the declared code checks are read
+from the prepared layer here too, for the report (D7).
+
+**D4: One repository value, credentials for the forge's URL only.**
+
+The replica's `[repository] url` is the one value the request, every
+job's agent, the verifier, the git credentials and the forge use. With
+`[forge.github]` it must be exactly the forge repository's git URL,
+`https://github.com/<owner>/<name>.git`, byte for byte, or the run is
+refused before anything is made (exit 2); a dry run with the table is
+held to the same rule, so it proves the live configuration. A second
+spelling would be a repository the credentials do not answer for, or
+one the push goes to while the fetch read another.
+
+The git adapter gets credentials (`TokenCredentials`) that answer only
+for that URL, with an installation token minted when git asks; every
+other URL gets none. The token is minted at the first fetch, so a wrong
+App id or installation is found before any agent job. The App's key is
+read before anything is made. There is no network probe per debug run
+(STOP 1): the fetch is that probe. A run that is not dry needs
+`[forge.github]`.
+
 **D5: The patch limits default to the policy's own, and the file limit is
 capped at 324.**
 
@@ -160,6 +240,71 @@ the program chose would be a value nobody chose.
   dimension unbounded. The domain refuses a zero in either (`Run::new`),
   so 1 is the least.
 
+**D7: The summary: what the run did and where its evidence is, no
+secret and no ticket text.**
+
+A debug run stores one JSON object (`format` 1, `kind` `"debug"`) in the
+run store and prints one line: `ok` or `failed`, the run, the outcome,
+the summary's reference and the store's root, escaped as the log
+escapes paths, so every reference the summary names resolves in a store
+the line names (ADR-069 D3). The summary holds the outcome (with the pull
+request, the comment, the gate failure, the overrun or the job's detail
+and origin), the first failure with its stage and origin, the cleanup
+problems, the repository, the base and the replica's commit, the
+previous run, the budget and what was spent, the patch limits, the base
+check, the gates as the stored run log has them (what is reported is
+what replays), the declared code checks with who declared them (the
+operator or an agent, ADR-080 D9), their commands and configuration
+paths, the egress logs (the prepare's and one per job), the adapter's
+record of each job, the run's transcripts, the prepare's exemptions and
+the layers' disk before and after the release. It holds no token, no
+transcript text and no ticket text: the ticket is in the run log, and a
+transcript is a reference. The line says `ok` exactly when the exit code
+is 0 (D9), so a summary the store refused prints `failed`.
+
+**D8: `--dry-run`: the memory forge, no App, no token.**
+
+A dry run opens its pull request or posts its questions on the
+in-memory forge, so nothing is pushed and nothing is posted. It opens no
+App and mints no token, and its git adapter has no credentials, so it
+reaches public and `file://` repositories only. It needs no
+`[forge.github]` (STOP 1); with one, D4's repository rule applies. The
+summary says `dry_run`, and its pull request reference is the memory
+forge's.
+
+`--dry-run` is the command line's one switch, a flag with no value. This
+amends ADR-093 D2 (`--flag value` only) for it alone: a value would be a
+second spelling of a yes. `--dry-run=...` and `--dry-run` twice are
+refused; an argument after it is a value of no flag and refused as such.
+
+**D9: Exit codes.**
+
+- **0**: the run delivered (a dry run's memory pull request included) or
+  ended with triage questions, with no failure, every cleanup done and
+  the summary stored. Questions are an outcome the operator asked for
+  (they answer and rerun with `--previous`), not a failure.
+- **1**: every other outcome (a gate failure, a budget crossed, a job
+  failed, an invalid agent output), a stage that failed, a cleanup
+  problem or a summary not stored.
+- **2**: refused before anything was made: the command line, a file, the
+  forge rule (D4), the App key, `--previous` (D2), the store or the
+  host. Nothing was pulled and no work directory was made.
+
+**D10: Ids and the clock.**
+
+- **Ids.** The run's id is drawn from the program's `RandomIds` (ADR-106,
+  ids nobody in a pod can predict) before the git root is made, so the
+  root is `git-<run>`. `DebugTicket` asks for exactly one id, and
+  `FirstThen` gives it that one, so the git root, the run log and the
+  summary carry the same id; the job pods' database copies and the
+  verifier's probe draw from the same `RandomIds` (the fresh ids ADR-091
+  D3 requires of the runner).
+- **Clock.** `Monotonic`: milliseconds since the process's own origin on
+  `Instant`, which is `CLOCK_MONOTONIC`. A run fails on a clock that goes
+  backwards (`DebugTicket`), and a wall clock moved by NTP or the operator
+  would do that mid-run; the monotonic one never goes back and its
+  readings only feed durations.
+
 ## Consequences
 
 - An operator writes the two budget keys before the first debug run, and
@@ -169,9 +314,23 @@ the program chose would be a value nobody chose.
   network; a wrong App id or installation is found at the run's first
   fetch, before any agent job.
 - The file limit can never be set to a value the run log cannot record.
-- Until part 3, nothing but `boneli check` reads these keys.
+- `boneli debug` reads them; `boneli check` still reads the App key.
+- A red base costs no agent job; an operator sees the base's problems in
+  the summary before any money is spent.
+- A replica of a repository the forge also serves must write its URL as
+  the forge's git URL, `.git` included (D4).
+- A dry run cannot fetch a private repository (D8).
 
 ## Alternatives considered
+
+- **An opt-out of the base check.** Rejected (D3, STOP 1): on a red base
+  the fix gate fails every fix, so the run would pay for four jobs it
+  cannot deliver.
+- **One egress session for all four jobs.** Rejected (D2): the egress
+  log is a job's evidence; one log for four jobs cannot tell which job
+  made a connection, and a cut log would fail every job after it.
+- **Wall-clock time for the jobs.** Rejected (D10): a clock step mid-run
+  fails the run or under-charges the duration.
 
 - **A default budget.** Rejected (D6): the duration depends on the
   operator's job limits and the replica (8,813.3 and 9,169.0 s on the two

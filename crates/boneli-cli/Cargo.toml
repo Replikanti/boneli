@@ -55,9 +55,13 @@ boneli-store-fs.workspace = true
 # `boneli check` opens to read the App key (ADR-014, D6). An adapter, no
 # new external edge.
 boneli-forge-github.workspace = true
+# `boneli debug` (ADR-114): the gates and the base check on the replica
+# (ADR-065, D3 of ADR-114), and the in-memory forge a dry run opens its
+# pull request on, where nothing is pushed (ADR-114, D8). Members, no
+# new external edge.
+boneli-verifier-replica.workspace = true
+boneli-memory.workspace = true
 
 [dev-dependencies]
-# The in-memory ports `boneli run` is tested on.
-boneli-memory.workspace = true
 # The empty workspace of the host tests' pod.
 boneli-workspace.workspace = true

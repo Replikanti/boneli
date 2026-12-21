@@ -12,6 +12,7 @@ use boneli_app::{
     Phase as PodPhase, PodLimits, Refusals, RelativePath, ReplicaError, SandboxError, SandboxId,
     SandboxSpec, ServiceRefusals, SuiteRun, TestCase, TreePath, WorkspaceExport,
 };
+use boneli_app::{PreparedId, WorkspaceBytes};
 use boneli_domain::{TicketSource, Transcript};
 use boneli_egress_process::{Finished, SessionEnd};
 use boneli_json::Limits as JsonLimits;

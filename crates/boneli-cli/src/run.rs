@@ -13,14 +13,13 @@
 //! and its origin (ADR-087).
 
 use std::cell::RefCell;
-use std::fmt;
 use std::rc::Rc;
 
 use boneli_agent_claude_code::{BinaryLayer, JobPods, JobRecord};
 use boneli_app::{
     Broker, BrokerName, CaseOutcome, Command, ContainerName, Evidence, ExecResult, ExitStatus,
-    FaultOrigin, Git, Ids, Limits, PreparedId, PulledExemption, ReplicaConfig, ReplicaPodId,
-    RepoUrl, Sandbox, Selection, TriageReport, TriageRequest, WorkspaceBytes,
+    FaultOrigin, Git, Ids, Limits, PulledExemption, ReplicaConfig, ReplicaPodId, RepoUrl, Sandbox,
+    Selection, TriageReport, TriageRequest,
 };
 use boneli_domain::{CommitSha, EvidenceRef, RunId, Ticket, TriageVerdict};
 use boneli_json::{Object, Value};
@@ -30,6 +29,8 @@ use boneli_sandbox_linux::LayerDisk;
 use crate::egress::{self, Sessions};
 use crate::log::{Level, Log};
 use crate::pods::{AgentPods, ReplicaJobPods};
+use crate::stages::{self, Held, failure};
+pub use crate::stages::{Failure, Origin};
 
 /// The host the proxied probe asks the egress for: IANA-reserved (RFC
 /// 2606) and on no allowlist, so a refusal is the egress's and not the
@@ -238,57 +239,6 @@ pub struct Ports<'a> {
     pub ids: Rc<dyn Ids>,
     /// The log.
     pub log: &'a Log,
-}
-
-/// Whose a failure is (ADR-087), and the agent's, which is neither.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Origin {
-    /// The host's or the runner's.
-    Fault(FaultOrigin),
-    /// The agent job's.
-    Agent,
-}
-
-impl Origin {
-    fn as_str(self) -> &'static str {
-        match self {
-            Origin::Fault(FaultOrigin::Host) => "host",
-            Origin::Fault(FaultOrigin::Workload) => "workload",
-            Origin::Agent => "agent",
-        }
-    }
-}
-
-/// Why a run did not hold.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Failure {
-    /// The stage: `seal`, `fetch`, `prepare`, `open`, `baseline`, `probe`,
-    /// `job`, `release` or `summary`.
-    pub stage: &'static str,
-    /// Whose it is.
-    pub origin: Origin,
-    /// What happened.
-    pub detail: String,
-}
-
-impl fmt::Display for Failure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} ({}): {}",
-            self.stage,
-            self.origin.as_str(),
-            self.detail
-        )
-    }
-}
-
-fn failure(stage: &'static str, origin: FaultOrigin, detail: impl fmt::Display) -> Failure {
-    Failure {
-        stage,
-        origin: Origin::Fault(origin),
-        detail: detail.to_string(),
-    }
 }
 
 /// The baseline's counts over every suite.
@@ -524,13 +474,6 @@ impl Summary {
     }
 }
 
-/// What a run left to clean up: every handle it holds until the end.
-#[derive(Default)]
-struct Held {
-    prepared: Option<PreparedId>,
-    binary: Option<BinaryLayer>,
-}
-
 /// Runs `plan` on `ports` and gives the summary, stored with the reference
 /// it was stored under (`None` when the store failed, which the summary's
 /// cleanup list cannot say any more: the log does).
@@ -572,37 +515,21 @@ pub fn run(ports: &Ports<'_>, plan: &Plan) -> (Summary, Option<EvidenceRef>) {
     (summary, stored)
 }
 
-/// Releases the prepared layer and the binary's and ends the host's part:
-/// each is tried whatever the one before gave, and a failure is kept. The
-/// probe pod is closed inside its egress phase, before the session ends.
+/// Releases the prepared layer and the binary's and ends the host's part
+/// ([`stages::clean_up`]). The probe pod is closed inside its egress phase,
+/// before the session ends.
 fn clean_up(ports: &Ports<'_>, held: Held, summary: &mut Summary) {
-    let replica = ports.pods.replica();
-    let mut problems = Vec::new();
-    if let Some(prepared) = held.prepared
-        && let Err(e) = replica.release(&prepared)
-    {
-        problems.push(format!("releasing the prepared layer: {e}"));
-    }
-    if let Some(binary) = held.binary
-        && let Err(e) = ports.sandbox.release(&binary.layer)
-    {
-        problems.push(format!("releasing the binary's layer: {e}"));
-    }
-    if let Err(e) = ports.host.end() {
-        problems.push(e);
-    }
-    for problem in &problems {
-        ports.log.event(
-            Level::Error,
-            "run.cleanup_failed",
-            [("error", problem.as_str().into())],
-        );
-    }
-    summary.cleanup = problems;
+    summary.cleanup = stages::clean_up(
+        ports.pods.replica(),
+        ports.sandbox,
+        ports.host,
+        ports.log,
+        held,
+    );
 }
 
 fn stage(log: &Log, name: &'static str) {
-    log.event(Level::Info, "run.stage", [("stage", name.into())]);
+    stages::stage(log, "run.stage", name);
 }
 
 fn stages(
@@ -612,50 +539,27 @@ fn stages(
     summary: &mut Summary,
 ) -> Result<(), Failure> {
     let replica = ports.pods.replica();
-    // 1. The binary's layer, once per process: the pin is checked before
-    // anything else, so a wrong file never reaches a pod.
+    // 1. The binary's layer, once per process.
     stage(ports.log, "seal");
-    let binary = ports
-        .host
-        .seal_binary(ports.sandbox)
-        .map_err(|e| failure("seal", FaultOrigin::Host, e))?;
-    held.borrow_mut().binary = Some(binary.clone());
+    let binary = stages::seal(ports.host, ports.sandbox, held)?;
 
     // 2. The base, from the replica's own repository and commit.
     stage(ports.log, "fetch");
-    let checkout = ports
-        .git
-        .fetch_base(&plan.repo, &plan.commit)
-        .map_err(|e| failure("fetch", FaultOrigin::Host, e))?;
-    let base = ports
-        .git
-        .snapshot(&checkout)
-        .map_err(|e| failure("fetch", FaultOrigin::Host, e))?;
-    let base = WorkspaceBytes::new(base);
+    let base = stages::fetch(ports.git, &plan.repo, &plan.commit)?;
 
     // 3. The prepare, through an egress of the replica's own list.
     stage(ports.log, "prepare");
-    let hosts = egress::prepare_allowlist(replica, &plan.replica)
-        .map_err(|e| failure("prepare", FaultOrigin::Workload, e))?;
-    let phase = egress::phase(
-        ports.sessions,
-        ports.evidence,
-        ports.log,
-        "prepare",
-        &hosts,
-        |broker| replica.prepare(&plan.replica, &base, broker.cloned()),
-    )
-    .map_err(|e| failure("prepare", FaultOrigin::Host, e))?;
-    summary.logs.prepare = phase.log;
-    summary.exemptions = phase.value.exemptions;
-    let prepared = phase
-        .value
-        .result
-        .map_err(|e| failure("prepare", e.origin(), e))?;
-    held.borrow_mut().prepared = Some(prepared.clone());
-    if let Some(problem) = phase.problem {
-        return Err(failure("prepare", FaultOrigin::Host, problem));
-    }
+    let on = stages::PrepareOn {
+        replica,
+        sessions: ports.sessions,
+        evidence: ports.evidence,
+        log: ports.log,
+    };
+    let mut record = stages::PrepareRecord::default();
+    let prepared = stages::prepare(&on, &plan.replica, &base, held, &mut record);
+    summary.logs.prepare = record.log;
+    summary.exemptions = record.exemptions;
+    let prepared = prepared?;
 
     // 4 to 6. The probe pod: a green baseline, then the network probe.
     stage(ports.log, "open");

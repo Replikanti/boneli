@@ -3746,6 +3746,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   D3): an agent's reference that is not exactly a pin is refused before
   any request, cold or warm, whatever rule or exemption covers it; the
   CLI turns it on with `[replica.agent]`.
+- `boneli debug` (#338 part 3, ADR-114 D2 to D4 and D7 to D10, still
+  proposed): `--base <sha>`, `--previous <run>` and the switch
+  `--dry-run`; seal, fetch and prepare at `--base` on the stages now
+  shared with `boneli run` (`stages.rs`), the base check before any paid
+  job (a red base ends the run at stage `base` with no run log), then
+  `DebugTicket` with each agent job in an egress session and job pods of
+  its own; the replica's repository must be the forge's git URL byte for
+  byte, git gets the installation token for that URL only, a dry run
+  uses the memory forge and mints no token; the run's id is drawn before
+  the git root and handed to the run (`FirstThen`), jobs are timed on a
+  monotonic clock; a JSON summary of `kind` `debug`, one line on
+  standard output, exit 0 for a delivery or triage questions, 1 for
+  every other end, 2 for a refusal before anything is made. A fault at
+  every port call of a memory run leaves no pod, layer, session or git
+  root behind.
 
 ### Changed
 
