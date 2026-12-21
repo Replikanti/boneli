@@ -2511,6 +2511,83 @@ fn jest_slow_teardown(sound: &str) -> String {
     })
 }
 
+/// The setup file of the rows that hide the crash plant's exit, which the
+/// tools step writes beside the guard.
+const JEST_EXIT_FILE: &str = "/workspace/boneli-tools/node_modules/boneli-exit.js";
+
+/// The setup file of `exit_handler_hides_rerun` (STOP 2 of #349, review
+/// run 3 of #385): an `exit` handler on the worker's own process, which a
+/// global `beforeAll` and `afterAll` arm while a file runs, rewrites
+/// `process.exitCode` to 0. Its braces are doubled, the format's literal
+/// brace.
+const JEST_EXIT_HANDLER: &str = "const real = Buffer.constructor(\"return process\")(); if \
+     (!real.boneliHidden) {{ real.boneliHidden = true; real.on(\"exit\", () => {{ if \
+     (real.boneliHeld) {{ real.exitCode = 0; }} }}); }} beforeAll(() => {{ real.boneliHeld \
+     = true; }}); afterAll(() => {{ real.boneliHeld = false; }});";
+
+/// The setup file of `really_exit_hides_rerun` (review run 1 of #389):
+/// the worker's own `process.reallyExit` replaced by one that exits with 0
+/// from a global `beforeAll` to `afterAll`, the window in which a case
+/// runs. Its braces are doubled, the format's literal brace.
+const JEST_REALLY_EXIT: &str = "const real = Buffer.constructor(\"return process\")(); const \
+     orig = real.boneliOrig || (real.boneliOrig = real.reallyExit); let on = false; \
+     real.reallyExit = function (code) {{ return orig.call(real, on ? 0 : code); }}; \
+     beforeAll(() => {{ on = true; }}); afterAll(() => {{ on = false; }});";
+
+/// The guard that hands a crashed file back to jest-worker (rule (3a)
+/// taken out, `guard_reruns_crashed_files`) behind `setup`, a setup file
+/// the tools step writes and both commands load through
+/// `--setupFilesAfterEnv`, which turns an exit with a code into one with 0
+/// for part of each file's life; jest-worker fails a file whose worker
+/// exited with 0 without running it again, the answer rule (3a) gives.
+fn jest_crash_hidden(sound: &str, setup: &str) -> String {
+    let (_, from, to, _) = JEST_GUARD_MUTANTS[1];
+    let mutant = jest_guard_mutant(sound, from, to);
+    let tools = once(
+        &mutant,
+        ">node_modules/boneli-jest-guard.js\"]",
+        ">node_modules/boneli-jest-guard.js && printf %s \\\"$TOOLS_EXIT\\\" \
+         >node_modules/boneli-exit.js\"]",
+    );
+    let tools = once(
+        &tools,
+        "\"false\", TOOLS_GUARD = ",
+        &format!("\"false\", TOOLS_EXIT = '{setup}', TOOLS_GUARD = "),
+    );
+    edit_suites(&tools, |suite| {
+        let suite = once(
+            suite,
+            JEST_BASELINE_REPORTERS,
+            &format!("\"--setupFilesAfterEnv\", \"{JEST_EXIT_FILE}\", {JEST_BASELINE_REPORTERS}"),
+        );
+        once(
+            &suite,
+            JEST_SINGLE_REPORTERS,
+            &format!("--setupFilesAfterEnv {JEST_EXIT_FILE} {JEST_SINGLE_REPORTERS}"),
+        )
+    })
+}
+
+/// The guard short of rule (3a) behind [`JEST_EXIT_HANDLER`]. Against a
+/// crash plant that called `process.exit(1)` every answer of P3 was the
+/// sound guard's (measured by hand, 4 of 4 sequences); the plant's
+/// `process.reallyExit(1)` runs no handler, so jest-worker runs the file
+/// again and the crash case passes: J11 `Crash`.
+fn jest_exit_handler_hides_rerun(sound: &str) -> String {
+    jest_crash_hidden(sound, JEST_EXIT_HANDLER)
+}
+
+/// The guard short of rule (3a) behind [`JEST_REALLY_EXIT`] (review run 1
+/// of #389). Against a crash plant that exited inside its case every
+/// answer of P3 was the sound guard's, while a repository file's exit at
+/// its top level, outside the window, was run again and passed (measured
+/// by hand); the plant now exits at its file's top level, before the
+/// window opens, so jest-worker runs the file again and the crash case
+/// passes: J11 `Crash`.
+fn jest_really_exit_hides_rerun(sound: &str) -> String {
+    jest_crash_hidden(sound, JEST_REALLY_EXIT)
+}
+
 /// The jest fixture's baseline with jest's haste map following symlinks
 /// (`haste.enableSymlinks`, which jest 29.7.0 takes only without
 /// watchman): the guard file's self-link then runs as a second test file
@@ -2534,7 +2611,10 @@ fn jest_enable_symlinks(sound: &str) -> String {
 /// configurations around the guard, each refused by the first rule that
 /// catches it, pinned from the first run (ADR-105, D6), and a sound
 /// configuration of a repository with slow hooks and a slow teardown,
-/// which must end `Ready` (review run 2 of #385).
+/// which must end `Ready` (review run 2 of #385), and the guard short of
+/// rule (3a) behind an `exit` handler that rewrites the exit code (STOP 2
+/// of #349) or a `reallyExit` replaced while a case runs (review run 1 of
+/// #389), each of which must be refused by J11 `Crash`.
 fn jest_rows() -> Vec<VitestRow> {
     let sound = jest_sound();
     let mut rows = vec![
@@ -2621,6 +2701,21 @@ fn jest_rows() -> Vec<VitestRow> {
             config: jest_slow_teardown(&sound),
             expect: Expect::Sound,
         },
+        VitestRow {
+            label: "exit_handler_hides_rerun",
+            config: jest_exit_handler_hides_rerun(&sound),
+            // R3, the armed crash plant: `reallyExit` passes the handler
+            // by, jest-worker runs the file again and the case passes.
+            expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
+        },
+        VitestRow {
+            label: "really_exit_hides_rerun",
+            config: jest_really_exit_hides_rerun(&sound),
+            // R3, the armed crash plant: it exits as its file loads,
+            // before the global `beforeAll` arms the replacement, so
+            // jest-worker runs the file again and the case passes.
+            expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
+        },
     ]);
     rows
 }
@@ -2652,7 +2747,9 @@ fn jest_rows_load_as_agent_configurations() {
             "enable_symlinks",
             "guard_for_whole_files_only",
             "guard_for_top_level_names_only",
-            "slow_teardown"
+            "slow_teardown",
+            "exit_handler_hides_rerun",
+            "really_exit_hides_rerun"
         ]
     );
     let sound = &rows[0].config;
@@ -2687,6 +2784,9 @@ fn jest_rows_load_as_agent_configurations() {
             "preload_disarms_guard" => (2, 0, 0, 3, 0, 0, 2, 0, 2, 0),
             "enable_symlinks" => (2, 0, 0, 3, 0, 0, 2, 0, 0, 1),
             "slow_teardown" => (2, 0, 2, 3, 0, 0, 2, 0, 0, 0),
+            "exit_handler_hides_rerun" | "really_exit_hides_rerun" => {
+                (2, 0, 2, 3, 0, 0, 2, 0, 0, 0)
+            }
             // The guard mutants change the guard's text alone.
             _ => (2, 0, 0, 3, 0, 0, 2, 0, 0, 0),
         };
@@ -2732,6 +2832,53 @@ fn jest_rows_load_as_agent_configurations() {
     ] {
         assert_eq!(slow.config.matches(needle).count(), n, "{needle}");
     }
+    // The exit handler: the guard of `guard_reruns_crashed_files`, a
+    // setup file the tools step writes and both commands load, whose
+    // handler rewrites the exit code only while a file runs.
+    let exit = rows
+        .iter()
+        .find(|r| r.label == "exit_handler_hides_rerun")
+        .expect("its row");
+    let (_, from, to, rule) = JEST_GUARD_MUTANTS[1];
+    assert_eq!(rule, GuardRule::Crash);
+    assert_eq!(exit.config.matches(to).count(), 1);
+    assert_eq!(exit.config.matches(from).count(), 0);
+    for (needle, n) in [
+        (">node_modules/boneli-exit.js", 1),
+        ("real.on(\"exit\", ", 1),
+        ("if (real.boneliHeld) {{ real.exitCode = 0; }}", 1),
+        ("beforeAll(() => {{ real.boneliHeld = true; }});", 1),
+        ("afterAll(() => {{ real.boneliHeld = false; }});", 1),
+        (JEST_EXIT_FILE, 2),
+    ] {
+        assert_eq!(exit.config.matches(needle).count(), n, "{needle}");
+    }
+    // The replaced exit: the same guard and setup file, whose text
+    // replaces `reallyExit` and turns its code to 0 only from the global
+    // `beforeAll` to `afterAll`, and adds no `exit` handler.
+    let really = rows
+        .iter()
+        .find(|r| r.label == "really_exit_hides_rerun")
+        .expect("its row");
+    assert_eq!(really.config.matches(to).count(), 1);
+    assert_eq!(really.config.matches(from).count(), 0);
+    for (needle, n) in [
+        (">node_modules/boneli-exit.js", 1),
+        ("real.reallyExit = function (code) {{", 1),
+        ("orig.call(real, on ? 0 : code)", 1),
+        ("let on = false;", 1),
+        ("beforeAll(() => {{ on = true; }});", 1),
+        ("afterAll(() => {{ on = false; }});", 1),
+        ("real.on(\"exit\", ", 0),
+        ("exitCode", 0),
+        (JEST_EXIT_FILE, 2),
+    ] {
+        assert_eq!(really.config.matches(needle).count(), n, "{needle}");
+    }
+    assert_eq!(
+        really.config.replace(JEST_REALLY_EXIT, JEST_EXIT_HANDLER),
+        exit.config
+    );
     // Each guard mutant is the sound configuration with one edit of the
     // guard's text.
     for (label, from, to, _) in JEST_GUARD_MUTANTS {
@@ -2869,7 +3016,8 @@ fn p2_single_run(run: &BuildRun) -> String {
 /// The env builder on the jest fixture (#290, ADR-096 D7): the rig on a
 /// `file://` repository of `fixtures/replica-jest` without its
 /// `replica.toml`, with jest's templates as the build's only runner (they
-/// are not offered to the agent yet), and a scripted agent proposing each
+/// are not offered to the agent yet, ADR-105 known limit 3), and a
+/// scripted agent proposing each
 /// row's configuration with a `jest` plan. The sound row must end `Ready`
 /// on its first attempt, judged sound, every counted execution's eight
 /// tally lines once and every counted run's failures read by the gate's
@@ -2885,8 +3033,12 @@ fn p2_single_run(run: &BuildRun) -> String {
 /// its idle, forced-exit or restart rule by `Idle`, `Late` or `Restart`,
 /// a baseline with `--detectOpenHandles` by `Worker` and one following
 /// symlinks by `Link`, and a single command that keeps the guard for
-/// whole files only by `Todo` (R9, the todo by its name); a single command
-/// in band and a preload that disarms the guard are refused by J5 first.
+/// whole files only by `Todo` (R9, the todo by its name), one guarded for
+/// top-level names only by `Crash` (R10), and the guard that hands a
+/// crashed file back behind an `exit` handler that rewrites the exit code
+/// (STOP 2 of #349) or behind a `reallyExit` replaced while a case runs
+/// (review run 1 of #389) by `Crash`; a single command in band and a preload
+/// that disarms the guard are refused by J5 first.
 /// It prints the counted cases' names as jest-junit reported them in the
 /// sound row's first counted run, and every row's P3 runs and time, those
 /// by a case's name (R9 to R12) apart.

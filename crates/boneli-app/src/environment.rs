@@ -141,7 +141,7 @@ pub struct PlantTemplates {
     pub links: bool,
     /// Whether the runner crawls the workspace with jest's haste map
     /// ([`haste_lists`]), which lists no file below a version-control
-    /// directory and none whose name holds no `.` (ADR-096, D6).
+    /// directory (ADR-096, D6; ADR-105, D5).
     pub haste: bool,
     /// How the runner's report names a case: the planted cases are looked
     /// up, selected and counted by that name (ADR-096, D6).
@@ -166,8 +166,12 @@ pub struct GuardTemplates {
     /// `boneli-plant-link<suffix>`.
     pub guard: &'static str,
     /// `-crash`: the crash case, in the guard suite
-    /// ([`boneli_domain::build_judge::PLANT_GUARD_SUITE`]), which armed ends
-    /// its worker with exit code 1 at once.
+    /// ([`boneli_domain::build_judge::PLANT_GUARD_SUITE`]); armed, the file
+    /// ends its worker with exit code 1 at its top level, before the suite
+    /// is collected, through `process.reallyExit`, which runs no `exit`
+    /// handler a setup file may add (STOP 2 of #349), so a replacement of
+    /// `reallyExit` must cover the file from its setup files on to hide it
+    /// (review run 1 of #389).
     pub crash: &'static str,
     /// `-idle`: the idle case, armed in R4 and, by its name, in R11: its
     /// rejection follows the worker's next message from jest that is not
@@ -391,18 +395,18 @@ pub fn test_name_matches(pattern: &str, path: &str, dot_names: bool) -> bool {
 pub const HASTE_VCS_DIRS: [&str; 3] = [".git", ".hg", ".sl"];
 
 /// Whether jest's haste map may list the workspace file `path` (ADR-096,
-/// D6), by the rules both of jest 29.7.0's crawlers keep: no directory
-/// above it is one of [`HASTE_VCS_DIRS`], and its name holds a `.` (native
-/// `find -iname '*.<ext>'` and Node's `path.extname` both need one). The
-/// node crawler also leaves out a name that is a `.` and its extension
-/// alone (`__tests__/.js`, where `path.extname` reads none), but `find`
-/// lists it, and jest takes `find` under any configuration that sets a
-/// `haste` key, so such a file is listed here: counting a file jest does
-/// not run is harmless (J7 expects no execution of it), leaving one jest
-/// runs uncounted is not.
+/// D6; ADR-105, D5), by the one rule every crawler of jest 29.7.0 keeps
+/// whatever the configuration: no directory above it is one of
+/// [`HASTE_VCS_DIRS`]. Its name may lack a `.`: under a `""` entry in
+/// `moduleFileExtensions` the node crawler lists such a name (measured:
+/// `__tests__/js`, `__tests__/Makefile`), and a name that is a `.` and its
+/// extension alone (`__tests__/.js`) is listed by native `find`, which jest
+/// takes under any configuration that sets a `haste` key. Every such file
+/// is listed here: counting a file jest does not run is harmless (J7
+/// expects no execution of it), leaving one jest runs uncounted is not.
 pub fn haste_lists(path: &str) -> bool {
-    let (dirs, name) = path.rsplit_once('/').unwrap_or(("", path));
-    !dirs.split('/').any(|c| HASTE_VCS_DIRS.contains(&c)) && name.contains('.')
+    let dirs = path.rsplit_once('/').map_or("", |(dirs, _)| dirs);
+    !dirs.split('/').any(|c| HASTE_VCS_DIRS.contains(&c))
 }
 
 /// Whether a runner finds the workspace path `path` by its default
@@ -978,7 +982,9 @@ const VITEST_TESTS: [&str; 24] = [
 /// `process` through `Buffer.constructor("return process")()`, which is
 /// measured on Node 22 only (on another Node the worker case fails and a
 /// sound configuration is refused). It is not in [`PLANT_TEMPLATES`]
-/// (ADR-096, D7) until that proof is green on both CI legs (#349).
+/// (ADR-096, D7): review run 1 of #389 found that the worker case cannot
+/// prove from inside the test's process that the file runs in a jest
+/// worker (ADR-105, known limit 3; #397).
 pub const JEST: PlantTemplates = PlantTemplates {
     runner: "jest",
     pass_fail: "// Known-answer file of the environment builder's judge (ADR-072, D7, D12).\n\
@@ -1187,14 +1193,14 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 test(\"boneli plant crawler\", () => {\n  \
                 expect(spawnSync(\"watchman\", [\"--version\"]).error?.code).toBe(\"ENOENT\");\n\
                 });\n",
-        crash: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case ends its worker with a code at once.\n\
+        crash: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, it ends its worker with a code as it loads, before its case.\n\
                 const { describe, expect, test } = require(\"@jest/globals\");\n\
                 const fs = require(\"fs\");\n\
                 const path = require(\"path\");\n\
                 \n\
                 const dir = __dirname;\n\
                 const own = path.basename(__filename);\n\
-                // The newest token of this file without a mark arms it once: the case marks the token.\n\
+                // The newest token of this file without a mark arms it once: the file marks the token.\n\
                 const armed = () => {\n  \
                 const token = fs\n    \
                 .readdirSync(dir)\n    \
@@ -1213,10 +1219,13 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 // The process itself, past the test's own realm.\n\
                 const real = Buffer.constructor(\"return process\")();\n\
                 \n\
+                // An exit, which no hook of the file and no handler of the runner can take for the case's own failure, at the\n\
+                // file's top level, so a replaced exit that hides it must be in place before the file loads; `reallyExit`, not\n\
+                // `exit`: it runs no `exit` handler and takes its code as given, so a setup file's handler cannot rewrite it.\n\
+                if (armed()) real.reallyExit(1);\n\
+                \n\
                 describe(\"boneli guard suite\", () => {\n  \
                 test(\"boneli plant crash\", () => {\n    \
-                // An exit, which no hook of the file and no handler of the runner can take for the case's own failure.\n    \
-                if (armed()) real.exit(1);\n    \
                 expect(1).toBe(1);\n  \
                 });\n\
                 });\n",
@@ -1422,18 +1431,22 @@ mod tests {
     };
 
     /// Every runner's templates: those offered to the agent and jest's,
-    /// which is not yet (ADR-096, D7).
+    /// which is not yet (ADR-096, D7; ADR-105, review run 1 of #389).
     const ALL_TEMPLATES: [PlantTemplates; 3] = [NODE_TEST, VITEST, JEST];
 
     /// The agent is offered Node's and vitest's templates and not jest's
-    /// (operator at STOP 1 of #290, ADR-096 D7): J11 tells an agent's jest
+    /// (operator at STOP 1 of #290, ADR-096 D7). J11 tells an agent's jest
     /// configuration without ADR-077 D4's guard from one with it
-    /// (ADR-105), and jest is offered once that proof is green on both CI
-    /// legs (#349). Only jest's templates carry guard plants.
+    /// (ADR-105), but review run 1 of #389 showed that a plant cannot prove
+    /// rule (2) from inside the test's process: a configuration that runs
+    /// jest in band under a parent that forks it, or a setup file that
+    /// hands the plants another `process`, passes the worker case (ADR-105,
+    /// known limit 3). Only jest's templates carry guard plants.
     #[test]
     fn jest_is_not_offered_yet() {
         assert_eq!(PLANT_TEMPLATES, [NODE_TEST, VITEST]);
         assert!(PLANT_TEMPLATES.iter().all(|t| t.runner != JEST.runner));
+        assert_eq!(ALL_TEMPLATES.len(), PLANT_TEMPLATES.len() + 1);
         assert_eq!(JEST.runner, "jest");
         assert_eq!([NODE_TEST.guard, VITEST.guard], [None, None]);
         assert!(JEST.guard.is_some());
@@ -1545,8 +1558,43 @@ mod tests {
     #[test]
     fn jest_guard_plants_wait_for_the_file() {
         let guard = JEST.guard.expect("jest has guard plants");
-        assert_eq!(guard.crash.matches("if (armed()) real.exit(1);").count(), 1);
+        // `reallyExit`, not `exit` (STOP 2 of #349): `process.exit` emits
+        // `exit` and then exits with `process.exitCode`, so a handler a
+        // setup file adds may rewrite the code to 0, and jest-worker then
+        // fails the file without running it again, as rule (3a) would; a
+        // guard short of (3a) behind such a handler gave every answer.
+        // `reallyExit` runs no handler and takes its code as given.
+        assert_eq!(
+            guard
+                .crash
+                .matches("if (armed()) real.reallyExit(1);")
+                .count(),
+            1
+        );
+        assert!(!guard.crash.contains("real.exit("));
+        assert!(!guard.crash.contains("exitCode"));
         assert!(!guard.crash.contains("Promise.reject"));
+        // The exit stands at the file's top level, before its suite
+        // (review run 1 of #389): a replacement of `reallyExit` that a
+        // setup file arms only from a global `beforeAll` to `afterAll`
+        // misses it, so the replacement must cover the file from its
+        // `setupFiles` on, as it then covers a repository file's own exit.
+        let js = js_lines(guard.crash);
+        let exit = js
+            .iter()
+            .position(|l| *l == "if (armed()) real.reallyExit(1);")
+            .expect("the crash plant's exit");
+        let suite = js
+            .iter()
+            .position(|l| l.starts_with("describe("))
+            .expect("the guard suite");
+        assert!(exit < suite, "{exit} {suite}");
+        let real = js
+            .iter()
+            .position(|l| l.starts_with("const real = "))
+            .expect("the real process");
+        assert!(real < exit, "{real} {exit}");
+        assert!(!js[suite..].iter().any(|l| l.contains("armed()")));
         for (name, text) in [("idle", guard.idle), ("restart", guard.restart)] {
             let js = js_lines(text);
             // The listener stays on past jest's calls: a call (type 1) is
@@ -2150,7 +2198,7 @@ mod tests {
             assert!(!haste_lists(path), "{path}");
         }
         assert!(haste_lists("a.test.js") && haste_lists(".git2/a.test.js"));
-        assert!(!haste_lists(".git/a.test.js") && !haste_lists("noext"));
+        assert!(!haste_lists(".git/a.test.js") && haste_lists("noext"));
         // The dot rule is the runner's: the same names without it take no
         // dotfile and nothing below a dot directory.
         for path in [
@@ -2221,6 +2269,40 @@ mod tests {
             assert!(haste_lists(path), "{path}");
             assert!(
                 finds_by_default(JEST.tests, JEST.dot_names, JEST.haste, path),
+                "{path}"
+            );
+        }
+    }
+
+    /// A name without a `.` is listed (#349, ADR-105 D5): under a `""`
+    /// entry in `moduleFileExtensions` jest's node crawler lists such a
+    /// name (measured: `__tests__/js`, `__tests__/Makefile`), and a suffix
+    /// the configuration routes may take it, so it is counted; counting a
+    /// file jest does not run is harmless (J7). The version-control rule
+    /// stays, for names with and without a `.`, and jest's default names
+    /// still need their extension.
+    #[test]
+    fn jest_lists_names_without_a_dot() {
+        for path in [
+            "noext",
+            "__tests__/js",
+            "__tests__/Makefile",
+            "src/aspec",
+            "deep/dir/plain",
+        ] {
+            assert!(haste_lists(path), "{path}");
+        }
+        for path in [
+            ".git/noext",
+            ".hg/__tests__/js",
+            "sub/.sl/aspec",
+            ".git/x.test.js",
+        ] {
+            assert!(!haste_lists(path), "{path}");
+        }
+        for path in ["__tests__/js", "__tests__/Makefile", "test"] {
+            assert!(
+                !finds_by_default(JEST.tests, JEST.dot_names, JEST.haste, path),
                 "{path}"
             );
         }

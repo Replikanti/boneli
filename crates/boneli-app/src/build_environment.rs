@@ -4095,14 +4095,31 @@ mod tests {
                 ("__tests__/a.js", Some(0), true),
             ]
         );
-        // A suffix whose plant name has no extension: the file it routes is
-        // listed (`a.xjs`), `boneli-plantjs` would not be.
+        // A suffix whose plant name has no extension (#349, ADR-105 D5):
+        // under `""` in `moduleFileExtensions` jest lists and runs a name
+        // without a `.`, so the file it routes (`a.xjs`) and the plant
+        // name (`boneli-plantjs`) are both listed, and the file has a place.
         let bare = [info("unit", &["js"], 1)];
         let files = [rel("src/a.xjs")];
         let (got, named) = test_files(&files, &bare, &[&jest], &[&jest]);
         assert_eq!(named, 0);
         assert_eq!(got.len(), 1);
-        assert!(got[0].routed == Some(0) && got[0].place.is_none());
+        assert!(got[0].routed == Some(0) && got[0].place.is_some());
+        // A routed name without any `.` is a test file of the suite with
+        // a place; below `.git` it is still none.
+        let files = [rel("__tests__/js"), rel(".git/js"), rel("src/Makefilejs")];
+        let (got, _) = test_files(&files, &bare, &[&jest], &[&jest]);
+        let seen: Vec<(&str, Option<usize>, bool)> = got
+            .iter()
+            .map(|f| (f.file.as_str(), f.routed, f.place.is_some()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("__tests__/js", Some(0), true),
+                ("src/Makefilejs", Some(0), true),
+            ]
+        );
     }
 
     fn case(name: &str, outcome: CaseOutcome) -> TestCase {

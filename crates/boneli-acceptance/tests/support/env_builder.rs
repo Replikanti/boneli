@@ -1036,7 +1036,7 @@ impl Rig {
 
     /// The rig with `runners` as every build's runners in place of
     /// [`runners`] (#290: the jest row passes jest's templates, which are
-    /// not offered to the agent, ADR-096 D7).
+    /// not offered to the agent, ADR-096 D7; ADR-105, known limit 3).
     pub fn with_runners(mut self, runners: Vec<RunnerPlants>) -> Rig {
         self.runners = runners;
         self

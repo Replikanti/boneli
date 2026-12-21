@@ -3621,6 +3621,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   self-contained `libc.a` is another musl version. Publishing waits for
   all four archives, and a dispatch on any branch, not only `main`,
   rehearses the publish path with a draft release.
+- The jest guard proof, part 2 of #349 (ADR-105, still proposed): the
+  crash plant ends its worker through `process.reallyExit(1)`, which runs
+  no `exit` handler, so a setup file that rewrites `process.exitCode` no
+  longer hides the crash from a guard short of rule (3a) (operator at
+  STOP 2), and it does so at its file's top level, before its suite, so a
+  `reallyExit` replaced only while a case runs cannot hide it either
+  (review run 1 of #389). The rows `exit_handler_hides_rerun` and
+  `really_exit_hides_rerun` pin both (J11 `Crash`). `JEST` stays out of
+  `PLANT_TEMPLATES`: review run 1 of #389 found that no plant can prove
+  from inside the test's process that a file runs in a jest worker (a
+  parent that forks jest, or a setup file that hands the plants another
+  `process`, passes the worker case in band; ADR-105 known limit 3). The
+  proof from outside that process, and the offer, are #397.
 
 ### Changed
 
@@ -3636,6 +3649,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`LeakRefusal::complete`); a `Scan`'s `Debug` prints how many findings
   it kept, never their text. `Canaries::new` strips a leading UTF-8
   byte-order mark before it splits a file into lines.
+- `haste_lists` lists a name without a `.` (#349, ADR-105 D5): under a
+  `""` entry in `moduleFileExtensions` jest lists and runs such a name, so
+  a file a jest suite routes is counted whatever its name; only the rule
+  for files below `.git`, `.hg` and `.sl` stays.
 - `Hidden::new` refuses an oracle path with a run of two or more spaces
   inside a component (`CaseError::OracleSpaceRun`, ADR-100 D2), which L9
   would match only as written.

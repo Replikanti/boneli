@@ -385,6 +385,12 @@ reports are read whole on both legs since.
 Twenty's server specs hold no `test.todo` (read); the rules hold for its
 configuration all the same.
 
+An agent's jest configuration carries its own copy of the guard; the
+environment builder proves that copy by one known answer per rule before
+it adopts the configuration (ADR-105, #349), and does not offer jest to
+the agent until rule (2) is proven from outside the test's process
+(ADR-105, known limit 3; #397).
+
 ### D5. Failure kinds (known limit)
 
 jest-junit writes no `type` on any failure, so ADR-065 D6's map reads every
