@@ -4234,7 +4234,7 @@
    "title": "boneli-shim: output_mirrors_a_closed_reader flaky in the workspace test run",
    "epic": null,
    "order": 167,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "a9e0ed52",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4243,7 +4243,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-21T10:14:41+00:00",
+   "updated_at": "2026-12-21T10:20:26+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -4306,14 +4306,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T19:30:42+00:00",
-   "issue": 15,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "0080c58f",
-   "note": "PR C #395: fix round 2 pushed (618f0a6d). Review run 3 (last) and final QA running, then merge on green CI. Then rows 1-2 (laptop, performance mode)."
-  },
   {
    "at": "2026-12-20T19:41:02+00:00",
    "issue": 398,
@@ -4705,6 +4697,14 @@
    "to": "plan-review",
    "by": "e03f93f2",
    "note": null
+  },
+  {
+   "at": "2026-12-21T10:20:26+00:00",
+   "issue": 409,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "a9e0ed52",
+   "note": null
   }
  ],
  "open": [
@@ -4740,7 +4740,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T10:20:05+00:00",
+ "updated_at": "2026-12-21T10:20:26+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
