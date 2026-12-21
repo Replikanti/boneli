@@ -3573,7 +3573,7 @@
    "owner": "827ff39a",
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": false,
+   "session": true,
    "dispatched": true,
    "parked": null,
    "pr": null,
@@ -4664,7 +4664,7 @@
   403
  ],
  "xopen": [],
- "updated_at": "2026-12-21T02:47:21+00:00",
+ "updated_at": "2026-12-21T02:49:33+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
