@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "accepting",
+   "state": "implementing",
    "owner": "0080c58f",
    "pr": 311,
-   "note": "PR C #395 merged. Rows 1-2 (cal-diy, documenso) scheduled after the 17:00 usage reset on 12-21 on the laptop (performance mode, dispatcher paused, quiet host). Then checkpoint STOP, draw, 18 rows, PR D.",
-   "updated_at": "2026-12-21T10:16:19+00:00",
+   "note": "Rows 1-2 on 12-21 both void with 0 model cost: cal-diy void.host (other tabs' heavy runs mid-row), documenso void.port (agent pod has the fixture's 64 MiB workspace, harness bug). Fix PR in progress, then rerun rows 1-2 with open tabs holding heavy work.",
+   "updated_at": "2026-12-21T18:01:09+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4309,14 +4309,6 @@
   {
    "at": "2026-12-20T23:15:21+00:00",
    "issue": 403,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-20T23:15:21+00:00",
-   "issue": 403,
    "from": "ready",
    "to": "blocked",
    "by": "sync",
@@ -4705,6 +4697,14 @@
    "to": "pr-review",
    "by": "e03f93f2",
    "note": null
+  },
+  {
+   "at": "2026-12-21T18:01:09+00:00",
+   "issue": 15,
+   "from": "accepting",
+   "to": "implementing",
+   "by": "0080c58f",
+   "note": "Rows 1-2 on 12-21 both void with 0 model cost: cal-diy void.host (other tabs' heavy runs mid-row), documenso void.port (agent pod has the fixture's 64 MiB workspace, harness bug). Fix PR in progress, then rerun rows 1-2 with open tabs holding heavy work."
   }
  ],
  "open": [
@@ -4740,7 +4740,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T17:46:53+00:00",
+ "updated_at": "2026-12-21T18:01:09+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
