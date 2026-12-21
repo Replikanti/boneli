@@ -3569,7 +3569,7 @@
    "title": "boneli debug: wire DebugTicket, the gates and the GitHub forge into the CLI",
    "epic": 25,
    "order": 140,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "827ff39a",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3578,7 +3578,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-21T00:05:17+00:00",
+   "updated_at": "2026-12-21T00:51:44+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -4233,14 +4233,6 @@
  "log": [
   {
    "at": "2026-12-20T13:54:22+00:00",
-   "issue": 393,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-20T13:54:22+00:00",
    "issue": 392,
    "from": null,
    "to": "ready",
@@ -4630,6 +4622,14 @@
    "to": "implementing",
    "by": "006c63bc",
    "note": null
+  },
+  {
+   "at": "2026-12-21T00:51:44+00:00",
+   "issue": 338,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "827ff39a",
+   "note": null
   }
  ],
  "open": [
@@ -4666,7 +4666,7 @@
   403
  ],
  "xopen": [],
- "updated_at": "2026-12-21T00:51:41+00:00",
+ "updated_at": "2026-12-21T00:51:44+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
