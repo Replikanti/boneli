@@ -120,14 +120,15 @@ name: oci-acceptance
 # (its prepare, the prepare with a low worker memory limit and two that
 # fail at the tools step) and of the reporter twice.
 # And of ADR-100 (#16, part 6): the benchmark cases end to end
-# (`case::fixture_end_to_end`) build four synthetic cases from a
+# (`case::fixture_end_to_end`) build five synthetic cases from a
 # `file://` repository with the by-hand build's own code, three passes,
-# then run the oracle, decoy, questions and a scripted measured round
-# over them: one more pull of node:22 and postgres:17 into a store of its
-# own (index and manifest of each), 4 more Docker Hub requests, so at most
-# 43 per architecture per run in the main job, read from the test's code
-# as for the jest fixture; `npm ci` through registry.npmjs.org once per
-# prepare, 11 times (4 builds and 7 runs). Its `case::files::` tests run
+# then run two oracle rounds, the decoy and questions controls and three
+# scripted measured rounds over them: one more pull of node:22 and
+# postgres:17 into a store of its own (index and manifest of each), 4 more
+# Docker Hub requests, so at most 43 per architecture per run in the main
+# job, read from the test's code as for the jest fixture; `npm ci` through
+# registry.npmjs.org once per prepare, 12 times (4 builds, the fifth case
+# refused before any prepare, and 8 round runs). Its `case::files::` tests run
 # the case set's file adapter in a user and mount namespace of their own
 # (`unshare -Urm`), with no request.
 # The 1 GiB at-size test (`postgres_data_registered_dump_at_size`,
