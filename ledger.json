@@ -4208,7 +4208,7 @@
    "title": "BuildCase: run the verifier's pod-less rules before the first push",
    "epic": null,
    "order": 166,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "a3ffa65f",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4217,7 +4217,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-21T10:14:41+00:00",
+   "updated_at": "2026-12-21T16:03:43+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4306,14 +4306,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T20:44:31+00:00",
-   "issue": 375,
-   "from": "pr-review",
-   "to": "done",
-   "by": "a33e5866",
-   "note": null
-  },
   {
    "at": "2026-12-20T21:08:52+00:00",
    "issue": 32,
@@ -4705,6 +4697,14 @@
    "to": "implementing",
    "by": "17ae053c",
    "note": null
+  },
+  {
+   "at": "2026-12-21T16:03:43+00:00",
+   "issue": 403,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "a3ffa65f",
+   "note": null
   }
  ],
  "open": [
@@ -4740,7 +4740,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T16:02:03+00:00",
+ "updated_at": "2026-12-21T16:03:43+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
