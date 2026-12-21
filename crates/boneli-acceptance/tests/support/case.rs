@@ -300,10 +300,14 @@ pub enum RepoRule {
     NotGit,
     /// Owned by another user.
     OtherOwner,
-    /// This repository's own git directory, or inside it, by its resolved
-    /// path or by the identity (device and inode) of the directory or of
-    /// any directory above it.
+    /// This repository's git directory: the case path, a directory above
+    /// it, or the git or common directory git resolves at the case path
+    /// is one of this repository's git directories or beneath one, by
+    /// identity (device and inode).
     ThisRepository,
+    /// git resolves no git directory at the case path (the push would
+    /// fail anyway), so the rule above cannot be judged.
+    GitDirUnresolved,
     /// Inside the target directory.
     InsideTarget,
     /// Inside a working tree of this repository.
@@ -323,6 +327,7 @@ impl RepoRule {
             RepoRule::NotGit => "not a git repository",
             RepoRule::OtherOwner => "owned by another user",
             RepoRule::ThisRepository => "this repository's git directory",
+            RepoRule::GitDirUnresolved => "git resolves no git directory there",
             RepoRule::InsideTarget => "inside the target directory",
             RepoRule::InsideWorkingTree => "inside a working tree of this repository",
             RepoRule::InsideCaseSet => "inside the case set",
@@ -406,6 +411,52 @@ pub fn git_dirs(checkout: &Path, env: &[(&str, &OsStr)]) -> Result<Vec<PathBuf>,
     Ok(dirs)
 }
 
+/// The git and common directories git resolves at the case path `dir`,
+/// as a push there would reach them: a `.git` directory, gitfile or link,
+/// a bare directory, a `commondir` file, a moved linked worktree. Run in
+/// a plain environment (no inherited `GIT_*`, no user or system
+/// configuration) and with `dir`'s parent as the ceiling, so git looks
+/// at `dir` alone and never at a repository above it. Resolved; `None`
+/// when git resolves none or its answer is not two existing paths.
+pub fn case_git_dirs(dir: &Path) -> Option<Vec<PathBuf>> {
+    let parent = dir.parent().unwrap_or(dir);
+    let out = Command::new(super::host_git())
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CEILING_DIRECTORIES", parent)
+        .env("LC_ALL", "C")
+        // Inherited, not `/dev/null`, which a root of its own may lack;
+        // rev-parse reads no input.
+        .stdin(std::process::Stdio::inherit())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let lines: Vec<&[u8]> = out
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() != 2 {
+        return None;
+    }
+    lines
+        .into_iter()
+        .map(|l| Path::new(OsStr::from_bytes(l)).canonicalize().ok())
+        .collect()
+}
+
 /// Whether `path` is one of `dirs` or beneath one, by identity: `path` or
 /// a directory above it has the device and inode of one of them, so a
 /// bind mount or another name of a git directory counts too.
@@ -420,11 +471,14 @@ fn within_by_identity(path: &Path, dirs: &[PathBuf]) -> bool {
 
 /// The case repository's rules: `file:///<absolute path>`, a git
 /// repository there (a working tree with `.git`, or a bare repository
-/// with `HEAD` and `objects/`) owned by the user, not this repository's
-/// git directory nor inside it (by identity, [`git_dirs`]), and
+/// with `HEAD` and `objects/`) owned by the user; neither the case path,
+/// a directory above it, nor the git and common directories git resolves
+/// at it ([`case_git_dirs`]) is one of this repository's git directories
+/// ([`git_dirs`]) or beneath one, compared by device and inode; and
 /// resolved outside the target directory, every working tree, the case
-/// set and the work directory. So no case touches a forge, and no build
-/// writes a branch into this repository or a directory it reads.
+/// set and the work directory. So no case touches a forge, and a build
+/// pushes into no git directory that `git rev-parse` gives from this
+/// checkout.
 pub fn repository_rule(url: &RepoUrl, outside: &Outside) -> Result<PathBuf, RepoRule> {
     let path = url
         .as_str()
@@ -444,7 +498,12 @@ pub fn repository_rule(url: &RepoUrl, outside: &Outside) -> Result<PathBuf, Repo
         return Err(RepoRule::OtherOwner);
     }
     let inside = |dir: &Path| resolved.starts_with(dir);
-    if within_by_identity(&resolved, &outside.git_dirs) {
+    let case_git = case_git_dirs(&resolved).ok_or(RepoRule::GitDirUnresolved)?;
+    if within_by_identity(&resolved, &outside.git_dirs)
+        || case_git
+            .iter()
+            .any(|d| within_by_identity(d, &outside.git_dirs))
+    {
         return Err(RepoRule::ThisRepository);
     }
     if inside(&outside.target) {
@@ -699,8 +758,9 @@ pub struct Request {
     /// The job: `triage`, `reproduction`, `root cause` or `fix`.
     pub job: &'static str,
     /// What the runner wrote, field by field: the ticket's key, title and
-    /// body, the base's id and, for a triage after questions, each
-    /// question.
+    /// body, the base's id and, for a triage after questions, the previous
+    /// run's id, its outcome and each question it asked, which the runner
+    /// hands back.
     pub runner: Vec<(&'static str, Vec<u8>)>,
     /// What the request carries back of the agent's own earlier answers:
     /// the test, then the analysis.
@@ -717,11 +777,24 @@ fn runner_fields(ticket: &boneli_domain::Ticket, base: &CommitSha) -> Vec<(&'sta
     ]
 }
 
-fn request(r: &AgentRequest) -> Request {
+/// The parts of one recorded request, split as [`Request`] says. A
+/// triage after questions also carries the previous run's id and its
+/// outcome: the questions comment's reference, raw, for the
+/// `NeedsInformation` outcome the port always hands over, and the
+/// outcome's `Debug` form for any other.
+pub fn request(r: &AgentRequest) -> Request {
     match r {
         AgentRequest::Triage(q) => {
             let mut runner = runner_fields(&q.ticket, &q.base);
             if let Some(previous) = &q.previous {
+                runner.push(("previous run", previous.run.as_str().as_bytes().to_vec()));
+                let outcome = match &previous.outcome {
+                    boneli_domain::Outcome::NeedsInformation { comment } => {
+                        comment.as_bytes().to_vec()
+                    }
+                    other => format!("{other:?}").into_bytes(),
+                };
+                runner.push(("previous outcome", outcome));
                 runner.extend(
                     previous
                         .questions

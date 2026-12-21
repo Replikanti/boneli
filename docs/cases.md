@@ -352,17 +352,22 @@ temporary file and its removal) is never read; the author removes it.
 ### Case repositories
 
 Each case's `[base] repository` must be `file:///<absolute path>`, else
-the case is refused before any fetch, so no case touches a forge: a git
-repository there, bare or with a working tree, owned by the user,
-neither this repository's git directory nor inside it (the git and
-common directories git finds from the checkout, `GIT_DIR` included,
-compared by device and inode, so a bare clone that this checkout is a
-worktree of, a separate git directory and another name or a bind mount
-of one count too), and resolved outside the target directory, every
-working tree of this repository, the case set and the work directory.
+the case is refused before any fetch, so no case touches a forge. There
+must be a git repository there, bare or with a working tree, owned by
+the user and resolved outside the target directory, every working tree
+of this repository, the case set and the work directory. It must not be
+this repository's git directory: neither the path, a directory
+above it, nor the git and common directories git resolves there (run in
+a plain environment, looking at that directory alone; none resolved is
+a refusal) may be one of the git and common directories `git rev-parse`
+gives from this checkout (`GIT_DIR` included) or beneath one, compared
+by device and inode. So a bare clone that this checkout is a worktree
+of, a separate git directory, another name or a bind mount of one, a
+`.git` gitfile or link to one, a `commondir` naming one and a linked
+worktree moved elsewhere count too.
 The build reads each case once: the repository rule and `BuildCase`
 judge the same bytes, so a `case.toml` rewritten while an earlier case
-builds is not built from a repository no rule saw. It must hold the
+builds is not built from a repository no rule saw. The repository must hold the
 case's `[base] commit` reachable from one of its refs (the fetch is by
 id at depth 1) and no branch `boneli/case-<id>-base` or
 `boneli/case-<id>-fixed`. A build pushes exactly those two branches for
@@ -470,9 +475,13 @@ is the operator's duty (D9).
 
 ### The command
 
-Run from the workspace root, so `$PWD/target` is cargo's target
-directory (`bench::cases::documented_command_takes_absolute_paths`
-reads this block and holds its variables to the build's path rule):
+Run from the workspace root. The two binaries are named as
+`$PWD/target/...`, which is where the two `cargo build` lines put them
+when neither `CARGO_TARGET_DIR` nor `build.target-dir` is set; with
+either set, name the binaries under that directory instead (a path
+that names no file is refused when the build reads it).
+`bench::cases::documented_command_takes_absolute_paths` reads this block
+and holds its variables to the build's path rule:
 
 ```sh
 cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl

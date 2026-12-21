@@ -43,7 +43,8 @@ const OWN_ROOT_VAR: &str = "BONELI_ACCEPTANCE_TEST_OWN_ROOT";
 
 /// Runs the test `name` of this binary again with a 1 MiB tmpfs as its
 /// root, in a user and mount namespace (`unshare -Urm`), with the host's
-/// `/usr` and `/proc` bound in. Says whether this is that run; the outer
+/// `/usr`, `/proc` and `/dev/null` bound in (git opens `/dev/null` at
+/// start). Says whether this is that run; the outer
 /// one has checked that it ran and passed. As `boneli-cli`'s host tests
 /// do it.
 fn in_own_root(name: &str) -> bool {
@@ -54,7 +55,8 @@ fn in_own_root(name: &str) -> bool {
     let scratch = Scratch::new(&format!("case-root-{tag}"));
     let script = format!(
         "set -eu; mount -t tmpfs -o size=1m,mode=0755 none \"$1\"; cd \"$1\"
-        mkdir usr proc; mount --rbind /usr usr; mount --rbind /proc proc
+        mkdir usr proc dev; mount --rbind /usr usr; mount --rbind /proc proc
+        : > dev/null; mount --bind /dev/null dev/null
         for l in bin lib lib64; do ln -s usr/$l $l; done
         : > test; mount --bind \"$2\" test
         exec chroot . /test --exact {name} --ignored --nocapture"
@@ -342,6 +344,7 @@ fn a_bind_mount_of_the_git_directory_is_refused() {
             .create(dir)
             .expect("a git directory");
         fs::create_dir(dir.join("objects")).expect("objects/");
+        fs::create_dir(dir.join("refs")).expect("refs/");
         fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
     };
     bare(Path::new("/repo.git"));

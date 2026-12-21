@@ -13,20 +13,20 @@ use std::path::{Path, PathBuf};
 
 use boneli_app::{
     BuildCaseError, BuildOutcome, Built, Case, CaseRefusal, CaseRig, CaseRigs, CaseView, Cases,
-    CasesError, ControlAnswers, FaultOrigin, GitCall, RepoUrl, RigCall, RigFailure, SourceStamp,
-    VerifierCall,
+    CasesError, ControlAnswers, FaultOrigin, GitCall, PreviousTriage, RepoUrl, RigCall, RigFailure,
+    SourceStamp, TriageRequest, VerifierCall,
 };
 use boneli_cases_toml::TomlCases;
-use boneli_domain::{CaseId, CommitSha, GateFailure};
+use boneli_domain::{CaseId, CommitSha, GateFailure, Outcome, RunId, Ticket, TicketSource};
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
-use boneli_memory::{MemoryGit, StepClock};
+use boneli_memory::{AgentRequest, MemoryGit, StepClock};
 
 use crate::support::bench::inputs::{DirFacts, OutDir, checkout_and_target, out_dir_problem};
 use crate::support::case::{
     BuildLine, CASE_VAR, CASES_VAR, CaseInputError, Ended, LineOutcome, MAX_PATH_BYTES, Outside,
     RepoRule, Request, RigEntry, Rule, RunDir, Step, WORK_VAR, Wrote, build_cases_with, case_lines,
     case_set_dir, check_case, counts_line, end_lines, git_dirs, git_open_failure, leak,
-    next_report, open_inputs, path_var, repository_rule, scrub, work_names, write_report,
+    next_report, open_inputs, path_var, repository_rule, request, scrub, work_names, write_report,
 };
 use crate::support::egress::EGRESS_VAR;
 use crate::support::{SHIM_VAR, Scratch, fixture_git};
@@ -370,17 +370,26 @@ fn case_repository_must_be_a_local_file_url() {
         open_inputs(&get, &dirs.checkout.path(""), &dirs.target.path("")).expect("the inputs");
     let outside = Outside::of(&inputs, &dirs.checkout.path(""), &dirs.target.path(""));
     let git = |dir: &Path| {
-        fs::create_dir_all(dir.join(".git")).expect("a .git");
+        fs::create_dir_all(dir).expect("mkdir");
+        fixture_git(dir, &["init", "-q"]);
     };
     let repo = dirs.base.path("repo");
     git(&repo);
     let bare = dirs.base.path("bare.git");
-    fs::create_dir_all(bare.join("objects")).expect("objects");
-    fs::write(bare.join("HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
+    fs::create_dir(&bare).expect("mkdir");
+    fixture_git(&bare, &["init", "-q", "--bare"]);
+    // A `.git` git reads no repository from: its git directory cannot be
+    // judged, so it is refused.
+    let empty = dirs.base.path("empty");
+    fs::create_dir_all(empty.join(".git")).expect("an empty .git");
     let url = |text: String| RepoUrl::new(text);
     let check = |text: String| repository_rule(&url(text), &outside);
     assert!(check(format!("file://{}", repo.display())).is_ok());
     assert!(check(format!("file://{}", bare.display())).is_ok());
+    assert_eq!(
+        check(format!("file://{}", empty.display())),
+        Err(RepoRule::GitDirUnresolved)
+    );
     // A repository of another user: the same one, read as if the user's
     // uid were one more than its owner's.
     let mut other = outside.clone();
@@ -428,6 +437,8 @@ fn case_repository_must_be_a_local_file_url() {
         RepoRule::Missing,
         RepoRule::NotGit,
         RepoRule::OtherOwner,
+        RepoRule::ThisRepository,
+        RepoRule::GitDirUnresolved,
         RepoRule::InsideTarget,
         RepoRule::InsideWorkingTree,
         RepoRule::InsideCaseSet,
@@ -956,10 +967,16 @@ fn recovery_commands_run_from_a_plain_shell() {
     assert_eq!(plain_push.status.code(), Some(128));
 }
 
-/// This repository's git directory is never a case repository, in every
-/// layout git has, compared by identity (finding 3 of review run 1: a bare
-/// clone this checkout is a worktree of, a separate git directory and
-/// `GIT_DIR` passed every rule).
+/// A case repository is refused when the case path, a directory above it,
+/// or the git or common directory git resolves at it is one of the git
+/// directories `git rev-parse` gives from this checkout or beneath one,
+/// compared by device and inode. Checkouts: a plain clone, a linked
+/// worktree, a worktree of a bare clone, a separate git directory,
+/// `GIT_DIR`. Case paths: the git directory itself, a repository inside
+/// it, a link to it, and four that only git's own resolution tells: a
+/// `.git` gitfile and a `.git` link to it, a directory whose `commondir`
+/// names it, and a linked worktree moved with `mv` (finding 3 of review
+/// run 1, finding 1 of review run 2).
 #[test]
 fn case_repository_is_never_this_repositorys_git_directory() {
     let dirs = Dirs::new("this-repo", &["case-0001"]);
@@ -989,6 +1006,25 @@ fn case_repository_is_never_this_repositorys_git_directory() {
     git(&root, &["init", "-q", "--bare", "other.git"]);
     fs::create_dir(root.join("plainwd")).expect("a directory without .git");
     symlink(root.join("bare.git"), root.join("alias.git")).expect("a link");
+    // The forms only git's resolution at the case path tells.
+    let plain_git = root.join("plain/.git");
+    fs::create_dir(root.join("pointer")).expect("mkdir");
+    fs::write(
+        root.join("pointer/.git"),
+        format!("gitdir: {}\n", plain_git.display()),
+    )
+    .expect("a gitfile");
+    fs::create_dir(root.join("linkwd")).expect("mkdir");
+    symlink(&plain_git, root.join("linkwd/.git")).expect("a .git link");
+    fs::create_dir_all(root.join("cd.git/objects")).expect("mkdir");
+    fs::write(root.join("cd.git/HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
+    fs::write(
+        root.join("cd.git/commondir"),
+        format!("{}\n", plain_git.display()),
+    )
+    .expect("commondir");
+    git(&root.join("plain"), &["worktree", "add", "-q", "../wt"]);
+    fs::rename(root.join("wt"), root.join("moved")).expect("mv");
     let url = |dir: &str| RepoUrl::new(format!("file://{}", root.join(dir).display()));
     let env_git = root.join("env.git");
     for (checkout, case, env) in [
@@ -997,6 +1033,10 @@ fn case_repository_is_never_this_repositorys_git_directory() {
         ("bw", "bare.git", None),
         ("bw", "bare.git/inner.git", None),
         ("bw", "alias.git", None),
+        ("plain", "pointer", None),
+        ("plain", "linkwd", None),
+        ("plain", "cd.git", None),
+        ("plain", "moved", None),
         ("sep", "sep.git", None),
         ("plainwd", "env.git", Some(env_git.as_os_str())),
     ] {
@@ -1090,6 +1130,11 @@ fn leak_scan_reads_raw_bytes_and_compares_echoes() {
         let mut shorter = clean.clone();
         shorter.echoed[k].1.pop();
         assert!(leak(&shorter, &hidden, &wrote).is_some(), "{part} cut");
+        // Same length, one byte changed.
+        let mut changed = clean.clone();
+        changed.echoed[k].1[0] ^= 0x20;
+        assert_eq!(changed.echoed[k].1.len(), clean.echoed[k].1.len());
+        assert!(leak(&changed, &hidden, &wrote).is_some(), "{part} changed");
     }
     for key in [
         b"CASE-".as_slice(),
@@ -1368,13 +1413,78 @@ fn head_alone_is_no_bare_repository() {
     let inputs =
         open_inputs(&get, &dirs.checkout.path(""), &dirs.target.path("")).expect("the inputs");
     let outside = Outside::of(&inputs, &dirs.checkout.path(""), &dirs.target.path(""));
-    let dir = dirs.base.path("head.git");
+    // Inside another repository's working tree: git must not resolve
+    // that repository from here.
+    let outer = dirs.base.path("outer");
+    fs::create_dir(&outer).expect("mkdir");
+    fixture_git(&outer, &["init", "-q"]);
+    let dir = outer.join("head.git");
     fs::create_dir(&dir).expect("mkdir");
     fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
     let url = RepoUrl::new(format!("file://{}", dir.display()));
     assert_eq!(repository_rule(&url, &outside), Err(RepoRule::NotGit));
     fs::create_dir(dir.join("objects")).expect("objects/");
+    // `HEAD` and `objects/` pass this rule; git wants `refs/` too.
+    assert_eq!(
+        repository_rule(&url, &outside),
+        Err(RepoRule::GitDirUnresolved)
+    );
+    fs::create_dir(dir.join("refs")).expect("refs/");
     assert!(repository_rule(&url, &outside).is_ok());
+}
+
+/// A triage after questions: the previous run's id, its outcome's
+/// reference and each question are scanned as the runner hands them back
+/// (finding 2 of review run 2).
+#[test]
+fn a_triage_after_questions_is_scanned() {
+    let ticket = Ticket {
+        source: TicketSource::GitHub,
+        key: String::from("CASE-1"),
+        title: String::from("A total is short"),
+        body: String::from("The total misses an amount."),
+    };
+    let base = CommitSha::parse("1234567890abcdef1234567890abcdef12345678").expect("a sha");
+    let triage = AgentRequest::Triage(TriageRequest {
+        ticket,
+        base,
+        previous: Some(PreviousTriage {
+            run: RunId::new(String::from("run-7")),
+            outcome: Outcome::NeedsInformation {
+                comment: String::from("comment-3"),
+            },
+            questions: vec![String::from("Which \"total\"?"), String::from("a\tb")],
+        }),
+    });
+    let recorded = request(&triage);
+    let field = |name: &str| -> Vec<Vec<u8>> {
+        recorded
+            .runner
+            .iter()
+            .filter(|(f, _)| *f == name)
+            .map(|(_, b)| b.clone())
+            .collect()
+    };
+    assert_eq!(
+        field("question"),
+        [b"Which \"total\"?".to_vec(), b"a\tb".to_vec()]
+    );
+    assert_eq!(field("previous run"), [b"run-7".to_vec()]);
+    assert_eq!(field("previous outcome"), [b"comment-3".to_vec()]);
+    let wrote = Wrote::default();
+    assert_eq!(leak(&recorded, &[b"elsewhere".to_vec()], &wrote), None);
+    for (hidden, name) in [
+        (b"\"total\"".as_slice(), "question"),
+        (b"a\tb", "question"),
+        (b"run-7", "previous run"),
+        (b"comment-3", "previous outcome"),
+    ] {
+        assert_eq!(
+            leak(&recorded, &[hidden.to_vec()], &wrote),
+            Some(format!("the triage request's {name} holds hidden value 0")),
+            "{name}"
+        );
+    }
 }
 
 /// The run directory is the user's alone (B3 of QA run 1).

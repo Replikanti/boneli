@@ -1664,15 +1664,20 @@ test with private inputs named by variables, run by no workflow.
 - **Case repositories.** Every case's `[base] repository` must be
   `file:///<absolute path>`, else refused before any fetch, so no case
   touches a forge: a git repository, bare or not, owned by the user,
-  neither this repository's git directory nor inside it (the git and
-  common directories `git rev-parse` gives from the checkout, `GIT_DIR`
-  included, compared by device and inode: a plain clone, a linked
-  worktree, a bare clone with worktrees, a separate git directory, a
-  link or a bind mount of one), resolved outside the target directory,
+  not this repository's git directory: neither the case path, a
+  directory above it, nor the git and common directories git resolves
+  at it (`case_git_dirs`: no inherited `GIT_*`, no user or system
+  configuration, the path's parent as ceiling; none resolved is a
+  refusal) may be one of the git and common directories `git rev-parse`
+  gives from the checkout (`git_dirs`, `GIT_DIR` included) or beneath
+  one, compared by device and inode (tested: a plain clone, a linked
+  worktree, a bare clone with worktrees, a separate git directory,
+  `GIT_DIR`; as case paths a link, a bind mount, a `.git` gitfile and a
+  `.git` link, a `commondir`, a moved linked worktree), resolved outside the target directory,
   every working tree, the case set and the work directory. The build
   reads each case once (`check_case`): the repository rule judges the
   case `BuildCase` then builds, so a case rewritten between two reads is
-  not built from a repository no rule saw. It holds the case's `[base] commit`
+  not built from a repository no rule saw. The repository holds the case's `[base] commit`
   reachable from one of its refs (the fetch is by id at depth 1) and no
   branch `boneli/case-<id>-base` or `boneli/case-<id>-fixed`, which
   `BuildCase` checks. The build creates exactly those two branches per
@@ -2075,7 +2080,11 @@ test with private inputs named by variables, run by no workflow.
   more (the repository rule's layouts and identity, the read once, the
   leak scan's raw bytes and echoes, calibration and the oracle's
   replacement, the printed and private lines, the input rules' order and
-  resolution), each failing a test; the pull request lists each with
+  resolution), each failing a test, and review run 2 and QA's recheck
+  eight more (the git directories resolved at the case path, the scan of
+  a triage after questions, the echo compare), each failing a test but
+  one that cannot change the outcome (dropping `--git-dir`, which always
+  lies inside the common directory); the pull request lists each with
   the tests that failed.
   The ADR is accepted on both `oci-acceptance` legs of that pull request
   (run 50702559199): `case::fixture_end_to_end` and the three
