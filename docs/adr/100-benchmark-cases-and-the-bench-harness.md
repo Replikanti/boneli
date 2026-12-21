@@ -3,7 +3,7 @@
 - Status: proposed
 - Date: 2026-12-18
 
-#16, parts 1 to 5 of 6. The benchmark (ARCHITECTURE "Benchmark") runs
+#16, parts 1 to 6. The benchmark (ARCHITECTURE "Benchmark") runs
 the debugger over cases and scores it against a hidden part of each case.
 A case is a directory with a visible part (ticket, base commit,
 repository, replica configuration) and a hidden part (one new test file
@@ -15,8 +15,9 @@ nothing from after the base commit; part 2 decides the case model and the
 leakage rules over the visible text (D2 to D4); part 3 decides the format
 on disk and the `Cases` port (D5); part 4 decides `BuildCase` and its
 validation (D6, D7); part 5 decides `RunBench`, its metrics, rounds and
-the aggregate (D8 to D10). The roots that run a round on real adapters
-(D11) follow in part 6, in the pull request that implements them.
+the aggregate (D8 to D10); part 6 decides the by-hand build of an
+operator's case set and the case rigs on real adapters (D11), and runs
+the cases end to end.
 
 ## Context
 
@@ -1198,16 +1199,27 @@ probe, the estimate of ADR-084 D3 that ADR-091 D5 keeps), so the two
 fix gates take up to 2 × 2,425.5 s = 4,851 s, 80.85 minutes, beyond the
 prepare, plus the pre-check, one pod with one run of the oracle, for
 which no Cal.diy figure exists (ADR-065 D8 times the reproduction gate on
-its fixture only, 1.50 to 2.61 s); derived, not measured, and part 6
-measures a fixture case. No step has a deadline of its own: every pod
-command is bounded by its configuration's limits.
+its fixture only, 1.50 to 2.61 s); derived, not measured. On the
+fixture replica part 6 measured it (`case::fixture_end_to_end`, one
+run on the x86_64 dev host on 2026-12-21): the pre-check took 1.4 to
+2.0 s and each fix gate 8.8 to 10.7 s; a case built in 20.3 to 23.2 s
+with a warm image store and 82.7 s with an empty one, 63.2 s of that
+the first prepare with the two image pulls. No step has a deadline of
+its own: every pod command is bounded by its configuration's limits.
 
 **Kinds of case.** An injected bug is the same format with
 `injection.diff` in place of `fix.diff`. A data bug is written as an
 injection into a data file the tree holds and the replica's data steps
 load, so the bad record is citable and its truth is a span of that file.
 That is how an author writes such a case; nothing checks that the
-injection touches a file a data step loads.
+injection touches a file a data step loads. The file must be one that
+ADR-108 D1 counts as code (a module that holds the records), not a
+`.json`, `.sql` or other data file: the original fix of such a case
+reverts the injection, and a fix whose changes outside the oracle are
+all data fails the fix gate (ADR-108, D2), so the case is refused at
+its first fix gate, after both pushes. Part 6 found this on the real
+adapters: its data case with the record in `data/limits.json` was
+refused so, and builds with the record in `data/limits.js`.
 
 **What the rules do not catch.** A case whose visible text leaks in a way
 D3 lists as a miss; an oracle that tests the fix's form or another bug
@@ -1241,6 +1253,11 @@ with probability f, so a case that should not build:
   0.21 % (1 in 484).
 - A cause per run passes with f × (f³(1−f)³)² = f⁷(1−f)⁶, at most
   (7/13)⁷(6/13)⁶ ≈ 0.013 % (1 in 7,882).
+
+**Measured** on the fixture replica (`case::fixture_end_to_end`, one run
+on the x86_64 dev host on 2026-12-21): the pre-check took 1.4 to 2.0 s
+and each fix gate 8.8 to 10.7 s, against up to 2,425.5 s derived for a
+fix gate on a Cal.diy-sized replica (D6).
 
 **Why two fix gates.** One would admit a pod-wide coin at f³(1−f)²,
 at most (3/5)³(2/5)² ≈ 3.5 % (1 in 29). A third would lower 0.21 % to
@@ -1550,6 +1567,12 @@ Cal.diy-sized replica (D6), derived, not measured. A case retried after
 a `Host` failure keeps its preparation and opens a second rig, whose
 root prepares the replica again. Measured on the corpus (two cases, in
 memory): 154 port calls for a measured round, 166 for an oracle round.
+Measured on the fixture replica (`case::fixture_end_to_end`, one run on
+the x86_64 dev host on 2026-12-21, warm image store): the oracle round
+over three built cases took 74.3 s, the decoy on one case 10.0 s, the
+questions control on one case 0.8 s (its prepare only, no verifier call)
+and a measured round with a scripted agent over two cases 14.8 s; one
+case's rig, from its open to its close, 0.7 to 26.0 s.
 
 **What a failure leaves behind.** A round ends with an error only on a
 read error other than `Stale`, a leakage finding, a git failure while
@@ -1586,6 +1609,114 @@ its tests in `tests/run_bench.rs`, and
 `run_bench_scoring_inputs_pass_the_real_verifier`. The real rigs
 (`PodCaseRigs`), the root that runs a round on them and the acceptance
 case are part 6's (D11).
+
+### D11. The by-hand build of an operator's case set
+
+Building a case needs no model: `BuildCase` calls only the rig's
+verifier (D6, `build_case_asks_no_agent_or_forge`). So the operator
+builds private cases now, as ADR-078's onboarding rows run: an ignored
+test with private inputs named by variables, run by no workflow.
+
+- **Entry and CI.** `bench::build_cases` in the
+  `boneli_acceptance_claude_code` target, which no workflow runs with
+  `--ignored` (ADR-078's mechanism, beside `bench::row`), calls
+  `support::case::build_cases_with`, which `case::fixture_end_to_end`
+  runs in `oci-acceptance` on both legs with its own variables. A
+  missing variable fails the test, naming it, before anything is read;
+  no workflow sets these, so even a run in CI by mistake reads no case.
+- **Inputs.** `BONELI_BENCH_CASES`, the case set: absolute, at most
+  4,095 bytes (`PATH_MAX` less its NUL), a directory of mode 0700 owned
+  by the user and not a symlink, resolved outside the target directory
+  and every working tree of this repository (ADR-078 D8's
+  `working_trees`, so no `git add -A` here can stage a case), then D5's
+  root rules (`TomlCases::open`, the ancestor rule among them).
+  `BONELI_BENCH_WORK`, the work directory: ADR-078 D8's out-directory
+  rules, the same length bound, and an exclusive `FileLock` on
+  `<work>/lock`, so two builds never share one. Neither directory may
+  lie inside the other. `BONELI_BENCH_CASE` (optional): exactly one
+  `CaseId`, an id the set lacks refused before any fetch; without it,
+  every case in ascending id order. Plus the pod tests'
+  `BONELI_SHIM_BINARY`, `BONELI_EGRESS_BINARY` and
+  `BONELI_SYS_TEST_CGROUP=self`. A refusal names the variable and the
+  rule, never a value (ADR-078 D4); every file read is under D5's caps.
+- **Case repositories.** Every case's `[base] repository` must be
+  `file:///<absolute path>`, else refused before any fetch, so no case
+  touches a forge: a git repository, bare or not, owned by the user,
+  resolved outside the target directory, every working tree, the case
+  set and the work directory. It holds the case's `[base] commit`
+  reachable from one of its refs (the fetch is by id at depth 1) and no
+  branch `boneli/case-<id>-base` or `boneli/case-<id>-fixed`, which
+  `BuildCase` checks. The build creates exactly those two branches per
+  case that passes every rule of the core, create-only (ADR-014 D1), and
+  never moves or deletes a ref. Cases may share a repository.
+- **The rigs.** `PodCaseRigs` opens a case's rig from the case's
+  replica configuration as an operator configuration: the egress hosts
+  it asks for, one session of the real proxy for its prepare
+  (`boneli-egress-process` through the `Egress` port), the prepare on the
+  base's snapshot, then `ReplicaVerifier` over `GitCli`
+  (`Transports::HttpsAndFile`, no credentials), the pod adapter over
+  `OciImageStore` (signatures off, as in every acceptance root,
+  ADR-032), `LinuxSandbox` with the static shim and `PostgresData`;
+  `close` releases the prepared layer. With no control and no measured
+  agent the rig's agent is `NoAgent`, which fails every job without a
+  call, and its forge `MemoryForge`.
+- **What it writes and prints.** Into the case set only
+  `<id>/built.toml` of each built case, through `Cases::write_built`
+  (create-only). Into the work directory: `store/`, the image cache kept
+  between builds under ADR-025's budget; one run directory
+  `run-<pid>/` holding the sandbox root, a copy of the shim and one git
+  root per case, the git root removed when its case ends and the
+  directory when the run ends, a panic included, the next run removing
+  one whose process is gone; and the private report `build-<n>.txt`
+  (mode 0600, a new file, `n` one above the highest), which maps each
+  case's ordinal to its id and holds each failure's step and text. The
+  terminal gets one line per case and step (`case <k> of <n>`, step,
+  outcome, seconds) from a type of enums and numbers only (`BuildLine`),
+  then the counts per end: no id, path, commit id or text, so the output
+  may be pasted into a public pull request (`build_lines_name_no_case`
+  prints two case sets whose ids and texts differ and requires equal
+  lines). An error opening the root's adapters names each path beneath a
+  named directory or binary as `<VARIABLE>` (`root_errors_name_no_path`).
+  The test fails at the end, after every case ran, when a case ended
+  other than built or already built.
+- **Repeat runs.** A built case whose sources are unchanged is already
+  built and costs one read: no fetch, no pod, so a repeat run builds
+  only what is new. A case edited after its build is stale and runs
+  nothing; the operator removes its `built.toml` and both branches. A
+  case refused by a rule of the core has pushed nothing and builds on
+  the next run once corrected. A case refused after the pushes (the
+  oracle passes on the base, a fix gate fails, or one of the verifier's
+  own rules that need no pod refuses it) keeps its branches and gets no
+  `built.toml`; its next run is already pushed (a depth-1 fetch, the
+  core's rules and the refused push) and goes no further until the
+  branches are deleted (`docs/cases.md`) or the case gets a new id. The
+  build never deletes a branch or a `built.toml`. A refusal by the
+  verifier's rules that need no pod costs two pushed branches, and for
+  the fix's rules one pod; running them before the first push needs an
+  entry into the verifier that opens no pod (#403).
+- **Nothing left open.** The rig closes on every path (D6), the verifier
+  closes its pods (ADR-065), the egress proxy lives for one prepare, a
+  case's git root goes when the case ends and the run directory when the
+  run ends. A killed test can leave pods, whose anchors outlive a killed
+  runner until `cgroup.kill` (ADR-042 D3); the documented command runs
+  in a named scope, which `systemctl --user stop boneli-case-build.scope`
+  ends, and the next run removes the dead run's directory.
+- **Calibration.** A calibration round over the set runs on the same
+  wiring; running it on the measured round's host and before that round
+  is the operator's duty (D9). It has no by-hand entry yet: it needs a
+  private place for per-case scores and the round's event and evidence
+  stores.
+- **Time.** Measured on the x86_64 dev host on 2026-12-21: the by-hand
+  build of a synthetic set of two fixture cases (one real, one
+  injected) took 82.9 s with an empty image store, 55.5 s of it the first
+  prepare with the two image pulls, and 0.04 s when run again with both
+  already built; in `case::fixture_end_to_end` the first pass over four
+  cases (three built, one refused at the pre-check) took 129.4 s and the
+  two later passes 0.2 s each. A case on a Cal.diy-sized replica takes,
+  derived and not measured, its prepare (the install took 85.1 to
+  165.0 s, ADR-058, the seal 24.6 s on CI, ADR-064), the pre-check and
+  two fix gates of up to 2,425.5 s each (D6), about 82 minutes beyond the
+  prepare.
 
 ## Consequences
 
@@ -1857,6 +1988,37 @@ case are part 6's (D11).
   on the fixed commit) and one more fix gate than the run's own, a fix
   gate taking up to 2,425.5 s on a Cal.diy-sized replica (D6, D9,
   derived).
+- Part 6 adds the case rigs on real adapters and the by-hand build of
+  D11 to `boneli-acceptance` (`tests/support/case.rs`, `bench::build_cases`
+  and its rules' tests in `bench::cases::`), and
+  `case::fixture_end_to_end` in the sandbox target: a `file://`
+  repository from the node fixture with a later commit, a tag, a branch
+  and a note, four synthetic cases (a real one in set A; an injected
+  comparison, an injected record and an oracle that passes on the base
+  in set B), built three times and run by the oracle, decoy, questions
+  and a scripted measured round on the real verifier and pods. It
+  requires that no request an agent got holds a hidden value of its
+  case in the part the runner wrote, that no built base's branch or
+  snapshot holds an object only the later commit has, that the case set
+  gains only one `built.toml` per built case, and that no pod, prepared
+  layer, sealing layer, egress proxy, git root or run directory is left.
+  It covers an agent file at the oracle's path that is not the run's
+  test (`oracle-path`) and a test git refuses on the fixed commit
+  (`test-path`) on a real repository. The amendment after part 3, item
+  14, adds `case::files::`, which run themselves in a root of their own
+  under `unshare -Urm`: a directory of the same inode number on a second
+  tmpfs bound over the case set's root and taken off again while it is
+  opened, which only the root's device compare refuses (Q06 now turns a
+  test red); a tmpfs over a case's `oracle/` and over a whole case
+  directory, each refused as crossing a mount point at the first open;
+  and a case set on a full tmpfs, where the record's write fails and
+  `write_built` must leave no temporary file (Q35 and a write error
+  ignored now turn it red). The read's device compare (Q09) stays green
+  when dropped: both of its opens resolve beneath one directory
+  descriptor with `RESOLVE_NO_XDEV`, so no second file system can be
+  reached. Part 6's own rules, bounds, orders and leftovers were switched
+  off by hand one at a time, 47 breaks: 46 failed a test, the one that
+  passes is Q09; the pull request lists each with the tests that failed.
 
 ## Alternatives considered
 

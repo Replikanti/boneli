@@ -71,6 +71,13 @@ boneli-workspace.workspace = true
 # crates, no new external edge.
 boneli-toml.workspace = true
 boneli-private-dir.workspace = true
+# The benchmark cases end to end (#16 part 6, ADR-100 D10 and D11): the
+# case set adapter on disk, which the by-hand build reads and writes the
+# build records into, and the in-memory agent and forge a case rig hands
+# `BuildCase` and `RunBench` (a control's answers or a scripted agent, no
+# model). Adapters, no new external edge.
+boneli-cases-toml.workspace = true
+boneli-memory.workspace = true
 
 # The pod test is `boneli_acceptance_sandbox` so that the host-setup
 # AppArmor glob (CLAUDE.md) can name its binary without matching every

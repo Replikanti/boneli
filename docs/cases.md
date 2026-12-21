@@ -302,6 +302,164 @@ git push <case repository> --delete boneli/case-<id>-fixed
 One `git push` that names both fails when the fixed branch is missing
 and deletes nothing.
 
+## Building a case set by hand
+
+Building a case calls no model: `BuildCase` asks only the rig's verifier
+(ADR-100, D6). So the operator builds a private case set now with
+`boneli-acceptance`'s `bench::build_cases` (ADR-100, D11), an ignored
+test that no workflow runs, as ADR-078's onboarding rows run. It builds
+every case of the set in ascending id order, or the one case
+`BONELI_BENCH_CASE` names, each on the pod adapter with the fixture
+host's needs (the host tests in `CLAUDE.md`). The same code,
+`support::case::build_cases_with`, builds a synthetic set in
+`case::fixture_end_to_end`, which `oci-acceptance` runs on both
+architectures with its own variables.
+
+### Inputs
+
+| Variable | What | Rules |
+|----------|------|-------|
+| `BONELI_BENCH_CASES` | the case set's root | absolute, at most 4,095 bytes; a directory of mode 0700 owned by the user, not a symbolic link; resolved, outside the target directory and every working tree of this repository; then the root rules above |
+| `BONELI_BENCH_WORK` | the work directory | ADR-078 D8's out-directory rules (absolute, at most 4,095 bytes, a directory of mode 0700 owned by the user, not a symbolic link, resolved outside the target directory and every working tree), and a lock on `<work>/lock` that one build holds at a time |
+| `BONELI_BENCH_CASE` | one case (optional) | a case id the set holds; unset or empty for every case |
+| `BONELI_SHIM_BINARY`, `BONELI_EGRESS_BINARY` | the static shim and the egress proxy | as for the pod tests |
+
+Neither directory may lie inside the other. `BONELI_SYS_TEST_CGROUP=self`
+comes from the command below. A missing variable fails the test, naming
+it, before anything is read: the shim's and the proxy's first, then the
+case set's, the work directory's and the case id's form, then the
+directories' rules, the lock, that neither lies inside the other, the
+set's listing and the id. A refusal
+names the variable and the rule, never the value.
+
+The case set's root must exist, be owned by the user and have no group
+or other permission bit, and sit on a file system with hard links, which
+`write_built` uses to write `built.toml` create-only (ADR-100, D5). A
+`.built.toml.tmp-*` file left in a case directory (by a crash between the
+temporary file and its removal) is never read; the author removes it.
+
+### Case repositories
+
+Each case's `[base] repository` must be `file:///<absolute path>`, else
+the case is refused before any fetch, so no case touches a forge: a git
+repository there, bare or with a working tree, owned by the user,
+resolved outside the target directory, every working tree of this
+repository, the case set and the work directory. It must hold the
+case's `[base] commit` reachable from one of its refs (the fetch is by
+id at depth 1) and no branch `boneli/case-<id>-base` or
+`boneli/case-<id>-fixed`. A build pushes exactly those two branches for
+each case that passes every rule of the core (above), create-only
+(ADR-014, D1), and never moves or deletes a ref. Cases may share a
+repository.
+
+A data bug is written into a file that ADR-108 D1 counts as code (a
+module that holds the records, such as `data/limits.js`), not into a
+`.json`, `.sql` or other data file: a fix whose changes outside the
+oracle are all data cannot have fixed anything a module could, so the
+fix gate fails it (ADR-108, D2) and the case is refused at its first fix
+gate, after both pushes. `case::fixture_end_to_end` builds its data case
+that way.
+
+### What it writes and prints
+
+Into the case set only `<id>/built.toml` of each built case. Into the
+work directory: `store/`, the image cache, kept between builds under its
+budget (ADR-025); `run-<pid>/`, the run's sandbox root, a copy of the
+shim and one git root per case, each git root removed when its case
+ends and the directory when the run ends, a panic included (the next
+run removes one whose process is gone); and the private report
+`build-<n>.txt`, a new file of mode 0600 numbered one above the highest
+there, which maps each case's number to its id and holds each failure's
+text. The terminal gets one line per case and step, then the counts:
+
+```
+case build: case 1 of 2: repository: ok, 0.0 s
+case build: case 1 of 2: prepare: ok, 55.5 s
+case build: case 1 of 2: reproduction: ok, 1.1 s
+case build: case 1 of 2: fix gate 1: ok, 5.9 s
+case build: case 1 of 2: fix gate 2: ok, 6.0 s
+case build: case 1 of 2: close: ok, 0.0 s
+case build: case 1 of 2: build: built, 68.8 s
+case build: case 2 of 2: repository: ok, 0.0 s
+case build: case 2 of 2: prepare: ok, 0.4 s
+case build: case 2 of 2: reproduction: ok, 1.1 s
+case build: case 2 of 2: fix gate 1: ok, 6.0 s
+case build: case 2 of 2: fix gate 2: ok, 6.1 s
+case build: case 2 of 2: close: ok, 0.0 s
+case build: case 2 of 2: build: built, 14.0 s
+case build: cases 2: built: 2
+case build: the private report is build-1.txt in the work directory
+```
+
+A step's `ok` says that the call returned, not what it found; the
+`build` line gives the case's end, and most ends other than built name
+in brackets whose they are to act on (`(author)`, `(operator)`,
+`(host)`). The lines come from a type of numbers and enums only, so
+they hold no id, path, commit or text and may be pasted into a public
+pull request. An error before the first case names the variable and the
+rule; one from opening the adapters names each path beneath a named
+directory or binary as `<VARIABLE>`. The test fails at the end, after
+every case ran, when a case ended other than built or already built.
+
+### Repeat runs
+
+A built case whose sources are unchanged is `already built` and costs
+one read: no fetch, no pod. A case edited after its build is `stale` and
+runs nothing; remove its `built.toml` and both its branches to build it
+again. A case refused by the core's rules has pushed nothing and builds
+on the next run once corrected. A case refused after the pushes (the
+oracle passes on the base, a fix gate fails, or one of the verifier's
+own rules that need no pod refuses it) keeps its branches and gets no
+`built.toml`; its next run is `already pushed` and goes no further
+until the branches are deleted with the commands of "Building a case"
+above or the case gets a new id. The build never deletes a branch or a
+`built.toml`.
+
+The verifier's rules that need no pod run after both pushes, so a case
+they refuse costs two pushed branches, and a refusal by the fix's rules
+(its paths, the excluded files, the configuration names) also the
+pre-check's pod. Running them before the first push needs an entry into
+the verifier that opens no pod: #403.
+
+### Nothing left open
+
+The rig closes on every path, the verifier closes its pods, the egress
+proxy lives for one prepare. A killed test can leave pods, whose anchors
+outlive it; the command runs in the named scope `boneli-case-build`, so
+`systemctl --user stop boneli-case-build.scope` ends them, and the next
+run removes the dead run's directory.
+
+A calibration round over the set (an oracle round, ADR-100 D9) runs on
+the same wiring, `support::case`'s root; it has no by-hand entry yet.
+Running it on the host of the measured round, and before that round,
+is the operator's duty (D9).
+
+### The command
+
+```sh
+cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl
+cargo build --release --locked -p boneli-egress
+systemd-run --user --scope -q -p Delegate=yes --unit=boneli-case-build \
+  env BONELI_SYS_TEST_CGROUP=self \
+  BONELI_BENCH_CASES=<case set, absolute> \
+  BONELI_BENCH_WORK=<work directory, absolute> \
+  BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
+  BONELI_EGRESS_BINARY=target/release/boneli-egress \
+  cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
+  -- --ignored --nocapture --exact bench::build_cases
+```
+
+### Time
+
+On the x86_64 dev host, a synthetic set of two fixture cases (one real,
+one injected) built in 82.9 s with an empty image store, 55.5 s of it the
+first prepare with the two image pulls; the run again, both `already
+built`, took 0.04 s. A case on a Cal.diy-sized replica takes, derived and
+not measured, the replica's prepare plus one pre-check pod and two fix
+gates of up to 2,425.5 s each (ADR-100, D6), about 82 minutes beyond the
+prepare. No step has a deadline of its own: every pod command is bounded
+by its configuration's limits.
+
 ## Example
 
 A made-up project, `acme/ledger`, whose `sum` skips the last element of a

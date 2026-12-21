@@ -3634,6 +3634,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   parent that forks jest, or a setup file that hands the plants another
   `process`, passes the worker case in band; ADR-105 known limit 3). The
   proof from outside that process, and the offer, are #397.
+- The benchmark cases end to end (ADR-100 D11, #16 part 6):
+  `boneli-acceptance`'s `bench::build_cases` builds an operator's case
+  set by hand, with no model, from `file://` case repositories on the pod
+  adapter (`BONELI_BENCH_CASES`, `BONELI_BENCH_WORK`, optional
+  `BONELI_BENCH_CASE`; ignored, in no workflow), printing one line per
+  case and step from numbers and enums only and writing the case
+  numbers' ids to a private report in the work directory;
+  `support::case` holds its rules, the case rigs (`PodCaseRigs`) and the
+  root. `case::fixture_end_to_end` in the sandbox target builds four
+  synthetic cases three times and runs the oracle, decoy, questions and a
+  scripted measured round over them on the real verifier and pods;
+  `case::files::` run the case set's file adapter under `unshare -Urm`
+  (a mount swapped over the root, mounts inside a set, a record written
+  on a full tmpfs). `oci-acceptance` runs both, also on PRs that touch
+  `boneli-cases-toml` or the case and bench files of `boneli-app` and
+  `boneli-domain`. `docs/cases.md`, "Building a case set by hand".
 
 ### Changed
 

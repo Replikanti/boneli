@@ -800,7 +800,7 @@ pub type Pods = ReplicaPods<OciImageStore, LinuxSandbox, PostgresData<LinuxSandb
 /// runs (`DataPlan::image`, #15, ADR-078 D1), `policy`, and the runner's
 /// artifact fetch for a hand configuration that declares one (Documenso's;
 /// an agent's configuration can declare none, ADR-070 D2).
-fn parts(
+pub fn parts(
     sandbox: &Arc<LinuxSandbox>,
     store: &Arc<OciImageStore>,
     policy: LoadPolicy,

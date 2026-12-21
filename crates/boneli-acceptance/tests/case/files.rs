@@ -1,0 +1,322 @@
+//! What only a second file system or a full one shows of the case set's
+//! file adapter (`boneli-cases-toml`, ADR-100 D5; #16 part 6, from the
+//! amendments after part 3, item 14). Each test runs itself again in a
+//! root of its own, a 1 MiB tmpfs in a user and mount namespace
+//! ([`in_own_root`]), so this user owns every directory up to `/` (the
+//! case set's ancestor rule) and may mount there; nothing of the host is
+//! changed.
+//!
+//! - [`a_root_swapped_by_a_mount_is_refused`]: the root's device compare
+//!   in `TomlCases::open` (ADR-100's "Untestable here", Q06), with a
+//!   directory of the same inode number on a second tmpfs mounted over
+//!   the case set and taken off again while the test opens it.
+//! - [`a_mount_inside_a_case_set_is_refused`]: a tmpfs mounted inside a
+//!   case set. The read's device compare (Q09) stays unreachable: both of
+//!   its opens resolve beneath one directory descriptor with
+//!   `RESOLVE_NO_XDEV`, so a mount fails the first one, as this test
+//!   shows, and the second cannot land on another file system.
+//! - [`a_failed_record_write_removes_its_temporary_file`]: a case set on
+//!   a full tmpfs, where the record's write fails and `write_built` must
+//!   remove the temporary file it made (Q35, N07).
+
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use boneli_app::contract::cases::every_built;
+use boneli_app::{Cases, CasesError};
+use boneli_cases_toml::TomlCases;
+use boneli_domain::CaseId;
+
+use crate::support::Scratch;
+
+/// Set when this binary is re-run in a root of its own.
+const OWN_ROOT_VAR: &str = "BONELI_ACCEPTANCE_TEST_OWN_ROOT";
+
+/// Runs the test `name` of this binary again with a 1 MiB tmpfs as its
+/// root, in a user and mount namespace (`unshare -Urm`), with the host's
+/// `/usr` and `/proc` bound in. Says whether this is that run; the outer
+/// one has checked that it ran and passed. As `boneli-cli`'s host tests
+/// do it.
+fn in_own_root(name: &str) -> bool {
+    if std::env::var_os(OWN_ROOT_VAR).is_some() {
+        return true;
+    }
+    let tag = name.rsplit("::").next().unwrap_or(name);
+    let scratch = Scratch::new(&format!("case-root-{tag}"));
+    let script = format!(
+        "set -eu; mount -t tmpfs -o size=1m,mode=0755 none \"$1\"; cd \"$1\"
+        mkdir usr proc; mount --rbind /usr usr; mount --rbind /proc proc
+        for l in bin lib lib64; do ln -s usr/$l $l; done
+        : > test; mount --bind \"$2\" test
+        exec chroot . /test --exact {name} --ignored --nocapture"
+    );
+    let run = Command::new("unshare")
+        .args(["-Urm", "--", "/bin/sh", "-c", &script, "sh"])
+        .arg(scratch.path(""))
+        .arg(std::env::current_exe().expect("current_exe"))
+        .env(OWN_ROOT_VAR, "1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run unshare");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    println!("{text}");
+    assert!(
+        run.status.success() && text.contains("1 passed"),
+        "the run in the namespace failed: {}",
+        run.status
+    );
+    false
+}
+
+/// A case directory `<set>/<id>` the file adapter reads: an injected
+/// case with every file present.
+fn write_case(set: &Path, id: &str) {
+    let dir = set.join(id);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .expect("the case directory");
+    let toml = format!(
+        "format = 1\nid = \"{id}\"\nset = \"b\"\ncategory = \"code\"\nkind = \"injected\"\n\n\
+         [ticket]\nsource = \"github\"\ntitle = \"A total is short\"\n\n\
+         [base]\nrepository = \"file:///nowhere\"\n\
+         commit = \"1234567890abcdef1234567890abcdef12345678\"\n\
+         name = \"Case Author\"\nemail = \"author@cases.test\"\n\
+         message = \"Base of the case\\n\"\n\n\
+         [replica]\nfile = \"replica.toml\"\n\n\
+         [oracle]\npath = \"test/check.test.js\"\nfile = \"check.test.js\"\n\n\
+         [[truth]]\npath = \"lib/sum.js\"\nlines = [3, 3]\nlabel = \"loop bound\"\n\n\
+         [leakage]\ncanaries = [\"final entry\"]\n"
+    );
+    fs::write(dir.join("case.toml"), toml).expect("case.toml");
+    fs::write(dir.join("ticket.md"), "The total misses an amount.\n").expect("ticket");
+    fs::create_dir(dir.join("oracle")).expect("oracle/");
+    fs::write(dir.join("oracle/check.test.js"), "// the oracle\n").expect("oracle");
+    fs::write(dir.join("injection.diff"), "diff --git a/x b/x\n").expect("injection");
+    fs::write(dir.join("replica.toml"), "# the replica\n").expect("replica");
+}
+
+fn id(text: &str) -> CaseId {
+    CaseId::parse(text).expect("a case id")
+}
+
+fn run(program: &str, args: &[&str]) {
+    let status = Command::new(program)
+        .args(args)
+        .status()
+        .unwrap_or_else(|e| panic!("run {program}: {e}"));
+    assert!(status.success(), "{program} {args:?}: {status}");
+}
+
+/// A child that is killed and reaped on drop, a panic included.
+struct Killed(Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The root's device compare (Q06): `/a/cases` (mode 0700, the case
+/// `case-0001`) and `/b/cases` (mode 0755, which the root's mode rule
+/// refuses, the case `case-0002`) are the first directories of two fresh
+/// tmpfs, so they have the same inode number on different devices. A
+/// loop binds `/b/cases` over `/a/cases` and takes it off again while the
+/// test opens `/a/cases`. When the bind lands between the mode check and
+/// the open, only the device tells the two apart: the open must be
+/// refused as changed, never give a set that lists `case-0002`. The test
+/// requires at least one such refusal, so the race was reached.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_root_swapped_by_a_mount_is_refused() {
+    if !in_own_root("case::files::a_root_swapped_by_a_mount_is_refused") {
+        return;
+    }
+    for dir in ["/a", "/b"] {
+        fs::create_dir(dir).expect("mkdir");
+        run(
+            "mount",
+            &["-t", "tmpfs", "-o", "size=256k,mode=0755", "none", dir],
+        );
+    }
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create("/a/cases")
+        .expect("/a/cases");
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create("/b/cases")
+        .expect("/b/cases");
+    let (a, b) = (
+        fs::metadata("/a/cases").expect("stat"),
+        fs::metadata("/b/cases").expect("stat"),
+    );
+    assert_eq!(
+        a.ino(),
+        b.ino(),
+        "the two directories need one inode number"
+    );
+    assert_ne!(a.dev(), b.dev());
+    write_case(Path::new("/a/cases"), "case-0001");
+    write_case(Path::new("/b/cases"), "case-0002");
+    let _loop = Killed(
+        Command::new("sh")
+            .args([
+                "-c",
+                "while :; do mount --bind /b/cases /a/cases; umount -l /a/cases; done",
+            ])
+            // Inherited: the root has no `/dev/null`.
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("the mount loop"),
+    );
+    let (mut changed, mut opened, mut other) = (0_u32, 0_u32, 0_u32);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(20) && changed < 20 {
+        match TomlCases::open(Path::new("/a/cases")) {
+            Ok(set) => {
+                opened += 1;
+                let ids = set.ids().expect("the ids");
+                assert_eq!(ids, [id("case-0001")], "opened the mounted directory");
+            }
+            Err(e) if e.to_string().contains("changed while it was checked") => changed += 1,
+            Err(_) => other += 1,
+        }
+    }
+    println!(
+        "case files: root swaps: {changed} refused as changed, {opened} opened, {other} other"
+    );
+    assert!(changed > 0, "no open met the bind between its checks");
+    assert!(opened > 0, "no open of the case set itself");
+}
+
+/// A tmpfs mounted inside a case set: over a case's `oracle/` and over a
+/// whole case directory. Each read fails naming the part and "crosses a
+/// mount point", before any device compare.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_mount_inside_a_case_set_is_refused() {
+    if !in_own_root("case::files::a_mount_inside_a_case_set_is_refused") {
+        return;
+    }
+    let set = Path::new("/cases");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(set)
+        .expect("/cases");
+    write_case(set, "case-0001");
+    write_case(set, "case-0002");
+    write_case(set, "case-0003");
+    let cases = TomlCases::open(set).expect("the case set");
+    for case in ["case-0001", "case-0002", "case-0003"] {
+        cases.read(&id(case)).expect("reads before any mount");
+    }
+    run(
+        "mount",
+        &[
+            "-t",
+            "tmpfs",
+            "-o",
+            "size=64k",
+            "none",
+            "/cases/case-0001/oracle",
+        ],
+    );
+    fs::write("/cases/case-0001/oracle/check.test.js", "// the oracle\n").expect("write");
+    run(
+        "mount",
+        &[
+            "-t",
+            "tmpfs",
+            "-o",
+            "size=64k,mode=0700",
+            "none",
+            "/cases/case-0002",
+        ],
+    );
+    write_case(set, "case-0002/inner");
+    let refused = |case: &str, key: &str| match cases.read(&id(case)) {
+        Err(CasesError::Invalid { key: k, detail, .. }) => {
+            assert_eq!(k, key, "{case}");
+            assert_eq!(detail, "crosses a mount point", "{case}");
+        }
+        other => panic!("{case}: {other:?}"),
+    };
+    refused("case-0001", "oracle.file");
+    refused("case-0002", "directory");
+    cases
+        .read(&id("case-0003"))
+        .expect("a case beside the mounts");
+}
+
+/// A case set on a full tmpfs (Q35, N07): the record's temporary file is
+/// created (an empty file needs no block, which a probe shows first), its
+/// write fails, and `write_built` must fail and leave no temporary file
+/// and no `built.toml`. Once there is room the same call writes it.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_failed_record_write_removes_its_temporary_file() {
+    if !in_own_root("case::files::a_failed_record_write_removes_its_temporary_file") {
+        return;
+    }
+    let set = Path::new("/cases");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(set)
+        .expect("/cases");
+    write_case(set, "case-0001");
+    let cases = TomlCases::open(set).expect("the case set");
+    let case = cases.read(&id("case-0001")).expect("read");
+    let built = every_built().expect("records")[0].clone();
+    // Fill the root's tmpfs.
+    let mut fill = fs::File::create("/fill").expect("the filler");
+    let chunk = [0_u8; 4_096];
+    let full = loop {
+        if let Err(e) = fill.write_all(&chunk) {
+            break e;
+        }
+    };
+    drop(fill);
+    assert_eq!(full.raw_os_error(), Some(28), "ENOSPC: {full}");
+    let dir = set.join("case-0001");
+    let probe = dir.join(".probe");
+    fs::File::create_new(&probe).expect("an empty file needs no block");
+    fs::remove_file(&probe).expect("rm the probe");
+    let names = || {
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .expect("list")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    match cases.write_built(&id("case-0001"), &case.stamp, &built) {
+        Err(CasesError::Storage { key, detail, .. }) => {
+            assert_eq!(key, "built.toml");
+            assert_eq!(detail, "StorageFull");
+        }
+        other => panic!("on a full file system: {other:?}"),
+    }
+    assert_eq!(names(), before, "the failed write left a file");
+    fs::remove_file("/fill").expect("rm the filler");
+    cases
+        .write_built(&id("case-0001"), &case.stamp, &built)
+        .expect("with room again");
+    let mut expected = before;
+    expected.push(String::from("built.toml"));
+    expected.sort();
+    assert_eq!(names(), expected);
+}
