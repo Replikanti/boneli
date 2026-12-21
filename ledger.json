@@ -3569,16 +3569,16 @@
    "title": "boneli debug: wire DebugTicket, the gates and the GitHub forge into the CLI",
    "epic": 25,
    "order": 140,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "827ff39a",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 413,
-   "note": "parts 1-2 merged (PR #406, #413); part 3 next",
-   "updated_at": "2026-12-21T19:54:59+00:00",
+   "pr": 416,
+   "note": "part 3 PR #416 in review",
+   "updated_at": "2026-12-21T22:26:16+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -4307,14 +4307,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-20T23:47:23+00:00",
-   "issue": 373,
-   "from": "ready",
-   "to": "claimed",
-   "by": "e7758ba1",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-21T00:05:01+00:00",
    "issue": 339,
    "from": "claimed",
@@ -4705,6 +4697,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #415 open"
+  },
+  {
+   "at": "2026-12-21T22:26:16+00:00",
+   "issue": 338,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "827ff39a",
+   "note": "part 3 PR #416 in review"
   }
  ],
  "open": [
@@ -4739,7 +4739,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T21:27:07+00:00",
+ "updated_at": "2026-12-21T22:26:16+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -4749,7 +4749,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797868874,
+  "at": 1797891976,
   "private": false
  },
  "schema": 2,
