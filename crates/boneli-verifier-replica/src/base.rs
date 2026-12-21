@@ -35,8 +35,11 @@
 //!     policy gives up (a target not UTF-8 or too long, too many branches,
 //!     the patch's work budget spent; ADR-013 D6), so the policy refuses
 //!     every change of a fix that changes no base link. A fix that changes
-//!     a link on the way builds another link tree and may pass; one that
-//!     changes the protected link itself is refused for that.
+//!     or deletes any base link builds another link tree and may pass: the
+//!     work budget is shared by every protected link, so even a link off
+//!     the protected link's way can free it. One that changes the
+//!     protected link itself is refused for that. The check errs to red
+//!     here, never to green.
 //! - **The baseline not green** ([`BaseProblem::BaselineNotGreen`]): the
 //!   adapter's `green`, which is false for a failed or errored case and
 //!   below `min_passed` (ADR-058, D7). With it B gives the gate no
