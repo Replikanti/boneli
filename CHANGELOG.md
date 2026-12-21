@@ -4363,6 +4363,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The onboarding benchmark's agent pod (#15, ADR-078 D6 and D7):
+  `bench::row` ran the environment job in the env builder fixture's pod,
+  whose workspace of 64 MiB and 10,000 inodes holds neither public row's
+  snapshot, so the first live Documenso row was `void.port` on the
+  copy-in's `ENOSPC`. A row now sizes its agent's pod from its commit's
+  snapshot (`tests/support/bench/pod.rs`): the fixture's pod plus the
+  snapshot's tmpfs charge (whole pages per file, one per symlink) in
+  workspace bytes and memory and its inodes, under the row policy's pod
+  maxima (6 GiB of workspace, 1,000,000 inodes, 12 GiB of memory); a
+  commit over them is the new class `too-large`, counted and not void,
+  and no build runs. `fetch_row` sizes the pod before the agent is
+  built, and the scripted row goes through it too. The sandbox target's
+  `agent::env_builder::agent_pod_sizes_public_rows` creates the sized pod
+  on both public rows' snapshots on the real adapter and shows the
+  fixture's pod refused (Cal.diy by inodes, Documenso by the copy-in).
 - `boneli-acceptance` pod test
   `agent::replica_pod::no_process_reaches_the_writers` (#373) no longer
   fails on a read that lands while a plant rewrites its round count. The

@@ -42,7 +42,9 @@ use boneli_agent_claude_code::{
     Access, BinarySpec, BuilderConfig, ClaudeCodeBuilder, DEFAULT_PROXY_PORT, Playbook, VERSION,
     prepare_binary,
 };
-use boneli_app::{CheckoutId, Git, GitError, Limits, RelativePath, RepoUrl, Sandbox, TreeFiles};
+use boneli_app::{
+    CheckoutId, EnvironmentAgent, Git, GitError, Limits, RelativePath, RepoUrl, Sandbox, TreeFiles,
+};
 use boneli_domain::CommitSha;
 use boneli_git_cli::{GitCli, GitCliConfig, Transports};
 use boneli_sandbox_linux::SHIM_PATH;
@@ -50,7 +52,7 @@ use boneli_workspace::DEFAULT_MAX_NODES;
 
 use crate::env_builder::{
     Fragments, JOB_OUTPUT_BYTES, JOB_WALL_MS, MAX_JOB_COST, MAX_TURNS, MODEL, PLAYBOOK_DIR_VAR,
-    builder_pod, read_playbook_dir,
+    read_playbook_dir,
 };
 use crate::support::bench::aggregate::{Identity, aggregate as pool, guard};
 use crate::support::bench::classify::{CallLog, JobFacts, RecGit, RecJobs, RecSandbox};
@@ -59,8 +61,9 @@ use crate::support::bench::inputs::{
     checkout_and_target, parse_list, preflight_inputs, read_list, read_private, read_run_file,
     row_inputs,
 };
+use crate::support::bench::pod::agent_pod;
 use crate::support::bench::record::{Class, Record, RowId};
-use crate::support::bench::row::{RowRun, RowSpec, run_row};
+use crate::support::bench::row::{RowRun, RowSpec, fetch_row, run_row};
 use crate::support::bench::rule::{self, Judgement};
 use crate::support::bench::{
     AgentSettings, DRAW_COMMITMENTS, LAST_STEP, Salt, public_repositories, public_row, row_budget,
@@ -737,6 +740,9 @@ fn row() {
         row_policy(inputs.row),
         row_budget(&inputs.run.host),
     );
+    // The commit first: the agent's pod is sized for its snapshot, and a
+    // commit over the policy's pod maxima builds no agent (`too-large`).
+    let fetched = fetch_row(inputs.row, &rig);
     let binary = prepare_binary(
         &*rig.sandbox,
         &BinarySpec {
@@ -765,29 +771,31 @@ fn row() {
         inner: &rig.git,
         log: &calls,
     };
-    let builder = ClaudeCodeBuilder::new(
-        BuilderConfig {
-            repo: rig.repo.clone(),
-            access: Access::Subscription(token),
-            playbook,
-            environment: builder_pod(&image),
-            binary: binary.clone(),
-            egress_socket: api.socket_str().to_owned(),
-            proxy_port: DEFAULT_PROXY_PORT,
-            shim_path: SHIM_PATH.to_owned(),
-            model: MODEL.to_owned(),
-            max_turns: MAX_TURNS,
-            limits: Limits {
-                wall_ms: JOB_WALL_MS,
-                output_bytes: JOB_OUTPUT_BYTES,
+    let builder = fetched.pod.limits().map(|limits| {
+        ClaudeCodeBuilder::new(
+            BuilderConfig {
+                repo: rig.repo.clone(),
+                access: Access::Subscription(token),
+                playbook,
+                environment: agent_pod(&image, limits),
+                binary: binary.clone(),
+                egress_socket: api.socket_str().to_owned(),
+                proxy_port: DEFAULT_PROXY_PORT,
+                shim_path: SHIM_PATH.to_owned(),
+                model: MODEL.to_owned(),
+                max_turns: MAX_TURNS,
+                limits: Limits {
+                    wall_ms: JOB_WALL_MS,
+                    output_bytes: JOB_OUTPUT_BYTES,
+                },
+                max_job_cost_micro_usd: MAX_JOB_COST,
             },
-            max_job_cost_micro_usd: MAX_JOB_COST,
-        },
-        &jobs_git,
-        &recorded,
-        &rig.evidence,
-    )
-    .unwrap_or_else(|e| panic!("builder: {e}"));
+            &jobs_git,
+            &recorded,
+            &rig.evidence,
+        )
+        .unwrap_or_else(|e| panic!("builder: {e}"))
+    });
     let spec = RowSpec {
         id: inputs.row,
         hand,
@@ -797,9 +805,9 @@ fn row() {
     };
     // A job leaves a record only once it reached the claude exec: each
     // job is classed by the record it left itself, or by none.
+    let job_records = || builder.as_ref().map(|b| b.records()).unwrap_or_default();
     let records = || {
-        builder
-            .records()
+        job_records()
             .iter()
             .map(|r| JobFacts {
                 subtype: r.subtype.clone(),
@@ -807,13 +815,19 @@ fn row() {
             })
             .collect()
     };
-    let agent = RecJobs {
-        inner: &builder,
+    let agent = builder.as_ref().map(|builder| RecJobs {
+        inner: builder,
         log: &calls,
         records: &records,
-    };
-    let mut ran = run_row(&spec, &rig, &agent, &calls);
-    for (k, record) in builder.records().iter().enumerate() {
+    });
+    let mut ran = run_row(
+        &spec,
+        &rig,
+        fetched,
+        agent.as_ref().map(|a| a as &dyn EnvironmentAgent),
+        &calls,
+    );
+    for (k, record) in job_records().iter().enumerate() {
         ran.lines.push((
             format!("agent.job.{}", k + 1),
             format!(

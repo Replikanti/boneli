@@ -524,9 +524,11 @@ settings.
 - **Budget per row:** 16 attempts, 32 USD and the run file's
   `build_duration_ms` (`row_budget`).
 - **What a row runs** (`run_row`, `tests/support/bench/row.rs`):
-  1. Fetch the commit on the host (`GitCli`, HTTPS) and count its files by
+  1. Fetch the commit on the host (`GitCli`, HTTPS), count its files by
      the runners' default names (`test_name_matches` over
-     `PLANT_TEMPLATES`).
+     `PLANT_TEMPLATES`) and size the agent's pod for its snapshot (below,
+     `fetch_row`); a commit over the pod's ceiling is `too-large` (D7)
+     and runs no build, not even a public row's operator build.
   2. A public row runs the operator build with its shipped
      configuration, then a check run of it; if either is not green the
      row is void for the host and no agent build starts, so the model
@@ -540,6 +542,54 @@ settings.
   5. The class, `clock_bound`, then the private block, then the record.
      Nothing is written before the class, so a row that panics leaves no
      record and runs again.
+- **The agent's pod** (`tests/support/bench/pod.rs`). The environment
+  job copies the commit's snapshot (every blob plus a generated `.git`
+  with a one-commit pack, `Git::snapshot`) into the pod's workspace
+  tmpfs before claude starts. The env builder fixture's pod
+  (`FIXTURE_AGENT_POD`: 64 MiB of workspace, 10,000 inodes, 4 GiB of
+  memory, 256 MiB of `/tmp`, 64 MiB of `/dev/shm`) holds the fixture
+  repository, a few KiB, and no real one: the first live Documenso row
+  was `void.port` on `the workspace copy-in: entry 392: No space left on
+  device`, and so would every row have been, since the scripted rows
+  never create the agent's pod. A row's pod is therefore sized from its
+  own snapshot, measured as tmpfs charges it: each non-empty file's
+  length rounded up to whole pages of the host's size (`getconf
+  PAGESIZE`, 4 KiB on x86_64 and the arm64 runners), one page per
+  symlink (tmpfs keeps a target under 128 bytes in the inode, so this
+  over-counts by at most a page each), nothing for a directory or an
+  empty file; and its inodes, every node `Workspace::nodes` counts plus
+  the root. The pod is the fixture's with that charge added to its
+  workspace bytes and to its memory and those inodes added to its
+  inodes, everything else unchanged, so the job keeps exactly the room
+  every fixture job had beside the repository (64 MiB, 10,000 inodes and
+  4 GiB, ADR-072 D14's three runs) and `PodLimits::check` holds by
+  construction (the fixture's memory covers its own workspace, `/tmp`
+  and `/dev/shm`). The snapshot is taken twice, once to size and once by
+  the job; both come from one checkout of one commit.
+  Measured at the pins (`agent::env_builder::agent_pod_sizes_public_rows`,
+  dev host, 2026-12-21), and `df` of the created pod's workspace stayed
+  within the charge:
+
+  | Row | Files | Encoded snapshot | Charge | Inodes | `workspace_bytes` | `workspace_inodes` | `memory_bytes` |
+  |---|---|---|---|---|---|---|---|
+  | Cal.diy | 7,712 + 7 links | 338,452,864 | 359,591,936 | 10,304 | 426,700,800 | 20,304 | 4,654,559,232 |
+  | Documenso | 3,232 | 152,119,418 | 159,956,992 | 3,845 | 227,065,856 | 13,845 | 4,454,924,288 |
+
+  tmpfs used 359,563,264 bytes for Cal.diy (its 7 symlinks' pages less)
+  and exactly the charge for Documenso. The fixture's pod refuses both
+  in the same test: Cal.diy by inodes (10,304 over 10,000) before the
+  copy, Documenso at the copy-in's entry 392, as the live row.
+- **The ceiling** is the row policy's own pod maxima (`max_pod()`, equal
+  in `acceptance_policy()` and `bench_policy()`): 6,442,450,944 bytes of
+  workspace, 1,000,000 inodes and 12,884,901,888 bytes of memory, what a
+  configuration's pod may take on the same host. So the agent's pod
+  never asks the host for more than a `Verify` pod of the row may: at
+  the byte ceiling its memory is 4 GiB + 6 GiB − 64 MiB, under 12 GiB,
+  so of the three only the workspace bytes can bind on a real
+  snapshot (its 200,000-node cap, ADR-010 D2, keeps the inodes at
+  most 210,001). A snapshot over the ceiling is not shrunk to fit: the row is
+  `too-large` (D7). The public rows sit at 6.6 % (Cal.diy) and 3.5 % of
+  it.
 - **Green, the headline:** the agent build is `Ready` within 16
   attempts with origin `Agent`, its events show the judge ran (`judged`),
   and its check run is green. N counts green rows of 2 + k.
@@ -571,13 +621,21 @@ whose origin is the workload's (ADR-087), such as an output over
 `output_bytes`, 16 MiB; anything else),
 `builder-limit` (the builder failed the job with no failed adapter call,
 for example on ADR-072 D13's counted-plan limits), `over-budget.<cost|
-duration>`, `void.<host|api|port|fetch>` and `defect` (a `Ready` whose
+duration>`, `too-large` (the commit's snapshot does not fit the agent's
+pod under the ceiling, D6), `void.<host|api|port|fetch>` and `defect` (a `Ready` whose
 events do not show the judge, from an operator or over 16 attempts: a
 false green, never expected).
 
 Precedence, first match: a public row whose hand build or check is not
 green is `void.host`; an unfetched commit `void.fetch` (an
-`UnknownCommit` stops the run instead: the list is wrong); any
+`UnknownCommit` stops the run instead: the list is wrong); a commit
+whose snapshot is over the agent pod's ceiling `too-large`, before any
+build (none runs). It is no void: the size is the commit's and would be
+the same on a rerun, so it counts in the 2 + k as a row that is not
+green, by its own count, and costs no model call. A snapshot that fails
+(over the node cap, which preflight already refuses for a drawn row, or
+a git error) sizes no pod either and is `void.port`, as the job that
+failed on it before claude was; any
 `BuildEnvironmentError`, a leaked one included, `void.port`; a build that
 did not end `Ready` after an adapter's or the host's error anywhere in
 it (below) `void.port`: the builder turns a replica adapter's error into
@@ -1136,6 +1194,12 @@ JSON goes through `boneli-json`.
 - **Negative:** the classes read only enums, counts and origins; a usage
   limit after the job's first answered turn is `agent-job.other`, not
   void, since only the job's text could tell (D7).
+- **Negative:** a drawn repository whose snapshot passes the ceiling
+  (about 6 GiB of files plus its pack) is `too-large` and can never be
+  green on this harness, though the product might onboard it with a
+  larger pod; the class counts it, so the headline does not hide it.
+  The sizing reads the snapshot once more on the runner, up to the
+  snapshot's size in memory for a moment (338 MB for Cal.diy).
 - **Negative:** a void row costs a rerun; an adapter's or the host's
   error voids any build that did not end `Ready`, also one the agent
   would have lost anyway.

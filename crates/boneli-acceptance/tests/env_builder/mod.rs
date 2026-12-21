@@ -44,9 +44,10 @@ use boneli_agent_claude_code::{
     MAX_TASK_BYTES, Playbook, PlaybookProblem, VERSION, check_playbook, playbook_version,
     prepare_binary,
 };
-use boneli_app::{ContainerSpec, Limits, PodLimits, Replica, Sandbox};
+use boneli_app::{Limits, Replica, Sandbox};
 use boneli_sandbox_linux::SHIM_PATH;
 
+use crate::support::bench::pod::{FIXTURE_AGENT_POD, agent_pod};
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
 use crate::support::env_builder::{
     ATTEMPTS, BUILD_COST_MICRO_USD, BUILD_DURATION_MS, Rig, RigRepository, accept,
@@ -54,7 +55,7 @@ use crate::support::env_builder::{
     tree_bytes, tree_problems,
 };
 use crate::support::{
-    AGENT_USER, BINARY_VAR, SHIM_VAR, Scratch, agent_sandbox, name, named_binary, node_image,
+    AGENT_USER, BINARY_VAR, SHIM_VAR, Scratch, agent_sandbox, named_binary, node_image,
     real_binary, this_pin,
 };
 use crate::{API_HOST, TOKEN_FILE_VAR, TokenFileError, open_private, read_token_file};
@@ -205,27 +206,10 @@ pub fn read_playbook_dir(dir: &Path) -> Result<Playbook, PlaybookDirError> {
 }
 
 /// The environment job's pod: `node:22` as one container, the live
-/// jobs' limits, the image's environment.
+/// jobs' limits (`FIXTURE_AGENT_POD`), the image's environment. A
+/// benchmark row sizes its own from its commit (`support::bench::pod`).
 pub fn builder_pod(image: &crate::support::NodeImage) -> Environment {
-    Environment {
-        containers: vec![ContainerSpec {
-            name: name("app"),
-            rootfs: image.rootfs.clone(),
-        }],
-        dependencies: Vec::new(),
-        services: Vec::new(),
-        limits: PodLimits {
-            memory_bytes: 4 << 30,
-            processes: 256,
-            cpu_millis: 2_000,
-            workspace_bytes: 64 << 20,
-            workspace_inodes: 10_000,
-            tmp_bytes: 256 << 20,
-            shm_bytes: 64 << 20,
-        },
-        user: AGENT_USER,
-        base_environment: image.env.clone(),
-    }
+    agent_pod(image, FIXTURE_AGENT_POD)
 }
 
 /// The live run. `#[ignore]`d: it needs the network, a prepared host

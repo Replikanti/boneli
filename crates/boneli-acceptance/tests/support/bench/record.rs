@@ -254,6 +254,9 @@ pub enum Class {
     /// The builder failed the job with no failed adapter call.
     BuilderLimit,
     OverBudget(BudgetDimension),
+    /// The commit's snapshot does not fit the agent's pod under the row
+    /// policy's pod maxima (`pod::agent_pod_limits`): no build ran.
+    TooLarge,
     Void(VoidKind),
     /// A `Ready` whose events do not show the judge: never expected.
     Defect,
@@ -270,6 +273,7 @@ impl Class {
             Class::AgentJob(_) => "agent-job",
             Class::BuilderLimit => "builder-limit",
             Class::OverBudget(_) => "over-budget",
+            Class::TooLarge => "too-large",
             Class::Void(_) => "void",
             Class::Defect => "defect",
         }
@@ -292,9 +296,11 @@ impl Class {
             Class::OverBudget(BudgetDimension::Cost) => format!("{group}.cost"),
             Class::OverBudget(BudgetDimension::Duration) => format!("{group}.duration"),
             Class::Void(kind) => format!("{group}.{}", kind.name()),
-            Class::ReadyCheckRed | Class::Question | Class::BuilderLimit | Class::Defect => {
-                group.to_owned()
-            }
+            Class::ReadyCheckRed
+            | Class::Question
+            | Class::BuilderLimit
+            | Class::TooLarge
+            | Class::Defect => group.to_owned(),
         }
     }
 
@@ -329,6 +335,7 @@ impl Class {
             ("builder-limit", None) => Class::BuilderLimit,
             ("over-budget", Some("cost")) => Class::OverBudget(BudgetDimension::Cost),
             ("over-budget", Some("duration")) => Class::OverBudget(BudgetDimension::Duration),
+            ("too-large", None) => Class::TooLarge,
             ("void", Some(s)) => Class::Void(VOIDS.into_iter().find(|v| v.name() == s)?),
             ("defect", None) => Class::Defect,
             _ => return None,

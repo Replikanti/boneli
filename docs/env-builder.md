@@ -630,8 +630,19 @@ block that holds the token, a playbook fragment or, for a drawn row, the
 salt is replaced by one line and the row fails; so does a `defect` row,
 after its record is written.
 
+**The agent's pod** (ADR-078 D6): a row sizes the environment job's
+pod from its commit's snapshot before the agent is built, the env
+builder fixture's pod (64 MiB of workspace, 10,000 inodes, 4 GiB) plus
+the snapshot's tmpfs charge in workspace bytes and in memory and its
+inodes, under the row policy's pod maxima (6 GiB, 1,000,000 inodes,
+12 GiB). The block's `row.agent_pod` line gives the sizes. At their pins
+Cal.diy takes 426,700,800 bytes and 20,304 inodes, Documenso 227,065,856
+and 13,845.
+
 **Classes** (ADR-078 D7, with their precedence), one per row: `void.host` (a public row's hand
 build or check is not green: no agent build runs), `void.fetch`,
+`too-large` (the commit's snapshot does not fit the agent's pod under
+those maxima: no build runs; counted, not void),
 `void.port` (a build error; an adapter's or the host's error anywhere
 in a build that did not end `Ready`, or in the check run of a `Ready`
 one; a job that failed before its claude exec; a port error is the

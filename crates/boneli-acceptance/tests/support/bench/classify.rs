@@ -635,6 +635,9 @@ pub struct RowFacts<'a> {
     pub hand: Option<(bool, bool)>,
     /// Whether the commit was fetched before the build.
     pub fetched: bool,
+    /// Whether its snapshot is over the agent pod's maxima
+    /// (`super::pod::AgentPod::TooLarge`), so no build ran.
+    pub too_large: bool,
     /// The agent build; `None` when none ran.
     pub build: Option<Result<&'a BuildOutcome, &'a BuildEnvironmentError>>,
     pub calls: Calls,
@@ -666,6 +669,9 @@ pub fn classify(f: &RowFacts<'_>) -> Class {
     }
     if !f.fetched {
         return Class::Void(VoidKind::Fetch);
+    }
+    if f.too_large {
+        return Class::TooLarge;
     }
     let outcome = match f.build {
         None => return Class::Void(VoidKind::Port),

@@ -48,7 +48,7 @@ use boneli_replica_toml::{LoadPolicy, load};
 use crate::support::bench::classify::CallLog;
 use crate::support::bench::inputs::{OutDir, checkout_and_target, read_run_file};
 use crate::support::bench::record::{Class, RowId, Verdict};
-use crate::support::bench::row::{RowSpec, run_row};
+use crate::support::bench::row::{RowSpec, fetch_row, run_row};
 use crate::support::bench::{AgentSettings, row_budget};
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR};
 use crate::support::env_builder::{
@@ -336,7 +336,14 @@ fn bench_row_scripted() {
         round: run.round,
     };
     let calls = CallLog::default();
-    let ran = run_row(&spec, &rig, &agent, &calls);
+    // The same sizing as a paid row's; the scripted agent starts no pod,
+    // so the fixture's must size (`agent_pod_sizes_public_rows` creates
+    // the pod on the public rows).
+    let fetched = fetch_row(spec.id, &rig);
+    if fetched.pod.limits().is_none() {
+        panic!("the fixture's agent pod: {}", fetched.pod.line());
+    }
+    let ran = run_row(&spec, &rig, fetched, Some(&agent), &calls);
     print_block("bench scripted", &ran.lines);
     let (record, withheld) = ran
         .write(&out, &|_| false)
@@ -374,6 +381,138 @@ fn bench_row_scripted() {
         failures.push("no block file p01-1.txt".to_owned());
     }
     assert!(failures.is_empty(), "the scripted row: {failures:#?}");
+}
+
+/// The agent's pod of both public rows (#15, ADR-078 D6) on the real
+/// adapter, as a paid row sizes and creates it: each commit fetched over
+/// HTTPS, its snapshot sized by `AgentPod`, a pod of the sized limits
+/// created with that snapshot as its workspace (the copy-in fits, and
+/// tmpfs's used bytes stay within the charge), and the env builder
+/// fixture's pod refused by the same copy-in with the workload's origin,
+/// as the first live Documenso row met it. No model, no agent job.
+#[test]
+#[ignore = "network: fetches both public rows' commits from GitHub and pulls node:22; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn agent_pod_sizes_public_rows() {
+    use boneli_app::{
+        Command, FaultOrigin, Git, Limits, Phase, RepoUrl, Sandbox, SandboxError, SandboxSpec,
+        WorkspaceBytes,
+    };
+    use boneli_domain::CommitSha;
+    use boneli_git_cli::{GitCli, GitCliConfig, Transports};
+    use boneli_workspace::DEFAULT_MAX_NODES;
+
+    use crate::support::bench::pod::{
+        AgentPod, FIXTURE_AGENT_POD, Footprint, agent_pod, page_size,
+    };
+    use crate::support::bench::{public_row, row_policy};
+    use crate::support::{AGENT_USER, host_git};
+
+    let image = node_image();
+    let scratch = Scratch::new("bench-pod");
+    let sandbox = agent_sandbox(&scratch, &image);
+    let git = GitCli::open(GitCliConfig {
+        git: host_git(),
+        root: scratch.path("git"),
+        transports: Transports::Https,
+        max_workspace_nodes: DEFAULT_MAX_NODES,
+        credentials: None,
+    })
+    .unwrap_or_else(|e| panic!("open git: {e}"));
+    let page = page_size();
+    println!("bench pod: page {page} bytes");
+    let mut failures = Vec::new();
+    for id in [RowId::CalDiy, RowId::Documenso] {
+        let row = public_row(id);
+        let commit = CommitSha::parse(&row.commit).expect("the pin");
+        let checkout = git
+            .fetch_base(&RepoUrl::new(row.url.clone()), &commit)
+            .unwrap_or_else(|e| panic!("{id}: fetch: {e}"));
+        let snapshot = git
+            .snapshot(&checkout)
+            .unwrap_or_else(|e| panic!("{id}: snapshot: {e}"));
+        let footprint = Footprint::of_snapshot(&snapshot, page)
+            .unwrap_or_else(|| panic!("{id}: the snapshot is no workspace"));
+        let pod = AgentPod::of_footprint(footprint, &row_policy(id).max_pod());
+        println!(
+            "bench pod {id}: snapshot {} encoded bytes; {}",
+            snapshot.len(),
+            pod.line()
+        );
+        let Some(limits) = pod.limits() else {
+            failures.push(format!("{id}: {}", pod.line()));
+            continue;
+        };
+        let spec = |limits| SandboxSpec {
+            phase: Phase::Agent,
+            containers: agent_pod(&image, limits).containers,
+            workspace: WorkspaceBytes::new(snapshot.clone()),
+            dependencies: vec![],
+            brokers: vec![],
+            limits,
+            user: AGENT_USER,
+        };
+        match sandbox.create(&spec(limits)) {
+            Ok(pod_id) => {
+                // `df` of the workspace: used and total in 1 KiB blocks.
+                let out = sandbox.exec(
+                    &pod_id,
+                    &Command {
+                        container: crate::support::name("app"),
+                        program: "/bin/sh".to_owned(),
+                        args: vec!["-c".to_owned(), "df -k /workspace | tail -n 1".to_owned()],
+                        environment: image.env.clone(),
+                    },
+                    &Limits {
+                        wall_ms: 30_000,
+                        output_bytes: 4096,
+                    },
+                );
+                let used = out.as_ref().ok().and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .nth(2)
+                        .and_then(|k| k.parse::<u64>().ok())
+                        .map(|k| k * 1024)
+                });
+                println!(
+                    "bench pod {id}: tmpfs used {used:?} bytes of the charge {}",
+                    footprint.charge
+                );
+                match used {
+                    Some(used) if used <= footprint.charge => {}
+                    other => failures.push(format!(
+                        "{id}: tmpfs used {other:?} bytes, over the charge {} or unread ({:?})",
+                        footprint.charge,
+                        out.map(|o| o.status)
+                    )),
+                }
+                if let Err(e) = sandbox.destroy(&pod_id) {
+                    failures.push(format!("{id}: destroy: {e}"));
+                }
+            }
+            Err(e) => failures.push(format!("{id}: the sized pod: {e}")),
+        }
+        // The control: the fixture's pod cannot hold the repository, by
+        // its inodes (Cal.diy, refused before the copy) or its bytes
+        // (Documenso, the copy-in's `ENOSPC`), and the workload's either
+        // way, so a job before the claude exec left no record: the
+        // `void.port` of the first live row.
+        match sandbox.create(&spec(FIXTURE_AGENT_POD)) {
+            Err(SandboxError::Failed {
+                detail,
+                origin: FaultOrigin::Workload,
+            }) => println!("bench pod {id}: the fixture's pod refused: {detail}"),
+            Ok(pod_id) => {
+                let _ = sandbox.destroy(&pod_id);
+                failures.push(format!("{id}: the fixture's pod held the repository"));
+            }
+            Err(e) => failures.push(format!("{id}: the fixture's pod: {e}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "the public rows' agent pods: {failures:#?}"
+    );
 }
 
 // ------------------------------------------------------------ vitest rows

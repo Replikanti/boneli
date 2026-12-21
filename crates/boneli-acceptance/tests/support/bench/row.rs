@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use boneli_app::{EnvironmentAgent, GitError};
+use boneli_app::{EnvironmentAgent, GitError, PodLimits, TreeFiles};
 use boneli_app::{Git, Onboarded, replay_build};
 use boneli_domain::{AttemptRefusal, BuildEvent, BuildOutcome, Proposal};
 
@@ -18,7 +18,9 @@ use super::classify::{
     names_skia, row_clock_bound,
 };
 use super::inputs::{InputError, OutDir};
+use super::pod::{AgentPod, page_size};
 use super::record::{Class, LastRefusal, Record, RowId, Verdict};
+use super::row_policy;
 use super::rule::is_test_file;
 use crate::support::env_builder::{
     ATTEMPTS, BuildRun, CheckRun, Rig, build_lines, check_lines, counted_cost_line, judged,
@@ -112,26 +114,70 @@ fn known_files(check: Option<&CheckRun>) -> Option<&BTreeMap<String, u64>> {
         .map(|c| &c.files)
 }
 
-/// Runs the row on `rig` with `agent`: `calls` must be the log the agent's
-/// own wrappers write into (`RecAgent` is added here; the agent's pod
-/// `Sandbox` and `Git`, and `RecJobs` around an agent that keeps job
-/// records, are the caller's to add).
-pub fn run_row(spec: &RowSpec, rig: &Rig, agent: &dyn EnvironmentAgent, calls: &CallLog) -> RowRun {
+/// Step 1 of a row: its commit fetched on the host, its files, and the
+/// agent's pod sized for its snapshot. The caller builds the agent from
+/// [`Fetched::pod`] before [`run_row`], so the scripted row and the paid
+/// one size their pod by the same code.
+pub struct Fetched {
+    /// The commit's files; `None` when it could not be fetched or read.
+    pub tree: Option<TreeFiles>,
+    /// The agent's pod; [`AgentPod::Unknown`] when the tree is `None`.
+    pub pod: AgentPod,
+    started: Instant,
+}
+
+/// Fetches `rig`'s commit for row `id` and sizes the agent's pod under the
+/// row policy's pod maxima (ADR-078 D6), with the host's page size.
+pub fn fetch_row(id: RowId, rig: &Rig) -> Fetched {
+    fetch_row_with(id, rig, &row_policy(id).max_pod(), page_size())
+}
+
+/// [`fetch_row`] under `max` with pages of `page` bytes.
+pub fn fetch_row_with(id: RowId, rig: &Rig, max: &PodLimits, page: u64) -> Fetched {
     let started = Instant::now();
-    let mut lines: Vec<(String, String)> = vec![("row.id".to_owned(), spec.id.to_string())];
-    let mut raw = Vec::new();
-    // 1. The commit and its test files, fetched on the host.
-    let tree = match rig.git.fetch_base(&rig.repo, &rig.commit) {
-        Ok(checkout) => rig.git.files(&checkout).ok(),
+    let checkout = match rig.git.fetch_base(&rig.repo, &rig.commit) {
+        Ok(checkout) => Some(checkout),
         Err(GitError::UnknownCommit) => {
-            panic!(
-                "{}: the repository has no such commit; the list is wrong",
-                spec.id
-            )
+            panic!("{id}: the repository has no such commit; the list is wrong")
         }
         Err(_) => None,
     };
+    let tree = checkout.as_ref().and_then(|c| rig.git.files(c).ok());
+    let pod = match (&checkout, &tree) {
+        (Some(c), Some(_)) => AgentPod::of_checkout(&rig.git, c, max, page),
+        _ => AgentPod::Unknown,
+    };
+    Fetched { tree, pod, started }
+}
+
+/// Runs the row on `rig` from `fetched` with `agent`, which the caller
+/// built from `fetched.pod` (`None` when that pod is not sized, and then
+/// no build runs): `calls` must be the log the agent's own wrappers write
+/// into (`RecAgent` is added here; the agent's pod `Sandbox` and `Git`,
+/// and `RecJobs` around an agent that keeps job records, are the caller's
+/// to add).
+pub fn run_row(
+    spec: &RowSpec,
+    rig: &Rig,
+    fetched: Fetched,
+    agent: Option<&dyn EnvironmentAgent>,
+    calls: &CallLog,
+) -> RowRun {
+    let Fetched { tree, pod, started } = fetched;
+    let mut lines: Vec<(String, String)> = vec![("row.id".to_owned(), spec.id.to_string())];
+    let mut raw = Vec::new();
+    // 1. The commit and its test files, fetched on the host, and the
+    // agent's pod sized for it: a pod that is not sized runs no build.
     let fetched = tree.is_some();
+    let too_large = matches!(pod, AgentPod::TooLarge { .. });
+    let agent = match (pod.limits(), agent) {
+        (Some(_), Some(agent)) => Some(agent),
+        (Some(_), None) => panic!(
+            "{}: the agent's pod is sized but no agent was built",
+            spec.id
+        ),
+        (None, _) => None,
+    };
     let paths: Vec<String> = tree
         .as_ref()
         .map(|t| t.files.iter().map(|p| p.as_str().to_owned()).collect())
@@ -139,11 +185,12 @@ pub fn run_row(spec: &RowSpec, rig: &Rig, agent: &dyn EnvironmentAgent, calls: &
     let test_files = paths.iter().filter(|p| is_test_file(p, None)).count() as u64;
     lines.push(("row.fetched".to_owned(), fetched.to_string()));
     lines.push(("row.test_files".to_owned(), test_files.to_string()));
+    lines.push(("row.agent_pod".to_owned(), pod.line()));
     // 2. The operator build and the hand check; the agent build only on a
     // host where both are green.
     let mut hand: Option<(bool, bool)> = None;
     let mut hand_check: Option<CheckRun> = None;
-    if fetched && spec.hand {
+    if let (Some(agent), true) = (agent, fetched && spec.hand) {
         let operator = rig.onboard("operator", agent, Some(rig.hand()));
         let ready = matches!(
             operator.onboarded,
@@ -167,8 +214,9 @@ pub fn run_row(spec: &RowSpec, rig: &Rig, agent: &dyn EnvironmentAgent, calls: &
     }
     let host_green = hand.is_none_or(|(r, g)| r && g);
     // 3. The agent build.
-    let built =
-        (fetched && host_green).then(|| rig.onboard_logged("agent", agent, None, Some(calls)));
+    let built = agent
+        .filter(|_| fetched && host_green)
+        .map(|agent| rig.onboard_logged("agent", agent, None, Some(calls)));
     // 4. The check run of a `Ready` configuration, in a fresh pod.
     let ready_config = built.as_ref().and_then(|b| match &b.onboarded {
         Ok(Onboarded {
@@ -217,6 +265,7 @@ pub fn run_row(spec: &RowSpec, rig: &Rig, agent: &dyn EnvironmentAgent, calls: &
     let class = classify(&RowFacts {
         hand,
         fetched,
+        too_large,
         build: outcome,
         calls: calls_seen,
         last_job: calls.last_job(),
