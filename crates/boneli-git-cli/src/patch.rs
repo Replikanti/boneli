@@ -267,6 +267,7 @@ mod tests {
                             violation,
                             PatchViolation::Malformed { .. }
                                 | PatchViolation::BaseLinkMalformed { .. }
+                                | PatchViolation::BaseLinksLeftOut { .. }
                         ),
                         "{violation:?}"
                     );

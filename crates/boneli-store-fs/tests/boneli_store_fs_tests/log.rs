@@ -5,9 +5,10 @@ use std::time::Instant;
 
 use boneli_app::{EventStore, RunLog, RunStart, StoreError};
 use boneli_domain::{
-    Budget, CommitSha, Directive, EvidenceRef, ForbiddenClass, LinkProblem, Marker, NotText,
-    PatchCheck, PatchLimits, PatchVerdict, PatchViolation, RunEvent, RunId, TestDisabling, Ticket,
-    TicketSource, Transcript, TriageVerdict, Usage,
+    BaseLink, Budget, Change, ChangeProblem, CitationProblem, CommitSha, Directive, Entry,
+    EntryKind, EvidenceRef, ForbiddenClass, LinkProblem, MAX_NAMED_VIOLATIONS, Marker, NotText,
+    Patch, PatchCheck, PatchLimits, PatchVerdict, PatchViolation, RunEvent, RunId, TestDisabling,
+    Ticket, TicketSource, Transcript, TriageVerdict, Usage, base_link_violations, patch_policy,
 };
 use boneli_store_fs::{FsStore, MAX_DEPTH, MAX_LINE_BYTES, MAX_PATCH_FILES, MAX_VALUES};
 
@@ -689,6 +690,106 @@ fn patch_verdict_line_bound() {
     assert!(refused.contains("TooManyValues"), "{refused}");
     assert_eq!(std::fs::read(&path).expect("read"), before);
     assert_eq!(fresh.load(&run), Ok(log_of(vec![marker(1), fits])));
+}
+
+/// The verdict of the real patch policy on a base with 10,921 symlinks
+/// whose names hold a backslash and a one-file fix (#408): it names 32
+/// `BaseLinkMalformed` and counts the other 10,889, appends and loads back
+/// equal. The same verdict with every violation named, as the policy gave
+/// it before #408, is above `MAX_VALUES` and refused before the file is
+/// touched.
+#[test]
+fn backslash_base_verdict_appends() {
+    let links: Vec<BaseLink> = (0..10_921)
+        .map(|k| BaseLink {
+            path: format!("lib\\link{k:05}.js"),
+            target: b"sum.js".to_vec(),
+        })
+        .collect();
+    let all = base_link_violations(&links);
+    assert_eq!(all.len(), 10_921);
+    let patch = Patch {
+        changes: vec![Change {
+            path: String::from("lib/sum.js"),
+            before: Some(Entry {
+                kind: EntryKind::File,
+                data: b"a\n".to_vec(),
+            }),
+            after: Some(Entry {
+                kind: EntryKind::File,
+                data: b"b\n".to_vec(),
+            }),
+        }],
+        base_links: links,
+    };
+    let verdict = patch_policy(&patch, &PatchLimits::DEFAULT);
+    let mut expected = all[..MAX_NAMED_VIOLATIONS].to_vec();
+    expected.push(PatchViolation::BaseLinksLeftOut { count: 10_889 });
+    assert_eq!(verdict, PatchVerdict::Reject(expected));
+    let checked = |verdict| RunEvent::PatchChecked {
+        check: PatchCheck::Judged {
+            limits: PatchLimits::DEFAULT,
+            verdict,
+        },
+        usage: Usage::default(),
+    };
+    let (fresh, run, path) = one_run("backslash-base");
+    let before = std::fs::read(&path).expect("read");
+    let refused = unwritable_detail(fresh.append(&run, &checked(PatchVerdict::Reject(all))));
+    assert!(refused.contains("TooManyValues"), "{refused}");
+    assert_eq!(std::fs::read(&path).expect("read"), before);
+    let fits = checked(verdict);
+    fresh.append(&run, &fits).expect("the capped verdict fits");
+    assert_eq!(fresh.load(&run), Ok(log_of(vec![marker(1), fits])));
+}
+
+/// The worst malformed verdict line (#408): `MAX_PATCH_FILES` changes,
+/// each with every `ChangeProblem` (at most one of each, more than any one
+/// change can have), a `Path` problem at its most values, then
+/// `MAX_NAMED_VIOLATIONS` `BaseLinkMalformed` of a `Path` problem and the
+/// count of the rest. It is far within `MAX_VALUES` and appends: a
+/// malformed patch is never judged further, so the base-link part never
+/// meets the per-change families of `patch_verdict_line_bound`.
+#[test]
+fn malformed_verdict_line_bound() {
+    assert_eq!(MAX_NAMED_VIOLATIONS, 32);
+    let problems = [
+        ChangeProblem::OutOfOrder,
+        ChangeProblem::Path(CitationProblem::ParentComponent),
+        ChangeProblem::NoChange,
+        ChangeProblem::EmptyLinkTarget,
+        ChangeProblem::NulInLinkTarget,
+        ChangeProblem::BaseLinkMismatch,
+    ];
+    let files = usize::try_from(MAX_PATCH_FILES).expect("fits");
+    let mut violations = Vec::new();
+    for index in 0..files {
+        for problem in problems {
+            violations.push(PatchViolation::Malformed { index, problem });
+        }
+    }
+    for index in 0..MAX_NAMED_VIOLATIONS {
+        violations.push(PatchViolation::BaseLinkMalformed {
+            index,
+            problem: ChangeProblem::Path(CitationProblem::ParentComponent),
+        });
+    }
+    violations.push(PatchViolation::BaseLinksLeftOut { count: usize::MAX });
+    let worst = RunEvent::PatchChecked {
+        check: PatchCheck::Judged {
+            limits: PatchLimits::DEFAULT,
+            verdict: PatchVerdict::Reject(violations),
+        },
+        usage: Usage {
+            cost_micro_usd: u64::MAX,
+            duration_ms: u64::MAX,
+        },
+    };
+    let (fresh, run, _) = one_run("malformed-bound");
+    fresh
+        .append(&run, &worst)
+        .expect("the worst malformed line fits");
+    assert_eq!(fresh.load(&run), Ok(log_of(vec![marker(1), worst])));
 }
 
 /// Logs written before the store is dropped load the same after a reopen;

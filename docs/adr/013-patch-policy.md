@@ -77,7 +77,21 @@ pass and 1,001 fail; 42,000 bytes pass and 42,001 fail.
    without an equal base link, or a change at a base link's path whose
    `before` is not that symlink; checked only when the base links are well
    formed), and `BaseLinkMalformed` for the base links' own order, path
-   and target problems.
+   and target problems. Amended by #408: the base links' problems are as
+   many as the base has (up to three per link), so the verdict names the
+   first `MAX_NAMED_VIOLATIONS` (32) `BaseLinkMalformed` and ends with one
+   `BaseLinksLeftOut { count }` holding the number left out (at least 1)
+   when there are more; the changes' problems stay all named, bounded by
+   step 1. The decision is unchanged (every patch on such a base is
+   refused), and `BaseLinkMismatch` is still skipped on the whole list.
+   Why: a base with enough malformed links gave a verdict the run log
+   could not append (10,921 backslash-named links with a one-file fix),
+   so the run stopped on a store error; the first 32 show the one cause
+   such links have (names the workspace carries but the path rule
+   refuses), and capping in the policy keeps the stored verdict equal to
+   the policy's for every caller. Rejected: capping where the verdict is
+   stored, which needs the same count, leaves other callers uncapped and
+   lets the stored verdict differ from `patch_policy`'s.
 4. Size (D3): `TooManyLines` or `TooManyBytes`, whichever budget the
    count crosses first, first in the list.
 5. Per change, in index order, each family once: `Forbidden` (the first

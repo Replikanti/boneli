@@ -3681,9 +3681,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   previous-run check of `DebugTicket` on its own, so a composition root
   can refuse `--previous` before it makes anything;
   `boneli_store_fs::MAX_PATCH_FILES` (324) is the most changed files a
-  patch verdict can name and still fit one log line by its violations per
-  change (a base with many malformed links can still make the line too
-  long, which fails the run closed on a store error).
+  patch verdict can name and still fit one log line, the whole verdict
+  line included: the patch policy names at most `MAX_NAMED_VIOLATIONS`
+  (32, now `boneli_domain::MAX_NAMED_VIOLATIONS`) `BaseLinkMalformed` and
+  counts the rest in one new violation `BaseLinksLeftOut { count }`
+  (`{"kind":"BaseLinksLeftOut","count":n}` in the run log, still version
+  6; a count of 0 is refused), so a base with 10,921 backslash-named links
+  and a one-file fix gives a verdict the store appends instead of a store
+  error (#408, ADR-013 D2 step 3 amended).
 
 ### Changed
 

@@ -120,6 +120,20 @@ impl PatchLimits {
     };
 }
 
+/// The most `BaseLinkMalformed` violations a verdict names (ADR-013, D2
+/// step 3); [`PatchViolation::BaseLinksLeftOut`] counts the rest, and the
+/// base check of the verifier names as many. Their number is the base's
+/// (up to three per link), so a list left whole could make the verdict's
+/// line of the run log too long to append: with a one-file fix, 10,921
+/// base links whose names hold a backslash already do (#408). One
+/// violation is at most 6 values in the run log's encoding of a
+/// violation, so 32 are at most 192 of its 65,536 values per line, and
+/// such links have one cause the operator removes (a checkout with names
+/// the workspace cannot carry), which the first 32 show. A smaller number
+/// hides that cause no better; a larger one buys nothing the operator
+/// acts on and moves the line closer to the store's bound.
+pub const MAX_NAMED_VIOLATIONS: usize = 32;
+
 /// Why a change or a base link is malformed (ADR-013, D2 step 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ChangeProblem {
@@ -215,6 +229,14 @@ pub enum PatchViolation {
         /// What is wrong with it.
         problem: ChangeProblem,
     },
+    /// The base links have more than [`MAX_NAMED_VIOLATIONS`] problems:
+    /// the verdict names the first of them as `BaseLinkMalformed` and
+    /// counts the rest here. Always the last violation of its verdict,
+    /// right after those, and never with a count of 0.
+    BaseLinksLeftOut {
+        /// How many `BaseLinkMalformed` were left out.
+        count: usize,
+    },
     /// More changed lines than the limit.
     TooManyLines {
         /// The limit.
@@ -289,9 +311,11 @@ pub enum PatchVerdict {
 /// 1. More changes than the file limit: `TooManyFiles`, nothing else runs.
 ///    This bounds every later step by the file limit.
 /// 2. No changes: `Empty`.
-/// 3. Validation of the changes, then of the base links; every problem is
-///    reported and nothing else runs, so an inconsistent patch is never
-///    judged.
+/// 3. Validation of the changes, then of the base links; every problem of
+///    the changes is reported, and of the base links the first
+///    [`MAX_NAMED_VIOLATIONS`], then `BaseLinksLeftOut` with the number
+///    left out when there are more (#408); nothing else runs, so an
+///    inconsistent patch is never judged.
 /// 4. Size: `TooManyLines` or `TooManyBytes`, whichever budget the count
 ///    crosses first, first in the list.
 /// 5. Per change, in index order, each family once: `Forbidden`,
@@ -389,7 +413,8 @@ fn path_problems(path: &str, previous: Option<&str>) -> impl Iterator<Item = Cha
 /// target). It reads only the base links, whatever the changes, and the
 /// policy refuses every patch that has one, so a base for which it is not
 /// empty admits no fix (ADR-013, D2; ADR-018, D5). One per problem, so its
-/// length is the base's: up to three per link.
+/// length is the base's: up to three per link. The policy's verdict names
+/// the first [`MAX_NAMED_VIOLATIONS`] of them and counts the rest.
 pub fn base_link_violations(base_links: &[BaseLink]) -> Vec<PatchViolation> {
     let mut base_problems = Vec::new();
     let mut previous: Option<&str> = None;
@@ -419,9 +444,10 @@ pub enum ProtectedEverywhere {
 /// [`base_link_refusals`] gives.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BaseLinkRefusals {
-    /// Step 3: [`base_link_violations`], in the policy's order. When it
-    /// is not empty the policy refuses every patch with exactly these and
-    /// step 4 never runs, so `everywhere` is then empty.
+    /// Step 3: [`base_link_violations`], whole and in the policy's order.
+    /// When it is not empty the policy refuses every patch with the first
+    /// [`MAX_NAMED_VIOLATIONS`] of these and a count of the rest, and step
+    /// 4 never runs, so `everywhere` is then empty.
     pub malformed: Vec<PatchViolation>,
     /// Step 4: the guards whose resolution of an unchanged base link at a
     /// protected path gave up (a target not UTF-8 or over [`MAX_TARGET`],
@@ -474,12 +500,16 @@ pub fn base_link_refusals(base_links: &[BaseLink]) -> BaseLinkRefusals {
     }
 }
 
-/// Step 3 of [`patch_policy`]: every problem of the changes, then of the
-/// base links ([`base_link_violations`]).
+/// Step 3 of [`patch_policy`]: every problem of the changes, then the
+/// first [`MAX_NAMED_VIOLATIONS`] of the base links'
+/// ([`base_link_violations`]) and one `BaseLinksLeftOut` counting the
+/// rest, so the verdict's length is bounded by the file limit whatever
+/// the base.
 fn validate(patch: &Patch) -> Vec<PatchViolation> {
-    let base_problems = base_link_violations(&patch.base_links);
+    let mut base_problems = base_link_violations(&patch.base_links);
     // Matching a change against the base links needs them sorted and
-    // well formed; when they are not, they are refused anyway.
+    // well formed; when they are not, they are refused anyway. Judged on
+    // the whole list, before the cap below.
     let base_ok = base_problems.is_empty();
     let mut out = Vec::new();
     let mut previous: Option<&str> = None;
@@ -507,7 +537,12 @@ fn validate(patch: &Patch) -> Vec<PatchViolation> {
                 .map(|problem| PatchViolation::Malformed { index, problem }),
         );
     }
+    let left_out = base_problems.len().saturating_sub(MAX_NAMED_VIOLATIONS);
+    base_problems.truncate(MAX_NAMED_VIOLATIONS);
     out.extend(base_problems);
+    if left_out > 0 {
+        out.push(PatchViolation::BaseLinksLeftOut { count: left_out });
+    }
     out
 }
 
@@ -1675,6 +1710,115 @@ mod tests {
         assert_eq!(
             judge_with(changes(), vec![base_link("a", "")]),
             malformed(0, ChangeProblem::EmptyLinkTarget)
+        );
+    }
+
+    /// `n` base links named with a backslash, sorted, each with the one
+    /// problem the path rule gives it.
+    fn backslash_links(n: usize) -> Vec<BaseLink> {
+        (0..n)
+            .map(|k| base_link(&format!("lib\\link{k:05}.js"), "sum.js"))
+            .collect()
+    }
+
+    /// A one-file fix of a regular file, which no base link touches.
+    fn one_file_fix() -> Vec<Change> {
+        vec![change("src/a.ts", file("x\n"), file("y\n"))]
+    }
+
+    /// The base-link part of step 3 names at most `MAX_NAMED_VIOLATIONS`
+    /// violations and counts the rest in one `BaseLinksLeftOut`, the last
+    /// violation (#408). No base link or well-formed ones give neither.
+    #[test]
+    fn base_link_violations_are_capped_in_the_policy() {
+        assert_eq!(MAX_NAMED_VIOLATIONS, 32);
+        assert!(passes(&judge_with(one_file_fix(), Vec::new())));
+        assert!(passes(&judge_with(
+            one_file_fix(),
+            vec![base_link("a", "x"), base_link("b", "a")]
+        )));
+        for n in [1, 31, 32, 33, 40, 10_921] {
+            let links = backslash_links(n);
+            let all = base_link_violations(&links);
+            assert_eq!(all.len(), n, "{n}");
+            let named = n.min(MAX_NAMED_VIOLATIONS);
+            let mut expected = all[..named].to_vec();
+            if n > MAX_NAMED_VIOLATIONS {
+                expected.push(PatchViolation::BaseLinksLeftOut {
+                    count: n - MAX_NAMED_VIOLATIONS,
+                });
+            }
+            assert_eq!(judge_with(one_file_fix(), links), reject(expected), "{n}");
+        }
+    }
+
+    /// The cap counts violations, not links: 11 duplicate links after a
+    /// well-formed one, each out of order, refused by the path rule and
+    /// with an empty target, are 33 violations, so the eleventh link is
+    /// named in part and one violation is counted.
+    #[test]
+    fn cap_counts_violations_not_links() {
+        let mut links = vec![base_link("z", "x")];
+        links.extend((0..11).map(|_| base_link("a\\b", "")));
+        let all = base_link_violations(&links);
+        assert_eq!(all.len(), 33);
+        let mut expected = all[..32].to_vec();
+        assert_eq!(
+            expected[30..],
+            [
+                PatchViolation::BaseLinkMalformed {
+                    index: 11,
+                    problem: ChangeProblem::OutOfOrder,
+                },
+                PatchViolation::BaseLinkMalformed {
+                    index: 11,
+                    problem: ChangeProblem::Path(CitationProblem::Backslash),
+                },
+            ]
+        );
+        expected.push(PatchViolation::BaseLinksLeftOut { count: 1 });
+        assert_eq!(judge_with(one_file_fix(), links), reject(expected));
+    }
+
+    /// Malformed changes come first and are not capped (25 changes give
+    /// 74 of them); the base part after them is capped.
+    #[test]
+    fn capped_base_part_follows_malformed_changes() {
+        let changes: Vec<Change> = (0..25).map(|_| add("/a", link(""))).collect();
+        let PatchVerdict::Reject(violations) = judge_with(changes, backslash_links(40)) else {
+            panic!("refused");
+        };
+        let changed = violations
+            .iter()
+            .take_while(|v| matches!(v, PatchViolation::Malformed { .. }))
+            .count();
+        assert_eq!(changed, 2 + 3 * 24);
+        let mut base = base_link_violations(&backslash_links(40))[..32].to_vec();
+        base.push(PatchViolation::BaseLinksLeftOut { count: 8 });
+        assert_eq!(violations[changed..], base[..]);
+    }
+
+    /// The match of the changes against the base links is skipped on the
+    /// whole list of base-link violations, not on the named part: a
+    /// change at a base link's path that disagrees with it gives no
+    /// `BaseLinkMismatch` on a capped base.
+    #[test]
+    fn capped_list_keeps_base_ok_false() {
+        let mut links = backslash_links(40);
+        links.push(base_link("m", "x"));
+        let mut expected = base_link_violations(&links)[..32].to_vec();
+        expected.push(PatchViolation::BaseLinksLeftOut { count: 8 });
+        assert_eq!(
+            judge_with(vec![add("m", file("x\n"))], links),
+            reject(expected)
+        );
+        // The same change is a mismatch on a well-formed base.
+        assert_eq!(
+            judge_with(vec![add("l", file("x\n"))], vec![base_link("l", "x")]),
+            one(PatchViolation::Malformed {
+                index: 0,
+                problem: ChangeProblem::BaseLinkMismatch,
+            })
         );
     }
 

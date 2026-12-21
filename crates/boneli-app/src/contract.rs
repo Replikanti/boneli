@@ -381,6 +381,7 @@ pub mod event_store {
                 index: 1,
                 problem: ChangeProblem::BaseLinkMismatch,
             },
+            PatchViolation::BaseLinksLeftOut { count: usize::MAX },
             PatchViolation::TooManyLines { limit: 1 },
             PatchViolation::TooManyBytes { limit: 42_000 },
             PatchViolation::Forbidden {
