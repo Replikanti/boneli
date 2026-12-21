@@ -4266,8 +4266,8 @@
    "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-21T16:01:14+00:00",
+   "note": "branch fix/408-cap-base-link-violations pushed, waits for #406 merge before PR",
+   "updated_at": "2026-12-21T16:44:31+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4306,14 +4306,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T22:08:41+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "cd2ea30c",
-   "note": "PR 6 #400 merged; PR 7 release packaging in implementation (Closes #32)"
-  },
   {
    "at": "2026-12-20T22:55:01+00:00",
    "issue": 32,
@@ -4705,6 +4697,14 @@
    "to": "pr-review",
    "by": "006c63bc",
    "note": null
+  },
+  {
+   "at": "2026-12-21T16:44:31+00:00",
+   "issue": 408,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "e03f93f2",
+   "note": "branch fix/408-cap-base-link-violations pushed, waits for #406 merge before PR"
   }
  ],
  "open": [
@@ -4740,7 +4740,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T16:34:35+00:00",
+ "updated_at": "2026-12-21T16:44:31+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
