@@ -21,14 +21,22 @@
 //!   every test and every fix before any pod. A path of the tree that is
 //!   not UTF-8 is one too: the gate refuses every test whose patch it
 //!   cannot read.
-//! - **Base links the patch policy refuses**
-//!   ([`BaseProblem::BaseLinksMalformed`]): the policy's own base-link
-//!   judgement, [`base_link_violations`] (a path the path rule refuses,
-//!   such as one holding a backslash, links out of order, an empty target
-//!   or NUL in it; ADR-013 D2, ADR-018 D5). The run's patch policy judges
-//!   every fix before the gate and refuses every patch with one, so no fix
-//!   on such a base reaches the gate. At most [`MAX_NAMED_VIOLATIONS`] are
-//!   named, the rest counted, since their number is the base's.
+//! - **Base links the patch policy refuses**: the policy's own judgement
+//!   of the base's links alone, [`base_link_refusals`]. The run's patch
+//!   policy judges every fix before the gate, so no fix it refuses reaches
+//!   the gate.
+//!   - [`BaseProblem::BaseLinksMalformed`]: its validation step (a path
+//!     the path rule refuses, such as one holding a backslash, links out
+//!     of order, an empty target or NUL in it; ADR-013 D2, ADR-018 D5),
+//!     which refuses every patch. At most [`MAX_NAMED_VIOLATIONS`] are
+//!     named, the rest counted, since their number is the base's.
+//!   - [`BaseProblem::BaseLinksProtectEveryPath`]: a link at a protected
+//!     path (a forbidden class or test configuration) whose resolution the
+//!     policy gives up (a target not UTF-8 or too long, too many branches,
+//!     the patch's work budget spent; ADR-013 D6), so the policy refuses
+//!     every change of a fix that changes no base link. A fix that changes
+//!     a link on the way builds another link tree and may pass; one that
+//!     changes the protected link itself is refused for that.
 //! - **The baseline not green** ([`BaseProblem::BaselineNotGreen`]): the
 //!   adapter's `green`, which is false for a failed or errored case and
 //!   below `min_passed` (ADR-058, D7). With it B gives the gate no
@@ -54,14 +62,15 @@
 //! one check names every problem above. The check spends no provider
 //! budget.
 //!
-//! Of the run's patch policy it runs the base-link half only: the rest of
-//! the policy judges the fix's changes, which no base decides.
+//! Of the run's patch policy it runs the judgement of the base's links
+//! alone: the rest of the policy judges the fix's changes, which no base
+//! decides.
 
 use boneli_app::{
     CaseOutcome, CheckoutId, CodeCheck, CodeCheckOutcome, Git, JobFailure, PreparedId,
     RelativePath, Replica, TestReport,
 };
-use boneli_domain::{PatchViolation, base_link_violations};
+use boneli_domain::{BaseLinkRefusals, PatchViolation, ProtectedEverywhere, base_link_refusals};
 
 use crate::fix::{Inputs, PodB, pod_b};
 use crate::previously_green::{Side, clean, reference};
@@ -121,6 +130,14 @@ pub enum BaseProblem {
         /// How many more the policy gives and this list leaves out.
         left_out: usize,
     },
+    /// A link of the base at a protected path makes the patch policy give
+    /// up its resolution, so the policy protects every path with these
+    /// guards (at most the six forbidden classes and test configuration)
+    /// and refuses every change of a fix that changes no base link.
+    BaseLinksProtectEveryPath {
+        /// The guards, in the policy's order.
+        guards: Vec<ProtectedEverywhere>,
+    },
     /// Pod B's baseline is not green.
     BaselineNotGreen,
     /// An excluded file, run alone in pod B, is not clean; the suite and
@@ -148,24 +165,32 @@ pub struct BaseCheck {
     /// The baseline's cases per outcome.
     pub baseline: CaseCounts,
     /// Every problem, in this order: the base links the patch policy
-    /// refuses, the base links in the gate's order (the runner-path rule,
-    /// then the code-check name rule), the baseline, the excluded files in the configuration's order, the
-    /// declared checks lint first.
+    /// refuses (malformed, then protecting every path), the base links in
+    /// the gate's order (the runner-path rule, then the code-check name
+    /// rule), the baseline, the excluded files in the configuration's
+    /// order, the declared checks lint first.
     pub problems: Vec<BaseProblem>,
 }
 
 /// The base check of a pod B already run: its problems, in
 /// [`BaseCheck::problems`]' order.
-pub(crate) fn judge(pod: &PodB, policy: Vec<PatchViolation>) -> BaseCheck {
+pub(crate) fn judge(pod: &PodB, policy: BaseLinkRefusals) -> BaseCheck {
     let mut problems = Vec::new();
-    if !policy.is_empty() {
-        let left_out = policy.len().saturating_sub(MAX_NAMED_VIOLATIONS);
-        let mut violations = policy;
+    let BaseLinkRefusals {
+        malformed,
+        everywhere,
+    } = policy;
+    if !malformed.is_empty() {
+        let left_out = malformed.len().saturating_sub(MAX_NAMED_VIOLATIONS);
+        let mut violations: Vec<PatchViolation> = malformed;
         violations.truncate(MAX_NAMED_VIOLATIONS);
         problems.push(BaseProblem::BaseLinksMalformed {
             violations,
             left_out,
         });
+    }
+    if !everywhere.is_empty() {
+        problems.push(BaseProblem::BaseLinksProtectEveryPath { guards: everywhere });
     }
     problems.extend(pod.refused.iter().map(|f| BaseProblem::BaseLinkRefused {
         detail: String::from(f.detail()),
@@ -229,7 +254,9 @@ pub(crate) fn check<G: Git + ?Sized, R: Replica + ?Sized>(
     };
     let policy = links
         .as_ref()
-        .map_or_else(Vec::new, |links| base_link_violations(&links.base_links));
+        .map_or_else(BaseLinkRefusals::default, |links| {
+            base_link_refusals(&links.base_links)
+        });
     let mut pod = pod_b(git, replica, prepared, base, Inputs::Base(links.as_ref()))?;
     pod.refused.splice(0..0, unreadable);
     Ok(judge(&pod, policy))

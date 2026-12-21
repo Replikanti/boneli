@@ -155,7 +155,7 @@ impl<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized> ReplicaVerifier<G, R
     /// The base check (#338, [`base`]): fetches `base`, runs the fix
     /// gate's pod B on it and the gate's rules on its own links through
     /// the gate's own code, judges its links by the patch policy's own
-    /// base-link half, and names every reason any of them gives that no
+    /// judgement of a base's links alone, and names every reason any of them gives that no
     /// fix on this base could pass the policy and the gate. A composition
     /// root runs it before a run's first paid job; it is no job of the run
     /// and spends no provider budget.
