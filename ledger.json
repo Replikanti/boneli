@@ -4258,7 +4258,7 @@
    "title": "Patch policy: cap BaseLinkMalformed violations in the stored verdict",
    "epic": null,
    "order": 168,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "e03f93f2",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4267,7 +4267,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-21T10:20:05+00:00",
+   "updated_at": "2026-12-21T16:01:14+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4306,14 +4306,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T19:41:40+00:00",
-   "issue": 398,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "9d5873ef",
-   "note": null
-  },
   {
    "at": "2026-12-20T20:07:58+00:00",
    "issue": 32,
@@ -4705,6 +4697,14 @@
    "to": "plan-review",
    "by": "17ae053c",
    "note": null
+  },
+  {
+   "at": "2026-12-21T16:01:14+00:00",
+   "issue": 408,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "e03f93f2",
+   "note": null
   }
  ],
  "open": [
@@ -4740,7 +4740,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T10:21:24+00:00",
+ "updated_at": "2026-12-21T16:01:14+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -4750,7 +4750,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797829944,
+  "at": 1797868874,
   "private": false
  },
  "schema": 2,
