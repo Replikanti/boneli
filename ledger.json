@@ -175,11 +175,11 @@
    "title": "Case format and case builder: rebuild from the base SHA, sanitized issue, hidden oracle",
    "epic": 25,
    "order": 23,
-   "state": "pr-review",
-   "owner": "aaca5fc2",
+   "state": "done",
+   "owner": null,
    "pr": 404,
-   "note": "PR 6 of 6 open (#404, closes #16): review and QA",
-   "updated_at": "2026-12-21T02:42:49+00:00",
+   "note": "6 PRs merged (#366 #372 #380 #388 #394 #404), ADR-100 accepted; follow-ups #359 #360 #403 #407",
+   "updated_at": "2026-12-21T10:14:24+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -192,10 +192,10 @@
     "bench"
    ],
    "manual": false,
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null
   },
   {
@@ -3823,7 +3823,7 @@
    "title": "Contamination probe job for benchmark cases",
    "epic": 25,
    "order": 150,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3832,7 +3832,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-18T14:46:26+00:00",
+   "updated_at": "2026-12-21T10:14:31+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4208,7 +4208,7 @@
    "title": "BuildCase: run the verifier's pod-less rules before the first push",
    "epic": null,
    "order": 166,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -4217,7 +4217,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-20T23:15:21+00:00",
+   "updated_at": "2026-12-21T10:14:31+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4228,57 +4228,84 @@
     "bench"
    ],
    "manual": false
+  },
+  {
+   "issue": 409,
+   "title": "boneli-shim: output_mirrors_a_closed_reader flaky in the workspace test run",
+   "epic": null,
+   "order": 167,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-21T10:14:30+00:00",
+   "priority": "P2",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 408,
+   "title": "Patch policy: cap BaseLinkMalformed violations in the stored verdict",
+   "epic": null,
+   "order": 168,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-21T10:14:30+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "core"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 407,
+   "title": "Case repository rule: refuse git directories whose refs or objects link into this repository",
+   "epic": null,
+   "order": 169,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-21T10:14:30+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [
+    16,
+    404
+   ],
+   "xdeps": [],
+   "areas": [
+    "bench"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T17:19:08+00:00",
-   "issue": 15,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "dispatch",
-   "note": "its flow went on in a branch of its conversation: e187ff77 → 0080c58f"
-  },
-  {
-   "at": "2026-12-20T17:29:36+00:00",
-   "issue": 32,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "cd2ea30c",
-   "note": "PR 5 #369 merged; live M0 run 1 held up to triage, agent hit max_turns 10 (12,355 uUSD); run 2 with 30 turns running; then doc fix + ADR-106, PR 6"
-  },
-  {
-   "at": "2026-12-20T17:38:00+00:00",
-   "issue": 374,
-   "from": "pr-review",
-   "to": "done",
-   "by": "0a9a1d21",
-   "note": null
-  },
-  {
-   "at": "2026-12-20T17:38:04+00:00",
-   "issue": 396,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-20T18:20:15+00:00",
-   "issue": 398,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-20T18:20:15+00:00",
-   "issue": 397,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-20T18:20:24+00:00",
    "issue": 398,
@@ -4630,11 +4657,58 @@
    "to": "implementing",
    "by": "0080c58f",
    "note": "PR A #297, port #317, PR B #311, PR C #395 merged (605c0771). Next: rows 1-2 live on the laptop (performance mode, dispatcher paused), then checkpoint STOP, draw, 18 rows, PR D."
+  },
+  {
+   "at": "2026-12-21T10:14:24+00:00",
+   "issue": 16,
+   "from": "pr-review",
+   "to": "done",
+   "by": "aaca5fc2",
+   "note": "6 PRs merged (#366 #372 #380 #388 #394 #404), ADR-100 accepted; follow-ups #359 #360 #403 #407"
+  },
+  {
+   "at": "2026-12-21T10:14:30+00:00",
+   "issue": 409,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-21T10:14:30+00:00",
+   "issue": 408,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-21T10:14:30+00:00",
+   "issue": 407,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-21T10:14:31+00:00",
+   "issue": 360,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-21T10:14:31+00:00",
+   "issue": 403,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
   15,
-  16,
   20,
   21,
   23,
@@ -4660,10 +4734,13 @@
   393,
   396,
   397,
-  403
+  403,
+  407,
+  408,
+  409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T07:17:43+00:00",
+ "updated_at": "2026-12-21T10:14:31+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
