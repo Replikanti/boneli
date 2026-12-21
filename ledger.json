@@ -3569,16 +3569,16 @@
    "title": "boneli debug: wire DebugTicket, the gates and the GitHub forge into the CLI",
    "epic": 25,
    "order": 140,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "827ff39a",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 406,
    "note": "",
-   "updated_at": "2026-12-21T00:58:37+00:00",
+   "updated_at": "2026-12-21T03:23:38+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -4232,14 +4232,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-20T15:34:51+00:00",
-   "issue": 15,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "e187ff77",
-   "note": "PR C #395 open (screen tool), QA + review running. Laptop qualification passed 12-20 (performance mode). Then rows 1-2."
-  },
-  {
    "at": "2026-12-20T16:08:43+00:00",
    "issue": 396,
    "from": null,
@@ -4630,6 +4622,14 @@
    "to": "done",
    "by": "e7758ba1",
    "note": null
+  },
+  {
+   "at": "2026-12-21T03:23:38+00:00",
+   "issue": 338,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "827ff39a",
+   "note": null
   }
  ],
  "open": [
@@ -4664,7 +4664,7 @@
   403
  ],
  "xopen": [],
- "updated_at": "2026-12-21T02:49:33+00:00",
+ "updated_at": "2026-12-21T03:23:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
