@@ -178,8 +178,8 @@
    "state": "pr-review",
    "owner": "aaca5fc2",
    "pr": 404,
-   "note": "PR #404 open",
-   "updated_at": "2026-12-21T00:48:25+00:00",
+   "note": "PR 6 of 6 open (#404, closes #16): review and QA",
+   "updated_at": "2026-12-21T02:42:49+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -4232,14 +4232,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-20T15:05:29+00:00",
-   "issue": 16,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "aaca5fc2",
-   "note": "PR 5 of 6 open (#394: RunBench, scoring, round aggregate); QA and review run 1 next"
-  },
-  {
    "at": "2026-12-20T15:32:20+00:00",
    "issue": 374,
    "from": "pr-review",
@@ -4630,6 +4622,14 @@
    "to": "done",
    "by": "9d5873ef",
    "note": null
+  },
+  {
+   "at": "2026-12-21T02:42:49+00:00",
+   "issue": 16,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "aaca5fc2",
+   "note": "PR 6 of 6 open (#404, closes #16): review and QA"
   }
  ],
  "open": [
@@ -4665,7 +4665,7 @@
   403
  ],
  "xopen": [],
- "updated_at": "2026-12-21T02:09:15+00:00",
+ "updated_at": "2026-12-21T02:42:49+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
