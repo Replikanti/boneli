@@ -3500,17 +3500,19 @@ fn settle_fails_a_defect_and_a_withheld_block() {
 // ------------------------------------------------------ the agent's pod
 
 /// Cal.diy at its pin, measured by `agent_pod_sizes_public_rows` on the
-/// dev host (4 KiB pages, 2026-12-21): 7,712 files and 7 symlinks of
-/// 205,812,542 bytes plus the generated `.git`, 338,452,864 bytes
-/// encoded; tmpfs used 359,563,264 bytes in the pod.
+/// dev host and both CI legs (4 KiB pages, 2026-12-21): 7,712 files and 7
+/// symlinks of 205,812,542 bytes plus the generated `.git`, 338,453,770
+/// bytes encoded on CI (the dev host's git: 338,452,864); tmpfs used
+/// 359,563,264 bytes in the pod.
 const CAL_DIY: Footprint = Footprint {
     charge: 359_591_936,
     inodes: 10_304,
 };
 
 /// Documenso at its pin, measured the same way: 3,232 files of 99,415,901
-/// bytes plus the generated `.git`, 152,119,418 bytes encoded; tmpfs used
-/// 159,956,992 bytes in the pod, the charge exactly.
+/// bytes plus the generated `.git`, 152,119,430 bytes encoded on CI (the
+/// dev host's git: 152,119,418); tmpfs used 159,956,992 bytes in the pod,
+/// the charge exactly.
 const DOCUMENSO: Footprint = Footprint {
     charge: 159_956_992,
     inodes: 3_845,

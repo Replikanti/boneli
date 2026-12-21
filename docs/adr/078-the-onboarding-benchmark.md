@@ -572,9 +572,12 @@ settings.
 
   | Row | Files | Encoded snapshot | Charge | Inodes | `workspace_bytes` | `workspace_inodes` | `memory_bytes` |
   |---|---|---|---|---|---|---|---|
-  | Cal.diy | 7,712 + 7 links | 338,452,864 | 359,591,936 | 10,304 | 426,700,800 | 20,304 | 4,654,559,232 |
-  | Documenso | 3,232 | 152,119,418 | 159,956,992 | 3,845 | 227,065,856 | 13,845 | 4,454,924,288 |
+  | Cal.diy | 7,712 + 7 links | 338,453,770 | 359,591,936 | 10,304 | 426,700,800 | 20,304 | 4,654,559,232 |
+  | Documenso | 3,232 | 152,119,430 | 159,956,992 | 3,845 | 227,065,856 | 13,845 | 4,454,924,288 |
 
+  The encoded sizes are those of both CI legs; the dev host's git gave
+  338,452,864 and 152,119,418, since the generated `.git` differs by a few
+  hundred bytes with the host's git, and the charge and the inodes do not.
   tmpfs used 359,563,264 bytes for Cal.diy (its 7 symlinks' pages less)
   and exactly the charge for Documenso. The fixture's pod refuses both
   in the same test: Cal.diy by inodes (10,304 over 10,000) before the
