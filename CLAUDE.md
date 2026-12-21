@@ -1037,7 +1037,9 @@ workflow on both architectures, weekly and on every PR that touches
 `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
 `crates/boneli-replica-toml/**`, `crates/boneli-verifier-replica/**`,
 `crates/boneli-shim/**` (the agent and
-replica pods run every exec under the shim, ADR-062) or
+replica pods run every exec under the shim, ADR-062),
+`crates/boneli-cases-toml/**`, the case and bench files of `boneli-app`
+and `boneli-domain` (ADR-100 D11) or
 `crates/boneli-acceptance/**` (the vitest rows skipped by name, as
 `replica::cal_diy` is), so a change to these or to the tests
 needs no run by hand; run them by hand
@@ -1223,6 +1225,32 @@ fake API (`bench::screen_edge::`) run in every `cargo test`, and
 `agent::env_builder::bench_row_scripted` runs the fixture as a row with
 a scripted agent in `oci-acceptance`. Formats and commands:
 `docs/env-builder.md`, "The onboarding benchmark".
+
+### The benchmark cases (#16)
+
+`boneli-acceptance`'s `bench::build_cases` (target
+`boneli_acceptance_claude_code`, `tests/bench/`) builds an operator's
+private case set by hand (ADR-100 D11): every case of
+`BONELI_BENCH_CASES` in ascending id order, or the one
+`BONELI_BENCH_CASE` names, into the work directory `BONELI_BENCH_WORK`
+(locked per build), each from a `file://` case repository on the pod
+adapter, with no model. It needs the pod tests' host and
+`BONELI_SHIM_BINARY` and `BONELI_EGRESS_BINARY`, is `#[ignore]`d, in no
+workflow and runs by hand; it prints one line per case and step from
+numbers and enums only, and the private report in the work directory
+maps each case's number to its id. Its input and output rules
+(`bench::cases::`) run in every `cargo test`. The same code,
+`support::case::build_cases_with`, builds five synthetic cases three
+times and runs two oracle rounds, the decoy and questions controls and
+three scripted measured rounds over them in the sandbox target's
+`case::fixture_end_to_end` (270.3 s in a run of its own on the dev
+host on 2026-12-21), and `case::files::` run the case set's file
+adapter in a root of their own under `unshare -Urm` (a mount swapped
+over the root between its checks, mounts inside a set, a record written
+on a full tmpfs) and the case repository rule on a bind mount of the
+git directory; `oci-acceptance` runs both. Variables, case
+repositories, repeat runs and the command: `docs/cases.md`, "Building a
+case set by hand".
 
 ### Interop and live test (boneli-https)
 

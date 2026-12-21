@@ -3634,6 +3634,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   parent that forks jest, or a setup file that hands the plants another
   `process`, passes the worker case in band; ADR-105 known limit 3). The
   proof from outside that process, and the offer, are #397.
+- The benchmark cases end to end (ADR-100 D11, #16 part 6):
+  `boneli-acceptance`'s `bench::build_cases` builds an operator's case
+  set by hand, with no model, from `file://` case repositories on the pod
+  adapter (`BONELI_BENCH_CASES`, `BONELI_BENCH_WORK`, optional
+  `BONELI_BENCH_CASE`; ignored, in no workflow), printing one line per
+  case and step from numbers and enums only and writing the case
+  numbers' ids to a private report in the work directory;
+  `support::case` holds its rules, the case rigs (`PodCaseRigs`) and the
+  root. The case repository rule refuses a case path that is, lies
+  beneath, or whose git or common directory is or lies beneath one of
+  the git directories `git rev-parse` gives from this checkout, compared
+  by device and inode (a case git directory whose `refs` or `objects`
+  link into this repository is a known limit), and judges the same read
+  of the case that `BuildCase` builds. `case::fixture_end_to_end`
+  in the sandbox target builds five synthetic cases three times and runs
+  two oracle rounds, the decoy and questions controls and three scripted
+  measured rounds over them on the real verifier and pods;
+  `case::files::` run the case set's file adapter under `unshare -Urm`
+  (a mount swapped over the root, mounts inside a set, a record written
+  on a full tmpfs) and the case repository rule on a bind mount of the
+  git directory. `oci-acceptance` runs both, also on PRs that touch
+  `boneli-cases-toml` or the case and bench files of `boneli-app` and
+  `boneli-domain`. `docs/cases.md`, "Building a case set by hand".
+  ADR-100 accepted, on both `oci-acceptance` legs.
 
 ### Changed
 
