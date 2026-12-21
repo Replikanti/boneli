@@ -4234,16 +4234,16 @@
    "title": "boneli-shim: output_mirrors_a_closed_reader flaky in the workspace test run",
    "epic": null,
    "order": 167,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "a9e0ed52",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-21T19:49:29+00:00",
+   "pr": 415,
+   "note": "PR #415 open",
+   "updated_at": "2026-12-21T21:27:07+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -4306,14 +4306,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T23:47:23+00:00",
-   "issue": 339,
-   "from": "ready",
-   "to": "claimed",
-   "by": "006c63bc",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-20T23:47:23+00:00",
    "issue": 373,
@@ -4705,6 +4697,14 @@
    "to": "implementing",
    "by": "827ff39a",
    "note": "parts 1-2 merged (PR #406, #413); part 3 next"
+  },
+  {
+   "at": "2026-12-21T21:27:07+00:00",
+   "issue": 409,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #415 open"
   }
  ],
  "open": [
@@ -4739,7 +4739,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T19:54:59+00:00",
+ "updated_at": "2026-12-21T21:27:07+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
