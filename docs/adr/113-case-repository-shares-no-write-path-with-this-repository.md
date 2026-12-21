@@ -73,19 +73,38 @@ a refusal):
   worktree session of this repository shares its common directory: a
   plain case was refused as unreadable in 5 of 400 rule calls while
   another thread created and deleted nested branches in this repository.
+- M10 (review run 2 of PR #411, re-run here as a test). A bare case
+  whose `info` alone is a link to this repository's `info/`, with
+  `refs`, `objects` and `logs` of its own and no configuration changed:
+  after a push, `git gc` in the case (which `receive.autogc` starts)
+  writes the case's branch and commit into this repository's
+  `info/refs`, since `git repack` runs `update-server-info` by default;
+  `receive.updateServerInfo` does the same without a gc. So the names a
+  push and its gc write beneath are not a short list.
+- M11 (same review). The build's push runs through `GitCli`, whose
+  `gc.auto=0` and `maintenance.auto=false` are command-scope settings;
+  git does not hand them to the local `receive-pack`, so the case
+  repository runs its own detached `git maintenance run --auto` after
+  the push. On a case with 12,000 loose objects (over the default
+  `gc.auto` of 6,700), 13 of 362 rule calls in the 20 s after the push
+  were refused as `GitDirUnreadable`, the first at 4.19 s, while the
+  detached gc removed emptied folders under the walk; the same rule
+  passed before the push (the reviewer's measurement).
 
 ## Decision
 
-### D1. Directories compared by identity, the whole tree beneath four names
+### D1. Directories compared by identity, the whole of both sides' git directories
 
-`repository_rule` walks, for each of the case's git and common
-directories, every directory beneath `refs`, `objects`, `logs` and
-`reftable` (M8), following links to directories, and records each
-directory's device and inode once. On this repository's side it walks
-the whole of each git directory the same way, not only those four
-names: a write anywhere in it is a write into this repository, and M7
-and M8 put a ref store beside the four names (a folder of `info/`, a
-moved `reftable/`). A case whose set shares one identity with this
+`repository_rule` walks the whole of each of the case's git and common
+directories, following links to directories, and records each
+directory's device and inode once; it walks this repository's git
+directories the same way. Whole on both sides: on this repository's
+side, a write anywhere in it is a write into this repository, and M7 and
+M8 put a ref store beside the names a push uses (a folder of `info/`, a
+moved `reftable/`); on the case's side, a push and the gc it may start
+write beneath `refs`, `objects`, `logs`, `reftable` and `info` (M10),
+and a list of names is the next finding, as `logs` (M2), `reftable`
+(M8) and `info` (M10) each were. A case whose set shares one identity with this
 repository's is refused as `ThisRepository`, and so is a case whose walk
 roots or link targets resolve, by their path, beneath one of this
 repository's git directories (the check of the git directory itself,
@@ -96,13 +115,12 @@ all name a directory by another path; only device and inode tell
 (`case_repository_sharing_refs_or_objects_is_refused` covers links and a
 chain, `case::files::a_bind_mounted_refs_or_packed_refs_is_refused` a
 bind mount). The whole tree, not the named entries `refs` and `objects`
-the issue proposed, because of M2 and M3: a list of names would be the
-next review finding. Following links rather than refusing every link,
+the issue proposed, because of M2, M3, M8 and M10. Following links rather than refusing every link,
 because an operator may keep several case repositories on one object
 store of their own through a link; that stays allowed as long as the
 store is not this repository's.
 
-A link beneath the four names to anything other than a directory is
+A link in the case's git directories to anything other than a directory is
 resolved, and refused when the file lies in one of this repository's
 walked directories or beneath one of its git directories (M4). A plain
 file is not followed: git writes it in the case's own directory.
@@ -138,13 +156,25 @@ a rule of their own, `GitDirUnreadable` ("a path git writes in a git
 directory cannot be read"), never skipped: a directory the rule cannot
 read is one a push might write through.
 
+That includes an entry the case's own detached gc removed while the
+rule read it (M11). The build cannot keep that gc from running without
+changing `GitCli` (its settings never reach the local `receive-pack`),
+and #407 keeps the push path out of scope, so this stays a known limit
+that fails closed: a case refused this way right after an earlier case
+pushed into the same repository is built again by the next run, once
+the gc is done. The reviewer measured 13 refusals in 362 rule calls in
+the 20 s after such a push.
+
 On this repository's side, the same holds for every error but one: an
 entry that vanished between its listing and its read (`ENOENT`: a ref
 folder git removed, a link that resolves to nothing) is taken as gone,
 by M9. That hides no overlap. git removes a ref folder only once it is
-empty, so nothing beneath it was there to share; a directory that is a
-mount point cannot be removed (`EBUSY`), so a bind mount of a directory
-of this repository is never the one that vanished; and a case directory
+empty, so nothing beneath it was there to share; a removed directory
+takes no new entries, even through a bind mount whose source it was (the
+mount keeps the removed directory, where a create fails with `ENOENT`),
+and a folder made again at the same path is a new directory with a new
+inode that no existing bind mount names (review run 2 of PR #411
+measured both); and a case directory
 reached through a link is also judged by its resolved path (D1), which
 reads no listing of this repository, so a link into a folder that
 vanished and came back while the rule ran is still refused. Any other
@@ -212,19 +242,24 @@ and the premise that a push follows the value.
   refused; ADR-100 D11's known limit is closed, and
   `docs/cases.md` states the rule as enforced.
 - A case repository whose `refs`, `objects` or `logs` link to a store of
-  its own passes, and so does one with alternates into this repository.
+  its own passes, and so does one with alternates into this repository;
+  `objects/info/alternates` is a file, which the walk does not follow.
 - Every case costs one walk of both sides, about 300 directories each
   for this repository and a usual clone, and one `git config` process;
   at the measured rate of the walk that is about 10 ms of listing per
   case (derived from D5's run, not timed on its own).
 - The rule reads more of a case repository than before; a repository
-  with an unreadable directory beneath the four names, which a push
-  might not even touch, is refused. A link in this repository's git
+  with an unreadable directory anywhere in its git directories, which a
+  push might not even touch, is refused, and so is one whose git
+  directory links to a tree of more than 100,000 directories.
+- A case refused as `GitDirUnreadable` while its repository's own
+  detached gc runs after the previous case's push (M11, D4) is built on
+  the next run. A link in this repository's git
   directory that leads somewhere large (over 100,000 directories) makes
   every case refused until it is removed.
 
 Known limit, left stated: a hard link of a single file, and a bind mount
-of a single file other than `packed-refs`, beneath the four names show
+of a single file other than `packed-refs`, in the case's git directories show
 no identity of a directory; a reflog file hard-linked to one of this
 repository's would take the push's line. An operator has to make such a
 link by hand, file by file; comparing every file's identity would read

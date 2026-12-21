@@ -366,30 +366,34 @@ of, a separate git directory, another name or a bind mount of one, a
 `.git` gitfile or link to one, a `commondir` naming one and a linked
 worktree moved elsewhere count too. Nor may a push to the case write
 into this repository through what lies inside the case's git
-directories (ADR-113): every directory beneath their `refs`, `objects`,
-`logs` and `reftable` is walked, through links, and compared by device
-and inode with every directory of this repository's git directories,
-so git's
+directories (ADR-113): every directory of the case's git and common
+directories is walked, through links, and compared by device and inode
+with every directory of this repository's git directories. So git's
 `contrib/workdir/git-new-workdir` layout, a bare-looking directory with
-linked `refs`, `objects`, `logs` or `reftable`, a link one level down (`refs/heads`,
-`objects/pack`) and a bind mount of one are refused as this repository's
-git directory; so is a file linked beneath them (git appends to a linked
-reflog) and a `packed-refs` that is a link or a bind mount of this
-repository's (`git pack-refs`, which `gc` runs, writes through it). A
-case whose configuration names where git keeps its refs
+linked `refs`, `objects`, `logs`, `reftable` or `info` (a `gc` after the
+push writes the branch into `info/refs`), a link one level down
+(`refs/heads`, `objects/pack`) and a bind mount of one are refused as
+this repository's git directory; so is a file linked in them (git
+appends to a linked reflog) and a `packed-refs` that is a link or a bind
+mount of this repository's (`git pack-refs`, which `gc` runs, writes
+through it). A case whose configuration names where git keeps its refs
 (`extensions.refStorage` with a path, read by git with includes) is
 refused too ("its configuration names where git keeps its refs"),
 whatever the path. A case repository whose store is a link of its own
-passes. An
-`info/alternates` entry naming this repository's objects is allowed: a
-push only reads through it and writes its objects into the case's own
-store. A link there that resolves to nothing or loops, a directory the
-rule cannot list, or more than 100,000 directories beneath the four
-names is refused too ("a path git writes in a git directory cannot be
-read"), never skipped. In this repository's git directory a ref folder
-that another git process removes while the rule reads it is taken as
-gone, so branches created and deleted by parallel sessions refuse no
-case.
+passes. An `info/alternates` entry naming this repository's objects is
+allowed: a push only reads through it and writes its objects into the
+case's own store. A link in the case's git directories that resolves to
+nothing or loops, a directory the rule cannot list, or more than 100,000
+directories in them is refused too ("a path git writes in a git
+directory cannot be read"), never skipped. That includes a folder the
+case repository's own background gc removes while the rule reads it:
+the build's push cannot switch that gc off, and a repository over git's
+`gc.auto` (6,700 loose objects) starts one after a push, so a case built
+right after another case pushed into the same repository may be refused
+this way; it pushed nothing and builds on the next run (see "Repeat
+runs"). In this repository's git directory a ref folder that another
+git process removes while the rule reads it is taken as gone, so
+branches created and deleted by parallel sessions refuse no case.
 The build reads each case once: the repository rule and `BuildCase`
 judge the same bytes, so a `case.toml` rewritten while an earlier case
 builds is not built from a repository no rule saw. The repository must hold the

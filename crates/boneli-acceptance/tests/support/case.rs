@@ -305,7 +305,7 @@ pub enum RepoRule {
     /// it, or the git or common directory git resolves at the case path
     /// is one of this repository's git directories or beneath one, by
     /// identity (device and inode); or a push to the case writes through a
-    /// link or a bind mount beneath its `refs`, `objects` or `logs`, or
+    /// link or a bind mount in its git directories, or
     /// through its `packed-refs`, into this repository's (ADR-113).
     ThisRepository,
     /// git resolves no git directory at the case path (the push would
@@ -513,20 +513,21 @@ fn within_by_identity(path: &Path, dirs: &[PathBuf]) -> bool {
         .any(|dir| fs::metadata(dir).is_ok_and(|m| ids.contains(&(m.dev(), m.ino()))))
 }
 
-/// The most directories the write-path walk reads on one side: the case's
-/// `refs`, `objects`, `logs` and `reftable`, or the whole of this
-/// repository's git directories (ADR-113, D5). A repository needs at
+/// The most directories the write-path walk reads on one side: the whole
+/// of the case's git directories, or of this repository's (ADR-113, D5). A repository needs at
 /// most 258 under `objects` (256 fan-out directories, `info`, `pack`)
 /// and one per distinct loose ref folder under `refs` and `logs`; this
 /// repository's whole git directory had 285 when it was set. One
 /// directory costs one listing, so the bound is a hang bound, not a size.
 pub const MAX_WALKED_DIRS: usize = 100_000;
 
-/// The names in a git directory a push writes beneath: loose refs,
-/// objects, reflogs and a reftable store's tables (ADR-113, D1 and D3).
-/// `packed-refs` is a file and is judged apart ([`packed_refs`]);
-/// `info/alternates` is no write path (D2).
-const WRITE_DIRS: [&str; 4] = ["refs", "objects", "logs", "reftable"];
+/// The folders a push writes its refs and objects into, which the case's
+/// common directory must have (ADR-113, D4). The walk itself covers the
+/// whole of each git directory (D1): besides these, a push or the `gc`
+/// it may start writes `logs`, `reftable`, `info/refs` and
+/// `objects/info/packs`. `packed-refs` is a file and is judged apart
+/// ([`packed_refs`]); `info/alternates` is read only (D2).
+const REQUIRED_DIRS: [&str; 2] = ["refs", "objects"];
 
 /// A path git writes through cannot be read: a link that resolves to
 /// nothing or loops, a directory that cannot be listed, or more
@@ -647,22 +648,21 @@ fn enter(
 }
 
 /// The case's write paths, one budget for all of its git directories:
-/// each one's `refs`, `objects`, `logs` and `reftable`, strictly. An
-/// absent one is fine, but for `refs` and `objects` of `common`, the
-/// directory a push writes its refs and objects into.
+/// the whole of each, through links, strictly (ADR-113, D1): a push and
+/// the `gc` it may start write beneath more names than `refs` and
+/// `objects` (`info/refs` among them, review run 2 of PR #411). `common`,
+/// the directory a push writes its refs and objects into, must have
+/// [`REQUIRED_DIRS`].
 fn case_write_paths(git_dirs: &[PathBuf], common: Option<&Path>) -> Result<WritePaths, Unreadable> {
     let mut seen = WritePaths::default();
     let mut budget = MAX_WALKED_DIRS;
-    for dir in git_dirs {
-        for name in WRITE_DIRS {
-            let root = dir.join(name);
-            let required = common == Some(dir.as_path()) && (name == "refs" || name == "objects");
-            match fs::symlink_metadata(&root) {
-                Err(e) if e.kind() == ErrorKind::NotFound && !required => {}
-                Err(_) => return Err(Unreadable),
-                Ok(_) => directory_ids(&root, &mut seen, &mut budget)?,
-            }
+    if let Some(common) = common {
+        for name in REQUIRED_DIRS {
+            fs::symlink_metadata(common.join(name)).map_err(|_| Unreadable)?;
         }
+    }
+    for dir in git_dirs {
+        directory_ids(dir, &mut seen, &mut budget)?;
     }
     Ok(seen)
 }
@@ -695,11 +695,11 @@ fn packed_refs(dir: &Path) -> Result<Option<PathBuf>, Unreadable> {
 }
 
 /// Whether a push to the case's git directories `case_git` could write
-/// into this repository's (ADR-113): a directory beneath the case's
-/// `refs`, `objects`, `logs` or `reftable` that is a directory of this
+/// into this repository's (ADR-113): a directory of the case's git
+/// directories that is a directory of this
 /// repository's git directories, by device and inode, or resolves beneath
 /// one of them by its path; or a file the case links to beneath them, or
-/// its `packed-refs`, that lies in one of those directories or beneath
+/// its `packed-refs`, that lies in one of this repository's directories or beneath
 /// one of this repository's git directories, or is this repository's
 /// `packed-refs` by device and inode (a bind mount of the file).
 fn shares_write_path(case_git: &[PathBuf], outside: &Outside) -> Result<bool, Unreadable> {
@@ -750,9 +750,9 @@ fn shares_write_path(case_git: &[PathBuf], outside: &Outside) -> Result<bool, Un
 /// git or common directory is one of those `git rev-parse` gives from
 /// this checkout or beneath one. Nor does a push to the case write
 /// through a link or a bind mount into this repository's: no directory
-/// beneath the case's `refs`, `objects`, `logs` or `reftable` is one of
-/// this repository's git directories' or resolves beneath one, no file
-/// linked beneath them or as `packed-refs` lies in one
+/// of the case's git directories is one of this repository's git
+/// directories' or resolves beneath one, no file linked in them or as
+/// `packed-refs` lies in one
 /// ([`shares_write_path`], ADR-113), and its configuration names no ref
 /// store elsewhere ([`ref_storage_moved`], D6); what cannot be read
 /// there is refused. `info/alternates` is not compared: a push only

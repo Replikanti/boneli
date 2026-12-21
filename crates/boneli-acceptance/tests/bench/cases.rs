@@ -1222,8 +1222,8 @@ fn new_workdir(this: &ThisRepo, rel: &str) {
     fs::copy(this.git("HEAD"), git.join("HEAD")).expect("HEAD");
 }
 
-/// A case repository whose `refs`, `objects` or `logs` share a directory
-/// with this repository's is refused (#407, ADR-113 D1): the whole
+/// A case repository whose git directories share a directory with this
+/// repository's is refused (#407, ADR-113 D1): the whole
 /// git-new-workdir layout, each of the three linked alone, a link one
 /// level down (`refs/heads`, `objects/pack`, a fan-out directory), a
 /// chain of links and a reflog file linked into this repository. Each
@@ -1295,7 +1295,15 @@ fn case_repository_sharing_refs_or_objects_is_refused() {
     fs::create_dir_all(this.git("info/case-refs/heads")).expect("mkdir");
     fs::remove_dir_all(info.join("refs")).expect("rm refs");
     symlink(this.git("info/case-refs"), info.join("refs")).expect("link");
+    // `info` alone linked to this repository's: `git gc` in the case,
+    // which a push may start (`receive.autogc`), writes the branch and its
+    // commit into this repository's `info/refs` (review run 2 of PR #411,
+    // finding 1; the premise is checked below).
+    let server_info = this.bare("server-info.git");
+    fs::remove_dir_all(server_info.join("info")).expect("rm info");
+    symlink(this.git("info"), server_info.join("info")).expect("link");
     for case in [
+        "server-info.git",
         "table.git",
         "info.git",
         "nw",
@@ -1322,6 +1330,13 @@ fn case_repository_sharing_refs_or_objects_is_refused() {
     for case in ["other.git", "shared", "plain"] {
         assert!(this.rule(case).is_ok(), "{case}");
     }
+    this.push("server-info.git", "boneli/case-c1-base");
+    fixture_git(&server_info, &["gc", "-q"]);
+    let written = fs::read_to_string(this.git("info/refs")).expect("info/refs");
+    assert!(
+        written.contains("refs/heads/boneli/case-c1-base"),
+        "gc in the case wrote its branch into this repository's info/refs"
+    );
 }
 
 /// `info/alternates` naming this repository's objects is no write path
