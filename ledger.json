@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "implementing",
+   "state": "accepting",
    "owner": "0080c58f",
    "pr": 311,
-   "note": "PR A #297, port #317, PR B #311, PR C #395 merged (605c0771). Next: rows 1-2 live on the laptop (performance mode, dispatcher paused), then checkpoint STOP, draw, 18 rows, PR D.",
-   "updated_at": "2026-12-21T07:17:43+00:00",
+   "note": "PR C #395 merged. Rows 1-2 (cal-diy, documenso) scheduled after the 17:00 usage reset on 12-21 on the laptop (performance mode, dispatcher paused, quiet host). Then checkpoint STOP, draw, 18 rows, PR D.",
+   "updated_at": "2026-12-21T10:16:19+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4307,14 +4307,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-20T18:33:23+00:00",
-   "issue": 398,
-   "from": "claimed",
-   "to": "stopped",
-   "by": "9d5873ef",
-   "note": "scout NO-GO: one sighting (1/82 arm64, 0/83 x86_64); likely cause Twenty's 10 s esbuild limit; decision: note in twenty.toml and close, or wait"
-  },
-  {
    "at": "2026-12-20T18:51:42+00:00",
    "issue": 32,
    "from": "implementing",
@@ -4705,6 +4697,14 @@
    "to": "claimed",
    "by": "17ae053c",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-21T10:16:19+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "accepting",
+   "by": "0080c58f",
+   "note": "PR C #395 merged. Rows 1-2 (cal-diy, documenso) scheduled after the 17:00 usage reset on 12-21 on the laptop (performance mode, dispatcher paused, quiet host). Then checkpoint STOP, draw, 18 rows, PR D."
   }
  ],
  "open": [
@@ -4740,7 +4740,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T10:16:15+00:00",
+ "updated_at": "2026-12-21T10:16:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
