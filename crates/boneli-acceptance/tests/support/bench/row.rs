@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use boneli_app::{EnvironmentAgent, GitError, PLANT_TEMPLATES, test_name_matches};
+use boneli_app::{EnvironmentAgent, GitError};
 use boneli_app::{Git, Onboarded, replay_build};
 use boneli_domain::{AttemptRefusal, BuildEvent, BuildOutcome, Proposal};
 
@@ -19,6 +19,7 @@ use super::classify::{
 };
 use super::inputs::{InputError, OutDir};
 use super::record::{Class, LastRefusal, Record, RowId, Verdict};
+use super::rule::is_test_file;
 use crate::support::env_builder::{
     ATTEMPTS, BuildRun, CheckRun, Rig, build_lines, check_lines, counted_cost_line, judged,
     raw_texts,
@@ -46,20 +47,6 @@ pub struct RowRun {
     /// Every text the lines print through `shown`, raw, for the leak
     /// guard.
     pub raw: Vec<String>,
-}
-
-/// Whether a path is a test file by a runner's default names
-/// (`PlantTemplates::tests`, ADR-072 D13), of the runners `runners` names
-/// or, when `None`, of every runner.
-fn is_test_file(path: &str, runners: Option<&BTreeSet<String>>) -> bool {
-    PLANT_TEMPLATES
-        .iter()
-        .filter(|t| runners.is_none_or(|r| r.contains(t.runner)))
-        .any(|t| {
-            t.tests
-                .iter()
-                .any(|pattern| test_name_matches(pattern, path, t.dot_names))
-        })
 }
 
 /// The runners of the last configuration the agent proposed.

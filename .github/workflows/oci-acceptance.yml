@@ -139,6 +139,10 @@ name: oci-acceptance
 # The job pulls postgres:17 into a store of its own (index and
 # manifest), 2 more Docker Hub requests, so at most 41 per architecture
 # per run in all.
+# The benchmark's screen (#15, ADR-078 D10) is checked on its known
+# answers in the job `screen known answers`: both public rows through
+# GitHub's REST and GraphQL APIs with the workflow's token, about 10
+# calls per run, no pod.
 # Not a required check. `pull_request` runs it for nine paths only. This
 # file: GitHub dispatches `workflow_dispatch` only for workflows already on
 # the default branch, so the PR that adds or edits this file runs it
@@ -494,5 +498,49 @@ jobs:
             --exact postgres_data_registered_dump_at_size 2>&1 | tee "$RUNNER_TEMP/at-size.log"
           if ! grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/at-size.log"; then
             echo "postgres_data_registered_dump_at_size: not exactly one test ran and passed"
+            exit 1
+          fi
+
+  # The screen's known answers (#15, ADR-078 D10): the screen's client and
+  # rule on Cal.diy and Documenso at their `replicas/*.toml` commits
+  # through GitHub's REST and GraphQL APIs, about 10 calls (per row the
+  # repository, the tree, two GraphQL queries and the lockfile), with the
+  # workflow's own token. No pod, no host preparation, one architecture:
+  # the rule is plain Rust and the answers come from the API. The test
+  # lives in the `boneli_acceptance_claude_code` target, which the
+  # `acceptance` job does not run, so no step there has to skip it.
+  screen-known-answers:
+    name: screen known answers
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo test -p boneli-acceptance --test boneli_acceptance_claude_code --no-run
+      # The token goes to a file of mode 0600 under the token file's rules,
+      # never to the test's environment; the file is removed after the run.
+      # `--exact` and the count make the step fail closed after a rename, as
+      # in `at-size`.
+      - name: The screen's known answers
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          token_file="$RUNNER_TEMP/screen-token"
+          (umask 077 && printf '%s' "$GITHUB_TOKEN" > "$token_file")
+          status=0
+          BONELI_BENCH_GITHUB_TOKEN_FILE="$token_file" env -u GITHUB_TOKEN \
+            cargo test -p boneli-acceptance --test boneli_acceptance_claude_code -- --ignored --nocapture \
+            --exact bench::screen_known_answers 2>&1 | tee "$RUNNER_TEMP/screen.log" || status=$?
+          rm -f "$token_file"
+          [ "$status" -eq 0 ] || exit "$status"
+          if ! grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/screen.log"; then
+            echo "bench::screen_known_answers: not exactly one test ran and passed"
             exit 1
           fi

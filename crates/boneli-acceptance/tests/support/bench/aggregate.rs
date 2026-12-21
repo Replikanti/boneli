@@ -372,7 +372,7 @@ impl Aggregate {
 }
 
 /// What no public line may hold of a drawn row (ADR-078 D8): its URL, its
-/// `owner/name`, a 7-hex prefix of its commit (every longer prefix holds
+/// `owner/name` (and the one it was listed under, if renamed), a 7-hex prefix of its commit (every longer prefix holds
 /// it) and its id; all matched ASCII case-insensitively.
 pub struct Identity {
     needles: Vec<String>,
@@ -387,6 +387,9 @@ impl Identity {
         for row in &list.rows {
             needles.push(row.url().to_ascii_lowercase());
             needles.push(format!("{}/{}", row.owner, row.name).to_ascii_lowercase());
+            if let Some((owner, name)) = &row.listed {
+                needles.push(format!("{owner}/{name}").to_ascii_lowercase());
+            }
             needles.push(row.commit[..COMMIT_PREFIX].to_owned());
             needles.push(row.id.to_string());
         }

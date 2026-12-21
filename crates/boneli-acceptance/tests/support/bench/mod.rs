@@ -16,7 +16,9 @@
 //!   row, `clock_bound`, the coverage band and the verdicts of the two
 //!   public rows;
 //! - [`aggregate`]: the public aggregate and the identity guard;
-//! - [`row`]: one row, from the fetch to the record.
+//! - [`row`]: one row, from the fetch to the record;
+//! - [`rule`]: the selection rule's pure functions, shared by the screen
+//!   and preflight (ADR-078 D10).
 //!
 //! Nothing here holds a repository name of a drawn row: the list and the
 //! run file come from the operator's private repository at run time.
@@ -26,6 +28,7 @@ pub mod classify;
 pub mod inputs;
 pub mod record;
 pub mod row;
+pub mod rule;
 
 use std::fmt;
 use std::path::Path;

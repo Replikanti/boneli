@@ -219,6 +219,10 @@ pub struct DrawnRow {
     pub id: RowId,
     pub owner: String,
     pub name: String,
+    /// The owner and name the pool listed the repository under, when it
+    /// was renamed before its screen (ADR-078 D10): the draw ordered it by
+    /// these. `None` when they are `owner` and `name`.
+    pub listed: Option<(String, String)>,
     /// 40 lowercase hex characters.
     pub commit: String,
     pub step: u8,
@@ -228,6 +232,13 @@ pub struct DrawnRow {
 impl DrawnRow {
     pub fn url(&self) -> String {
         format!("https://github.com/{}/{}", self.owner, self.name)
+    }
+
+    /// The owner and name the draw ordered the row by.
+    pub fn drawn_as(&self) -> (&str, &str) {
+        self.listed
+            .as_ref()
+            .map_or((&self.owner, &self.name), |(o, n)| (o, n))
     }
 }
 
@@ -264,11 +275,21 @@ impl List {
     pub fn row(&self, id: RowId) -> Option<&DrawnRow> {
         self.rows.iter().find(|r| r.id == id)
     }
+
+    /// Refuses a list whose draw date is not `date`
+    /// (`BONELI_BENCH_DRAW_DATE`).
+    pub fn drawn_on(&self, date: &str) -> Result<(), InputError> {
+        if self.drawn == date {
+            Ok(())
+        } else {
+            Err(field(At::Top, "drawn", "is not BONELI_BENCH_DRAW_DATE"))
+        }
+    }
 }
 
 /// Reads a private file: the token file's rules, at most `cap` bytes,
 /// UTF-8.
-fn read_private(path: &Path, cap: usize) -> Result<String, InputError> {
+pub fn read_private(path: &Path, cap: usize) -> Result<String, InputError> {
     let file = open_private(path).map_err(InputError::File)?;
     let mut bytes = Vec::new();
     file.take(cap as u64 + 1)
@@ -544,6 +565,7 @@ pub fn parse_list(
     }
     let public: Vec<String> = public.iter().map(|(o, n)| same_key(o, n)).collect();
     let mut seen: Vec<String> = Vec::new();
+    let mut seen_listed: Vec<String> = Vec::new();
     let mut out: Vec<DrawnRow> = Vec::new();
     for (k, item) in rows.iter().enumerate() {
         let position = k + 1;
@@ -551,7 +573,11 @@ pub fn parse_list(
         let Value::Table(row) = item else {
             return Err(field(at, "row", "is not a table"));
         };
-        only(row, &["id", "url", "commit", "step", "other_images"], at)?;
+        only(
+            row,
+            &["id", "url", "listed", "commit", "step", "other_images"],
+            at,
+        )?;
         let id = RowId::parse(string(row, "id", at)?)
             .filter(|id| *id == RowId::Drawn(position as u8))
             .ok_or_else(|| field(at, "id", "is not the p01 to p18 of its position"))?;
@@ -561,6 +587,19 @@ pub fn parse_list(
         };
         let (owner, name) = github_repository(string(row, "url", at)?)
             .ok_or_else(|| field(at, "url", "is not https://github.com/<owner>/<name>"))?;
+        // The pool's name of a repository renamed before its screen.
+        let listed = match row.get("listed") {
+            None => None,
+            Some(_) => {
+                let url = format!("https://github.com/{}", string(row, "listed", at)?);
+                let (o, n) = github_repository(&url)
+                    .filter(|(o, n)| same_key(o, n) != same_key(owner, name))
+                    .ok_or_else(|| {
+                        field(at, "listed", "is not another <owner>/<name> than the url's")
+                    })?;
+                Some((o.to_owned(), n.to_owned()))
+            }
+        };
         let commit = string(row, "commit", at)?;
         if commit.len() != 40 || !lower_hex(commit) {
             return Err(field(at, "commit", "is not 40 lowercase hex characters"));
@@ -578,11 +617,28 @@ pub fn parse_list(
         if seen.contains(&key) {
             return Err(field(at, "url", "names a repository of an earlier row"));
         }
+        let drawn_row = DrawnRow {
+            id,
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+            listed,
+            commit: commit.to_owned(),
+            step: row_step,
+            other_images,
+        };
+        let (listed_owner, listed_name) = drawn_row.drawn_as();
+        let listed_key = same_key(listed_owner, listed_name);
+        if drawn_row.listed.is_some() && public.contains(&listed_key) {
+            return Err(field(at, "listed", "is a public row's repository"));
+        }
+        if seen_listed.contains(&listed_key) {
+            return Err(field(at, "listed", "is the listed name of an earlier row"));
+        }
         if let Some(before) = out.last() {
+            let (o, n) = before.drawn_as();
             let in_order = before.step < row_step
                 || (before.step == row_step
-                    && salted_hash(&salt, &before.owner, &before.name)
-                        < salted_hash(&salt, owner, name));
+                    && salted_hash(&salt, o, n) < salted_hash(&salt, listed_owner, listed_name));
             if !in_order {
                 return Err(field(
                     at,
@@ -592,14 +648,8 @@ pub fn parse_list(
             }
         }
         seen.push(key);
-        out.push(DrawnRow {
-            id,
-            owner: owner.to_owned(),
-            name: name.to_owned(),
-            commit: commit.to_owned(),
-            step: row_step,
-            other_images,
-        });
+        seen_listed.push(listed_key);
+        out.push(drawn_row);
     }
     let skipped: u64 = screen.skips().iter().map(|(_, n)| n).sum();
     if screen.screened != out.len() as u64 + skipped {
