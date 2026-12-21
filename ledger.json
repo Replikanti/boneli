@@ -4282,16 +4282,16 @@
    "title": "Case repository rule: refuse git directories whose refs or objects link into this repository",
    "epic": null,
    "order": 169,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "17ae053c",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 411,
    "note": "",
-   "updated_at": "2026-12-21T16:02:03+00:00",
+   "updated_at": "2026-12-21T16:49:17+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -4306,14 +4306,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T22:55:01+00:00",
-   "issue": 32,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #402 open"
-  },
   {
    "at": "2026-12-20T23:04:55+00:00",
    "issue": 32,
@@ -4705,6 +4697,14 @@
    "to": "implementing",
    "by": "e03f93f2",
    "note": "branch fix/408-cap-base-link-violations pushed, waits for #406 merge before PR"
+  },
+  {
+   "at": "2026-12-21T16:49:17+00:00",
+   "issue": 407,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "17ae053c",
+   "note": null
   }
  ],
  "open": [
@@ -4740,7 +4740,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T16:44:31+00:00",
+ "updated_at": "2026-12-21T16:49:17+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
