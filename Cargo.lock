@@ -89,6 +89,7 @@ dependencies = [
  "boneli-data-postgres",
  "boneli-domain",
  "boneli-egress-process",
+ "boneli-forge-github",
  "boneli-git-cli",
  "boneli-http",
  "boneli-https",

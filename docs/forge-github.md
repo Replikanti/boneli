@@ -64,6 +64,29 @@ secret file, ADR-106 D4):
 The key is read once, when the adapter starts. It never goes into an
 environment variable, a log, an error message or the run store.
 
+## The CLI's keys
+
+`boneli` takes the App from the table `[forge.github]` of its
+configuration file ([`cli.md`](cli.md), "The configuration file"; ADR-114
+D1). Each value goes through the adapter's own rule when the file is
+read, and a problem names its key, never its value:
+
+```toml
+[forge.github]
+client_id = "Iv23li..."          # the client id or the numeric App id
+installation_id = 12345678       # the installation's number
+key_file = "/etc/boneli/app.pem" # the private key above, 0600 or 0400
+repository = "owner/name"        # the one repository of every token
+commit_name = "<app-slug>[bot]"  # the bot identity above
+commit_email = "<id>+<app-slug>[bot]@users.noreply.github.com"
+# base_branch = "main"           # optional: else the default branch
+```
+
+`boneli check` reads and parses the key under the rules above and asks
+GitHub for nothing, so a key of mode 0644, a symlink or a file that holds
+no key is found before a run. A wrong client id or installation shows
+only when GitHub is first asked for a token.
+
 ## GitHub ticket keys
 
 The forge reads a GitHub ticket's key as `owner/name#N`: the repository

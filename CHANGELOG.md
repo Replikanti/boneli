@@ -3689,6 +3689,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   6; a count of 0 is refused), so a base with 10,921 backslash-named links
   and a one-file fix gives a verdict the store appends instead of a store
   error (#408, ADR-013 D2 step 3 amended).
+- The configuration of `boneli debug` (#338 part 2, ADR-114 proposed):
+  `[debug.budget]` with `cost_micro_usd` and `duration_ms`, both
+  required, at least 1 and with no default; `[debug.patch]` with
+  `max_changed_files` (default 25, at most `MAX_PATCH_FILES`, 324),
+  `max_changed_lines` (default 1,000) and `max_changed_bytes` (default
+  42,000), the patch policy's own defaults; `[forge.github]` with
+  `client_id`, `installation_id`, `key_file`, `repository`,
+  `commit_name`, `commit_email` and an optional `base_branch`, each
+  through the forge's own rule, every problem named by its key and never
+  echoed. `boneli check` reads and parses the App key of
+  `[forge.github]` under the rules of secret files and asks GitHub for
+  nothing; a refused key is a `config.error` naming
+  `forge.github.key_file`. `docs/cli.md` and `docs/forge-github.md`,
+  "The CLI's keys".
 
 ### Changed
 
