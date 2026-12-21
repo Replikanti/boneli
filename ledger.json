@@ -4258,16 +4258,16 @@
    "title": "Patch policy: cap BaseLinkMalformed violations in the stored verdict",
    "epic": null,
    "order": 168,
-   "state": "pr-review",
-   "owner": "e03f93f2",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 412,
    "note": "branch fix/408-cap-base-link-violations pushed, waits for #406 merge before PR",
-   "updated_at": "2026-12-21T17:46:53+00:00",
+   "updated_at": "2026-12-21T19:03:25+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4306,14 +4306,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T23:19:07+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 7 #402 fix round 1 (doc fixes, rebase); then merge closes #32"
-  },
   {
    "at": "2026-12-20T23:47:08+00:00",
    "issue": 32,
@@ -4705,6 +4697,14 @@
    "to": "pr-review",
    "by": "827ff39a",
    "note": "part 2 PR #413 in review"
+  },
+  {
+   "at": "2026-12-21T19:03:25+00:00",
+   "issue": 408,
+   "from": "pr-review",
+   "to": "done",
+   "by": "e03f93f2",
+   "note": null
   }
  ],
  "open": [
@@ -4736,11 +4736,10 @@
   397,
   403,
   407,
-  408,
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T18:01:37+00:00",
+ "updated_at": "2026-12-21T19:03:29+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
