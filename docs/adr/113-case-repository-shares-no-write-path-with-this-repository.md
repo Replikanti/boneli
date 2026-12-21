@@ -128,7 +128,13 @@ file is not followed: git writes it in the case's own directory.
 ### D2. `info/alternates` is not compared
 
 By M5 a push only reads through alternates, so an alternates entry
-naming this repository's objects writes nothing here.
+naming this repository's objects writes no ref, name or content here.
+One metadata write remains: when a push brings an object this
+repository already holds, git "freshens" the existing file with `utime`
+instead of writing it again, through an alternate (`--shared`) and
+through the hard-linked object files of a default local `git clone`
+alike (review run 3 of PR #411). Its only effect is that a prune keeps
+that object here longer; no ref, branch name or content crosses.
 `case_repository_alternates_pass_and_packed_refs_do_not` pins it: the
 layout passes, and a real push through it leaves this repository's git
 directory listing and refs unchanged. Comparing it would refuse a
@@ -260,10 +266,13 @@ and the premise that a push follows the value.
 
 Known limit, left stated: a hard link of a single file, and a bind mount
 of a single file other than `packed-refs`, in the case's git directories show
-no identity of a directory; a reflog file hard-linked to one of this
-repository's would take the push's line. An operator has to make such a
-link by hand, file by file; comparing every file's identity would read
-every loose object of both sides on each case.
+no identity of a directory. A default local `git clone` makes such links
+itself, for every object file, so they are normal: an object is written
+once and never rewritten, and a push through one only freshens its time
+(D2). A reflog file hard-linked to one of this repository's would take
+the push's line; a local clone links the files under `objects/` only,
+so that needs a link made by hand. Comparing every file's identity would read every loose object of
+both sides on each case.
 
 ## Alternatives considered
 

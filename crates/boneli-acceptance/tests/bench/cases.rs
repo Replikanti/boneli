@@ -1543,6 +1543,29 @@ fn this_repositorys_vanishing_ref_folders_refuse_no_case() {
     assert_eq!(refused, 0, "refused under {churned} branch churns");
 }
 
+/// A folder of this repository's git directory that the rule cannot list
+/// refuses every case (ADR-113 D4): only an entry that vanished is taken
+/// as gone on this side; any other error is `GitDirUnreadable`, since an
+/// unread folder may be the one a case shares (QA of PR #411).
+#[test]
+fn this_repositorys_unreadable_folder_refuses_every_case() {
+    let this = ThisRepo::new("this-closed");
+    this.bare("plain.git");
+    assert!(this.rule("plain.git").is_ok(), "before");
+    let closed = this.git("refs/closed");
+    fs::create_dir(&closed).expect("mkdir");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    if fs::read_dir(&closed).is_ok() {
+        // Root reads it all the same: the row says nothing there.
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).expect("chmod back");
+        println!("skipped: the closed directory is readable to this user");
+        return;
+    }
+    let rule = this.rule("plain.git");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).expect("chmod back");
+    assert_eq!(rule, Err(RepoRule::GitDirUnreadable));
+}
+
 /// The walk stops at its budget of directories: a tree of 4 passes on a
 /// budget of 4 and is refused on one of 3 (#407, ADR-113 D5).
 #[test]

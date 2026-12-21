@@ -382,7 +382,9 @@ refused too ("its configuration names where git keeps its refs"),
 whatever the path. A case repository whose store is a link of its own
 passes. An `info/alternates` entry naming this repository's objects is
 allowed: a push only reads through it and writes its objects into the
-case's own store. A link in the case's git directories that resolves to
+case's own store (an object this repository already holds only gets its
+time touched there, as through the hard-linked objects of a local
+`git clone`). A link in the case's git directories that resolves to
 nothing or loops, a directory the rule cannot list, or more than 100,000
 directories in them is refused too ("a path git writes in a git
 directory cannot be read"), never skipped. That includes a folder the
