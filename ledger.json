@@ -3596,7 +3596,7 @@
    "title": "boneli onboard: run the env builder from the CLI and keep its result",
    "epic": 24,
    "order": 141,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "006c63bc",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3605,7 +3605,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-20T23:47:23+00:00",
+   "updated_at": "2026-12-21T00:05:01+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -4232,14 +4232,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-20T07:13:13+00:00",
-   "issue": 374,
-   "from": "pr-review",
-   "to": "stopped",
-   "by": "0a9a1d21",
-   "note": "STOP 2 on PR #384: review run 2 finding (child stderr not in message), operator picks remedy"
-  },
-  {
    "at": "2026-12-20T09:25:11+00:00",
    "issue": 374,
    "from": "stopped",
@@ -4630,6 +4622,14 @@
    "to": "claimed",
    "by": "e7758ba1",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-21T00:05:01+00:00",
+   "issue": 339,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "006c63bc",
+   "note": null
   }
  ],
  "open": [
@@ -4666,7 +4666,7 @@
   403
  ],
  "xopen": [],
- "updated_at": "2026-12-20T23:48:16+00:00",
+ "updated_at": "2026-12-21T00:05:01+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
