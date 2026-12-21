@@ -3697,16 +3697,16 @@
    "title": "feat(env-builder): prove an agent's jest configuration carries the ADR-077 D4 guard before offering jest",
    "epic": null,
    "order": 145,
-   "state": "pr-review",
-   "owner": "e12f4496",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 389,
    "note": "PR #389 open",
-   "updated_at": "2026-12-20T11:10:56+00:00",
+   "updated_at": "2026-12-21T05:12:19+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4181,7 +4181,7 @@
    "title": "feat(env-builder): prove jest rule (2) from outside the test process before offering JEST",
    "epic": null,
    "order": 165,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -4190,7 +4190,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-20T18:20:45+00:00",
+   "updated_at": "2026-12-21T05:12:24+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -4231,22 +4231,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T16:08:43+00:00",
-   "issue": 396,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-20T16:08:43+00:00",
-   "issue": 396,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-20T16:10:59+00:00",
    "issue": 374,
@@ -4630,6 +4614,22 @@
    "to": "pr-review",
    "by": "827ff39a",
    "note": null
+  },
+  {
+   "at": "2026-12-21T05:12:19+00:00",
+   "issue": 349,
+   "from": "pr-review",
+   "to": "done",
+   "by": "e12f4496",
+   "note": null
+  },
+  {
+   "at": "2026-12-21T05:12:24+00:00",
+   "issue": 397,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4651,7 +4651,6 @@
   326,
   338,
   339,
-  349,
   359,
   360,
   381,
@@ -4664,7 +4663,7 @@
   403
  ],
  "xopen": [],
- "updated_at": "2026-12-21T03:23:38+00:00",
+ "updated_at": "2026-12-21T05:12:24+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -4674,7 +4673,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797804521,
+  "at": 1797829944,
   "private": false
  },
  "schema": 2,
