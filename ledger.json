@@ -3596,16 +3596,16 @@
    "title": "boneli onboard: run the env builder from the CLI and keep its result",
    "epic": 24,
    "order": 141,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "006c63bc",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 410,
    "note": "",
-   "updated_at": "2026-12-21T00:58:42+00:00",
+   "updated_at": "2026-12-21T16:34:35+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -4307,14 +4307,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-20T21:08:52+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 6 #400 fix round 1 (review run 1 doc finding + QA D7 tests); then review run 2 + QA recheck"
-  },
-  {
    "at": "2026-12-20T22:08:41+00:00",
    "issue": 32,
    "from": "pr-review",
@@ -4705,6 +4697,14 @@
    "to": "plan-review",
    "by": "a3ffa65f",
    "note": null
+  },
+  {
+   "at": "2026-12-21T16:34:35+00:00",
+   "issue": 339,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "006c63bc",
+   "note": null
   }
  ],
  "open": [
@@ -4740,7 +4740,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T16:03:43+00:00",
+ "updated_at": "2026-12-21T16:34:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
