@@ -9,12 +9,13 @@
 //! its pin is about 160 MB in the workspace, so its live row failed the
 //! copy-in with `ENOSPC`. So a row sizes its agent's pod from its own
 //! snapshot ([`agent_pod_limits`]) under the row policy's pod maxima, and
-//! a commit over them is the class `too-large`, not a void.
+//! a commit over them, or one whose snapshot would pass the workspace's
+//! node cap ([`snapshot_nodes`]), is the class `too-large`, not a void.
 
 use std::process::Command;
 
 use boneli_agent_claude_code::Environment;
-use boneli_app::{CheckoutId, ContainerSpec, Git, PodLimits};
+use boneli_app::{CheckoutId, ContainerSpec, Git, PodLimits, TreeFiles, TreePath};
 use boneli_workspace::{DEFAULT_MAX_NODES, Kind, Workspace};
 
 use crate::support::{AGENT_USER, NodeImage, TreeRule, name};
@@ -35,6 +36,73 @@ pub const FIXTURE_AGENT_POD: PodLimits = PodLimits {
 /// The page size the footprint assumes where the host does not say:
 /// x86_64's, and that of the arm64 runners of CI.
 pub const DEFAULT_PAGE: u64 = 4096;
+
+/// What tmpfs charges per inode against `nr_inodes`: `nr_inodes` is
+/// turned into `nr_inodes` × 1,024 bytes of inode space (the kernel's
+/// `BOGO_INODE_SIZE`), and each new inode takes 1,024 of it.
+pub const TMPFS_INODE_UNIT: u64 = 1024;
+
+/// What the xattrs a security module sets on a new inode may take of that
+/// space beside it, per inode. tmpfs charges them against the same space
+/// (`shmem_initxattrs`): 40 bytes plus the name and the value per xattr.
+/// Under SELinux enforcing the label (`unconfined_u:object_r:user_tmp_t:s0`)
+/// took about 92 bytes, so `nr_inodes=1000` held 916 files, and 916
+/// directories (measured on Linux 7.3.6); CI's AppArmor hosts set none.
+/// 1,024 bytes is eleven times the measured charge, room for a longer
+/// label and the xattrs of a second module. It costs no memory: tmpfs
+/// reserves none for `nr_inodes`, which only bounds what may be made.
+pub const INODE_XATTR_ALLOWANCE: u64 = 1024;
+
+/// The generated `.git` of `Git::snapshot` (boneli-git-cli): seven files
+/// under five directories. The pack's name is a placeholder; it changes
+/// no count.
+const GENERATED_GIT: [&str; 7] = [
+    ".git/HEAD",
+    ".git/config",
+    ".git/index",
+    ".git/objects/pack/pack-0.idx",
+    ".git/objects/pack/pack-0.pack",
+    ".git/refs/heads/main",
+    ".git/shallow",
+];
+
+/// The nodes the snapshot of a tree of `files` makes, counted as the
+/// snapshot counts them against its cap (`Workspace::from_sorted`,
+/// `Workspace::nodes`): every entry, every implied directory and the
+/// generated `.git`. A gitlink, which the snapshot leaves out, counts as
+/// an entry here, so the count is at most a few nodes high, never low.
+/// `None` when the paths make no workspace; the snapshot then fails too.
+pub fn snapshot_nodes(files: &TreeFiles) -> Option<u64> {
+    let mut paths: Vec<TreePath> = files
+        .files
+        .iter()
+        .map(|f| TreePath::parse(f.as_str().as_bytes()).ok())
+        .chain(files.others.iter().cloned().map(Some))
+        .chain(
+            GENERATED_GIT
+                .iter()
+                .map(|p| TreePath::parse(p.as_bytes()).ok()),
+        )
+        .collect::<Option<_>>()?;
+    paths.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let workspace = Workspace::<TreeRule>::from_sorted(
+        paths.into_iter().map(|p| (p, Kind::File, Vec::new())),
+        usize::MAX,
+    )
+    .ok()?;
+    u64::try_from(workspace.nodes()).ok()
+}
+
+/// Whether the snapshot of `files` would pass the workspace's node cap
+/// ([`DEFAULT_MAX_NODES`], which `Git::snapshot` names in no typed
+/// error), and by how much. Preflight refuses a drawn row by the same
+/// count, so a drawn row meets it here only if preflight was skipped.
+pub fn nodes_over_cap(files: &TreeFiles) -> Option<Oversized> {
+    let max = u64::try_from(DEFAULT_MAX_NODES).unwrap_or(u64::MAX);
+    snapshot_nodes(files)
+        .filter(|nodes| *nodes > max)
+        .map(|needed| Oversized::Nodes { needed, max })
+}
 
 /// What a commit's snapshot takes in a workspace tmpfs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,15 +157,30 @@ impl Footprint {
 /// Which of the row policy's pod maxima a sized pod would pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Oversized {
-    WorkspaceBytes { needed: u64, max: u64 },
-    WorkspaceInodes { needed: u64, max: u64 },
-    Memory { needed: u64, max: u64 },
+    /// The snapshot's nodes over the workspace's node cap.
+    Nodes {
+        needed: u64,
+        max: u64,
+    },
+    WorkspaceBytes {
+        needed: u64,
+        max: u64,
+    },
+    WorkspaceInodes {
+        needed: u64,
+        max: u64,
+    },
+    Memory {
+        needed: u64,
+        max: u64,
+    },
 }
 
 impl Oversized {
     /// The field, for the row's block.
     pub fn field(self) -> &'static str {
         match self {
+            Oversized::Nodes { .. } => "nodes",
             Oversized::WorkspaceBytes { .. } => "workspace_bytes",
             Oversized::WorkspaceInodes { .. } => "workspace_inodes",
             Oversized::Memory { .. } => "memory_bytes",
@@ -105,10 +188,20 @@ impl Oversized {
     }
 }
 
+/// The inodes `nr_inodes` must name for `inodes` new inodes, each with
+/// up to [`INODE_XATTR_ALLOWANCE`] bytes of xattrs. Saturates.
+pub fn inodes_with_xattrs(inodes: u64) -> u64 {
+    inodes
+        .checked_mul(TMPFS_INODE_UNIT + INODE_XATTR_ALLOWANCE)
+        .map_or(u64::MAX, |space| space.div_ceil(TMPFS_INODE_UNIT))
+}
+
 /// The agent's pod for a commit of `footprint` (ADR-078 D6): the fixture's
 /// pod with the snapshot's charge added to its workspace and its memory
-/// and the snapshot's inodes added to its inodes, so the job keeps the
-/// fixture's 64 MiB, 10,000 inodes and 4 GiB beside the repository.
+/// and the snapshot's inodes, with their xattrs ([`inodes_with_xattrs`]),
+/// added to its inodes, so the job keeps the fixture's 64 MiB, 10,000
+/// inodes (measured on an SELinux host, so with their xattrs) and 4 GiB
+/// beside the repository.
 /// `max` is the row policy's `max_pod()`: a pod over any of its workspace
 /// bytes, inodes or memory, which a configuration's pod on the same host
 /// may take, is refused, never shrunk.
@@ -121,7 +214,9 @@ pub fn agent_pod_limits(footprint: Footprint, max: &PodLimits) -> Result<PodLimi
             max: max.workspace_bytes,
         });
     }
-    let workspace_inodes = base.workspace_inodes.saturating_add(footprint.inodes);
+    let workspace_inodes = base
+        .workspace_inodes
+        .saturating_add(inodes_with_xattrs(footprint.inodes));
     if workspace_inodes > max.workspace_inodes {
         return Err(Oversized::WorkspaceInodes {
             needed: workspace_inodes,
@@ -166,25 +261,34 @@ pub enum AgentPod {
         limits: PodLimits,
         footprint: Footprint,
     },
-    /// Over the row policy's pod maxima: the row is `too-large`.
+    /// Over the workspace's node cap (no footprint: no snapshot was
+    /// taken) or the row policy's pod maxima: the row is `too-large`.
     TooLarge {
         why: Oversized,
-        footprint: Footprint,
+        footprint: Option<Footprint>,
     },
-    /// The snapshot failed or is no workspace: the job would fail on it
-    /// before claude, so the row is void for the port.
+    /// The snapshot failed for another reason or is no workspace: the job
+    /// would fail on it before claude, so the row is void for the port.
     Unknown,
 }
 
 impl AgentPod {
-    /// The pod of `checkout`'s snapshot by `git`, under `max`, with pages
-    /// of `page` bytes.
+    /// The pod of `checkout`, whose tree `git` listed as `files`: over the
+    /// node cap by that listing, before any snapshot, else from its
+    /// snapshot by `git`, under `max`, with pages of `page` bytes.
     pub fn of_checkout(
         git: &dyn Git,
         checkout: &CheckoutId,
+        files: &TreeFiles,
         max: &PodLimits,
         page: u64,
     ) -> AgentPod {
+        if let Some(why) = nodes_over_cap(files) {
+            return AgentPod::TooLarge {
+                why,
+                footprint: None,
+            };
+        }
         let Some(footprint) = git
             .snapshot(checkout)
             .ok()
@@ -198,7 +302,10 @@ impl AgentPod {
     pub fn of_footprint(footprint: Footprint, max: &PodLimits) -> AgentPod {
         match agent_pod_limits(footprint, max) {
             Ok(limits) => AgentPod::Sized { limits, footprint },
-            Err(why) => AgentPod::TooLarge { why, footprint },
+            Err(why) => AgentPod::TooLarge {
+                why,
+                footprint: Some(footprint),
+            },
         }
     }
 
@@ -224,16 +331,23 @@ impl AgentPod {
             ),
             AgentPod::TooLarge { why, footprint } => {
                 let (needed, max) = match *why {
-                    Oversized::WorkspaceBytes { needed, max }
+                    Oversized::Nodes { needed, max }
+                    | Oversized::WorkspaceBytes { needed, max }
                     | Oversized::WorkspaceInodes { needed, max }
                     | Oversized::Memory { needed, max } => (needed, max),
                 };
-                format!(
-                    "too large: snapshot {} bytes in pages, {} inodes; {} {needed} over {max}",
-                    footprint.charge,
-                    footprint.inodes,
-                    why.field()
-                )
+                match footprint {
+                    Some(footprint) => format!(
+                        "too large: snapshot {} bytes in pages, {} inodes; {} {needed} over {max}",
+                        footprint.charge,
+                        footprint.inodes,
+                        why.field()
+                    ),
+                    None => format!(
+                        "too large: no snapshot; {} {needed} over {max}",
+                        why.field()
+                    ),
+                }
             }
             AgentPod::Unknown => "unknown: the snapshot failed".to_owned(),
         }

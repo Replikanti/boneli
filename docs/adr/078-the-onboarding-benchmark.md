@@ -527,8 +527,9 @@ settings.
   1. Fetch the commit on the host (`GitCli`, HTTPS), count its files by
      the runners' default names (`test_name_matches` over
      `PLANT_TEMPLATES`) and size the agent's pod for its snapshot (below,
-     `fetch_row`); a commit over the pod's ceiling is `too-large` (D7)
-     and runs no build, not even a public row's operator build.
+     `fetch_row`); a commit over the pod's ceiling or the workspace's
+     node cap is `too-large` (D7) and runs no build, not even a public
+     row's operator build.
   2. A public row runs the operator build with its shipped
      configuration, then a check run of it; if either is not green the
      row is void for the host and no agent build starts, so the model
@@ -558,28 +559,53 @@ settings.
   symlink (tmpfs keeps a target under 128 bytes in the inode, so this
   over-counts by at most a page each), nothing for a directory or an
   empty file; and its inodes, every node `Workspace::nodes` counts plus
-  the root. The pod is the fixture's with that charge added to its
-  workspace bytes and to its memory and those inodes added to its
-  inodes, everything else unchanged, so the job keeps exactly the room
-  every fixture job had beside the repository (64 MiB, 10,000 inodes and
-  4 GiB, ADR-072 D14's three runs) and `PodLimits::check` holds by
-  construction (the fixture's memory covers its own workspace, `/tmp`
-  and `/dev/shm`). The snapshot is taken twice, once to size and once by
-  the job; both come from one checkout of one commit.
+  the root. tmpfs turns `nr_inodes` into inode space of 1,024 bytes per
+  inode and charges a new inode's security xattrs against the same
+  space (`shmem_initxattrs`: 40 bytes plus name and value each), so on
+  a host whose security module labels files, `nr_inodes=N` holds fewer
+  than N inodes: under SELinux enforcing the label took about 92 bytes
+  and `nr_inodes=1000` held 916 files, and 916 directories (dev host,
+  Linux 7.3.6); CI's AppArmor runners set no such xattr. Each of the
+  snapshot's inodes is therefore given 1,024 + 1,024 bytes of that space
+  (`inodes_with_xattrs`, twice its count): room for xattrs eleven times
+  the measured label, so a longer label or a second module's xattrs.
+  The allowance costs no memory, since tmpfs reserves none for
+  `nr_inodes`, which only bounds what may be made. The pod is the
+  fixture's with that charge added to its workspace bytes and to its
+  memory and those inodes, with their allowance, added to its inodes,
+  everything else unchanged, so the job keeps exactly the room every
+  fixture job had beside the repository (64 MiB, 10,000 inodes and
+  4 GiB, ADR-072 D14's three runs on the dev host, so under SELinux)
+  and `PodLimits::check` holds by construction (the fixture's memory
+  covers its own workspace, `/tmp` and `/dev/shm`). Before the
+  snapshot, the commit's listing (`Git::files`) is counted as the
+  snapshot counts it against its node cap (`snapshot_nodes`: every
+  entry, every implied directory and the 12 nodes of the generated
+  `.git`, through `Workspace::from_sorted` itself; a gitlink, which the
+  snapshot leaves out, counts too, so the count is never low); over
+  200,000 (ADR-010 D2) the row is `too-large` and no snapshot is taken.
+  Preflight refuses a drawn commit by the same count. The snapshot is
+  taken twice, once to size and once by the job; both come from one
+  checkout of one commit.
   Measured at the pins (`agent::env_builder::agent_pod_sizes_public_rows`,
-  dev host, 2026-12-21), and `df` of the created pod's workspace stayed
-  within the charge:
+  dev host, 2026-12-21), and `df -k` of the created pod's workspace
+  stayed within the charge and `df -i` within the inodes with their
+  allowance:
 
   | Row | Files | Encoded snapshot | Charge | Inodes | `workspace_bytes` | `workspace_inodes` | `memory_bytes` |
   |---|---|---|---|---|---|---|---|
-  | Cal.diy | 7,712 + 7 links | 338,453,770 | 359,591,936 | 10,304 | 426,700,800 | 20,304 | 4,654,559,232 |
-  | Documenso | 3,232 | 152,119,430 | 159,956,992 | 3,845 | 227,065,856 | 13,845 | 4,454,924,288 |
+  | Cal.diy | 7,712 + 7 links | 338,453,770 | 359,591,936 | 10,304 | 426,700,800 | 30,608 | 4,654,559,232 |
+  | Documenso | 3,232 | 152,119,430 | 159,956,992 | 3,845 | 227,065,856 | 17,690 | 4,454,924,288 |
 
   The encoded sizes are those of both CI legs; the dev host's git gave
   338,452,864 and 152,119,418, since the generated `.git` differs by a few
   hundred bytes with the host's git, and the charge and the inodes do not.
   tmpfs used 359,563,264 bytes for Cal.diy (its 7 symlinks' pages less)
-  and exactly the charge for Documenso. The fixture's pod refuses both
+  and exactly the charge for Documenso, and, under SELinux enforcing,
+  11,230 and 4,191 inodes, 9 % over the snapshots' 10,304 and 3,845 by
+  the labels and within their allowance of 20,608 and 7,690. The
+  listing's node count (`snapshot_nodes`) equals the snapshot's on both
+  (10,303 and 3,844). The fixture's pod refuses both
   in the same test: Cal.diy by inodes (10,304 over 10,000) before the
   copy, Documenso at the copy-in's entry 392, as the live row.
 - **The ceiling** is the row policy's own pod maxima (`max_pod()`, equal
@@ -588,9 +614,10 @@ settings.
   configuration's pod may take on the same host. So the agent's pod
   never asks the host for more than a `Verify` pod of the row may: at
   the byte ceiling its memory is 4 GiB + 6 GiB − 64 MiB, under 12 GiB,
-  so of the three only the workspace bytes can bind on a real
-  snapshot (its 200,000-node cap, ADR-010 D2, keeps the inodes at
-  most 210,001). A snapshot over the ceiling is not shrunk to fit: the row is
+  and a snapshot under the node cap asks at most 10,000 + 2 × 200,001 =
+  410,002 inodes, under 1,000,000, so of the three only the workspace
+  bytes can bind, and the node cap binds before the inodes. A snapshot
+  over the ceiling or the cap is not shrunk to fit: the row is
   `too-large` (D7). The public rows sit at 6.6 % (Cal.diy) and 3.5 % of
   it.
 - **Green, the headline:** the agent build is `Ready` within 16
@@ -625,20 +652,23 @@ whose origin is the workload's (ADR-087), such as an output over
 `builder-limit` (the builder failed the job with no failed adapter call,
 for example on ADR-072 D13's counted-plan limits), `over-budget.<cost|
 duration>`, `too-large` (the commit's snapshot does not fit the agent's
-pod under the ceiling, D6), `void.<host|api|port|fetch>` and `defect` (a `Ready` whose
+pod under the ceiling, or makes more nodes than the workspace's cap,
+D6), `void.<host|api|port|fetch>` and `defect` (a `Ready` whose
 events do not show the judge, from an operator or over 16 attempts: a
 false green, never expected).
 
 Precedence, first match: a public row whose hand build or check is not
 green is `void.host`; an unfetched commit `void.fetch` (an
 `UnknownCommit` stops the run instead: the list is wrong); a commit
-whose snapshot is over the agent pod's ceiling `too-large`, before any
-build (none runs). It is no void: the size is the commit's and would be
-the same on a rerun, so it counts in the 2 + k as a row that is not
-green, by its own count, and costs no model call. A snapshot that fails
-(over the node cap, which preflight already refuses for a drawn row, or
-a git error) sizes no pod either and is `void.port`, as the job that
-failed on it before claude was; any
+whose snapshot is over the agent pod's ceiling, or whose listing makes
+more nodes than the workspace's cap (counted as the snapshot counts
+them, D6; preflight refuses a drawn row by the same count), `too-large`,
+before any build (none runs). It is no void: the size is the commit's
+and would be the same on a rerun, so it counts in the 2 + k as a row
+that is not green, by its own count, and costs no model call. A
+snapshot that fails otherwise (a git error, or paths no workspace
+carries) sizes no pod either and is `void.port`, as the job that failed
+on it before claude was; any
 `BuildEnvironmentError`, a leaked one included, `void.port`; a build that
 did not end `Ready` after an adapter's or the host's error anywhere in
 it (below) `void.port`: the builder turns a replica adapter's error into

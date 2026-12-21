@@ -386,8 +386,11 @@ fn bench_row_scripted() {
 /// The agent's pod of both public rows (#15, ADR-078 D6) on the real
 /// adapter, as a paid row sizes and creates it: each commit fetched over
 /// HTTPS, its snapshot sized by `AgentPod`, a pod of the sized limits
-/// created with that snapshot as its workspace (the copy-in fits, and
-/// tmpfs's used bytes stay within the charge), and the env builder
+/// created with that snapshot as its workspace (the copy-in fits,
+/// tmpfs's used bytes stay within the charge and its used inodes, which
+/// count a security module's xattrs, within the snapshot's inodes with
+/// their allowance), the listing's node count equal to the snapshot's,
+/// and the env builder
 /// fixture's pod refused by the same copy-in with the workload's origin,
 /// as the first live Documenso row met it. No model, no agent job.
 #[test]
@@ -402,7 +405,8 @@ fn agent_pod_sizes_public_rows() {
     use boneli_workspace::DEFAULT_MAX_NODES;
 
     use crate::support::bench::pod::{
-        AgentPod, FIXTURE_AGENT_POD, Footprint, agent_pod, page_size,
+        AgentPod, FIXTURE_AGENT_POD, Footprint, agent_pod, inodes_with_xattrs, page_size,
+        snapshot_nodes,
     };
     use crate::support::bench::{public_row, row_policy};
     use crate::support::{AGENT_USER, host_git};
@@ -438,6 +442,24 @@ fn agent_pod_sizes_public_rows() {
             snapshot.len(),
             pod.line()
         );
+        // The listing's count is the snapshot's (no gitlink at the pins),
+        // and `fetch_row`'s path sizes the same pod.
+        let files = git
+            .files(&checkout)
+            .unwrap_or_else(|e| panic!("{id}: files: {e}"));
+        let listed = snapshot_nodes(&files);
+        println!("bench pod {id}: listing {listed:?} nodes");
+        if listed != Some(footprint.inodes - 1) {
+            failures.push(format!(
+                "{id}: the listing counts {listed:?} nodes, the snapshot {}",
+                footprint.inodes - 1
+            ));
+        }
+        let fetched =
+            AgentPod::of_checkout(&git, &checkout, &files, &row_policy(id).max_pod(), page);
+        if fetched != pod {
+            failures.push(format!("{id}: fetch_row's pod {}", fetched.line()));
+        }
         let Some(limits) = pod.limits() else {
             failures.push(format!("{id}: {}", pod.line()));
             continue;
@@ -453,13 +475,17 @@ fn agent_pod_sizes_public_rows() {
         };
         match sandbox.create(&spec(limits)) {
             Ok(pod_id) => {
-                // `df` of the workspace: used and total in 1 KiB blocks.
+                // `df` of the workspace: used 1 KiB blocks, then used
+                // inodes, each the third field of its line.
                 let out = sandbox.exec(
                     &pod_id,
                     &Command {
                         container: crate::support::name("app"),
                         program: "/bin/sh".to_owned(),
-                        args: vec!["-c".to_owned(), "df -k /workspace | tail -n 1".to_owned()],
+                        args: vec![
+                            "-c".to_owned(),
+                            "df -k /workspace | tail -n 1; df -i /workspace | tail -n 1".to_owned(),
+                        ],
                         environment: image.env.clone(),
                     },
                     &Limits {
@@ -467,13 +493,30 @@ fn agent_pod_sizes_public_rows() {
                         output_bytes: 4096,
                     },
                 );
-                let used = out.as_ref().ok().and_then(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .split_whitespace()
-                        .nth(2)
+                let text = out
+                    .as_ref()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                let third = |line: usize| {
+                    text.lines()
+                        .nth(line)
+                        .and_then(|l| l.split_whitespace().nth(2))
                         .and_then(|k| k.parse::<u64>().ok())
-                        .map(|k| k * 1024)
-                });
+                };
+                let used = third(0).map(|k| k * 1024);
+                let inodes = third(1);
+                let allowed = inodes_with_xattrs(footprint.inodes);
+                println!(
+                    "bench pod {id}: tmpfs used {inodes:?} inodes of the snapshot's {} \
+                     ({allowed} with their allowance) of workspace_inodes {}",
+                    footprint.inodes, limits.workspace_inodes
+                );
+                match inodes {
+                    Some(inodes) if inodes <= allowed => {}
+                    other => failures.push(format!(
+                        "{id}: tmpfs used {other:?} inodes, over {allowed} or unread"
+                    )),
+                }
                 println!(
                     "bench pod {id}: tmpfs used {used:?} bytes of the charge {}",
                     footprint.charge

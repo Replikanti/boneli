@@ -42,10 +42,11 @@ use crate::support::bench::record::{
     BANDS, Band, Class, JOB_ENDS, JobEnd, LastRefusal, Record, RowId, VOIDS, Verdict, VoidKind,
     parse_records,
 };
-use boneli_workspace::Kind;
+use boneli_workspace::{DEFAULT_MAX_NODES, Kind};
 
 use crate::support::bench::pod::{
-    AgentPod, FIXTURE_AGENT_POD, Footprint, Oversized, agent_pod_limits,
+    AgentPod, FIXTURE_AGENT_POD, Footprint, INODE_XATTR_ALLOWANCE, Oversized, TMPFS_INODE_UNIT,
+    agent_pod_limits, inodes_with_xattrs, nodes_over_cap, snapshot_nodes,
 };
 use crate::support::bench::row::RowRun;
 use crate::support::bench::{
@@ -2818,6 +2819,25 @@ fn host_change_keeps_unbound_public_rows() {
     );
 }
 
+/// Every class group prints a line, at 0 too: a round with no too-large
+/// row says so, as it does for every other group.
+#[test]
+fn aggregate_prints_every_group() {
+    let list = list_of(18, "acme");
+    let records = records_for(&list, HOST_D, HOST_D);
+    assert!(records.iter().all(|r| r.class != Class::TooLarge));
+    let pooled = aggregate(&list, &records, AGENT_A, settings()).expect("pooled");
+    let lines = pooled.render();
+    assert!(
+        lines.contains(&"class.too-large: 0".to_owned()),
+        "{lines:?}"
+    );
+    for class in every_class() {
+        let group = format!("class.{}: ", class.group());
+        assert!(lines.iter().any(|l| l.starts_with(&group)), "{group}");
+    }
+}
+
 #[test]
 fn aggregate_counts_add_up() {
     let list = list_of(18, "acme");
@@ -3539,12 +3559,12 @@ fn fixture_pod_holds_no_public_row() {
 #[test]
 fn public_rows_size_under_their_policy() {
     for (id, f, workspace, inodes, memory) in [
-        (RowId::CalDiy, CAL_DIY, 426_700_800, 20_304, 4_654_559_232),
+        (RowId::CalDiy, CAL_DIY, 426_700_800, 30_608, 4_654_559_232),
         (
             RowId::Documenso,
             DOCUMENSO,
             227_065_856,
-            13_845,
+            17_690,
             4_454_924_288,
         ),
     ] {
@@ -3554,7 +3574,7 @@ fn public_rows_size_under_their_policy() {
         assert_eq!(limits.workspace_inodes, inodes, "{id}");
         assert_eq!(limits.memory_bytes, memory, "{id}");
         assert_eq!(limits.workspace_bytes, (64 << 20) + f.charge, "{id}");
-        assert_eq!(limits.workspace_inodes, 10_000 + f.inodes, "{id}");
+        assert_eq!(limits.workspace_inodes, 10_000 + 2 * f.inodes, "{id}");
         assert_eq!(limits.memory_bytes, (4 << 30) + f.charge, "{id}");
         assert_eq!(
             PodLimits {
@@ -3605,7 +3625,7 @@ fn agent_pod_ceiling() {
             max: max.workspace_bytes
         })
     );
-    let inodes = max.workspace_inodes - FIXTURE_AGENT_POD.workspace_inodes;
+    let inodes = (max.workspace_inodes - FIXTURE_AGENT_POD.workspace_inodes) / 2;
     assert!(agent_pod_limits(Footprint { charge: 0, inodes }, &max).is_ok());
     assert_eq!(
         agent_pod_limits(
@@ -3616,9 +3636,22 @@ fn agent_pod_ceiling() {
             &max
         ),
         Err(Oversized::WorkspaceInodes {
-            needed: max.workspace_inodes + 1,
+            needed: max.workspace_inodes + 2,
             max: max.workspace_inodes
         })
+    );
+    // The node cap binds before the inodes: the largest snapshot under it
+    // sizes by inodes.
+    let capped = DEFAULT_MAX_NODES as u64 + 1;
+    assert!(
+        agent_pod_limits(
+            Footprint {
+                charge: 0,
+                inodes: capped
+            },
+            &max
+        )
+        .is_ok()
     );
     // A policy whose memory is below the fixture's plus the snapshot.
     let tight = PodLimits {
@@ -3658,6 +3691,86 @@ fn agent_pod_ceiling() {
     assert!(AgentPod::of_footprint(huge, &max).limits().is_none());
 }
 
+/// tmpfs's inode space under SELinux enforcing, as measured on the dev
+/// host (Linux 7.3.6): `nr_inodes` × 1,024 bytes, the root 1,024, each
+/// labelled inode 1,024 + 92. Pinned on both measurements: 916 files at
+/// `nr_inodes=1000` and 119,283 at 130,001, where a pod sized by nodes
+/// alone for 120,000 nodes failed its copy-in.
+fn selinux_holds(nr_inodes: u64) -> u64 {
+    (nr_inodes - 1) * TMPFS_INODE_UNIT / (TMPFS_INODE_UNIT + 92)
+}
+
+/// The sized pod holds its snapshot's inodes on a host that labels every
+/// inode, and leaves the job at least the room the fixture's pod left it
+/// there; up to the node cap, and never over the inode maximum.
+#[test]
+fn inodes_hold_the_snapshot_under_selinux() {
+    assert_eq!(selinux_holds(1000), 916);
+    assert_eq!(selinux_holds(130_001), 119_283);
+    let fixture = selinux_holds(FIXTURE_AGENT_POD.workspace_inodes);
+    let max = row_policy(RowId::Drawn(1)).max_pod();
+    for nodes in [1, 3_844, 10_303, 111_300, 120_000, DEFAULT_MAX_NODES as u64] {
+        let limits = agent_pod_limits(
+            Footprint {
+                charge: 0,
+                inodes: nodes + 1,
+            },
+            &max,
+        )
+        .unwrap_or_else(|e| panic!("{nodes}: {e:?}"));
+        let held = selinux_holds(limits.workspace_inodes);
+        assert!(held >= nodes + fixture, "{nodes}: {held}");
+    }
+    assert_eq!(inodes_with_xattrs(0), 0);
+    assert_eq!(inodes_with_xattrs(1), 2);
+    assert_eq!(inodes_with_xattrs(u64::MAX), u64::MAX);
+    const { assert!(INODE_XATTR_ALLOWANCE >= 10 * 92) };
+}
+
+/// The snapshot's nodes, counted from the listing as the snapshot counts
+/// them, and the cap they are judged by: `TooLarge` with no footprint.
+#[test]
+fn snapshot_nodes_and_the_cap() {
+    use boneli_app::{RelativePath, TreeFiles, TreePath};
+
+    let listed = TreeFiles {
+        files: ["a/b/c.ts", "z.ts"]
+            .map(|p| RelativePath::parse(p).expect("a path"))
+            .to_vec(),
+        others: vec![TreePath::parse(b"a/link").expect("a path")],
+        links: vec![TreePath::parse(b"a/link").expect("a path")],
+    };
+    // 3 entries, `a` and `a/b`, and `.git`'s 7 files under 5 directories.
+    assert_eq!(snapshot_nodes(&listed), Some(3 + 2 + 12));
+    assert_eq!(snapshot_nodes(&TreeFiles::default()), Some(12));
+    assert_eq!(nodes_over_cap(&listed), None);
+    let cap = DEFAULT_MAX_NODES as u64;
+    let top = |n: u64| TreeFiles {
+        files: (0..n)
+            .map(|k| RelativePath::parse(&format!("f{k:06}")).expect("a path"))
+            .collect(),
+        ..Default::default()
+    };
+    assert_eq!(nodes_over_cap(&top(cap - 12)), None);
+    let over = nodes_over_cap(&top(cap - 11));
+    assert_eq!(
+        over,
+        Some(Oversized::Nodes {
+            needed: cap + 1,
+            max: cap
+        })
+    );
+    let pod = AgentPod::TooLarge {
+        why: over.expect("over"),
+        footprint: None,
+    };
+    assert!(pod.limits().is_none());
+    assert_eq!(
+        pod.line(),
+        format!("too large: no snapshot; nodes {} over {cap}", cap + 1)
+    );
+}
+
 /// tmpfs's charge: whole pages per non-empty file, none for an empty one
 /// or a directory, one page per symlink, at the page size given.
 #[test]
@@ -3684,7 +3797,7 @@ fn footprint_rounds_to_pages() {
 #[test]
 fn footprint_of_a_snapshot() {
     use boneli_app::TreePath;
-    use boneli_workspace::{DEFAULT_MAX_NODES, Workspace};
+    use boneli_workspace::Workspace;
 
     let entries = [
         (".git/HEAD", Kind::File, b"ref: refs/heads/main\n".to_vec()),

@@ -144,7 +144,7 @@ pub fn fetch_row_with(id: RowId, rig: &Rig, max: &PodLimits, page: u64) -> Fetch
     };
     let tree = checkout.as_ref().and_then(|c| rig.git.files(c).ok());
     let pod = match (&checkout, &tree) {
-        (Some(c), Some(_)) => AgentPod::of_checkout(&rig.git, c, max, page),
+        (Some(c), Some(files)) => AgentPod::of_checkout(&rig.git, c, files, max, page),
         _ => AgentPod::Unknown,
     };
     Fetched { tree, pod, started }

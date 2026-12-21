@@ -4370,14 +4370,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy-in's `ENOSPC`. A row now sizes its agent's pod from its commit's
   snapshot (`tests/support/bench/pod.rs`): the fixture's pod plus the
   snapshot's tmpfs charge (whole pages per file, one per symlink) in
-  workspace bytes and memory and its inodes, under the row policy's pod
-  maxima (6 GiB of workspace, 1,000,000 inodes, 12 GiB of memory); a
-  commit over them is the new class `too-large`, counted and not void,
-  and no build runs. `fetch_row` sizes the pod before the agent is
+  workspace bytes and memory and twice its inodes (tmpfs charges a
+  security module's xattrs against `nr_inodes`: about 9 % more under
+  SELinux), under the row policy's pod maxima (6 GiB of workspace,
+  1,000,000 inodes, 12 GiB of memory); a commit over them, or one whose
+  listing makes more nodes than the workspace's cap of 200,000 as the
+  snapshot counts them (entries, implied directories, the generated
+  `.git`), is the new class `too-large`, counted and not void, and no
+  build runs. Preflight refuses a drawn commit by the same node count,
+  and the aggregate prints `class.too-large` at 0 too. `fetch_row` sizes the pod before the agent is
   built, and the scripted row goes through it too. The sandbox target's
   `agent::env_builder::agent_pod_sizes_public_rows` creates the sized pod
-  on both public rows' snapshots on the real adapter and shows the
-  fixture's pod refused (Cal.diy by inodes, Documenso by the copy-in).
+  on both public rows' snapshots on the real adapter, checks its `df -k`
+  and `df -i` against the sizes and shows the fixture's pod refused
+  (Cal.diy by inodes, Documenso by the copy-in).
 - `boneli-acceptance` pod test
   `agent::replica_pod::no_process_reaches_the_writers` (#373) no longer
   fails on a read that lands while a plant rewrites its round count. The

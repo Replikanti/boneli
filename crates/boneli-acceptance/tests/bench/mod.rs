@@ -61,7 +61,7 @@ use crate::support::bench::inputs::{
     checkout_and_target, parse_list, preflight_inputs, read_list, read_private, read_run_file,
     row_inputs,
 };
-use crate::support::bench::pod::agent_pod;
+use crate::support::bench::pod::{agent_pod, nodes_over_cap};
 use crate::support::bench::record::{Class, Record, RowId};
 use crate::support::bench::row::{RowRun, RowSpec, fetch_row, run_row};
 use crate::support::bench::rule::{self, Judgement};
@@ -472,8 +472,9 @@ fn preflight() {
 /// class, for `Fetch` and `Unknown` at most `MAX_REPLACED` times a run.
 pub enum GitJudged {
     Judged(Judgement),
-    /// The tree holds more than `DEFAULT_MAX_NODES` entries, over what a
-    /// row's workspace may hold.
+    /// The tree's snapshot makes more than `DEFAULT_MAX_NODES` nodes
+    /// (entries, implied directories and the generated `.git`), over what
+    /// a row's workspace may hold.
     TooLarge,
     /// The commit could not be fetched or read: the network, GitHub's
     /// throttling, git itself.
@@ -494,7 +495,7 @@ fn git_judgement(git: &GitCli, owner: &str, name: &str, commit: &str) -> GitJudg
     let Ok(files) = git.files(&checkout) else {
         return GitJudged::Fetch;
     };
-    if over_node_cap(files.files.len(), files.others.len()) {
+    if over_node_cap(&files) {
         return GitJudged::TooLarge;
     }
     let mut source = GitSource {
@@ -508,11 +509,13 @@ fn git_judgement(git: &GitCli, owner: &str, name: &str, commit: &str) -> GitJudg
     }
 }
 
-/// Whether a tree of `files` files and `others` other entries is over the
-/// workspace's cap. No git call names that cap as its failure, so it is
-/// counted here.
-pub fn over_node_cap(files: usize, others: usize) -> bool {
-    files + others > DEFAULT_MAX_NODES
+/// Whether the snapshot of a tree `git` listed as `files` is over the
+/// workspace's cap, counted as the snapshot counts it: every entry, every
+/// implied directory and the generated `.git` (`pod::snapshot_nodes`).
+/// No git call names that cap as its failure, so it is counted here, by
+/// the count `bench::row` sizes the agent's pod by.
+pub fn over_node_cap(files: &TreeFiles) -> bool {
+    nodes_over_cap(files).is_some()
 }
 
 /// The rule's source over a git checkout: `Git::files` as the listing,
