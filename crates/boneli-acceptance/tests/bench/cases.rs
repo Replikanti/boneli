@@ -5,25 +5,31 @@
 //! the same `support::case::build_cases_with` on a synthetic set in
 //! `oci-acceptance`.
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use boneli_app::{
-    BuildCaseError, BuildOutcome, CaseRefusal, CasesError, FaultOrigin, GitCall, RepoUrl, RigCall,
-    RigFailure, VerifierCall,
+    BuildCaseError, BuildOutcome, Built, Case, CaseRefusal, CaseRig, CaseRigs, CaseView, Cases,
+    CasesError, ControlAnswers, FaultOrigin, GitCall, RepoUrl, RigCall, RigFailure, SourceStamp,
+    VerifierCall,
 };
-use boneli_domain::{CaseId, GateFailure};
+use boneli_cases_toml::TomlCases;
+use boneli_domain::{CaseId, CommitSha, GateFailure};
+use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
+use boneli_memory::{MemoryGit, StepClock};
 
 use crate::support::bench::inputs::{DirFacts, OutDir, checkout_and_target, out_dir_problem};
 use crate::support::case::{
     BuildLine, CASE_VAR, CASES_VAR, CaseInputError, Ended, LineOutcome, MAX_PATH_BYTES, Outside,
-    RepoRule, RigEntry, Rule, RunDir, Step, WORK_VAR, build_cases_with, case_lines, case_set_dir,
-    counts_line, next_report, open_inputs, path_var, repository_rule, scrub, write_report,
+    RepoRule, Request, RigEntry, Rule, RunDir, Step, WORK_VAR, Wrote, build_cases_with, case_lines,
+    case_set_dir, check_case, counts_line, end_lines, git_dirs, git_open_failure, leak,
+    next_report, open_inputs, path_var, repository_rule, scrub, work_names, write_report,
 };
 use crate::support::egress::EGRESS_VAR;
-use crate::support::{SHIM_VAR, Scratch};
+use crate::support::{SHIM_VAR, Scratch, fixture_git};
 
 // ------------------------------------------------------------ helpers
 
@@ -593,6 +599,10 @@ fn rig(id: &str, text: &str, failed: bool) -> RigEntry {
             },
         ],
         requests: Vec::new(),
+        wrote: crate::support::case::Wrote {
+            test: text.as_bytes().to_vec(),
+            analysis: format!("{id} {text}").into_bytes(),
+        },
         forge: 0,
         released: Some(!failed),
         close_ms: 99,
@@ -681,6 +691,19 @@ fn build_lines_name_no_case() {
     // Only built and already built count as done.
     let done: Vec<Ended> = every_end().into_iter().filter(|e| e.done()).collect();
     assert_eq!(done, vec![Ended::Built, Ended::AlreadyBuilt]);
+    // The closing lines: the counts and the report's name, equal for two
+    // work directories, naming neither (B5 of QA run 1).
+    let ends = [Ended::Built, Ended::AlreadyPushed, Ended::Built];
+    let one = end_lines(&ends, Path::new("/srv/operator-one/work/build-3.txt"));
+    let two = end_lines(&ends, Path::new("/home/someone/w/build-3.txt"));
+    assert_eq!(one, two, "the closing lines name the work directory");
+    assert_eq!(
+        one,
+        [
+            "case build: cases 3: built: 2, already pushed (operator): 1",
+            "case build: the private report is build-3.txt in the work directory",
+        ]
+    );
 }
 
 /// The private report: one above the highest `build-<n>.txt` (other
@@ -728,4 +751,666 @@ fn root_errors_name_no_path() {
     // A path of one byte (`/`) is never replaced.
     assert_eq!(scrub("a/b", &[(PathBuf::from("/"), WORK_VAR)]), "a/b");
     let _ = checkout_and_target;
+}
+
+// ------------------------------------------------- review run 1 of part 6
+
+/// The workspace's `docs/cases.md`.
+fn cases_doc() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cases.md");
+    fs::read_to_string(path).expect("docs/cases.md")
+}
+
+/// The first ```sh block of `doc` after the line `after` that holds
+/// `holding`, its lines with a trailing ` \` taken off.
+fn doc_block(doc: &str, after: &str, holding: &str) -> Vec<String> {
+    let start = doc.find(after).unwrap_or_else(|| panic!("no {after:?}"));
+    let mut rest = &doc[start..];
+    loop {
+        let open = rest.find("```sh\n").expect("a sh block");
+        let body = &rest[open + 6..];
+        let close = body.find("```").expect("a closed block");
+        let block = &body[..close];
+        if block.contains(holding) {
+            return block
+                .lines()
+                .map(|l| l.trim().trim_end_matches('\\').trim_end().to_owned())
+                .filter(|l| !l.is_empty())
+                .collect();
+        }
+        rest = &body[close + 3..];
+    }
+}
+
+/// The documented by-hand command's path variables, as an operator in
+/// the workspace root types them, pass the build's path rule (finding 1
+/// of review run 1: the shim and egress paths were relative, and cargo
+/// runs the test in the package's directory).
+#[test]
+fn documented_command_takes_absolute_paths() {
+    let doc = cases_doc();
+    let lines = doc_block(&doc, "### The command", "bench::build_cases");
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("the workspace root");
+    let mut vars: Vec<(&'static str, OsString)> = Vec::new();
+    for var in [CASES_VAR, WORK_VAR, SHIM_VAR, EGRESS_VAR] {
+        let prefix = format!("{var}=");
+        let line = lines
+            .iter()
+            .map(|l| l.strip_prefix("env ").unwrap_or(l))
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("{var} is not in the command"));
+        let value = line[prefix.len()..].trim_matches('"');
+        let value = if value.starts_with('<') {
+            assert!(
+                value.ends_with(", absolute>"),
+                "{var}: a placeholder must say it is absolute"
+            );
+            String::from("/an/absolute/path")
+        } else {
+            value.replace("$PWD", workspace.to_str().expect("a UTF-8 workspace"))
+        };
+        assert!(!value.contains('$'), "{var}: an unexpanded variable");
+        vars.push((var, OsString::from(value)));
+    }
+    let get = getter(vars);
+    for var in [CASES_VAR, WORK_VAR, SHIM_VAR, EGRESS_VAR] {
+        let path = path_var(&get, var).unwrap_or_else(|e| panic!("{e}"));
+        if var == SHIM_VAR || var == EGRESS_VAR {
+            assert!(path.starts_with(workspace.join("target")), "{var}");
+        }
+    }
+}
+
+/// A git command in `cwd` with nothing of the user's configuration.
+fn plain_git(cwd: &Path) -> std::process::Command {
+    let mut git = std::process::Command::new(crate::support::host_git());
+    git.current_dir(cwd)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("LC_ALL", "C");
+    git
+}
+
+/// A bare repository at `<base>/repo.git` with one commit and the
+/// branches `boneli/case-c1-base` and `-fixed`.
+fn repo_with_case_branches(base: &Path) -> PathBuf {
+    fixture_git(base, &["init", "-q", "src"]);
+    fixture_git(
+        &base.join("src"),
+        &["commit", "-q", "--allow-empty", "-m", "base"],
+    );
+    fixture_git(base, &["clone", "-q", "--bare", "src", "repo.git"]);
+    let repo = base.join("repo.git");
+    for branch in ["boneli/case-c1-base", "boneli/case-c1-fixed"] {
+        fixture_git(&repo, &["branch", branch, "HEAD"]);
+    }
+    repo
+}
+
+fn case_branches(repo: &Path) -> String {
+    fixture_git(
+        repo,
+        &["for-each-ref", "--format=%(refname)", "refs/heads/boneli"],
+    )
+}
+
+/// Runs each line of `block` through `sh -c` in `cwd`, which is in no
+/// repository, and gives each exit code.
+fn run_lines(block: &[String], cwd: &Path) -> Vec<i32> {
+    block
+        .iter()
+        .map(|line| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", line])
+                .current_dir(cwd)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("sh")
+                .status
+                .code()
+                .unwrap_or(-1)
+        })
+        .collect()
+}
+
+/// The recovery commands of `docs/cases.md` delete both case branches
+/// from a plain shell outside any repository, each a no-op when its
+/// branch is gone (finding 2 of review run 1: `git push <url> --delete`
+/// exits 128 outside a repository).
+#[test]
+fn recovery_commands_run_from_a_plain_shell() {
+    let doc = cases_doc();
+    let base = Scratch::private("recovery");
+    let repo = repo_with_case_branches(&base.path(""));
+    let elsewhere = base.path("elsewhere");
+    fs::create_dir(&elsewhere).expect("a directory in no repository");
+    let not_a_repo = plain_git(&elsewhere)
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .expect("git");
+    assert!(
+        !not_a_repo.status.success(),
+        "the shell's directory is in a repository"
+    );
+    // The file:// form.
+    let local: Vec<String> = doc_block(&doc, "## Building a case", "update-ref -d")
+        .iter()
+        .map(|l| {
+            l.replace("<repository path>", repo.to_str().expect("UTF-8"))
+                .replace("<id>", "c1")
+        })
+        .collect();
+    assert_eq!(local.len(), 2, "one command per branch");
+    assert!(case_branches(&repo).lines().count() == 2);
+    assert_eq!(run_lines(&local, &elsewhere), [0, 0]);
+    assert_eq!(case_branches(&repo), "", "the branches are gone");
+    assert_eq!(
+        run_lines(&local, &elsewhere),
+        [0, 0],
+        "a missing branch is a no-op"
+    );
+    assert_eq!(
+        fixture_git(
+            &repo,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"]
+        )
+        .trim(),
+        "refs/heads/master",
+        "only the case branches went"
+    );
+    // The form for a forge, through a scratch repository; a file:// URL
+    // stands in for the forge.
+    let repo = {
+        fs::remove_dir_all(&repo).expect("remove");
+        fs::remove_dir_all(base.path("src")).expect("remove");
+        repo_with_case_branches(&base.path(""))
+    };
+    let url = format!("file://{}", repo.display());
+    let scratch = base.path("scratch");
+    let remote: Vec<String> = doc_block(&doc, "## Building a case", "push <case repository>")
+        .iter()
+        .map(|l| {
+            l.replace("<scratch>", scratch.to_str().expect("UTF-8"))
+                .replace("<case repository>", &url)
+                .replace("<id>", "c1")
+        })
+        .collect();
+    assert_eq!(remote.len(), 3, "init and one push per branch");
+    assert_eq!(run_lines(&remote, &elsewhere), [0, 0, 0]);
+    assert_eq!(case_branches(&repo), "", "the branches are gone");
+    // What the text says of a push outside a repository.
+    let plain_push = plain_git(&elsewhere)
+        .args(["push", &url, "--delete", "boneli/case-c1-base"])
+        .output()
+        .expect("git");
+    assert_eq!(plain_push.status.code(), Some(128));
+}
+
+/// This repository's git directory is never a case repository, in every
+/// layout git has, compared by identity (finding 3 of review run 1: a bare
+/// clone this checkout is a worktree of, a separate git directory and
+/// `GIT_DIR` passed every rule).
+#[test]
+fn case_repository_is_never_this_repositorys_git_directory() {
+    let dirs = Dirs::new("this-repo", &["case-0001"]);
+    let get = dirs.vars(&[]);
+    let inputs =
+        open_inputs(&get, &dirs.checkout.path(""), &dirs.target.path("")).expect("the inputs");
+    let target = dirs.target.path("");
+    let layouts = Scratch::private("this-repo-layouts");
+    let root = layouts.path("");
+    let git = |cwd: &Path, args: &[&str]| {
+        fixture_git(cwd, args);
+    };
+    git(&root, &["init", "-q", "plain"]);
+    git(
+        &root.join("plain"),
+        &["commit", "-q", "--allow-empty", "-m", "base"],
+    );
+    git(&root.join("plain"), &["worktree", "add", "-q", "../linked"]);
+    git(&root, &["clone", "-q", "--bare", "plain", "bare.git"]);
+    git(&root.join("bare.git"), &["worktree", "add", "-q", "../bw"]);
+    git(&root, &["init", "-q", "--bare", "bare.git/inner.git"]);
+    git(
+        &root,
+        &["init", "-q", "--separate-git-dir", "sep.git", "sep"],
+    );
+    git(&root, &["init", "-q", "--bare", "env.git"]);
+    git(&root, &["init", "-q", "--bare", "other.git"]);
+    fs::create_dir(root.join("plainwd")).expect("a directory without .git");
+    symlink(root.join("bare.git"), root.join("alias.git")).expect("a link");
+    let url = |dir: &str| RepoUrl::new(format!("file://{}", root.join(dir).display()));
+    let env_git = root.join("env.git");
+    for (checkout, case, env) in [
+        ("plain", "plain/.git", None),
+        ("linked", "plain/.git", None),
+        ("bw", "bare.git", None),
+        ("bw", "bare.git/inner.git", None),
+        ("bw", "alias.git", None),
+        ("sep", "sep.git", None),
+        ("plainwd", "env.git", Some(env_git.as_os_str())),
+    ] {
+        let mut outside = Outside::of(&inputs, &root.join(checkout), &target);
+        if let Some(value) = env {
+            outside.git_dirs =
+                git_dirs(&root.join(checkout), &[("GIT_DIR", value)]).expect("GIT_DIR's");
+        }
+        assert_eq!(
+            repository_rule(&url(case), &outside),
+            Err(RepoRule::ThisRepository),
+            "{checkout} with {case}"
+        );
+        assert!(
+            repository_rule(&url("other.git"), &outside).is_ok(),
+            "{checkout}: another repository passes"
+        );
+    }
+    // A checkout git finds no repository from has no git directory; one
+    // with a `.git` git cannot read refuses the build.
+    assert_eq!(git_dirs(&root.join("plainwd"), &[]), Ok(Vec::new()));
+    fs::write(root.join("plainwd/.git"), b"not a gitdir line\n").expect(".git");
+    assert!(git_dirs(&root.join("plainwd"), &[]).is_err());
+    let missing = root.join("missing.git");
+    assert!(git_dirs(&root.join("bw"), &[("GIT_DIR", missing.as_os_str())]).is_err());
+}
+
+/// The leak scan reads the bytes the agent got: a hidden value holding
+/// `"`, `\` or a tab, which the `Debug` form escapes, and a short one;
+/// what a request hands back of the agent's answers must be byte for byte
+/// what it wrote (finding 5 of review run 1).
+#[test]
+fn leak_scan_reads_raw_bytes_and_compares_echoes() {
+    let hidden: Vec<Vec<u8>> = vec![
+        b"say \"no\"".to_vec(),
+        b"a\\b".to_vec(),
+        b"x\ty".to_vec(),
+        b"weekly: 250,".to_vec(),
+        Vec::new(),
+    ];
+    let wrote = Wrote {
+        test: b"the agent's test\n".to_vec(),
+        analysis: b"the agent's analysis".to_vec(),
+    };
+    let clean = Request {
+        job: "fix",
+        runner: vec![
+            ("key", b"CASE-1".to_vec()),
+            ("title", b"A total is short".to_vec()),
+            ("body", b"The total misses an amount.".to_vec()),
+            ("base", b"1234567890abcdef".to_vec()),
+        ],
+        echoed: vec![
+            ("test", wrote.test.clone()),
+            ("analysis", wrote.analysis.clone()),
+        ],
+    };
+    assert_eq!(leak(&clean, &hidden, &wrote), None);
+    for (i, value) in hidden.iter().enumerate().take(4) {
+        for field in [1, 2] {
+            let mut planted = clean.clone();
+            planted.runner[field].1 = [b"before ".as_slice(), value, b" after"].concat();
+            assert_eq!(
+                leak(&planted, &hidden, &wrote),
+                Some(format!(
+                    "the fix request's {} holds hidden value {i}",
+                    planted.runner[field].0
+                ))
+            );
+        }
+        if i < 3 {
+            // What the `Debug` form shows of it holds no such run.
+            let shown = format!("{:?}", String::from_utf8_lossy(value));
+            assert!(!shown.contains(&*String::from_utf8_lossy(value)));
+        }
+    }
+    let mut question = clean.clone();
+    question
+        .runner
+        .push(("question", b"is weekly: 250, right?".to_vec()));
+    assert!(leak(&question, &hidden, &wrote).is_some());
+    for (part, k) in [("test", 0), ("analysis", 1)] {
+        let mut echoed = clean.clone();
+        echoed.echoed[k].1.extend_from_slice(b"weekly: 250,");
+        assert_eq!(
+            leak(&echoed, &hidden, &wrote),
+            Some(format!(
+                "the fix request's {part} is not what the agent wrote"
+            ))
+        );
+        let mut shorter = clean.clone();
+        shorter.echoed[k].1.pop();
+        assert!(leak(&shorter, &hidden, &wrote).is_some(), "{part} cut");
+    }
+    for key in [
+        b"CASE-".as_slice(),
+        b"CASE-1a",
+        b"case-0001",
+        b"CASE-1 ",
+        b"",
+    ] {
+        let mut keyed = clean.clone();
+        keyed.runner[0].1 = key.to_vec();
+        assert_eq!(
+            leak(&keyed, &hidden, &wrote),
+            Some(String::from("the fix request's key is not neutral")),
+            "{key:?}"
+        );
+    }
+    let mut keyless = clean.clone();
+    keyless.runner.remove(0);
+    assert!(leak(&keyless, &hidden, &wrote).is_some());
+}
+
+/// A case set holding one injected case `id` whose repository is `repo`.
+fn one_case(set: &Path, id: &str, repo: &str) {
+    let dir = set.join(id);
+    fs::create_dir_all(&dir).expect("the case directory");
+    fs::write(dir.join("case.toml"), case_toml(id, repo)).expect("case.toml");
+    fs::write(dir.join("ticket.md"), "The total misses an amount.\n").expect("ticket");
+    fs::create_dir_all(dir.join("oracle")).expect("oracle/");
+    fs::write(dir.join("oracle/check.test.js"), "// the oracle\n").expect("oracle");
+    fs::write(dir.join("injection.diff"), "diff --git a/x b/x\n").expect("injection");
+    fs::write(dir.join("replica.toml"), "# the replica\n").expect("replica");
+}
+
+fn case_toml(id: &str, repo: &str) -> String {
+    format!(
+        "format = 1\nid = \"{id}\"\nset = \"b\"\ncategory = \"code\"\nkind = \"injected\"\n\n\
+         [ticket]\nsource = \"github\"\ntitle = \"A total is short\"\n\n\
+         [base]\nrepository = \"{repo}\"\n\
+         commit = \"1234567890abcdef1234567890abcdef12345678\"\n\
+         name = \"Case Author\"\nemail = \"author@cases.test\"\n\
+         message = \"Base of the case\\n\"\n\n\
+         [replica]\nfile = \"replica.toml\"\n\n\
+         [oracle]\npath = \"test/check.test.js\"\nfile = \"check.test.js\"\n\n\
+         [[truth]]\npath = \"lib/sum.js\"\nlines = [3, 3]\nlabel = \"loop bound\"\n"
+    )
+}
+
+/// A case store that counts its reads and, after the first, replaces the
+/// case's `case.toml` with `after` (or removes it).
+struct Rewrites<'a> {
+    inner: &'a dyn Cases,
+    file: PathBuf,
+    after: Option<String>,
+    reads: Cell<usize>,
+}
+
+impl Cases for Rewrites<'_> {
+    fn ids(&self) -> Result<Vec<CaseId>, CasesError> {
+        self.inner.ids()
+    }
+    fn read(&self, id: &CaseId) -> Result<Case, CasesError> {
+        self.reads.set(self.reads.get() + 1);
+        let read = self.inner.read(id);
+        if self.reads.get() == 1 {
+            match &self.after {
+                Some(text) => fs::write(&self.file, text).expect("rewrite"),
+                None => fs::remove_file(&self.file).expect("remove"),
+            }
+        }
+        read
+    }
+    fn write_built(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        built: &Built,
+    ) -> Result<(), CasesError> {
+        self.inner.write_built(id, stamp, built)
+    }
+}
+
+/// Rigs whose check refuses every case, so a build ends before a push.
+struct NoRigs;
+
+impl CaseRigs for NoRigs {
+    fn check(&self, _view: &CaseView) -> Result<(), RigFailure> {
+        Err(RigFailure {
+            detail: String::from("no rig"),
+            origin: FaultOrigin::Workload,
+        })
+    }
+    fn open(
+        &self,
+        _view: &CaseView,
+        _base: &CommitSha,
+        _control: Option<ControlAnswers>,
+    ) -> Result<Box<dyn CaseRig + '_>, RigFailure> {
+        unreachable!("a build that ends at the rig's check opens none")
+    }
+}
+
+/// The repository rule and `BuildCase` judge one read of the case
+/// (finding 8 of review run 1): a `case.toml` rewritten after the rule
+/// read it is not what the build reads, and a read that failed is the
+/// build's end, never a second read that might pass unjudged.
+#[test]
+fn repository_rule_and_build_read_the_case_once() {
+    let dirs = Dirs::new("read-once", &[]);
+    let one = "case-0001";
+    one_case(&dirs.cases, one, "file:///nowhere");
+    let toml = TomlCases::open(&dirs.cases).expect("the case set");
+    let outside = {
+        let get = dirs.vars(&[]);
+        let inputs =
+            open_inputs(&get, &dirs.checkout.path(""), &dirs.target.path("")).expect("the inputs");
+        Outside::of(&inputs, &dirs.checkout.path(""), &dirs.target.path(""))
+    };
+    let elsewhere = format!("file://{}", dirs.base.path("elsewhere").display());
+    let file = dirs.cases.join(one).join("case.toml");
+    let rewrites = Rewrites {
+        inner: &toml,
+        file: file.clone(),
+        after: Some(case_toml(one, &elsewhere)),
+        reads: Cell::new(0),
+    };
+    let (verdict, store) = check_case(&rewrites, &CaseId::parse(one).expect("an id"), &outside);
+    assert_eq!(verdict, Some(Err(RepoRule::Missing)));
+    let repo = |case: Result<Case, CasesError>| case.expect("a read").source.repo;
+    let id = CaseId::parse(one).expect("an id");
+    assert_eq!(repo(store.read(&id)).as_str(), "file:///nowhere");
+    // The rewrite took: a second read of the set would see the new one.
+    assert_eq!(repo(toml.read(&id)).as_str(), elsewhere);
+    assert_eq!(rewrites.reads.get(), 1);
+
+    // The build runs on the read the rule judged: `case.toml` is gone
+    // after it, and the build still reads a case, which the rig refuses.
+    fs::write(&file, case_toml(one, "file:///nowhere")).expect("case.toml");
+    let removes = Rewrites {
+        inner: &toml,
+        file: file.clone(),
+        after: None,
+        reads: Cell::new(0),
+    };
+    let (_, store) = check_case(&removes, &id, &outside);
+    let git = MemoryGit::new(Vec::new());
+    let built = store.build(&git, &NoRigs, &StepClock::new(0, 1));
+    assert!(
+        !matches!(built, Err(BuildCaseError::Cases(_))),
+        "the build read the case again: {built:?}"
+    );
+    assert!(toml.read(&id).is_err(), "the case is gone");
+    assert_eq!(removes.reads.get(), 1);
+
+    // A read that failed ends the build with that failure, though the
+    // case reads by the time the build would read it again.
+    let rewritten = Rewrites {
+        inner: &toml,
+        file: file.clone(),
+        after: Some(case_toml(one, &elsewhere)),
+        reads: Cell::new(0),
+    };
+    let (verdict, store) = check_case(&rewritten, &id, &outside);
+    assert_eq!(verdict, None, "no rule runs on a failed read");
+    assert!(toml.read(&id).is_ok(), "the case reads now");
+    let built = store.build(&git, &NoRigs, &StepClock::new(0, 1));
+    assert!(matches!(built, Err(BuildCaseError::Cases(_))), "{built:?}");
+    assert_eq!(rewritten.reads.get(), 1);
+}
+
+/// The panic of a case's git root that will not open names no path of
+/// the work directory, as given or resolved (finding 9 of review run 1).
+#[test]
+fn git_open_failure_names_no_path() {
+    let base = Scratch::private("git-open");
+    let real = private_dir(&base, "real-work", 0o700);
+    let work = base.path("work");
+    symlink(&real, &work).expect("a link to the work directory");
+    // A group-writable run directory breaks ADR-024's ancestor rule.
+    private_dir(&base, "real-work/run-1", 0o770);
+    let error = GitCli::open(GitCliConfig {
+        git: crate::support::host_git(),
+        root: work.join("run-1/git-1"),
+        transports: Transports::HttpsAndFile,
+        max_workspace_nodes: DEFAULT_MAX_NODES,
+        credentials: None,
+    })
+    .expect_err("an open refused");
+    let raw = error.to_string();
+    let real = real.canonicalize().expect("resolved");
+    assert!(
+        raw.contains(real.to_str().expect("UTF-8")) || raw.contains(work.to_str().expect("UTF-8")),
+        "the refusal names a path: {raw}"
+    );
+    let text = git_open_failure(&error, &work_names(&work));
+    assert!(text.starts_with("open git: "), "{text}");
+    assert!(text.contains("<BONELI_BENCH_WORK>"), "{text}");
+    for path in [&real, &work, &base.path("")] {
+        assert!(!text.contains(path.to_str().expect("UTF-8")), "{text}");
+    }
+}
+
+/// `build_cases_with` scrubs the root's error: a regular file where the
+/// image store goes makes the root fail, and the panic names the work
+/// directory as `<BONELI_BENCH_WORK>` and no path (B23 of QA run 1).
+#[test]
+fn build_cases_with_scrubs_the_roots_error() {
+    let dirs = Dirs::new("case-scrub", &["case-0001"]);
+    let (checkout, target) = (dirs.checkout.path(""), dirs.target.path(""));
+    let binary = dirs.base.path("binary");
+    fs::write(&binary, b"").expect("a stand-in binary");
+    fs::write(dirs.work.join("store"), b"").expect("a file at the store");
+    let get = getter(vec![
+        (SHIM_VAR, binary.clone().into_os_string()),
+        (EGRESS_VAR, binary.clone().into_os_string()),
+        (CASES_VAR, dirs.cases.clone().into_os_string()),
+        (WORK_VAR, dirs.work.clone().into_os_string()),
+    ]);
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        build_cases_with(&get, &checkout, &target)
+    }))
+    .err()
+    .expect("the root failed");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    assert!(message.contains("<BONELI_BENCH_WORK>"), "{message}");
+    for path in [dirs.base.path(""), dirs.work.clone(), binary] {
+        assert!(
+            !message.contains(path.to_str().expect("UTF-8")),
+            "the panic names a path: {message}"
+        );
+    }
+}
+
+/// The case set is judged before the work directory: both refused gives
+/// the case set's refusal, and a refused case set takes no lock in a good
+/// work directory (B1 of QA run 1).
+#[test]
+fn case_set_is_judged_before_the_work_directory() {
+    let dirs = Dirs::new("case-order", &["case-0001"]);
+    let (c, t) = (dirs.checkout.path(""), dirs.target.path(""));
+    let missing = dirs.base.path("no-cases");
+    let open = private_dir(&dirs.base, "open-work", 0o755);
+    let both = getter(vec![
+        (CASES_VAR, missing.clone().into_os_string()),
+        (WORK_VAR, open.into_os_string()),
+    ]);
+    assert_eq!(
+        rule_of(open_inputs(&both, &c, &t).map(|i| i.ids)).var,
+        CASES_VAR
+    );
+    let good_work = getter(vec![
+        (CASES_VAR, missing.into_os_string()),
+        (WORK_VAR, dirs.work.clone().into_os_string()),
+    ]);
+    assert_eq!(
+        rule_of(open_inputs(&good_work, &c, &t).map(|i| i.ids)).var,
+        CASES_VAR
+    );
+    assert!(
+        !dirs.work.join("lock").exists(),
+        "a refused case set took the lock"
+    );
+    assert!(open_inputs(&dirs.vars(&[]), &c, &t).is_ok());
+    assert!(dirs.work.join("lock").exists(), "the lock is <work>/lock");
+}
+
+/// A directory with `HEAD` but no `objects/` is no bare repository (B2 of
+/// QA run 1).
+#[test]
+fn head_alone_is_no_bare_repository() {
+    let dirs = Dirs::new("case-head", &["case-0001"]);
+    let get = dirs.vars(&[]);
+    let inputs =
+        open_inputs(&get, &dirs.checkout.path(""), &dirs.target.path("")).expect("the inputs");
+    let outside = Outside::of(&inputs, &dirs.checkout.path(""), &dirs.target.path(""));
+    let dir = dirs.base.path("head.git");
+    fs::create_dir(&dir).expect("mkdir");
+    fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
+    let url = RepoUrl::new(format!("file://{}", dir.display()));
+    assert_eq!(repository_rule(&url, &outside), Err(RepoRule::NotGit));
+    fs::create_dir(dir.join("objects")).expect("objects/");
+    assert!(repository_rule(&url, &outside).is_ok());
+}
+
+/// The run directory is the user's alone (B3 of QA run 1).
+#[test]
+fn run_directory_is_private() {
+    let base = Scratch::private("run-mode");
+    let run = RunDir::new(&base.path(""));
+    let mode = fs::metadata(run.path()).expect("stat").permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
+/// A case set reached through a linked parent is used and compared as
+/// resolved: given through a link into the target directory it is
+/// refused, given through a link to a place of its own it opens at its
+/// resolved path (B8, B9 of QA run 1).
+#[test]
+fn case_set_is_compared_resolved() {
+    let dirs = Dirs::new("case-resolved", &[]);
+    let (c, t) = (dirs.checkout.path(""), dirs.target.path(""));
+    private_dir(&dirs.target, "cases", 0o700);
+    symlink(dirs.target.path(""), dirs.base.path("to-target")).expect("a link");
+    let linked = dirs.base.path("to-target/cases");
+    assert_eq!(
+        case_set_dir(&linked, &c, &t),
+        Err(Rule::Directory("lies inside the target directory"))
+    );
+    let elsewhere = Scratch::private("case-resolved-link");
+    symlink(dirs.base.path(""), elsewhere.path("base")).expect("a link");
+    let named = elsewhere.path("base/cases");
+    let resolved = dirs.cases.canonicalize().expect("resolved");
+    assert_ne!(named, resolved);
+    assert_eq!(case_set_dir(&named, &c, &t), Ok(resolved.clone()));
+    let get = getter(vec![
+        (CASES_VAR, named.into_os_string()),
+        (WORK_VAR, dirs.work.clone().into_os_string()),
+    ]);
+    let inputs = open_inputs(&get, &c, &t).expect("the inputs");
+    assert_eq!(inputs.cases_dir, resolved);
 }

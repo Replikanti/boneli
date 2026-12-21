@@ -3642,12 +3642,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   case and step from numbers and enums only and writing the case
   numbers' ids to a private report in the work directory;
   `support::case` holds its rules, the case rigs (`PodCaseRigs`) and the
-  root. `case::fixture_end_to_end` in the sandbox target builds four
-  synthetic cases three times and runs the oracle, decoy, questions and a
-  scripted measured round over them on the real verifier and pods;
+  root. The case repository rule refuses this repository's git
+  directory in every layout, by device and inode, and judges the same
+  read of the case that `BuildCase` builds. `case::fixture_end_to_end`
+  in the sandbox target builds five synthetic cases three times and runs
+  two oracle rounds, the decoy and questions controls and three scripted
+  measured rounds over them on the real verifier and pods;
   `case::files::` run the case set's file adapter under `unshare -Urm`
   (a mount swapped over the root, mounts inside a set, a record written
-  on a full tmpfs). `oci-acceptance` runs both, also on PRs that touch
+  on a full tmpfs) and the case repository rule on a bind mount of the
+  git directory. `oci-acceptance` runs both, also on PRs that touch
   `boneli-cases-toml` or the case and bench files of `boneli-app` and
   `boneli-domain`. `docs/cases.md`, "Building a case set by hand".
   ADR-100 accepted, on both `oci-acceptance` legs.

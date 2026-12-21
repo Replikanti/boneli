@@ -18,6 +18,10 @@
 //! - [`a_failed_record_write_removes_its_temporary_file`]: a case set on
 //!   a full tmpfs, where the record's write fails and `write_built` must
 //!   remove the temporary file it made (Q35, N07).
+//! - [`a_bind_mount_of_the_git_directory_is_refused`]: the case
+//!   repository rule on a bind mount of this repository's git directory,
+//!   whose path names nothing the rule knows: only its device and inode
+//!   tell it (finding 3 of part 6's review run 1).
 
 use std::fs;
 use std::io::Write as _;
@@ -27,11 +31,12 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use boneli_app::contract::cases::every_built;
-use boneli_app::{Cases, CasesError};
+use boneli_app::{Cases, CasesError, RepoUrl};
 use boneli_cases_toml::TomlCases;
 use boneli_domain::CaseId;
 
 use crate::support::Scratch;
+use crate::support::case::{Outside, RepoRule, repository_rule};
 
 /// Set when this binary is re-run in a root of its own.
 const OWN_ROOT_VAR: &str = "BONELI_ACCEPTANCE_TEST_OWN_ROOT";
@@ -319,4 +324,40 @@ fn a_failed_record_write_removes_its_temporary_file() {
     expected.push(String::from("built.toml"));
     expected.sort();
     assert_eq!(names(), expected);
+}
+
+/// A bind mount of this repository's git directory is refused as this
+/// repository's: the mount point's path is no git directory's, its device
+/// and inode are. A plain directory with the same files passes, so the
+/// refusal is the identity's.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_bind_mount_of_the_git_directory_is_refused() {
+    if !in_own_root("case::files::a_bind_mount_of_the_git_directory_is_refused") {
+        return;
+    }
+    let bare = |dir: &Path| {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .expect("a git directory");
+        fs::create_dir(dir.join("objects")).expect("objects/");
+        fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
+    };
+    bare(Path::new("/repo.git"));
+    bare(Path::new("/other.git"));
+    fs::create_dir("/alias.git").expect("the mount point");
+    run("mount", &["--bind", "/repo.git", "/alias.git"]);
+    let outside = Outside {
+        uid: Some(fs::metadata("/repo.git").expect("stat").uid()),
+        git_dirs: vec![Path::new("/repo.git").to_path_buf()],
+        target: Path::new("/target").to_path_buf(),
+        trees: vec![Path::new("/checkout").to_path_buf()],
+        cases: Path::new("/cases").to_path_buf(),
+        work: Path::new("/work").to_path_buf(),
+    };
+    let rule = |dir: &str| repository_rule(&RepoUrl::new(format!("file://{dir}")), &outside);
+    assert_eq!(rule("/alias.git"), Err(RepoRule::ThisRepository));
+    assert_eq!(rule("/repo.git"), Err(RepoRule::ThisRepository));
+    assert!(rule("/other.git").is_ok());
 }

@@ -1240,14 +1240,15 @@ workflow and runs by hand; it prints one line per case and step from
 numbers and enums only, and the private report in the work directory
 maps each case's number to its id. Its input and output rules
 (`bench::cases::`) run in every `cargo test`. The same code,
-`support::case::build_cases_with`, builds four synthetic cases three
-times and runs the oracle, decoy, questions and a scripted measured
-round over them in the sandbox target's `case::fixture_end_to_end`
-(230.7 s in a run of its own on the dev host, 158.0 s and 220.7 s
-on the x86_64 and arm64 `oci-acceptance` legs), and `case::files::` run the case set's file
+`support::case::build_cases_with`, builds five synthetic cases three
+times and runs two oracle rounds, the decoy and questions controls and
+three scripted measured rounds over them in the sandbox target's
+`case::fixture_end_to_end` (270.3 s in a run of its own on the dev
+host on 2026-12-21), and `case::files::` run the case set's file
 adapter in a root of their own under `unshare -Urm` (a mount swapped
 over the root between its checks, mounts inside a set, a record written
-on a full tmpfs); `oci-acceptance` runs both. Variables, case
+on a full tmpfs) and the case repository rule on a bind mount of the
+git directory; `oci-acceptance` runs both. Variables, case
 repositories, repeat runs and the command: `docs/cases.md`, "Building a
 case set by hand".
 

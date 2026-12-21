@@ -23,20 +23,22 @@
 //!   `GitCli` root per case, its terminal lines ([`BuildLine`], enums and
 //!   numbers only) and its private report `build-<n>.txt`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use boneli_app::{
-    Agent, BuildCase, BuildCaseError, BuildOutcome, CaseRig, CaseRigs, CaseView, Cases, CasesError,
-    ControlAnswers, Egress as EgressPort, EgressSession, Forge, Git, GitCall, JobFailure,
-    PreparedId, Replica, RepoUrl, RigCall, RigFailure, RootCauseReport, Side, TriageReport,
-    Verifier, VerifierCall, WorkspaceBytes, Written,
+    Agent, BuildCase, BuildCaseError, BuildOutcome, Built, Case, CaseRig, CaseRigs, CaseView,
+    Cases, CasesError, Clock, ControlAnswers, Egress as EgressPort, EgressSession, Forge, Git,
+    GitCall, JobFailure, PreparedId, Replica, RepoUrl, RigCall, RigFailure, RootCauseReport, Side,
+    SourceStamp, TriageReport, Verifier, VerifierCall, WorkspaceBytes, Written,
 };
 use boneli_cases_toml::TomlCases;
 use boneli_domain::{
@@ -298,6 +300,10 @@ pub enum RepoRule {
     NotGit,
     /// Owned by another user.
     OtherOwner,
+    /// This repository's own git directory, or inside it, by its resolved
+    /// path or by the identity (device and inode) of the directory or of
+    /// any directory above it.
+    ThisRepository,
     /// Inside the target directory.
     InsideTarget,
     /// Inside a working tree of this repository.
@@ -316,6 +322,7 @@ impl RepoRule {
             RepoRule::Missing => "missing",
             RepoRule::NotGit => "not a git repository",
             RepoRule::OtherOwner => "owned by another user",
+            RepoRule::ThisRepository => "this repository's git directory",
             RepoRule::InsideTarget => "inside the target directory",
             RepoRule::InsideWorkingTree => "inside a working tree of this repository",
             RepoRule::InsideCaseSet => "inside the case set",
@@ -329,6 +336,9 @@ impl RepoRule {
 pub struct Outside {
     /// The user's uid, the case repository's owner.
     pub uid: Option<u32>,
+    /// This repository's git directory and common git directory, resolved
+    /// ([`git_dirs`]).
+    pub git_dirs: Vec<PathBuf>,
     pub target: PathBuf,
     pub trees: Vec<PathBuf>,
     pub cases: PathBuf,
@@ -341,6 +351,7 @@ impl Outside {
         let resolve = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
         Outside {
             uid: own_uid().ok(),
+            git_dirs: git_dirs(checkout, &[]).unwrap_or_else(|why| panic!("{why}")),
             target: resolve(target),
             trees: working_trees(checkout)
                 .unwrap_or_else(|_| vec![checkout.to_path_buf()])
@@ -353,12 +364,67 @@ impl Outside {
     }
 }
 
+/// This repository's git directories as git itself finds them from
+/// `checkout` (`rev-parse --git-dir --git-common-dir`, with `env` added
+/// to the process's environment, so `GIT_DIR` counts): the plain clone's
+/// `.git`, a linked worktree's directory and its common directory, a bare
+/// clone's own directory when the checkout is a worktree of it, a
+/// separate git directory. Resolved. A checkout without `.git` and no
+/// `GIT_DIR` that git finds no repository from has none; any other
+/// failure refuses the build, so the rule never runs without them.
+pub fn git_dirs(checkout: &Path, env: &[(&str, &OsStr)]) -> Result<Vec<PathBuf>, &'static str> {
+    let why = "cannot tell this repository's git directory";
+    let mut git = Command::new(super::host_git());
+    git.arg("-C").arg(checkout).args([
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+    ]);
+    for (name, value) in env {
+        git.env(name, value);
+    }
+    let out = git.output().map_err(|_| why)?;
+    if !out.status.success() {
+        let named = env.iter().any(|(n, _)| *n == "GIT_DIR")
+            || std::env::var_os("GIT_DIR").is_some()
+            || fs::symlink_metadata(checkout.join(".git")).is_ok();
+        return if named { Err(why) } else { Ok(Vec::new()) };
+    }
+    let mut dirs = Vec::new();
+    for line in out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let dir = Path::new(OsStr::from_bytes(line))
+            .canonicalize()
+            .map_err(|_| why)?;
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    if dirs.is_empty() {
+        return Err(why);
+    }
+    Ok(dirs)
+}
+
+/// Whether `path` is one of `dirs` or beneath one, by identity: `path` or
+/// a directory above it has the device and inode of one of them, so a
+/// bind mount or another name of a git directory counts too.
+fn within_by_identity(path: &Path, dirs: &[PathBuf]) -> bool {
+    let ids: Vec<(u64, u64)> = dirs
+        .iter()
+        .filter_map(|d| fs::metadata(d).ok().map(|m| (m.dev(), m.ino())))
+        .collect();
+    path.ancestors()
+        .any(|dir| fs::metadata(dir).is_ok_and(|m| ids.contains(&(m.dev(), m.ino()))))
+}
+
 /// The case repository's rules: `file:///<absolute path>`, a git
 /// repository there (a working tree with `.git`, or a bare repository
-/// with `HEAD` and `objects/`) owned by the user, and resolved outside the
-/// target directory, every working tree, the case set and the work
-/// directory. So no case touches a forge, and no build writes a branch
-/// into this repository or a directory it reads.
+/// with `HEAD` and `objects/`) owned by the user, not this repository's
+/// git directory nor inside it (by identity, [`git_dirs`]), and
+/// resolved outside the target directory, every working tree, the case
+/// set and the work directory. So no case touches a forge, and no build
+/// writes a branch into this repository or a directory it reads.
 pub fn repository_rule(url: &RepoUrl, outside: &Outside) -> Result<PathBuf, RepoRule> {
     let path = url
         .as_str()
@@ -378,6 +444,9 @@ pub fn repository_rule(url: &RepoUrl, outside: &Outside) -> Result<PathBuf, Repo
         return Err(RepoRule::OtherOwner);
     }
     let inside = |dir: &Path| resolved.starts_with(dir);
+    if within_by_identity(&resolved, &outside.git_dirs) {
+        return Err(RepoRule::ThisRepository);
+    }
     if inside(&outside.target) {
         return Err(RepoRule::InsideTarget);
     }
@@ -452,6 +521,9 @@ pub struct CaseRoot {
     /// The egress sessions' sockets, outside the work directory: a socket
     /// path holds 107 bytes, and a work directory may be 4,095.
     _sockets: Scratch,
+    /// The work directory as named and resolved, which an error of
+    /// [`CaseRoot::git`] is scrubbed of.
+    work: Vec<PathBuf>,
     run: RunDir,
 }
 
@@ -517,6 +589,7 @@ impl CaseRoot {
             clock: WallClock::new(),
             git_roots: Mutex::new(0),
             _sockets: sockets,
+            work: work_names(work),
             run,
         })
     }
@@ -573,7 +646,7 @@ impl CaseRoot {
             max_workspace_nodes: DEFAULT_MAX_NODES,
             credentials: None,
         })
-        .unwrap_or_else(|e| panic!("open git: {e}"));
+        .unwrap_or_else(|e| panic!("{}", git_open_failure(&e, &self.work)));
         (Arc::new(git), root)
     }
 
@@ -593,45 +666,165 @@ impl CaseRoot {
     }
 }
 
+/// The work directory as named and, where it resolves elsewhere, as
+/// resolved: the names [`git_open_failure`] scrubs.
+pub fn work_names(work: &Path) -> Vec<PathBuf> {
+    let mut names = vec![work.to_path_buf()];
+    if let Ok(resolved) = work.canonicalize()
+        && resolved != work
+    {
+        names.push(resolved);
+    }
+    names
+}
+
+/// The panic text of a `GitCli` that would not open on a git root: its
+/// error with every path beneath the work directory, named as given or
+/// resolved, replaced by `<BONELI_BENCH_WORK>` ([`scrub`]), so a failed
+/// build prints no local path of its own (ADR-100, D11).
+pub fn git_open_failure(error: &dyn fmt::Display, work: &[PathBuf]) -> String {
+    let named: Vec<(PathBuf, &'static str)> = work.iter().map(|w| (w.clone(), WORK_VAR)).collect();
+    format!("open git: {}", scrub(&error.to_string(), &named))
+}
+
 /// A measured round's scripted agent: its answers for the case's view and
 /// base, as the test chooses them. A by-hand build has none.
 pub type Measured<'m> = dyn Fn(&CaseView, &CommitSha) -> AgentScript + 'm;
 
-/// One request an agent received, split by who wrote what.
-#[derive(Clone, Debug, Default)]
+/// One request an agent received, split by who wrote what, every part as
+/// the bytes the agent got (no `Debug` form, which escapes `"`, `\\`, tab
+/// and line breaks and so would hide a value holding one).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     /// The job: `triage`, `reproduction`, `root cause` or `fix`.
     pub job: &'static str,
-    /// What the runner gave: the ticket and the base.
-    pub runner: String,
-    /// What the request carries of the agent's own earlier answers.
-    pub echoed: String,
+    /// What the runner wrote, field by field: the ticket's key, title and
+    /// body, the base's id and, for a triage after questions, each
+    /// question.
+    pub runner: Vec<(&'static str, Vec<u8>)>,
+    /// What the request carries back of the agent's own earlier answers:
+    /// the test, then the analysis.
+    pub echoed: Vec<(&'static str, Vec<u8>)>,
+}
+
+/// The ticket and base fields of a request, as the agent got them.
+fn runner_fields(ticket: &boneli_domain::Ticket, base: &CommitSha) -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("key", ticket.key.as_bytes().to_vec()),
+        ("title", ticket.title.as_bytes().to_vec()),
+        ("body", ticket.body.as_bytes().to_vec()),
+        ("base", base.as_str().as_bytes().to_vec()),
+    ]
 }
 
 fn request(r: &AgentRequest) -> Request {
-    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     match r {
-        AgentRequest::Triage(q) => Request {
-            job: "triage",
-            runner: format!("{:?} {:?} {:?}", q.ticket, q.base, q.previous),
-            echoed: String::new(),
-        },
+        AgentRequest::Triage(q) => {
+            let mut runner = runner_fields(&q.ticket, &q.base);
+            if let Some(previous) = &q.previous {
+                runner.extend(
+                    previous
+                        .questions
+                        .iter()
+                        .map(|t| ("question", t.as_bytes().to_vec())),
+                );
+            }
+            Request {
+                job: "triage",
+                runner,
+                echoed: Vec::new(),
+            }
+        }
         AgentRequest::WriteReproduction(q) => Request {
             job: "reproduction",
-            runner: format!("{:?} {:?}", q.ticket, q.base),
-            echoed: String::new(),
+            runner: runner_fields(&q.ticket, &q.base),
+            echoed: Vec::new(),
         },
         AgentRequest::AnalyzeRootCause(q) => Request {
             job: "root cause",
-            runner: format!("{:?} {:?}", q.ticket, q.base),
-            echoed: text(&q.test),
+            runner: runner_fields(&q.ticket, &q.base),
+            echoed: vec![("test", q.test.clone())],
         },
         AgentRequest::WriteFix(q) => Request {
             job: "fix",
-            runner: format!("{:?} {:?}", q.ticket, q.base),
-            echoed: format!("{}\n{}", text(&q.test), text(&q.analysis)),
+            runner: runner_fields(&q.ticket, &q.base),
+            echoed: vec![("test", q.test.clone()), ("analysis", q.analysis.clone())],
         },
     }
+}
+
+/// What a rig's agent was scripted to write: its first test and first
+/// analysis, empty when it has none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Wrote {
+    pub test: Vec<u8>,
+    pub analysis: Vec<u8>,
+}
+
+impl Wrote {
+    fn of(script: &AgentScript) -> Wrote {
+        let test = script
+            .write_reproduction
+            .iter()
+            .find_map(|r| match r {
+                Response::Answer(w) => Some(w.content.clone()),
+                Response::Fail(_) => None,
+            })
+            .unwrap_or_default();
+        let analysis = script
+            .analyze_root_cause
+            .iter()
+            .find_map(|r| match r {
+                Response::Answer(a) => Some(a.analysis.clone()),
+                Response::Fail(_) => None,
+            })
+            .unwrap_or_default();
+        Wrote { test, analysis }
+    }
+}
+
+/// The first way `request` breaks the hidden part, or `None`: a hidden
+/// value in any field the runner wrote, searched in the raw bytes at any
+/// length (an empty value is skipped), a ticket key that is not neutral
+/// (`CASE-<n>`), or an echoed part that is not byte for byte what the
+/// agent wrote (`wrote`), so the runner can hand back nothing but the
+/// agent's own text. The text names the field and the job, never the
+/// value.
+pub fn leak(request: &Request, hidden: &[Vec<u8>], wrote: &Wrote) -> Option<String> {
+    let holds = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    for (field, bytes) in &request.runner {
+        if let Some(i) = hidden.iter().position(|v| !v.is_empty() && holds(bytes, v)) {
+            return Some(format!(
+                "the {} request's {field} holds hidden value {i}",
+                request.job
+            ));
+        }
+    }
+    let key = request
+        .runner
+        .iter()
+        .find(|(f, _)| *f == "key")
+        .map(|(_, b)| b.as_slice());
+    let neutral = key
+        .and_then(|k| k.strip_prefix(b"CASE-"))
+        .is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit));
+    if !neutral {
+        return Some(format!("the {} request's key is not neutral", request.job));
+    }
+    for (part, bytes) in &request.echoed {
+        let own: &[u8] = match *part {
+            "test" => &wrote.test,
+            "analysis" => &wrote.analysis,
+            _ => &[],
+        };
+        if bytes.as_slice() != own {
+            return Some(format!(
+                "the {} request's {part} is not what the agent wrote",
+                request.job
+            ));
+        }
+    }
+    None
 }
 
 /// One verifier call of a rig: which, how long, whether it answered.
@@ -660,10 +853,11 @@ pub struct RigEntry {
     /// The egress session's connections per host and the hosts it refused.
     pub egress: Option<EgressSeen>,
     pub calls: Vec<Call>,
-    /// Every request the agent received: what the runner gave it (the
-    /// ticket and the base, as their `Debug`) and what it echoes of the
-    /// agent's own answers (its test and analysis, lossy UTF-8).
+    /// Every request the agent received: what the runner gave it and
+    /// what it echoes of the agent's own answers, as raw bytes.
     pub requests: Vec<Request>,
+    /// What the agent was scripted to write.
+    pub wrote: Wrote,
     /// How many calls the forge received.
     pub forge: usize,
     /// The prepared layer's release: `None` until the rig closed.
@@ -761,7 +955,10 @@ impl PodCaseRigs<'_> {
 /// The agent of a rig: a control's answers as a script, a measured
 /// round's scripted agent, or one with no answer at all, so every job
 /// fails without a call of anything (a build needs no agent, ADR-100 D11).
-fn agent_of(control: Option<ControlAnswers>, measured: Option<AgentScript>) -> MemoryAgent {
+fn agent_of(
+    control: Option<ControlAnswers>,
+    measured: Option<AgentScript>,
+) -> (MemoryAgent, Wrote) {
     let script = match (control, measured) {
         (Some(c), _) => {
             let verdict = if c.questions().is_empty() {
@@ -798,7 +995,8 @@ fn agent_of(control: Option<ControlAnswers>, measured: Option<AgentScript>) -> M
         (None, Some(script)) => script,
         (None, None) => AgentScript::default(),
     };
-    MemoryAgent::new(script)
+    let wrote = Wrote::of(&script);
+    (MemoryAgent::new(script), wrote)
 }
 
 /// The replica verifier with every call timed.
@@ -940,6 +1138,8 @@ impl CaseRigs for PodCaseRigs<'_> {
             (None, Some(m)) => Some(m(view, base)),
             _ => None,
         };
+        let (agent, wrote) = agent_of(control, measured);
+        self.with(index, |e| e.wrote = wrote);
         Ok(Box::new(PodRig {
             rigs: self,
             index,
@@ -956,7 +1156,7 @@ impl CaseRigs for PodCaseRigs<'_> {
                 calls: Mutex::new(Vec::new()),
             },
             prepared,
-            agent: agent_of(control, measured),
+            agent,
             forge: MemoryForge::new(),
         }))
     }
@@ -1257,8 +1457,10 @@ pub struct Leftovers {
 
 /// What a by-hand build gave.
 pub struct BuildSummary {
-    /// Every terminal line, in the order printed.
+    /// Every case's line, in the order printed.
     pub lines: Vec<BuildLine>,
+    /// Every line printed, as printed: the case lines, then [`end_lines`].
+    pub printed: Vec<String>,
     /// Each case, in the order built.
     pub cases: Vec<CaseRun>,
     /// The private report's path.
@@ -1421,9 +1623,101 @@ pub fn write_report(path: &Path, lines: &[String]) {
         .unwrap_or_else(|e| panic!("the report: {:?}", e.kind()));
 }
 
+/// The case store a build hands to `BuildCase`: `read` of its one case
+/// gives the result read before the repository's rules, so the rules
+/// judge the bytes the build goes on with, and a case rewritten between
+/// the two reads is not built from bytes no rule saw (ADR-100, D11).
+/// Every other call is the store's.
+pub struct ReadOnce<'a> {
+    inner: &'a dyn Cases,
+    id: CaseId,
+    read: Result<Case, CasesError>,
+}
+
+impl ReadOnce<'_> {
+    /// `BuildCase` on the case as read once: its step 1 reads this store,
+    /// never the one beneath it.
+    pub fn build(
+        &self,
+        git: &dyn Git,
+        rigs: &dyn CaseRigs,
+        clock: &dyn Clock,
+    ) -> Result<BuildOutcome, BuildCaseError> {
+        BuildCase {
+            cases: self,
+            git,
+            rigs,
+            clock,
+        }
+        .run(&self.id)
+    }
+}
+
+impl Cases for ReadOnce<'_> {
+    fn ids(&self) -> Result<Vec<CaseId>, CasesError> {
+        self.inner.ids()
+    }
+
+    fn read(&self, id: &CaseId) -> Result<Case, CasesError> {
+        if *id == self.id {
+            self.read.clone()
+        } else {
+            self.inner.read(id)
+        }
+    }
+
+    fn write_built(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        built: &Built,
+    ) -> Result<(), CasesError> {
+        self.inner.write_built(id, stamp, built)
+    }
+}
+
+/// Reads the case `id` of `cases` once and, when it read and is not built
+/// yet, judges its repository ([`repository_rule`]). Gives the rule's
+/// verdict, `None` when it did not run (a failed read, which `BuildCase`
+/// then ends the case with, or a built case, which costs no fetch), and
+/// the store `BuildCase` must read the case from.
+pub fn check_case<'a>(
+    cases: &'a dyn Cases,
+    id: &CaseId,
+    outside: &Outside,
+) -> (Option<Result<PathBuf, RepoRule>>, ReadOnce<'a>) {
+    let read = cases.read(id);
+    let verdict = match &read {
+        Ok(case) if case.built.is_none() => Some(repository_rule(&case.source.repo, outside)),
+        _ => None,
+    };
+    (
+        verdict,
+        ReadOnce {
+            inner: cases,
+            id: id.clone(),
+            read,
+        },
+    )
+}
+
 /// Prints a line, the only way the build writes to the terminal.
-fn say(line: &BuildLine) {
-    println!("case build: {line}");
+fn say(text: String, printed: &mut Vec<String>) {
+    println!("{text}");
+    printed.push(text);
+}
+
+/// The lines that end a build's output: the counts per end and the
+/// private report's name, never its directory. Of the ends and the
+/// report's path only, so they name no case (`build_lines_name_no_case`).
+pub fn end_lines(ends: &[Ended], report: &Path) -> Vec<String> {
+    let mut lines = vec![format!("case build: {}", counts_line(ends))];
+    if let Some(name) = report.file_name().and_then(|n| n.to_str()) {
+        lines.push(format!(
+            "case build: the private report is {name} in the work directory"
+        ));
+    }
+    lines
 }
 
 /// Builds every case of `inputs` on `root`, in ascending id order (ADR-100,
@@ -1434,21 +1728,21 @@ pub fn build_cases(inputs: &Inputs, root: &CaseRoot, outside: &Outside) -> Build
     let started = Instant::now();
     let of = inputs.ids.len();
     let mut lines = Vec::new();
+    let mut printed = Vec::new();
     let mut report = Vec::new();
     let mut cases: Vec<CaseRun> = Vec::new();
     for (i, id) in inputs.ids.iter().enumerate() {
         let k = i + 1;
         let case_started = Instant::now();
-        let emit = |line: BuildLine, lines: &mut Vec<BuildLine>| {
-            say(&line);
+        let mut emit = |line: BuildLine, lines: &mut Vec<BuildLine>| {
+            say(format!("case build: {line}"), &mut printed);
             lines.push(line);
         };
-        // The repository's rules, for a case not built yet.
-        if let Ok(case) = inputs.cases.read(id)
-            && case.built.is_none()
-        {
-            let rule_started = Instant::now();
-            let checked = repository_rule(&case.source.repo, outside);
+        // The case read once; the repository's rules, for a case not
+        // built yet, judge what `BuildCase` then reads.
+        let rule_started = Instant::now();
+        let (verdict, store) = check_case(&inputs.cases, id, outside);
+        if let Some(checked) = verdict {
             emit(
                 BuildLine {
                     case: k,
@@ -1493,13 +1787,7 @@ pub fn build_cases(inputs: &Inputs, root: &CaseRoot, outside: &Outside) -> Build
             inner: Arc::clone(&git),
             calls: Mutex::new((0, 0)),
         };
-        let result = BuildCase {
-            cases: &inputs.cases,
-            git: &counted,
-            rigs: &case_rigs,
-            clock: &root.clock,
-        }
-        .run(id);
+        let result = store.build(&counted, &case_rigs, &root.clock);
         let entries = case_rigs.entries();
         let (fetches, pushes) = *counted.calls.lock().unwrap_or_else(PoisonError::into_inner);
         drop(counted);
@@ -1520,14 +1808,14 @@ pub fn build_cases(inputs: &Inputs, root: &CaseRoot, outside: &Outside) -> Build
         });
     }
     let all: Vec<Ended> = cases.iter().map(|c| c.end).collect();
-    println!("case build: {}", counts_line(&all));
     let path = next_report(inputs.work.path());
     write_report(&path, &report);
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        println!("case build: the private report is {name} in the work directory");
+    for text in end_lines(&all, &path) {
+        say(text, &mut printed);
     }
     BuildSummary {
         lines,
+        printed,
         cases,
         report: path,
         ms: millis(started),

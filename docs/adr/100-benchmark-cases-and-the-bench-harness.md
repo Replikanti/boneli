@@ -274,6 +274,13 @@ after the run log is stored. The replica
 configuration is in neither part: the root reads it to prepare, and no
 agent job gets it. In part 2 nothing uses the types yet.
 
+A case whose original fix changes only data files cannot be built, real
+or injected: ADR-108 D2 fails a fix whose changes outside the oracle are
+all files ADR-108 D1 does not count as code, so such a case is refused
+at its first fix gate (D6, "Kinds of case"). A bug whose upstream fix
+touched only data files is therefore not in the benchmark, and the
+`data` category holds only bugs whose fix changes a module.
+
 What the constructors check, each the first rule that fails being the
 error:
 
@@ -1209,17 +1216,22 @@ its own: every pod command is bounded by its configuration's limits.
 
 **Kinds of case.** An injected bug is the same format with
 `injection.diff` in place of `fix.diff`. A data bug is written as an
-injection into a data file the tree holds and the replica's data steps
-load, so the bad record is citable and its truth is a span of that file.
-That is how an author writes such a case; nothing checks that the
-injection touches a file a data step loads. The file must be one that
-ADR-108 D1 counts as code (a module that holds the records), not a
-`.json`, `.sql` or other data file: the original fix of such a case
-reverts the injection, and a fix whose changes outside the oracle are
-all data fails the fix gate (ADR-108, D2), so the case is refused at
-its first fix gate, after both pushes. Part 6 found this on the real
-adapters: its data case with the record in `data/limits.json` was
-refused so, and builds with the record in `data/limits.js`.
+injection into records the tree holds, so the bad record is citable and
+its truth is a span of that file. The file must be one that ADR-108 D1
+counts as code, a module that holds the records (a seed program the
+replica's data steps run, or a module the code loads), not a `.json`,
+`.sql`, dump or other data file: the original fix of such a case
+reverts the injection, a fix whose changes outside the oracle are all
+data fails the fix gate (ADR-108, D2), and so a case whose original fix
+changes only data files cannot be built; it is refused at its first fix
+gate, after both pushes (D2). Records a data step loads from a data
+file (`sql:`, `dump:`, ADR-048) cannot carry an injected data bug. That
+is how an author writes such a case; nothing checks that the injection
+touches records a data step or the code reads. Part 6 found the rule on
+the real adapters: its data case with the record in `data/limits.json`
+was refused so, and builds with the record in `data/limits.js`, a
+module the code `require`s and no data step loads, so the fixture covers
+a data case's format and fix gate, not a record a data step loads.
 
 **What the rules do not catch.** A case whose visible text leaks in a way
 D3 lists as a miss; an oracle that tests the fix's form or another bug
@@ -1572,13 +1584,17 @@ a `Host` failure keeps its preparation and opens a second rig, whose
 root prepares the replica again. Measured on the corpus (two cases, in
 memory): 154 port calls for a measured round, 166 for an oracle round.
 Measured on the fixture replica (`case::fixture_end_to_end`, one run on
-the x86_64 dev host on 2026-12-21, warm image store): the oracle round
-over three built cases took 74.3 s, the decoy on one case 10.0 s, the
-questions control on one case 0.8 s (its prepare only, no verifier call)
-and a measured round with a scripted agent over two cases 14.8 s; one
-case's rig, from its open to its close, 0.7 to 26.0 s. On the
-`oci-acceptance` legs (run 50702559199) the same rounds took 48.9, 6.6,
-0.8 and 12.2 s on x86_64 and 64.1, 10.1, 1.7 and 16.7 s on arm64.
+the x86_64 dev host on 2026-12-21, warm image store), with the rounds as
+review run 1 of part 6 left them: two oracle rounds (two built cases and
+an unbuilt one, then the third built case alone) 52.8 and 24.1 s, so
+each calibration holds only the cases its round scored; the decoy on one
+case 8.1 s; the questions control on one case 0.7 s (its prepare only,
+no verifier call); three measured rounds with a scripted agent, one rig
+each, 20.3, 2.1 and 16.5 s; one case's rig, from its open to its close,
+0.6 to 31.5 s. Before that change (one oracle round over three cases,
+one measured round over two) the `oci-acceptance` legs (run
+50702559199) took 48.9 s for the oracle round, 6.6, 0.8 and 12.2 s on
+x86_64 and 64.1, 10.1, 1.7 and 16.7 s on arm64.
 
 **What a failure leaves behind.** A round ends with an error only on a
 read error other than `Stale`, a leakage finding, a git failure while
@@ -1648,8 +1664,15 @@ test with private inputs named by variables, run by no workflow.
 - **Case repositories.** Every case's `[base] repository` must be
   `file:///<absolute path>`, else refused before any fetch, so no case
   touches a forge: a git repository, bare or not, owned by the user,
-  resolved outside the target directory, every working tree, the case
-  set and the work directory. It holds the case's `[base] commit`
+  neither this repository's git directory nor inside it (the git and
+  common directories `git rev-parse` gives from the checkout, `GIT_DIR`
+  included, compared by device and inode: a plain clone, a linked
+  worktree, a bare clone with worktrees, a separate git directory, a
+  link or a bind mount of one), resolved outside the target directory,
+  every working tree, the case set and the work directory. The build
+  reads each case once (`check_case`): the repository rule judges the
+  case `BuildCase` then builds, so a case rewritten between two reads is
+  not built from a repository no rule saw. It holds the case's `[base] commit`
   reachable from one of its refs (the fetch is by id at depth 1) and no
   branch `boneli/case-<id>-base` or `boneli/case-<id>-fixed`, which
   `BuildCase` checks. The build creates exactly those two branches per
@@ -1664,8 +1687,11 @@ test with private inputs named by variables, run by no workflow.
   `OciImageStore` (signatures off, as in every acceptance root,
   ADR-032), `LinuxSandbox` with the static shim and `PostgresData`;
   `close` releases the prepared layer. With no control and no measured
-  agent the rig's agent is `NoAgent`, which fails every job without a
-  call, and its forge `MemoryForge`.
+  agent the rig's agent is `boneli-memory`'s `MemoryAgent` with an empty
+  `AgentScript`, which records each request and fails its job with no
+  answer (a build calls none: `case::fixture_end_to_end` requires every
+  build rig to end with no request and no forge call), and
+  its forge `MemoryForge`.
 - **What it writes and prints.** Into the case set only
   `<id>/built.toml` of each built case, through `Cases::write_built`
   (create-only). Into the work directory: `store/`, the image cache kept
@@ -1678,11 +1704,17 @@ test with private inputs named by variables, run by no workflow.
   case's ordinal to its id and holds each failure's step and text. The
   terminal gets one line per case and step (`case <k> of <n>`, step,
   outcome, seconds) from a type of enums and numbers only (`BuildLine`),
-  then the counts per end: no id, path, commit id or text, so the output
-  may be pasted into a public pull request (`build_lines_name_no_case`
+  then the counts per end: no id, path, commit id or text, so these
+  lines may be pasted into a public pull request (`build_lines_name_no_case`
   prints two case sets whose ids and texts differ and requires equal
-  lines). An error opening the root's adapters names each path beneath a
-  named directory or binary as `<VARIABLE>` (`root_errors_name_no_path`).
+  lines). An error opening the root's adapters or a case's git root
+  names each path beneath a named directory or binary as `<VARIABLE>`
+  (`root_errors_name_no_path`, `git_open_failure_names_no_path`). On a
+  failure the sandbox runtime may also print its own teardown warnings
+  (`boneli-sandbox-linux: ...`, `boneli-sys: ...`), which name pod ids,
+  paths beneath the work directory and cgroup paths and, by reading,
+  no case content, since the runtime is given none; `docs/cases.md`
+  says to paste the build's lines only.
   The test fails at the end, after every case ran, when a case ended
   other than built or already built.
 - **Repeat runs.** A built case whose sources are unchanged is already
@@ -1716,11 +1748,14 @@ test with private inputs named by variables, run by no workflow.
   build of a synthetic set of two fixture cases (one real, one
   injected) took 82.9 s with an empty image store, 55.5 s of it the first
   prepare with the two image pulls, and 0.04 s when run again with both
-  already built; in `case::fixture_end_to_end` the first pass over four
-  cases (three built, one refused at the pre-check) took 129.4 s and the
-  two later passes 0.2 s each; on the `oci-acceptance` legs (run
-  50702559199) 89.0 s on x86_64 and 126.8 s on arm64, the later passes
-  0.1 and 0.2 s, and the whole test 158.0 s and 220.7 s. A case on a Cal.diy-sized replica takes,
+  already built; in `case::fixture_end_to_end` the first pass over five
+  cases (three built, one refused at the pre-check, one refused by the
+  repository rule before any fetch) took 144.6 s and the two later
+  passes 0.2 s each, the whole test 270.3 s. With four cases (no
+  repository refusal) and the rounds before review run 1, the
+  `oci-acceptance` legs (run 50702559199) took 89.0 s on x86_64 and
+  126.8 s on arm64 for the first pass, 0.1 and 0.2 s for the later
+  ones, and 158.0 s and 220.7 s for the whole test. A case on a Cal.diy-sized replica takes,
   derived and not measured, its prepare (the install took 85.1 to
   165.0 s, ADR-058, the seal 24.6 s on CI, ADR-064), the pre-check and
   two fix gates of up to 2,425.5 s each (D6), about 82 minutes beyond the
@@ -2001,12 +2036,22 @@ test with private inputs named by variables, run by no workflow.
   and its rules' tests in `bench::cases::`), and
   `case::fixture_end_to_end` in the sandbox target: a `file://`
   repository from the node fixture with a later commit, a tag, a branch
-  and a note, four synthetic cases (a real one in set A; an injected
-  comparison, an injected record and an oracle that passes on the base
-  in set B), built three times and run by the oracle, decoy, questions
-  and a scripted measured round on the real verifier and pods. It
-  requires that no request an agent got holds a hidden value of its
-  case in the part the runner wrote, that no built base's branch or
+  and a note, five synthetic cases (a real one in set A; an injected
+  comparison, an injected record, an oracle that passes on the base and
+  a copy on a forge's `https://` URL in set B), built three times and
+  run by two oracle rounds, the decoy and questions controls and three
+  scripted measured rounds on the real verifier and pods. It requires
+  that no request an agent got holds a hidden value of its case, at any
+  length and as raw bytes, in the part the runner wrote, and that what
+  a request hands back of the agent's answers is byte for byte what it
+  wrote; that each oracle round's calibration holds the cases it scored
+  and a measured round leaves the others out as uncalibrated; that the
+  agent's own test at the oracle's path is replaced by the oracle before
+  scoring (with the right fix it scores a hit, kept the gate sees its
+  test changed); that the repository rule refuses the forge's URL with
+  no fetch and runs only on a case not built yet; that every printed
+  line, the closing ones included, names no case and no path, and that
+  the private report maps each number to its id; that no built base's branch or
   snapshot holds an object only the later commit has, that the case set
   gains only one `built.toml` per built case, and that no pod, prepared
   layer, sealing layer, egress proxy, git root or run directory is left.
@@ -2026,7 +2071,12 @@ test with private inputs named by variables, run by no workflow.
   descriptor with `RESOLVE_NO_XDEV`, so no second file system can be
   reached. Part 6's own rules, bounds, orders and leftovers were switched
   off by hand one at a time, 47 breaks: 46 failed a test, the one that
-  passes is Q09; the pull request lists each with the tests that failed.
+  passes is Q09; review run 1 and QA run 1 of the pull request added 28
+  more (the repository rule's layouts and identity, the read once, the
+  leak scan's raw bytes and echoes, calibration and the oracle's
+  replacement, the printed and private lines, the input rules' order and
+  resolution), each failing a test; the pull request lists each with
+  the tests that failed.
   The ADR is accepted on both `oci-acceptance` legs of that pull request
   (run 50702559199): `case::fixture_end_to_end` and the three
   `case::files::` tests passed on x86_64 and on arm64.

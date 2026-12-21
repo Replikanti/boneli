@@ -292,15 +292,26 @@ git ls-remote --heads <case repository> \
   refs/heads/boneli/case-<id>-base refs/heads/boneli/case-<id>-fixed
 ```
 
-then, for each branch the list shows:
+then delete each branch the list shows. For a `file://` case repository
+(the by-hand build takes no other), from any directory, with the path the
+URL names:
 
 ```sh
-git push <case repository> --delete boneli/case-<id>-base
-git push <case repository> --delete boneli/case-<id>-fixed
+git -C <repository path> update-ref -d refs/heads/boneli/case-<id>-base
+git -C <repository path> update-ref -d refs/heads/boneli/case-<id>-fixed
 ```
 
-One `git push` that names both fails when the fixed branch is missing
-and deletes nothing.
+Each command deletes its one branch, and is a no-op when that branch is
+missing. For a case repository on a forge, `git push` needs a local
+repository to run in (outside one it exits 128 and deletes nothing); a
+scratch one does, one command per branch, since one push that names
+both fails when the fixed branch is missing and deletes nothing:
+
+```sh
+git init -q <scratch>
+git -C <scratch> push <case repository> --delete boneli/case-<id>-base
+git -C <scratch> push <case repository> --delete boneli/case-<id>-fixed
+```
 
 ## Building a case set by hand
 
@@ -322,7 +333,7 @@ architectures with its own variables.
 | `BONELI_BENCH_CASES` | the case set's root | absolute, at most 4,095 bytes; a directory of mode 0700 owned by the user, not a symbolic link; resolved, outside the target directory and every working tree of this repository; then the root rules above |
 | `BONELI_BENCH_WORK` | the work directory | ADR-078 D8's out-directory rules (absolute, at most 4,095 bytes, a directory of mode 0700 owned by the user, not a symbolic link, resolved outside the target directory and every working tree), and a lock on `<work>/lock` that one build holds at a time |
 | `BONELI_BENCH_CASE` | one case (optional) | a case id the set holds; unset or empty for every case |
-| `BONELI_SHIM_BINARY`, `BONELI_EGRESS_BINARY` | the static shim and the egress proxy | as for the pod tests |
+| `BONELI_SHIM_BINARY`, `BONELI_EGRESS_BINARY` | the static shim and the egress proxy | absolute, at most 4,095 bytes, readable. Unlike the pod tests, which take a relative path from the workspace root, the build reads every path variable through one rule, absolute only: cargo runs the test in the package's directory, not the one the command is typed in, so a relative path would name another file than the operator means |
 
 Neither directory may lie inside the other. `BONELI_SYS_TEST_CGROUP=self`
 comes from the command below. A missing variable fails the test, naming
@@ -343,8 +354,15 @@ temporary file and its removal) is never read; the author removes it.
 Each case's `[base] repository` must be `file:///<absolute path>`, else
 the case is refused before any fetch, so no case touches a forge: a git
 repository there, bare or with a working tree, owned by the user,
-resolved outside the target directory, every working tree of this
-repository, the case set and the work directory. It must hold the
+neither this repository's git directory nor inside it (the git and
+common directories git finds from the checkout, `GIT_DIR` included,
+compared by device and inode, so a bare clone that this checkout is a
+worktree of, a separate git directory and another name or a bind mount
+of one count too), and resolved outside the target directory, every
+working tree of this repository, the case set and the work directory.
+The build reads each case once: the repository rule and `BuildCase`
+judge the same bytes, so a `case.toml` rewritten while an earlier case
+builds is not built from a repository no rule saw. It must hold the
 case's `[base] commit` reachable from one of its refs (the fetch is by
 id at depth 1) and no branch `boneli/case-<id>-base` or
 `boneli/case-<id>-fixed`. A build pushes exactly those two branches for
@@ -352,13 +370,19 @@ each case that passes every rule of the core (above), create-only
 (ADR-014, D1), and never moves or deletes a ref. Cases may share a
 repository.
 
-A data bug is written into a file that ADR-108 D1 counts as code (a
-module that holds the records, such as `data/limits.js`), not into a
-`.json`, `.sql` or other data file: a fix whose changes outside the
-oracle are all data cannot have fixed anything a module could, so the
-fix gate fails it (ADR-108, D2) and the case is refused at its first fix
-gate, after both pushes. `case::fixture_end_to_end` builds its data case
-that way.
+A case whose original fix changes only data files (files ADR-108 D1
+does not count as code: `.json`, `.sql`, a dump and the like) cannot be
+built: the fix gate fails a fix whose changes outside the oracle are all
+data (ADR-108, D2), so the case is refused at its first fix gate, after
+both pushes. That holds for a real case whose upstream fix touched only
+data files as for an injected one, so such bugs are not in the
+benchmark. An injected data bug therefore goes into records held in a
+module (a file ADR-108 counts as code, such as a seed program the data
+steps run or a module the code loads), never into a data file a data
+step loads from (`sql:`, `dump:`). `case::fixture_end_to_end`'s data
+case puts its record in `data/limits.js`, a module the code `require`s
+and no data step loads: it covers a data case's format and its fix
+gate, not a record a data step loads.
 
 ### What it writes and prints
 
@@ -394,12 +418,21 @@ case build: the private report is build-1.txt in the work directory
 A step's `ok` says that the call returned, not what it found; the
 `build` line gives the case's end, and most ends other than built name
 in brackets whose they are to act on (`(author)`, `(operator)`,
-`(host)`). The lines come from a type of numbers and enums only, so
-they hold no id, path, commit or text and may be pasted into a public
-pull request. An error before the first case names the variable and the
-rule; one from opening the adapters names each path beneath a named
-directory or binary as `<VARIABLE>`. The test fails at the end, after
-every case ran, when a case ended other than built or already built.
+`(host)`). The `case build:` lines come from a type of numbers and enums
+only, so they hold no id, path, commit or text and may be pasted into a
+public pull request. On a failure two other kinds of line can print.
+The test's own panic: an error before the first case names the variable
+and the rule, and one from opening the adapters or a case's git root
+names each path beneath a named directory or binary as `<VARIABLE>`
+(`root_errors_name_no_path`, `git_open_failure_names_no_path`). And the
+sandbox runtime's own warnings on standard error when it cannot tear a
+pod or a cgroup down (`boneli-sandbox-linux: ...`, `boneli-sys: ...`):
+these name the pod's generated id, its directory beneath
+`<work>/run-<pid>/sandbox/` with the work directory's full path, and
+cgroup paths beneath the test's scope; by reading, the runtime is given
+no case id, file or text, so they hold none, but they hold local paths. Paste the `case build:` lines only.
+The test fails at the end, after every case ran, when a case ended
+other than built or already built.
 
 ### Repeat runs
 
@@ -411,8 +444,9 @@ on the next run once corrected. A case refused after the pushes (the
 oracle passes on the base, a fix gate fails, or one of the verifier's
 own rules that need no pod refuses it) keeps its branches and gets no
 `built.toml`; its next run is `already pushed` and goes no further
-until the branches are deleted with the commands of "Building a case"
-above or the case gets a new id. The build never deletes a branch or a
+until the branches are deleted with the `file://` commands of "Building
+a case" above (`git -C <repository path> update-ref -d ...`, which run
+from any directory) or the case gets a new id. The build never deletes a branch or a
 `built.toml`.
 
 The verifier's rules that need no pod run after both pushes, so a case
@@ -436,6 +470,10 @@ is the operator's duty (D9).
 
 ### The command
 
+Run from the workspace root, so `$PWD/target` is cargo's target
+directory (`bench::cases::documented_command_takes_absolute_paths`
+reads this block and holds its variables to the build's path rule):
+
 ```sh
 cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl
 cargo build --release --locked -p boneli-egress
@@ -443,8 +481,8 @@ systemd-run --user --scope -q -p Delegate=yes --unit=boneli-case-build \
   env BONELI_SYS_TEST_CGROUP=self \
   BONELI_BENCH_CASES=<case set, absolute> \
   BONELI_BENCH_WORK=<work directory, absolute> \
-  BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
-  BONELI_EGRESS_BINARY=target/release/boneli-egress \
+  BONELI_SHIM_BINARY="$PWD/target/x86_64-unknown-linux-musl/release/boneli-shim" \
+  BONELI_EGRESS_BINARY="$PWD/target/release/boneli-egress" \
   cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
   -- --ignored --nocapture --exact bench::build_cases
 ```
