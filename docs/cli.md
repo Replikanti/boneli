@@ -25,7 +25,11 @@ store under the image policy, whose public keys and trusted roots it
 reads, and builds the selected sandbox adapter, which checks the shim and
 the host. It pulls nothing and starts no pod. Where the file configures
 them, it loads the playbooks first and logs each one's stage, id and
-version, never a text ([`playbooks.md`](playbooks.md), ADR-099).
+version, never a text ([`playbooks.md`](playbooks.md), ADR-099). Where
+the file has `[forge.github]`, it then reads the GitHub App's key under
+the rules of `forge.github.key_file` and parses it, and asks GitHub for
+nothing, so a key the debug run would refuse ends `check` with 2 and a
+`config.error` naming the key (ADR-114 D1).
 
 It does not open the run store, which one process has at a time, so it can
 run while a run is under way. It holds `store.root` to the rules a run
@@ -215,6 +219,18 @@ user = 999
 | `agent.claude_code.limits.<job>.wall_ms` | integer | required for each job | The wall time of the claude exec of `<job>` (`triage`, `reproduction`, `root_cause`, `fix`), above 0 |
 | `agent.claude_code.limits.<job>.output_bytes` | integer | required for each job | The most bytes of each of its two output streams, above 0 |
 | `replica.user` | uid | 999 | The user every process of every replica pod runs as (ADR-058 D9). 0 is refused: PostgreSQL's `initdb` refuses root. 999 is the `postgres` images' user |
+| `debug.budget.cost_micro_usd` | integer | required in `[debug]` | The most a debug run may spend on its agent jobs, in micro-USD, 1 or more. A run stops at the first job that crosses it, so it may spend one job's `max_job_cost_micro_usd` more (ADR-114 D6) |
+| `debug.budget.duration_ms` | integer | required in `[debug]` | The most the run's jobs may take together, in milliseconds, 1 or more. It must fit the four agent jobs' `wall_ms`, their pods' opens and both gates; ADR-114 D6 gives the sum and worked values. No default: only the operator knows the job limits it has to fit |
+| `debug.patch.max_changed_files` | integer | 25 | The most paths a fix may change (ADR-013), 1 to 324: a verdict on more files does not fit one line of the run log (ADR-114 D5) |
+| `debug.patch.max_changed_lines` | integer | 1000 | The most lines a fix may insert and delete together, 1 to 4294967295 |
+| `debug.patch.max_changed_bytes` | integer | 42000 | The most bytes in those lines, 1 to 4294967295 |
+| `forge.github.client_id` | text | required in `[forge.github]` | The GitHub App's client id, or its numeric App id ([`forge-github.md`](forge-github.md)) |
+| `forge.github.installation_id` | integer | required in `[forge.github]` | The App's installation on the repository's owner, 1 or more |
+| `forge.github.key_file` | path | required in `[forge.github]` | The App's private key: absolute, a regular file and no symlink, owned by the runner's user, mode exactly 0600 or 0400 (ADR-106 D4). `check` reads it, and asks GitHub for nothing |
+| `forge.github.repository` | `owner/name` | required in `[forge.github]` | The one repository the App's tokens are scoped to and a pull request goes to |
+| `forge.github.commit_name` | text | required in `[forge.github]` | The fix commit's author and committer name: 1 to 128 bytes, not blank, no control character, `<` or `>` |
+| `forge.github.commit_email` | text | required in `[forge.github]` | Their email: 3 to 254 bytes of visible ASCII with an `@` and no `<` or `>` |
+| `forge.github.base_branch` | branch | the repository's default branch | The branch a pull request goes into, under git's branch name rules. Without it the forge reads the default branch at each pull request (ADR-014) |
 
 **The two programs**, `egress.binary` and `sandbox.linux.shim`, are checked
 at every start by the same rules: the path has no symlink in it, the file

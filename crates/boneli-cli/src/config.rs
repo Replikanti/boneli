@@ -19,13 +19,19 @@ use std::path::{Path, PathBuf};
 use boneli_agent_claude_code::{
     DEFAULT_PROXY_PORT, JobLimits, MAX_MODEL_BYTES, MIN_PROXY_PORT, valid_model,
 };
-use boneli_app::Limits;
+use std::num::{NonZeroU32, NonZeroU64};
+
+use boneli_app::git::{MAX_COMMIT_EMAIL, MAX_COMMIT_NAME};
+use boneli_app::{CommitInfo, Limits};
+use boneli_domain::{Budget, PatchLimits};
+use boneli_forge_github::{ClientId, GitHubRepository, MAX_CLIENT_ID, base_branch_problem};
 use boneli_http::Target;
 use boneli_oci::CACHE_BUDGET_BYTES;
 use boneli_private_dir::check_ancestor_dirs;
 use boneli_sandbox_linux::{
     DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides,
 };
+use boneli_store_fs::MAX_PATCH_FILES;
 use boneli_toml::{Limits as TomlLimits, MAX_DEPTH, Table, Value};
 
 use crate::log::escaped;
@@ -76,6 +82,47 @@ pub struct Config {
     pub claude_code: Option<ClaudeCode>,
     /// `[replica] user`: the uid of every replica pod (ADR-058, D9).
     pub replica_user: u32,
+    /// `[debug]`, absent when the file has no such table (ADR-114, D1).
+    pub debug: Option<DebugKeys>,
+    /// `[forge.github]`, absent when the file has no such table (ADR-114,
+    /// D1).
+    pub forge: Option<ForgeKeys>,
+}
+
+/// `[debug]`: what one debug run may spend and what fix it may deliver
+/// (ADR-114).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DebugKeys {
+    /// `[debug.budget]`: both keys required, no default (ADR-114, D6).
+    pub budget: Budget,
+    /// `[debug.patch]`: each key [`PatchLimits::DEFAULT`]'s when absent,
+    /// the file limit at most [`MAX_PATCH_FILES`] (ADR-114, D5).
+    pub patch_limits: PatchLimits,
+}
+
+/// `[forge.github]`: the GitHub App a debug run opens its pull request as,
+/// and where (ADR-014; ADR-114, D1). Each value went through the forge's
+/// own rule when it was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeKeys {
+    /// `client_id`: the App's client id or numeric App id, the JWT's
+    /// issuer.
+    pub client_id: ClientId,
+    /// `installation_id`: the App's installation on the repository's owner.
+    pub installation_id: NonZeroU64,
+    /// `key_file`: the App's private key, read under the rules of secret
+    /// files (ADR-106, D4) by `boneli check` and by each debug run.
+    pub key_file: PathBuf,
+    /// `repository`: `owner/name`, the one repository the tokens are
+    /// scoped to.
+    pub repository: GitHubRepository,
+    /// `commit_name`: the fix commit's author and committer name.
+    pub commit_name: String,
+    /// `commit_email`: their email.
+    pub commit_email: String,
+    /// `base_branch`: the branch a pull request goes into; `None` reads
+    /// the repository's default branch at each pull request (ADR-014).
+    pub base_branch: Option<String>,
 }
 
 /// `[agent.claude_code]`: what the Claude Code agent runs with. No key has
@@ -402,6 +449,8 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
 
     let claude_code = claude_code(&mut top);
     let replica_user = replica_user(&mut top);
+    let debug = debug(&mut top);
+    let forge = forge(&mut top);
     let (trust, trust_base) = trust(&mut top);
     let dirs = directories(
         work.as_deref(),
@@ -454,7 +503,173 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
         trust: trust?,
         claude_code: claude_code?,
         replica_user: replica_user?,
+        debug: debug?,
+        forge: forge?,
     })
+}
+
+/// `[debug]`: `None` when a key of it has a problem, and `Some(None)` when
+/// the file has no such table.
+fn debug(top: &mut Keys<'_>) -> Option<Option<DebugKeys>> {
+    let present = top.has("debug");
+    let mut keys = top.section("debug");
+    if !present {
+        keys.done();
+        return Some(None);
+    }
+    let mut budget = keys.section("budget");
+    // No default: a debug run spends money, and only the operator knows
+    // the jobs' wall limits the duration must fit (ADR-114, D6).
+    let mut limit = |key: &'static str| {
+        budget.required(Keys::integer, key).and_then(|n| {
+            let n = u64::try_from(n).ok().filter(|&n| n > 0);
+            if n.is_none() {
+                budget.problem(key, "must be an integer from 1 to 9223372036854775807");
+            }
+            n
+        })
+    };
+    let (cost, duration) = (limit("cost_micro_usd"), limit("duration_ms"));
+    budget.done();
+    let mut patch = keys.section("patch");
+    let mut size = |key: &'static str, max: u32, default: NonZeroU32| match patch.integer(key) {
+        None if patch.has(key) => None,
+        None => Some(default),
+        Some(n) => {
+            let n = u32::try_from(n)
+                .ok()
+                .filter(|&n| n <= max)
+                .and_then(NonZeroU32::new);
+            if n.is_none() {
+                patch.problem(key, &format!("must be an integer from 1 to {max}"));
+            }
+            n
+        }
+    };
+    let PatchLimits {
+        max_changed_files,
+        max_changed_lines,
+        max_changed_bytes,
+    } = PatchLimits::DEFAULT;
+    let files = size("max_changed_files", MAX_PATCH_FILES, max_changed_files);
+    let lines = size("max_changed_lines", u32::MAX, max_changed_lines);
+    let bytes = size("max_changed_bytes", u32::MAX, max_changed_bytes);
+    patch.done();
+    keys.done();
+    Some(Some(DebugKeys {
+        budget: Budget {
+            cost_micro_usd: cost?,
+            duration_ms: duration?,
+        },
+        patch_limits: PatchLimits {
+            max_changed_files: files?,
+            max_changed_lines: lines?,
+            max_changed_bytes: bytes?,
+        },
+    }))
+}
+
+/// `[forge]`: `None` when a key of `[forge.github]` has a problem, and
+/// `Some(None)` when the file has no such table. `github` is its one key:
+/// another forge's table is unknown, as any other key.
+fn forge(top: &mut Keys<'_>) -> Option<Option<ForgeKeys>> {
+    let mut forge = top.section("forge");
+    let present = forge.has("github");
+    let mut keys = forge.section("github");
+    if !present {
+        keys.done();
+        forge.done();
+        return Some(None);
+    }
+    // A value is never echoed: the repository and the key file are the
+    // operator's own, and a log may travel further than the file.
+    let client_id = keys.required(Keys::text, "client_id").and_then(|text| {
+        let id = ClientId::parse(text);
+        if id.is_none() {
+            keys.problem(
+                "client_id",
+                &format!("must be 1 to {MAX_CLIENT_ID} bytes of letters, digits, '.', '_' and '-'"),
+            );
+        }
+        id
+    });
+    let installation_id = keys
+        .required(Keys::integer, "installation_id")
+        .and_then(|n| {
+            let id = u64::try_from(n).ok().and_then(NonZeroU64::new);
+            if id.is_none() {
+                keys.problem(
+                    "installation_id",
+                    "must be an integer from 1 to 9223372036854775807",
+                );
+            }
+            id
+        });
+    let key_file = keys.required(Keys::path, "key_file");
+    let repository = keys.required(Keys::text, "repository").and_then(|text| {
+        let repository = GitHubRepository::parse(text);
+        if repository.is_none() {
+            keys.problem(
+                "repository",
+                "must be owner/name on github.com: an owner of letters, digits and '-' not \
+                 starting with '-', a name of letters, digits, '.', '_' and '-'",
+            );
+        }
+        repository
+    });
+    // `GitHubForge::new` holds the two to `CommitInfo::new`'s rule; each is
+    // checked beside a value that passes, so a problem names its own key.
+    let commit_name = keys.required(Keys::text, "commit_name").and_then(|name| {
+        let ok = CommitInfo::new(name, "boneli@example.com", "check").is_some();
+        if !ok {
+            keys.problem(
+                "commit_name",
+                &format!(
+                    "must be 1 to {MAX_COMMIT_NAME} bytes, not blank, with no control character, '<' \
+                     or '>'"
+                ),
+            );
+        }
+        ok.then(|| name.to_owned())
+    });
+    let commit_email = keys.required(Keys::text, "commit_email").and_then(|email| {
+        let ok = CommitInfo::new("boneli", email, "check").is_some();
+        if !ok {
+            keys.problem(
+                "commit_email",
+                &format!(
+                    "must be 3 to {MAX_COMMIT_EMAIL} bytes of visible ASCII with an '@' and no '<' \
+                     or '>'"
+                ),
+            );
+        }
+        ok.then(|| email.to_owned())
+    });
+    let base_branch = match keys.text("base_branch") {
+        None if keys.has("base_branch") => None,
+        None => Some(None),
+        Some(name) => match base_branch_problem(name) {
+            Some(why) => {
+                keys.problem(
+                    "base_branch",
+                    &format!("must be a branch name git accepts: {why}"),
+                );
+                None
+            }
+            None => Some(Some(name.to_owned())),
+        },
+    };
+    keys.done();
+    forge.done();
+    Some(Some(ForgeKeys {
+        client_id: client_id?,
+        installation_id: installation_id?,
+        key_file: key_file?,
+        repository: repository?,
+        commit_name: commit_name?,
+        commit_email: commit_email?,
+        base_branch: base_branch?,
+    }))
 }
 
 /// `[agent]`: `None` when a key of it has a problem, and `Some(None)` when
