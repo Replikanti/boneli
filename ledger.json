@@ -4234,7 +4234,7 @@
    "title": "boneli-shim: output_mirrors_a_closed_reader flaky in the workspace test run",
    "epic": null,
    "order": 167,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "a9e0ed52",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4243,7 +4243,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-21T10:20:26+00:00",
+   "updated_at": "2026-12-21T19:49:29+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -4306,14 +4306,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T23:47:12+00:00",
-   "issue": 338,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-20T23:47:12+00:00",
    "issue": 339,
@@ -4705,6 +4697,14 @@
    "to": "pr-review",
    "by": "17ae053c",
    "note": "STOP 2: two known limits to close"
+  },
+  {
+   "at": "2026-12-21T19:49:29+00:00",
+   "issue": 409,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "a9e0ed52",
+   "note": null
   }
  ],
  "open": [
@@ -4739,7 +4739,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T19:49:04+00:00",
+ "updated_at": "2026-12-21T19:49:29+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
