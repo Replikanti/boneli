@@ -3569,16 +3569,16 @@
    "title": "boneli debug: wire DebugTicket, the gates and the GitHub forge into the CLI",
    "epic": 25,
    "order": 140,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "827ff39a",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 406,
-   "note": "part 1 merged (PR #406); part 2 next",
-   "updated_at": "2026-12-21T17:04:55+00:00",
+   "pr": 413,
+   "note": "part 2 PR #413 in review",
+   "updated_at": "2026-12-21T18:01:37+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -4307,14 +4307,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-20T23:15:21+00:00",
-   "issue": 403,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-12-20T23:19:07+00:00",
    "issue": 32,
    "from": "pr-review",
@@ -4705,6 +4697,14 @@
    "to": "implementing",
    "by": "0080c58f",
    "note": "Rows 1-2 on 12-21 both void with 0 model cost: cal-diy void.host (other tabs' heavy runs mid-row), documenso void.port (agent pod has the fixture's 64 MiB workspace, harness bug). Fix PR in progress, then rerun rows 1-2 with open tabs holding heavy work."
+  },
+  {
+   "at": "2026-12-21T18:01:37+00:00",
+   "issue": 338,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "827ff39a",
+   "note": "part 2 PR #413 in review"
   }
  ],
  "open": [
@@ -4740,7 +4740,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T18:01:09+00:00",
+ "updated_at": "2026-12-21T18:01:37+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
