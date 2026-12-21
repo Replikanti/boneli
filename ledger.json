@@ -3925,16 +3925,16 @@
    "title": "Flaky acceptance test agent::replica_pod::no_process_reaches_the_writers: plant (a) never ran (arm64)",
    "epic": null,
    "order": 154,
-   "state": "pr-review",
-   "owner": "e7758ba1",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 405,
    "note": "PR #405 open",
-   "updated_at": "2026-12-21T00:58:33+00:00",
+   "updated_at": "2026-12-21T02:47:13+00:00",
    "priority": "P2",
    "size": "?",
    "deps": [],
@@ -4231,14 +4231,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T15:32:20+00:00",
-   "issue": 374,
-   "from": "pr-review",
-   "to": "stopped",
-   "by": "0a9a1d21",
-   "note": "STOP 2 on PR #384: execa follow-up decision"
-  },
   {
    "at": "2026-12-20T15:34:51+00:00",
    "issue": 15,
@@ -4630,6 +4622,14 @@
    "to": "pr-review",
    "by": "aaca5fc2",
    "note": "PR 6 of 6 open (#404, closes #16): review and QA"
+  },
+  {
+   "at": "2026-12-21T02:47:13+00:00",
+   "issue": 373,
+   "from": "pr-review",
+   "to": "done",
+   "by": "e7758ba1",
+   "note": null
   }
  ],
  "open": [
@@ -4654,7 +4654,6 @@
   349,
   359,
   360,
-  373,
   381,
   390,
   391,
@@ -4665,7 +4664,7 @@
   403
  ],
  "xopen": [],
- "updated_at": "2026-12-21T02:42:49+00:00",
+ "updated_at": "2026-12-21T02:47:17+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
