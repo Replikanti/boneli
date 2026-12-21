@@ -1017,9 +1017,11 @@ impl Rig {
         let builds = FsStore::open(&private.path("builds")).expect("the build store");
         let egress = RecordedEgress::new(egress_binary, &scratch, &format!("{tag}-prep"));
         let tally_dir = TallyDir::new(&scratch, &format!("{tag}-tally"));
+        // Needs Linux 6.16 (ADR-112, D1): both sandbox legs run 7.0.
         let tally = UnixTally::new(UnixTallyConfig {
             sockets: tally_dir.path(),
-        });
+        })
+        .unwrap_or_else(|e| panic!("the tally: {e}"));
         Rig {
             scratch,
             fixture,

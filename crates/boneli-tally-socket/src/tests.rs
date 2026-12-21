@@ -2,7 +2,6 @@
 //! edge cases of ADR-112 D1 that the contract leaves to the adapter.
 
 use std::io::{ErrorKind, Read as _, Write};
-use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -11,15 +10,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use boneli_app::{Tally, TallyError, TallySession, contract};
-use boneli_sys::init::{
-    Events, PollFd, linger, poll, refuse_descriptors, send_out_of_band, send_with_descriptors,
-};
+use boneli_sys::init::{Events, PollFd, poll, send_out_of_band, send_with_descriptor};
 
 use super::serve::{Connection, Hooks, Read, Shared, serve};
 use super::{
-    CLOSE_MARGIN_MS, MAX_SOCKET_BYTES, MAX_TALLY_CONNECTIONS, MAX_TALLY_LINE_BYTES,
-    MAX_TALLY_LINES, MAX_TALLY_SESSION_ACCEPTS, MAX_TALLY_SESSION_BYTES, UnixTally,
-    UnixTallyConfig,
+    CLOSE_MARGIN_MS, HostError, MAX_SOCKET_BYTES, MAX_TALLY_CONNECTIONS, MAX_TALLY_LINE_BYTES,
+    MAX_TALLY_LINES, MAX_TALLY_SESSION_ACCEPTS, MAX_TALLY_SESSION_BYTES, REQUIRED_KERNEL,
+    UnixTally, UnixTallyConfig,
 };
 use boneli_app::TALLY_CLOSE_WAIT_MS;
 
@@ -40,18 +37,22 @@ impl SocketDir {
         SocketDir(path.to_path_buf())
     }
 
-    fn tally(&self) -> UnixTally {
-        UnixTally::new(self.config())
+    /// The adapter, or `None` on a kernel older than
+    /// [`REQUIRED_KERNEL`], where it refuses to start: the test then
+    /// says so and passes, as on the 6.1 floor.
+    fn tally(&self) -> Option<UnixTally> {
+        self.hooked(1, Hooks::default())
     }
 
-    /// An adapter that takes passed descriptors, as on a kernel without
-    /// `SO_PASSRIGHTS`.
-    fn taking_tally(&self) -> UnixTally {
-        let hooks = Hooks {
-            take_descriptors: true,
-            ..Hooks::default()
-        };
-        UnixTally::with_hooks(self.config(), 1, hooks)
+    fn hooked(&self, first: u64, hooks: Hooks) -> Option<UnixTally> {
+        match UnixTally::with_hooks(self.config(), first, hooks) {
+            Ok(tally) => Some(tally),
+            Err(HostError::NoPassRights) => {
+                eprintln!("skipped: this kernel is older than {REQUIRED_KERNEL}");
+                None
+            }
+            Err(e) => panic!("the adapter: {e}"),
+        }
     }
 
     fn config(&self) -> UnixTallyConfig {
@@ -112,10 +113,13 @@ fn readable(stream: &UnixStream, wait: Duration) -> bool {
 /// The `Tally` contract suite (ADR-072, D12) on real Unix sockets.
 #[test]
 fn unix_tally_passes_contract() {
+    if SocketDir::new("contract").tally().is_none() {
+        return;
+    }
     let dirs = std::cell::RefCell::new(Vec::new());
     let make = || {
         let dir = SocketDir::new("contract");
-        let tally = dir.tally();
+        let tally = dir.tally().expect("the adapter");
         dirs.borrow_mut().push(dir);
         tally
     };
@@ -137,7 +141,7 @@ fn unix_tally_passes_contract() {
 #[test]
 fn over_cap_connection_is_closed_at_once() {
     let dir = SocketDir::new("cap");
-    let tally = dir.tally();
+    let Some(tally) = dir.tally() else { return };
     let session = tally.open().expect("open");
     let held: Vec<UnixStream> = (0..MAX_TALLY_CONNECTIONS)
         .map(|_| connect(&tally, &session))
@@ -167,7 +171,7 @@ fn over_cap_connection_is_closed_at_once() {
 #[test]
 fn lines_are_kept_as_written() {
     let dir = SocketDir::new("asis");
-    let tally = dir.tally();
+    let Some(tally) = dir.tally() else { return };
     let session = tally.open().expect("open");
     let mut stream = connect(&tally, &session);
     stream
@@ -188,7 +192,7 @@ fn lines_are_kept_as_written() {
 #[test]
 fn overlong_utf8_is_dropped() {
     let dir = SocketDir::new("utf8");
-    let tally = dir.tally();
+    let Some(tally) = dir.tally() else { return };
     let session = tally.open().expect("open");
     let mut stream = connect(&tally, &session);
     stream
@@ -207,7 +211,7 @@ fn overlong_utf8_is_dropped() {
 #[test]
 fn out_of_band_byte_is_read_in_line() {
     let dir = SocketDir::new("oob");
-    let tally = dir.tally();
+    let Some(tally) = dir.tally() else { return };
     let session = tally.open().expect("open");
     let mut stream = connect(&tally, &session);
     stream.write_all(b"tok mid").expect("write");
@@ -225,55 +229,21 @@ fn out_of_band_byte_is_read_in_line() {
     assert_eq!(record.lines, ["tok midXdle"]);
 }
 
-/// Whether this kernel refuses passed descriptors (`SO_PASSRIGHTS`,
-/// Linux 6.16).
-fn kernel_refuses() -> bool {
-    let (a, _b) = UnixStream::pair().expect("a pair");
-    refuse_descriptors(a.as_fd()).expect("SO_PASSRIGHTS")
-}
-
-/// A TCP client on loopback with a linger time of an hour and its send
-/// queue full towards a peer that never reads: its last close waits for
-/// the linger time, as a hostile pod's may (review of #339 PR 1).
-fn lingering_pair() -> (TcpStream, TcpStream) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    let client = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
-    let (server, _) = listener.accept().expect("accept");
-    linger(client.as_fd(), 3_600).expect("SO_LINGER");
-    client.set_nonblocking(true).expect("nonblocking");
-    let chunk = [0u8; 65_536];
-    let mut full = 0;
-    while full < 2 {
-        match (&client).write(&chunk) {
-            Ok(_) => full = 0,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                full += 1;
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            Err(e) => panic!("filling the lingering socket: {e}"),
-        }
-    }
-    (client, server)
-}
-
-/// Where the kernel has `SO_PASSRIGHTS`, a writer that passes a
-/// descriptor fails in its own `sendmsg` with `EPERM`, also on a
-/// connection the session has not accepted yet (the listener's setting is
-/// inherited), and its plain bytes still count. Elsewhere it says so and
-/// passes: the reads close what is passed (the tests below).
+/// A writer that passes a descriptor fails in its own `sendmsg` with
+/// `EPERM`, also on a connection the session has not accepted yet (the
+/// listener's setting is inherited), and its plain bytes still count. So
+/// no descriptor of a pod's reaches the session, and no last close of
+/// one, which a lingering socket can hold for its linger time (ADR-062
+/// D5 (c)), runs in the session's thread (ADR-112, D1).
 #[test]
 fn passed_descriptors_are_refused() {
-    if !kernel_refuses() {
-        eprintln!("skipped: this kernel lacks SO_PASSRIGHTS");
-        return;
-    }
     let dir = SocketDir::new("refuse");
-    let tally = dir.tally();
+    let Some(tally) = dir.tally() else { return };
     let session = tally.open().expect("open");
     let (passed, _peer) = UnixStream::pair().expect("a pair");
     let early = UnixStream::connect(&session.broker.socket).expect("connect");
     for stream in [early, connect(&tally, &session)] {
-        match send_with_descriptors(stream.as_fd(), b"x", &[passed.as_fd()]) {
+        match send_with_descriptor(stream.as_fd(), b"x", passed.as_fd()) {
             Err(boneli_sys::Error::Sys { errno, .. }) => assert_eq!(errno, libc_eperm()),
             other => panic!("a descriptor reached the session: {other:?}"),
         }
@@ -291,64 +261,77 @@ fn libc_eperm() -> i32 {
         .unwrap_or(1)
 }
 
-/// The review's case on a kernel that takes descriptors: a pod passes a
-/// TCP socket that lingers for an hour behind unsent data and, in a
-/// second message, its peer, which holds a zero window; then it ends.
-/// Before the fix the reader's last close of the first waited out the
-/// linger time with the peer still queued behind it, unread, and the
-/// session's thread with its listener stayed for the runner's life. The
-/// reads now abort each passed socket on close: `close` comes back at
-/// once with the record whole, and the thread ends.
+/// On a kernel that cannot refuse passed descriptors (a seam answers as
+/// `ENOPROTOOPT` does before Linux 6.16) the adapter does not start, and
+/// says which kernel it needs. Runs on every kernel.
 #[test]
-fn a_lingering_passed_socket_cannot_hold_the_session() {
-    let dir = SocketDir::new("linger");
-    let tally = dir.taking_tally();
-    let live = std::sync::Arc::clone(&tally.live);
-    let session = tally.open().expect("open");
-    let (client, server) = lingering_pair();
-    let stream = connect(&tally, &session);
-    (&stream).write_all(b"tok pass\n").expect("write");
-    send_with_descriptors(stream.as_fd(), b"x", &[client.as_fd()]).expect("pass the client");
-    send_with_descriptors(stream.as_fd(), b"y", &[server.as_fd()]).expect("pass the peer");
-    // The pod ends: every descriptor it held is closed.
-    drop((client, server, stream));
-    let started = Instant::now();
-    let record = tally.close(&session).expect("close");
-    let took = started.elapsed();
-    assert!(took < Duration::from_secs(3), "close took {took:?}");
-    assert!(record.complete, "{record:?}");
-    assert_eq!(record.lines, ["tok pass", "xy"]);
-    wait_until(10, "the session's thread ended", || {
-        live.load(Ordering::SeqCst) == 0
-    });
+fn a_kernel_without_pass_rights_is_refused() {
+    let dir = SocketDir::new("oldkernel");
+    let hooks = Hooks::default();
+    hooks.no_pass_rights.store(true, Ordering::SeqCst);
+    match UnixTally::with_hooks(dir.config(), 1, hooks) {
+        Err(e @ HostError::NoPassRights) => {
+            assert!(e.to_string().contains("Linux 6.16"), "{e}");
+        }
+        other => panic!("the adapter started: {:?}", other.map(|_| ())),
+    }
+    assert_eq!(REQUIRED_KERNEL, "Linux 6.16");
 }
 
-/// A descriptor passed with a line on a kernel that takes it is closed at
-/// once: the only other end of the passed socket reads the end of the
-/// stream while the session is still open, and the line is kept.
+/// Where the check at `open` fails, the session is refused with the
+/// kernel requirement named, nothing stays at its path and no thread
+/// starts; the next session opens once the kernel refuses again.
 #[test]
-fn passed_descriptor_is_closed() {
-    let dir = SocketDir::new("fd");
-    let tally = dir.taking_tally();
+fn open_without_pass_rights_is_refused() {
+    let dir = SocketDir::new("openold");
+    let hooks = Hooks::default();
+    let Some(tally) = dir.hooked(1, hooks.clone()) else {
+        return;
+    };
+    let live = std::sync::Arc::clone(&tally.live);
+    hooks.no_pass_rights.store(true, Ordering::SeqCst);
+    match tally.open() {
+        Err(TallyError::Failed { detail }) => {
+            assert!(detail.contains(REQUIRED_KERNEL), "{detail}");
+        }
+        other => panic!("a session opened: {other:?}"),
+    }
+    assert_eq!(tally.open_sessions(), 0);
+    assert_eq!(live.load(Ordering::SeqCst), 0, "a thread started");
+    assert_eq!(
+        std::fs::read_dir(&dir.0).expect("the directory").count(),
+        0,
+        "a refused session left its socket"
+    );
+    hooks.no_pass_rights.store(false, Ordering::SeqCst);
     let session = tally.open().expect("open");
-    let stream = connect(&tally, &session);
+    tally.close(&session).expect("close");
+}
+
+/// A read that still carries a descriptor, which the refusing listener
+/// keeps from happening, marks the record: the kernel closed what the
+/// read had no room for, outside the session's rule. The line itself is
+/// kept, and the passed end is closed.
+#[test]
+fn a_passed_descriptor_that_arrives_marks_the_record() {
+    let (ours, theirs) = UnixStream::pair().expect("a pair");
     let (passed, mut witness) = UnixStream::pair().expect("a pair");
-    send_with_descriptors(stream.as_fd(), b"tok fd\n", &[passed.as_fd()]).expect("sendmsg");
+    send_with_descriptor(theirs.as_fd(), b"tok fd\n", passed.as_fd()).expect("sendmsg");
     drop(passed);
+    let shared = Shared::new();
+    let hooks = Hooks::default();
+    let mut read = 0;
+    let mut connection = Connection::new(ours);
+    assert_eq!(connection.read(&mut read, &shared, &hooks), Read::Open);
+    let kept = shared.take();
+    assert_eq!(kept.lines, ["tok fd"]);
+    assert!(!kept.complete, "a passed descriptor left the record whole");
     witness
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("a read timeout");
     let mut buf = [0u8; 8];
-    assert_eq!(
-        witness.read(&mut buf).expect("the passed end is closed"),
-        0,
-        "something was written through the passed descriptor"
-    );
-    assert_eq!(tally.open_sessions(), 1, "the session is still open");
-    drop(stream);
-    let record = tally.close(&session).expect("close");
-    assert!(record.complete, "{record:?}");
-    assert_eq!(record.lines, ["tok fd"]);
+    assert_eq!(witness.read(&mut buf).expect("the passed end is closed"), 0);
+    drop(theirs);
 }
 
 /// Past [`MAX_TALLY_SESSION_BYTES`] the session stops reading and closes
@@ -358,7 +341,7 @@ fn passed_descriptor_is_closed() {
 #[test]
 fn flood_past_the_byte_cap_stops_reading() {
     let dir = SocketDir::new("flood");
-    let tally = dir.tally();
+    let Some(tally) = dir.tally() else { return };
     let session = tally.open().expect("open");
     let idle = connect(&tally, &session);
     let mut writer = connect(&tally, &session);
@@ -413,7 +396,7 @@ fn flood_past_the_byte_cap_stops_reading() {
 #[test]
 fn largest_complete_record_is_complete() {
     let dir = SocketDir::new("largest");
-    let tally = dir.tally();
+    let Some(tally) = dir.tally() else { return };
     let session = tally.open().expect("open");
     let mut stream = connect(&tally, &session);
     let mut bytes = Vec::with_capacity(MAX_TALLY_LINES * (MAX_TALLY_LINE_BYTES + 1));
@@ -429,8 +412,8 @@ fn largest_complete_record_is_complete() {
     assert_eq!(record.lines.len(), MAX_TALLY_LINES);
 }
 
-/// A reader stuck in its read path (a `cfg(test)` stall, as the last close
-/// of a lingering passed socket is) does not hold `close` beyond
+/// A reader stuck in its read path (a `cfg(test)` stall: a starved
+/// runner, or a descriptor's last close were one to arrive) does not hold `close` beyond
 /// [`TALLY_CLOSE_WAIT_MS`] and [`CLOSE_MARGIN_MS`]: the record is
 /// incomplete, the socket is removed, and the thread ends once released.
 #[test]
@@ -438,7 +421,9 @@ fn close_is_bounded_when_the_reader_is_stuck() {
     let dir = SocketDir::new("stuck");
     let hooks = Hooks::default();
     hooks.stall.store(true, Ordering::SeqCst);
-    let tally = UnixTally::with_hooks(dir.config(), 1, hooks.clone());
+    let Some(tally) = dir.hooked(1, hooks.clone()) else {
+        return;
+    };
     let live = std::sync::Arc::clone(&tally.live);
     let session = tally.open().expect("open");
     let mut stream = connect(&tally, &session);
@@ -465,7 +450,7 @@ fn close_is_bounded_when_the_reader_is_stuck() {
 #[test]
 fn broker_never_writes() {
     let dir = SocketDir::new("silent");
-    let tally = dir.tally();
+    let Some(tally) = dir.tally() else { return };
     let session = tally.open().expect("open");
     let mut stream = connect(&tally, &session);
     stream.write_all(b"tok quiet\n").expect("write");
@@ -500,7 +485,9 @@ fn socket_path_over_107_bytes_is_refused() {
         name.push('p');
     }
     let dir = SocketDir::at(Path::new(&name));
-    let tally = UnixTally::with_hooks(dir.config(), 999, Hooks::default());
+    let Some(tally) = dir.hooked(999, Hooks::default()) else {
+        return;
+    };
     let session = tally.open().expect("a path of 107 bytes binds");
     assert_eq!(session.broker.socket.len(), MAX_SOCKET_BYTES);
     match tally.open() {
@@ -525,7 +512,7 @@ fn existing_path_is_refused_not_replaced() {
     std::fs::write(&target, b"target").expect("a target");
     let link = dir.0.join("t2.sock");
     std::os::unix::fs::symlink(&target, &link).expect("a symlink");
-    let tally = dir.tally();
+    let Some(tally) = dir.tally() else { return };
     assert!(tally.open().is_err(), "a file at the path was replaced");
     assert!(tally.open().is_err(), "a symlink at the path was replaced");
     assert_eq!(std::fs::read(&file).expect("the file"), b"keep");
@@ -547,7 +534,7 @@ fn existing_path_is_refused_not_replaced() {
 #[test]
 fn drop_ends_every_session() {
     let dir = SocketDir::new("drop");
-    let tally = dir.tally();
+    let Some(tally) = dir.tally() else { return };
     let live = std::sync::Arc::clone(&tally.live);
     let first = tally.open().expect("open");
     let second = tally.open().expect("open");
@@ -575,7 +562,7 @@ fn drop_ends_every_session() {
 #[test]
 fn accepts_past_the_session_cap_stop_the_session() {
     let dir = SocketDir::new("accepts");
-    let tally = dir.tally();
+    let Some(tally) = dir.tally() else { return };
     let session = tally.open().expect("open");
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut made = 0u64;
@@ -598,7 +585,7 @@ fn accepts_past_the_session_cap_stop_the_session() {
 #[test]
 fn a_line_per_connection_stays_whole() {
     let dir = SocketDir::new("perline");
-    let tally = dir.tally();
+    let Some(tally) = dir.tally() else { return };
     let session = tally.open().expect("open");
     for k in 0..MAX_TALLY_LINES {
         let mut stream = UnixStream::connect(&session.broker.socket).expect("connect");

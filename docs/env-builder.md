@@ -31,7 +31,9 @@ ports (ADR-072, D8 and D9):
   counted outside the pod (ADR-072, D12). The production adapter is
   `boneli-tally-socket` (`UnixTally`, ADR-112 D1): a socket and a thread
   per session in the runner, with a byte cap per session and a bounded
-  `close`; the live acceptance and the scripted rows run on it.
+  `close`; the live acceptance and the scripted rows run on it. It needs
+  Linux 6.16, which refuses the descriptors a pod would pass through the
+  socket, and does not start on an older kernel.
 - **`BuildStore`**: the build logs, `FsStore` of `boneli-store-fs`
   (ADR-072, D10).
 - **`Evidence`**, a **`Clock`** and **`Ids`**.

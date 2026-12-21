@@ -646,62 +646,25 @@ pub fn refuse_descriptors(fd: BorrowedFd<'_>) -> Result<bool> {
     Ok(true)
 }
 
-/// Sets `SO_LINGER` on `fd`: on with `seconds`, or off with `None`.
-fn set_linger(fd: BorrowedFd<'_>, seconds: Option<c_int>) -> Result<()> {
-    let value = libc::linger {
-        l_onoff: c_int::from(seconds.is_some()),
-        l_linger: seconds.unwrap_or(0),
-    };
-    // SAFETY: value is a valid linger for the call's duration, of the
-    // length passed.
-    let rc = unsafe {
-        libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_LINGER,
-            (&value as *const libc::linger).cast(),
-            std::mem::size_of::<libc::linger>() as libc::socklen_t,
-        )
-    };
-    if rc < 0 {
-        return Err(Error::last("setsockopt(SO_LINGER)"));
-    }
-    Ok(())
-}
-
-/// One read of [`receive_closing_passed`].
+/// One read of [`receive_no_control`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Delivery {
     /// The bytes read into the buffer; 0 is the end of the stream.
     pub len: usize,
-    /// The descriptors the read carried, each closed before the call
-    /// returned.
-    pub passed: usize,
-    /// The read carried more descriptors than this process could take
-    /// (`MSG_CTRUNC`, e.g. at its descriptor limit): the kernel closed
-    /// the rest itself, in this thread, without the linger rule.
-    pub truncated: bool,
+    /// The read carried ancillary data (`MSG_CTRUNC`): a passed
+    /// descriptor, which the kernel closed itself for want of room.
+    pub control: bool,
 }
 
-/// One `recvmsg(MSG_DONTWAIT)` on the Unix stream socket `fd`, for a
-/// reader that keeps no descriptor and no credential: `None` when nothing
-/// is there. The room for ancillary data holds `SCM_MAX_FD` (253)
-/// descriptors, as many as one message carries, so the kernel installs
-/// every one instead of dropping the ones that find no room. Each is set
-/// to close at once (`SO_LINGER` on with 0 s; a socket that lingers then
-/// aborts instead of waiting for its unsent data to be acknowledged, and
-/// anything that does not linger ignores it or refuses the option) and is
-/// closed before the call returns. So a passed TCP socket with a linger
-/// time and unsent data to a peer that does not read, whose last close
-/// here would wait up to that time (ADR-062 D5 (c)), no longer holds the
-/// reader (ADR-112, D1). An empty `buf` is refused (`EINVAL`).
-///
-/// It cannot reach a descriptor that is itself in flight inside a passed
-/// Unix socket, which the kernel closes when that socket's last close
-/// here purges its queue, or one left in `fd`'s own queue when `fd` is
-/// closed unread. Where the kernel has it, [`refuse_descriptors`] keeps
-/// every descriptor out instead.
-pub fn receive_closing_passed(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<Option<Delivery>> {
+/// One `recvmsg(MSG_DONTWAIT)` on the Unix stream socket `fd` with no
+/// room for ancillary data: `None` when nothing is there. A read that
+/// carried any (a descriptor; credentials only with `SO_PASSCRED` on
+/// `fd`) says so in [`Delivery::control`], and the kernel closes what it
+/// could not deliver itself, in this thread. That last close can wait (a
+/// lingering TCP socket's, ADR-062 D5 (c)), so a reader of hostile
+/// writers sets [`refuse_descriptors`] first, under which no descriptor
+/// arrives at all (ADR-112, D1). An empty `buf` is refused (`EINVAL`).
+pub fn receive_no_control(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<Option<Delivery>> {
     if buf.is_empty() {
         return Err(Error::Sys {
             call: "recvmsg",
@@ -709,28 +672,18 @@ pub fn receive_closing_passed(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<Opti
         });
     }
     loop {
-        // SAFETY: an all-zero message of a header and its descriptors is
-        // a valid value for the kernel to fill.
-        let mut control: ffi::RightsMessage = unsafe { std::mem::zeroed() };
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr().cast(),
             iov_len: buf.len(),
         };
-        // SAFETY: an all-zero msghdr is a valid value to fill in.
+        // SAFETY: an all-zero msghdr is a valid value to fill in: no name
+        // and no room for ancillary data.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = (&mut control as *mut ffi::RightsMessage).cast();
-        msg.msg_controllen = std::mem::size_of::<ffi::RightsMessage>() as _;
-        // SAFETY: msg points at iov, which points at buf, and at control,
-        // all valid for the call's duration and of the lengths given.
-        let n = unsafe {
-            libc::recvmsg(
-                fd.as_raw_fd(),
-                &mut msg,
-                libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC,
-            )
-        };
+        // SAFETY: msg points at iov, which points at buf, valid for the
+        // call's duration and of the length given.
+        let n = unsafe { libc::recvmsg(fd.as_raw_fd(), &mut msg, libc::MSG_DONTWAIT) };
         if n < 0 {
             match errno() {
                 libc::EINTR => continue,
@@ -743,44 +696,11 @@ pub fn receive_closing_passed(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<Opti
                 }
             }
         }
-        let written = msg.msg_controllen as usize;
-        let mut passed = 0;
-        // Without SO_PASSCRED, SO_PASSPIDFD or SO_PASSSEC on `fd` the
-        // kernel writes no other header, so the one header there is
-        // holds every descriptor.
-        if written >= ffi::CMSG_LEN_0
-            && control.hdr.cmsg_level == libc::SOL_SOCKET
-            && control.hdr.cmsg_type == libc::SCM_RIGHTS
-        {
-            let data = (control.hdr.cmsg_len as usize)
-                .min(written)
-                .saturating_sub(ffi::CMSG_LEN_0);
-            for &raw in control.fds.iter().take(data / 4) {
-                // SAFETY: the kernel installed this descriptor in this
-                // process for this message; nothing else knows of it.
-                let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-                // ENOTSOCK and ENOPROTOOPT: nothing to abort.
-                let _ = set_linger(fd.as_fd(), Some(0));
-                drop(fd);
-                passed += 1;
-            }
-        }
         return Ok(Some(Delivery {
             len: n as usize,
-            passed,
-            truncated: msg.msg_flags & libc::MSG_CTRUNC != 0,
+            control: msg.msg_flags & libc::MSG_CTRUNC != 0,
         }));
     }
-}
-
-/// Sets `SO_LINGER` on with `seconds` on the socket `fd`, so its last
-/// close waits up to that long for unsent data to be acknowledged, as a
-/// hostile writer's socket may. Built for this crate's tests and,
-/// through the `test-seam` feature, for the tests of adapters that read
-/// pod-written sockets (ADR-112, D1).
-#[cfg(any(test, feature = "test-seam"))]
-pub fn linger(fd: BorrowedFd<'_>, seconds: c_int) -> Result<()> {
-    set_linger(fd, Some(seconds))
 }
 
 /// Sends `byte` on the Unix stream socket `fd` as out-of-band data
@@ -809,33 +729,32 @@ pub fn send_out_of_band(fd: BorrowedFd<'_>, byte: u8) -> Result<()> {
     Ok(())
 }
 
-/// Sends `bytes` on the Unix stream socket `fd` with the descriptors
-/// `passed` attached as one `SCM_RIGHTS` header, as a hostile writer may;
-/// returns the bytes sent. [`receive`] and [`receive_closing_passed`]
-/// never keep such a descriptor. Built for this crate's tests and,
-/// through the `test-seam` feature, for the tests of adapters that read
-/// pod-written sockets (ADR-112, D1). An empty `bytes` is refused
-/// (`EINVAL`): a message with no data carries no ancillary data on a
-/// stream socket; so are no descriptors and more than `SCM_MAX_FD` (253).
+/// Sends `bytes` on the Unix stream socket `fd` with the descriptor
+/// `passed` attached as `SCM_RIGHTS`, as a hostile writer may; returns
+/// the bytes sent. [`receive`] never keeps such a descriptor, and
+/// [`refuse_descriptors`] on the reader makes the send fail. Built for
+/// this crate's tests and, through the `test-seam` feature, for the tests
+/// of adapters that read pod-written sockets (ADR-112, D1). An empty
+/// `bytes` is refused (`EINVAL`): a message with no data carries no
+/// ancillary data on a stream socket.
 #[cfg(any(test, feature = "test-seam"))]
-pub fn send_with_descriptors(
+pub fn send_with_descriptor(
     fd: BorrowedFd<'_>,
     bytes: &[u8],
-    passed: &[BorrowedFd<'_>],
+    passed: BorrowedFd<'_>,
 ) -> Result<usize> {
-    if bytes.is_empty() || passed.is_empty() || passed.len() > ffi::SCM_MAX_FD {
+    if bytes.is_empty() {
         return Err(Error::Sys {
             call: "sendmsg",
             errno: libc::EINVAL,
         });
     }
-    // SAFETY: an all-zero message of a header and its descriptors is a
-    // valid value to fill.
-    let mut control: ffi::RightsMessage = unsafe { std::mem::zeroed() };
-    for (slot, fd) in control.fds.iter_mut().zip(passed) {
-        *slot = fd.as_raw_fd();
-    }
-    control.hdr.cmsg_len = (ffi::CMSG_LEN_0 + 4 * passed.len()) as _;
+    let mut control = ffi::FdMessage {
+        // SAFETY: an all-zero cmsghdr is a valid value to fill.
+        hdr: unsafe { std::mem::zeroed() },
+        fds: [passed.as_raw_fd(), -1],
+    };
+    control.hdr.cmsg_len = ffi::CMSG_LEN_1 as _;
     control.hdr.cmsg_level = libc::SOL_SOCKET;
     control.hdr.cmsg_type = libc::SCM_RIGHTS;
     let mut iov = libc::iovec {
@@ -846,9 +765,8 @@ pub fn send_with_descriptors(
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = (&mut control as *mut ffi::RightsMessage).cast();
-    // CMSG_SPACE of the header: its length rounded up to 8.
-    msg.msg_controllen = ((ffi::CMSG_LEN_0 + 4 * passed.len() + 7) & !7) as _;
+    msg.msg_control = (&mut control as *mut ffi::FdMessage).cast();
+    msg.msg_controllen = ffi::CMSG_SPACE_1 as _;
     // SAFETY: msg points at iov, which points at bytes, and at control,
     // all valid for the call's duration and of the lengths given; the
     // kernel only reads them.
@@ -1803,7 +1721,7 @@ mod tests {
                 pass_credentials(reader.as_fd()).expect("SO_PASSCRED");
             }
             let (pipe_read, pipe_write) = cloexec_pipe().expect("pipe");
-            let sent = send_with_descriptors(writer.as_fd(), b"with-fd", &[pipe_write.as_fd()])
+            let sent = send_with_descriptor(writer.as_fd(), b"with-fd", pipe_write.as_fd())
                 .expect("sendmsg");
             assert_eq!(sent, 7);
             drop(pipe_write);
@@ -1824,60 +1742,63 @@ mod tests {
         }
     }
 
-    /// `receive_closing_passed` has room for a whole message's worth of
-    /// descriptors (253, the same write end each time): the kernel
-    /// installs them all (no `MSG_CTRUNC`) and every one is closed before
-    /// the call returns, so the pipe hangs up. A room of four, as
-    /// `receive` has, would leave the kernel 249 to drop itself.
+    /// `receive_no_control` reads plain bytes as they are and marks a
+    /// read that carried a descriptor, which the kernel then closes, so
+    /// the pipe hangs up.
     #[test]
-    fn receive_closing_passed_takes_a_whole_message() {
+    fn receive_no_control_marks_a_passed_descriptor() {
         let (reader, writer) = UnixStream::pair().expect("socketpair");
         let (pipe_read, pipe_write) = cloexec_pipe().expect("pipe");
-        let passed = vec![pipe_write.as_fd(); ffi::SCM_MAX_FD];
-        let sent = send_with_descriptors(writer.as_fd(), b"many", &passed).expect("sendmsg");
-        assert_eq!(sent, 4);
-        assert!(
-            send_with_descriptors(writer.as_fd(), b"x", &vec![pipe_write.as_fd(); 254]).is_err(),
-            "254 descriptors were taken"
-        );
-        drop(passed);
-        drop(pipe_write);
+        (&writer).write_all(b"plain").expect("write");
         let mut buf = [0u8; 64];
-        let got = receive_closing_passed(reader.as_fd(), &mut buf)
+        let got = receive_no_control(reader.as_fd(), &mut buf)
             .expect("receive")
             .expect("queued");
         assert_eq!(
             got,
             Delivery {
-                len: 4,
-                passed: 253,
-                truncated: false
+                len: 5,
+                control: false
             }
         );
-        assert_eq!(&buf[..4], b"many");
+        send_with_descriptor(writer.as_fd(), b"fd", pipe_write.as_fd()).expect("sendmsg");
+        drop(pipe_write);
+        let got = receive_no_control(reader.as_fd(), &mut buf)
+            .expect("receive")
+            .expect("queued");
+        assert_eq!(
+            got,
+            Delivery {
+                len: 2,
+                control: true
+            }
+        );
+        // Another test's fork may hold a copy for a moment before its
+        // exec closes it: wait for the hang-up, bounded.
         let mut fds = [PollFd::new(pipe_read.as_fd(), Events::READ)];
         poll(&mut fds, Some(Duration::from_secs(10))).expect("poll");
         assert!(
             fds[0].found().contains(Events::HANGUP),
-            "a passed write end is still open"
+            "the passed write end is still open"
         );
         assert!(
-            receive_closing_passed(reader.as_fd(), &mut buf)
+            receive_no_control(reader.as_fd(), &mut buf)
                 .expect("receive")
                 .is_none()
         );
-        assert!(receive_closing_passed(reader.as_fd(), &mut []).is_err());
+        assert!(receive_no_control(reader.as_fd(), &mut []).is_err());
     }
 
     /// `refuse_descriptors` keeps a passed descriptor out where the kernel
     /// has `SO_PASSRIGHTS` (the writer's `sendmsg` fails with `EPERM`,
-    /// and plain bytes still pass); where it lacks it the call says so.
+    /// and plain bytes still pass); where it lacks it, as on the 6.1
+    /// floor, the call says so.
     #[test]
     fn refuse_descriptors_keeps_them_out() {
         let (reader, writer) = UnixStream::pair().expect("socketpair");
         let (_pipe_read, pipe_write) = cloexec_pipe().expect("pipe");
         let refused = refuse_descriptors(reader.as_fd()).expect("SO_PASSRIGHTS");
-        let sent = send_with_descriptors(writer.as_fd(), b"fd", &[pipe_write.as_fd()]);
+        let sent = send_with_descriptor(writer.as_fd(), b"fd", pipe_write.as_fd());
         if refused {
             match sent {
                 Err(Error::Sys { errno, .. }) => assert_eq!(errno, libc::EPERM),
@@ -1886,13 +1807,16 @@ mod tests {
         } else {
             eprintln!("refuse_descriptors: the kernel lacks SO_PASSRIGHTS");
             assert_eq!(sent.expect("sendmsg"), 2);
+            let mut buf = [0u8; 2];
+            receive_no_control(reader.as_fd(), &mut buf).expect("receive");
         }
         (&writer).write_all(b"plain").expect("write");
         let mut buf = [0u8; 16];
-        let got = receive_closing_passed(reader.as_fd(), &mut buf)
+        let got = receive_no_control(reader.as_fd(), &mut buf)
             .expect("receive")
             .expect("queued");
-        assert!(got.len > 0);
+        assert_eq!(&buf[..got.len], b"plain");
+        assert!(!got.control);
     }
 
     /// `queued` counts every byte waiting, across writers, and what a

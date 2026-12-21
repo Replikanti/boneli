@@ -12,14 +12,15 @@
 //!   and a connection over [`MAX_TALLY_CONNECTIONS`] is accepted and closed
 //!   at once, its bytes never read, the record marked;
 //! - the listener refuses passed descriptors
-//!   ([`boneli_sys::init::refuse_descriptors`], `SO_PASSRIGHTS` 0, Linux
-//!   6.16), so a writer that passes one fails in its own `sendmsg`; where
-//!   the kernel lacks the option, a descriptor passed with the bytes is set
-//!   to close at once and closed as it is read
-//!   ([`boneli_sys::init::receive_closing_passed`]);
-//! - every connection is read with
+//!   ([`boneli_sys::init::refuse_descriptors`], `SO_PASSRIGHTS` 0), so a
+//!   writer that passes one fails in its own `sendmsg`; the option needs
+//!   Linux 6.16, and on a kernel without it [`UnixTally::new`] and every
+//!   `open` refuse ([`REQUIRED_KERNEL`]);
+//! - every connection is read through
+//!   [`boneli_sys::init::receive_no_control`] with
 //!   [`boneli_sys::init::inline_out_of_band`] on it, so an out-of-band byte
-//!   is an ordinary byte of the line;
+//!   is an ordinary byte of the line and a read that still carried
+//!   ancillary data marks the record;
 //! - past [`MAX_TALLY_SESSION_BYTES`] read or [`MAX_TALLY_SESSION_ACCEPTS`]
 //!   connections accepted the session stops reading, closes every
 //!   connection and its listener, and the record is incomplete;
@@ -29,9 +30,6 @@
 //! connections for at most [`TALLY_CLOSE_WAIT_MS`]; `close` itself waits
 //! at most that plus [`CLOSE_MARGIN_MS`] and otherwise returns the lines
 //! read so far as an incomplete record, leaving the thread behind.
-//! Where descriptors are refused nothing a writer does can keep the
-//! thread past that bound; where they are not, a descriptor in flight
-//! inside a passed Unix socket still can (ADR-112, D1).
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod serve;
@@ -80,18 +78,51 @@ pub const MAX_TALLY_SESSION_BYTES: usize = 16_777_216;
 /// 2.1 s of CPU, twice the writer's (review of #339 PR 1, measured).
 pub const MAX_TALLY_SESSION_ACCEPTS: u64 = (MAX_TALLY_LINES + MAX_TALLY_CONNECTIONS) as u64;
 
+/// The kernel the adapter needs: `SO_PASSRIGHTS`, which keeps a pod's
+/// descriptors out of the runner, came with Linux 6.16 (ADR-112, D1).
+pub const REQUIRED_KERNEL: &str = "Linux 6.16";
+
+/// Why the adapter cannot run on this host (ADR-112, D1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostError {
+    /// The kernel lacks `SO_PASSRIGHTS` ([`REQUIRED_KERNEL`]): it cannot
+    /// refuse the descriptors a pod passes through the tally's socket, and
+    /// the last close of one, which runs in the session's thread, can hold
+    /// that thread past `close` and the pod's end.
+    NoPassRights,
+    /// The check itself failed.
+    Check {
+        /// What went wrong.
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HostError::NoPassRights => write!(
+                f,
+                "the tally needs {REQUIRED_KERNEL} or later: this kernel cannot refuse \
+                 descriptors passed to a socket (SO_PASSRIGHTS)"
+            ),
+            HostError::Check { detail } => {
+                write!(f, "the tally could not check the kernel: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HostError {}
+
 /// The longest socket path: `sun_path` holds 108 bytes with its NUL.
 pub const MAX_SOCKET_BYTES: usize = 107;
 
 /// How much longer than [`TALLY_CLOSE_WAIT_MS`] `close` waits for the
 /// session's thread: time for a starved runner to schedule the thread's
 /// last round, the reason ADR-072 D12 gives for the 5 s itself. Past it
-/// the thread is left behind (ADR-112, D1). What can hold it that long is
-/// the last close of a descriptor a writer passed, which runs in the
-/// reader's thread, and a lingering TCP socket can hold that for its
-/// linger time (ADR-062, D5 (c)): where the kernel refuses descriptors
-/// none arrives, and where it does not the ones read are aborted on
-/// close, but one in flight inside a passed Unix socket still can.
+/// the thread is left behind (ADR-112, D1). With passed descriptors
+/// refused, whose last close could hold it for a lingering socket's
+/// linger time (ADR-062, D5 (c)), only a stall of the runner can.
 pub const CLOSE_MARGIN_MS: u64 = 1_000;
 
 /// Where [`UnixTally`] makes its sockets.
@@ -137,19 +168,37 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl UnixTally {
     /// An adapter that makes its sockets in `config.sockets`; nothing is
-    /// bound before `open`.
-    pub fn new(config: UnixTallyConfig) -> UnixTally {
+    /// bound before `open`. Refused with [`HostError::NoPassRights`] on a
+    /// kernel older than [`REQUIRED_KERNEL`], found on a socket pair of
+    /// its own, so a runner learns it before any build starts.
+    pub fn new(config: UnixTallyConfig) -> Result<UnixTally, HostError> {
         UnixTally::with_hooks(config, 1, Hooks::default())
     }
 
-    fn with_hooks(config: UnixTallyConfig, first: u64, hooks: Hooks) -> UnixTally {
-        UnixTally {
+    fn with_hooks(
+        config: UnixTallyConfig,
+        first: u64,
+        hooks: Hooks,
+    ) -> Result<UnixTally, HostError> {
+        let (probe, _peer) = UnixStream::pair().map_err(|e| HostError::Check {
+            detail: format!("a socket pair: {e}"),
+        })?;
+        match hooks.refuse_descriptors(probe.as_fd()) {
+            Ok(true) => {}
+            Ok(false) => return Err(HostError::NoPassRights),
+            Err(e) => {
+                return Err(HostError::Check {
+                    detail: e.to_string(),
+                });
+            }
+        }
+        Ok(UnixTally {
             config,
             next: AtomicU64::new(first),
             sessions: Mutex::new(BTreeMap::new()),
             live: Arc::new(AtomicUsize::new(0)),
             hooks,
-        }
+        })
     }
 
     /// How many sessions are open now: opened and not yet closed.
@@ -197,11 +246,10 @@ impl UnixTally {
             .map_err(|e| failed(format!("a non-blocking listener: {e}")))?;
         // Before the session's path is handed out, so every connection
         // inherits it, also one that writes before it is accepted.
-        // `Ok(false)` where the kernel lacks it: then the reads close what
-        // is passed.
-        if self.hooks.refuse_descriptors() {
-            boneli_sys::init::refuse_descriptors(listener.as_fd())
-                .map_err(|e| failed(format!("refusing passed descriptors: {e}")))?;
+        match self.hooks.refuse_descriptors(listener.as_fd()) {
+            Ok(true) => {}
+            Ok(false) => return Err(failed(HostError::NoPassRights.to_string())),
+            Err(e) => return Err(failed(format!("refusing passed descriptors: {e}"))),
         }
         let (wake, woken) =
             UnixStream::pair().map_err(|e| failed(format!("the wake-up pair: {e}")))?;

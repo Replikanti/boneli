@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use boneli_app::{
     MAX_TALLY_CONNECTIONS, MAX_TALLY_LINE_BYTES, MAX_TALLY_LINES, TALLY_CLOSE_WAIT_MS, TallyRecord,
 };
-use boneli_sys::init::{Events, PollFd, inline_out_of_band, poll, receive_closing_passed};
+use boneli_sys::init::{Events, PollFd, inline_out_of_band, poll, receive_no_control};
 
 use crate::{MAX_TALLY_SESSION_ACCEPTS, MAX_TALLY_SESSION_BYTES};
 
@@ -84,26 +84,27 @@ impl Kept {
 /// The seams the tests use; empty outside them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Hooks {
-    /// While set, the thread stops in its read path, as a reader stuck in
-    /// the last close of a passed descriptor does (ADR-062, D5 (c)).
+    /// While set, the thread stops in its read path, as a starved runner
+    /// does.
     #[cfg(test)]
     pub(crate) stall: Arc<std::sync::atomic::AtomicBool>,
-    /// When set, the listener takes passed descriptors even where the
-    /// kernel can refuse them, so a test on a new kernel reads them as an
-    /// older one does.
+    /// When set, the kernel reads as one without `SO_PASSRIGHTS`.
     #[cfg(test)]
-    pub(crate) take_descriptors: bool,
+    pub(crate) no_pass_rights: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Hooks {
-    /// Whether the listener refuses passed descriptors: always, outside
-    /// the tests.
-    pub(crate) fn refuse_descriptors(&self) -> bool {
+    /// [`boneli_sys::init::refuse_descriptors`] on `fd`, but `Ok(false)`
+    /// when a test says the kernel lacks the option.
+    pub(crate) fn refuse_descriptors(
+        &self,
+        fd: std::os::fd::BorrowedFd<'_>,
+    ) -> boneli_sys::Result<bool> {
         #[cfg(test)]
-        if self.take_descriptors {
-            return false;
+        if self.no_pass_rights.load(Ordering::SeqCst) {
+            return Ok(false);
         }
-        true
+        boneli_sys::init::refuse_descriptors(fd)
     }
 
     fn before_read(&self) {
@@ -175,9 +176,10 @@ impl Connection {
         }
     }
 
-    /// Reads what is there through `receive_closing_passed`, which closes
-    /// a passed descriptor at once, never more than one byte past the
-    /// session's cap: `read` counts the session's bytes so far.
+    /// Reads what is there through `receive_no_control`, never more than
+    /// one byte past the session's cap: `read` counts the session's bytes
+    /// so far. A read that carried ancillary data marks the record: with
+    /// descriptors refused none should arrive.
     pub(crate) fn read(&mut self, read: &mut usize, shared: &Shared, hooks: &Hooks) -> Read {
         let mut buf = [0u8; READ_BYTES];
         loop {
@@ -185,8 +187,10 @@ impl Connection {
             let room = (MAX_TALLY_SESSION_BYTES + 1)
                 .saturating_sub(*read)
                 .clamp(1, READ_BYTES);
-            match receive_closing_passed(self.stream.as_fd(), &mut buf[..room]) {
+            match receive_no_control(self.stream.as_fd(), &mut buf[..room]) {
                 Ok(None) => return Read::Open,
+                // The end of the stream: a stream socket carries ancillary
+                // data only with bytes, so this read has none.
                 Ok(Some(got)) if got.len == 0 => {
                     self.end(&mut shared.kept());
                     return Read::Ended;
@@ -194,9 +198,7 @@ impl Connection {
                 Ok(Some(got)) => {
                     *read += got.len;
                     let mut kept = shared.kept();
-                    if got.truncated {
-                        // The kernel closed the descriptors that found no
-                        // room itself, out of this read's rule.
+                    if got.control {
                         kept.complete = false;
                     }
                     if *read > MAX_TALLY_SESSION_BYTES {
@@ -397,6 +399,8 @@ pub(crate) fn serve(listener: UnixListener, woken: UnixStream, shared: &Shared, 
     loop {
         let seen = round(&listener, &woken, &mut state, shared, hooks, Duration::ZERO);
         if seen.flooded {
+            drop(listener);
+            drop(state);
             return;
         }
         if !seen.accepted {
