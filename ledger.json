@@ -4258,16 +4258,16 @@
    "title": "Patch policy: cap BaseLinkMalformed violations in the stored verdict",
    "epic": null,
    "order": 168,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "e03f93f2",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 412,
    "note": "branch fix/408-cap-base-link-violations pushed, waits for #406 merge before PR",
-   "updated_at": "2026-12-21T16:44:31+00:00",
+   "updated_at": "2026-12-21T17:46:53+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4306,14 +4306,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T23:06:38+00:00",
-   "issue": 16,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "aaca5fc2",
-   "note": "PR 5 of 6 merged (#394: RunBench, scoring, round aggregate); PR 6 next (end to end on real adapters, by-hand build, ADR accepted)"
-  },
   {
    "at": "2026-12-20T23:15:21+00:00",
    "issue": 403,
@@ -4705,6 +4697,14 @@
    "to": "implementing",
    "by": "827ff39a",
    "note": "part 1 merged (PR #406); part 2 next"
+  },
+  {
+   "at": "2026-12-21T17:46:53+00:00",
+   "issue": 408,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "e03f93f2",
+   "note": null
   }
  ],
  "open": [
@@ -4740,7 +4740,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T17:04:55+00:00",
+ "updated_at": "2026-12-21T17:46:53+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
