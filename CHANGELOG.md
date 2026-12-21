@@ -4410,6 +4410,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-shim` unit test `output::tests::output_mirrors_a_closed_reader`
+  (#409) no longer fails beside the tests that start `/bin/sh`. It
+  expects the program's next write to fail with `BrokenPipe` once the
+  relay has met the runner's closed pipe and dropped the shim's end of
+  the program's socket, but a child that another test thread forked
+  holds a copy of that end until its `exec`, so the write succeeded
+  (forced with four threads forking `/bin/true`: 25 to 28 of 300
+  rounds failed, each at that write). Every `Command` of the crate's
+  unit tests now starts through one helper that holds a process-wide
+  lock across `spawn`, and the test holds the lock for its whole body.
+  `closed_reader_survives_sibling_forks` runs it 300 times beside four
+  forking threads, and `unit_tests_fork_only_through_spawn_sh` requires
+  the constructor call exactly once under `src/`, inside the helper.
+  Test-only.
+
 - `boneli-acceptance` pod test
   `agent::replica_pod::no_process_reaches_the_writers` (#373) no longer
   fails on a read that lands while a plant rewrites its round count. The
