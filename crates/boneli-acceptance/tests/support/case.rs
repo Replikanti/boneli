@@ -476,9 +476,14 @@ fn within_by_identity(path: &Path, dirs: &[PathBuf]) -> bool {
 /// at it ([`case_git_dirs`]) is one of this repository's git directories
 /// ([`git_dirs`]) or beneath one, compared by device and inode; and
 /// resolved outside the target directory, every working tree, the case
-/// set and the work directory. So no case touches a forge, and a build
-/// pushes into no git directory that `git rev-parse` gives from this
-/// checkout.
+/// set and the work directory. So no case touches a forge, and no case's
+/// git or common directory is one of those `git rev-parse` gives from
+/// this checkout or beneath one. Known limit: what lies inside the case's
+/// own git directory is not followed, so a case repository whose `refs`
+/// or `objects` are links into this repository's git directory (git's
+/// `contrib/workdir/git-new-workdir` layout, or a bare-looking directory
+/// with such links) passes, and a push there writes into this
+/// repository; an operator has to build such a directory.
 pub fn repository_rule(url: &RepoUrl, outside: &Outside) -> Result<PathBuf, RepoRule> {
     let path = url
         .as_str()

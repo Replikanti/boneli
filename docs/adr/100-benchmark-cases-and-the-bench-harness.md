@@ -1673,7 +1673,12 @@ test with private inputs named by variables, run by no workflow.
   one, compared by device and inode (tested: a plain clone, a linked
   worktree, a bare clone with worktrees, a separate git directory,
   `GIT_DIR`; as case paths a link, a bind mount, a `.git` gitfile and a
-  `.git` link, a `commondir`, a moved linked worktree), resolved outside the target directory,
+  `.git` link, a `commondir`, a moved linked worktree; known limit: what
+  lies inside the case's own git directory is not followed, so `refs` or
+  `objects` linked into this repository's git directory, as git's
+  `contrib/workdir/git-new-workdir` builds them or in a bare-looking
+  directory, pass, and a push there writes into this repository; an
+  operator has to build such a directory), resolved outside the target directory,
   every working tree, the case set and the work directory. The build
   reads each case once (`check_case`): the repository rule judges the
   case `BuildCase` then builds, so a case rewritten between two reads is
@@ -2083,9 +2088,10 @@ test with private inputs named by variables, run by no workflow.
   resolution), each failing a test, and review run 2 and QA's recheck
   eight more (the git directories resolved at the case path, the scan of
   a triage after questions, the echo compare), each failing a test but
-  one that cannot change the outcome (dropping `--git-dir`, which always
-  lies inside the common directory); the pull request lists each with
-  the tests that failed.
+  one that cannot change the outcome (dropping `--git-dir`: a git
+  directory outside its common directory, as a `commondir` layout makes
+  one, is refused through that common directory, where its branches are
+  written); the pull request lists each with the tests that failed.
   The ADR is accepted on both `oci-acceptance` legs of that pull request
   (run 50702559199): `case::fixture_end_to_end` and the three
   `case::files::` tests passed on x86_64 and on arm64.

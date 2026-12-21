@@ -3643,9 +3643,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   numbers' ids to a private report in the work directory;
   `support::case` holds its rules, the case rigs (`PodCaseRigs`) and the
   root. The case repository rule refuses a case path that is, lies
-  beneath, or resolves in git to one of the git directories `git
-  rev-parse` gives from this checkout, compared by device and inode,
-  and judges the same read of the case that `BuildCase` builds. `case::fixture_end_to_end`
+  beneath, or whose git or common directory is or lies beneath one of
+  the git directories `git rev-parse` gives from this checkout, compared
+  by device and inode (a case git directory whose `refs` or `objects`
+  link into this repository is a known limit), and judges the same read
+  of the case that `BuildCase` builds. `case::fixture_end_to_end`
   in the sandbox target builds five synthetic cases three times and runs
   two oracle rounds, the decoy and questions controls and three scripted
   measured rounds over them on the real verifier and pods;

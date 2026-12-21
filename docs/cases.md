@@ -364,7 +364,12 @@ gives from this checkout (`GIT_DIR` included) or beneath one, compared
 by device and inode. So a bare clone that this checkout is a worktree
 of, a separate git directory, another name or a bind mount of one, a
 `.git` gitfile or link to one, a `commondir` naming one and a linked
-worktree moved elsewhere count too.
+worktree moved elsewhere count too. What lies inside the case's own git
+directory is not followed: a case repository whose `refs` or `objects`
+are links into this repository's git directory (git's
+`contrib/workdir/git-new-workdir` layout, or a bare-looking directory
+with such links) passes the rule, and the build's push writes into this
+repository. Do not name such a directory as a case repository.
 The build reads each case once: the repository rule and `BuildCase`
 judge the same bytes, so a `case.toml` rewritten while an earlier case
 builds is not built from a repository no rule saw. The repository must hold the
