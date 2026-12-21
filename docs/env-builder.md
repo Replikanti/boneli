@@ -118,16 +118,20 @@ templates are `PLANT_TEMPLATES` in `boneli-app` (`node:test` and
 (`PlantTemplates::guard`): for each suite of such a runner the builder
 opens a third plant pod, P3, whose twelve runs give known answers only
 under the guard of ADR-077 D4, and J11 refuses a configuration whose
-guard misses one, naming the rule (ADR-105, proposed; #349). Until
-ADR-105 is accepted a jest repository is onboarded by an operator
-configuration, and only a request that lists `JEST` itself (the jest
-fixture's rows) judges with it. Each runner also says how its report
+guard misses one, naming the rule (ADR-105, proposed; #349). A plant
+cannot prove from inside the test's process that a file runs in a jest
+worker: a parent that forks jest, or a setup file that hands the plants
+another `process`, passes the worker case in band (ADR-105 known limit
+3). Until #397 proves it from outside that process, a jest repository is
+onboarded by an operator configuration, and only a request that lists
+`JEST` itself (the jest fixture's rows) judges with it. Each runner also says how its report
 names a case (`ReportNames`: jest-junit's `a b name`, with a leading
 space at the top level), whether its default test names take
 dotfiles (`dot_names`, jest only), whether a symlink or a gitlink with
 such a name is a test file (`links`, not under jest) and whether it
 crawls with jest's haste map (`haste`: no file below `.git`, `.hg` or
-`.sl`, none whose name holds no `.`). A plan for a
+`.sl`; a name without a `.` is listed, since jest lists one under `""`
+in `moduleFileExtensions`, ADR-105 D5). A plan for a
 runner the request does not offer, a suite without a plan or with two,
 refuses the attempt before the prepare, with feedback.
 
@@ -237,9 +241,14 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
   for jest's next message that is not the next file), so a slow
   `afterEach`, `afterAll` or environment `teardown` of the repository,
   or a baseline without `--workerIdleMemoryLimit`, does not change an
-  answer. The unarmed runs must report the
-  todo case skipped and the worker and crawler cases passed (and the
-  first, a suite run, green); the todo by its name must be skipped; an
+  answer. The crash plant ends its worker through `process.reallyExit`,
+  which runs no `exit` handler, so a setup file that rewrites
+  `process.exitCode` cannot hide the crash from a guard short of rule
+  (3a) (STOP 2 of #349), and it does so at its file's top level, so a
+  `reallyExit` replaced only while a case runs cannot hide it either
+  (review run 1 of #389; ADR-105 known limit 4). The unarmed runs must report the todo case
+  skipped and the worker and crawler cases passed (and the first, a
+  suite run, green); the todo by its name must be skipped; an
   armed crash case must not pass; the idle, late and restart runs must
   not be green and must hold no failed or errored case, so their red is
   the guard's and not a test's; and no guard case may run twice in a

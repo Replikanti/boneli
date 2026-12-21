@@ -422,7 +422,8 @@ timeout; the whole test took 48.4 and 46.4 minutes.
   configuration that sets two non-default keys, because `JEST` is not
   offered to the agent (D7). It is closed by #349, which decides how an
   agent's or an operator's jest configuration is proven before jest is
-  offered.
+  offered. (Closed by ADR-105 D4: the guard file's self-link makes such a
+  configuration run the guard cases twice, which J11 refuses as `Link`.)
 - **Report names.** jest-junit 17.0.0 under ADR-077 D2's settings names a
   case `{classname} {title}` with one space between ancestors: the
   suites above a case and its own name joined by one space, and at the
@@ -465,7 +466,11 @@ counted runs equal to the sound row's (`no_guard`, `Expect::Hazard`; the
 day the builder refuses it, the row fails and is turned around). #349
 decides how the builder proves an agent's jest configuration carries the
 guard; only then is `jest` offered. Until then a jest repository is
-onboarded by an operator configuration.
+onboarded by an operator configuration. (ADR-105: pod P3's known
+answers and J11 prove the guard, and the `no_guard` row is refused by
+J11 `Todo`; `JEST` stays out of `PLANT_TEMPLATES`, since no plant can
+prove rule (2) from inside the test's process, ADR-105 known limit 3;
+the offer is #397.)
 
 ### D8. P2's single run is refused for the file's failure alone (operator, 2026-12-18)
 
@@ -553,8 +558,8 @@ P2's baseline (J4) and P2's plant file included. The verdict, the
 - `replica::twenty` takes about four and a half minutes more per leg
   (D5, measured).
 - The env builder can judge a jest configuration with jest's templates
-  (D6), but does not offer jest to an agent until #349 (D7); the row on
-  the jest fixture runs in `oci-acceptance` on both legs.
+  (D6), but does not offer jest to an agent until #349 (D7; now #397, by
+  ADR-105); the row on the jest fixture runs in `oci-acceptance` on both legs.
 - A jest repository of more than 512 test files cannot be built by the
   agent (D6); Twenty is one.
 - A P2 single run refused for the file's own failure alone counts as

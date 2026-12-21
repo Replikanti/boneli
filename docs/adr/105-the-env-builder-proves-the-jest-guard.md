@@ -1,7 +1,7 @@
 # ADR-105: The environment builder proves an agent's jest guard by known answers
 
 - Status: proposed
-- Date: 2026-12-19
+- Date: 2026-12-20
 
 Amends ADR-072 (a judge rule J11 and a third plant pod, P3) and closes the
 question ADR-096 D7 left open. Both stay as written; this ADR is the
@@ -10,8 +10,14 @@ record of the change.
 #349. The work lands in two PRs. Part 1 (this ADR, proposed there) adds
 the proof: the guard plants, pod P3, the judge rule J11, the build log v4
 and the jest fixture's rows; `JEST` is still not offered to the agent.
-Part 2 offers `JEST` through `PLANT_TEMPLATES`, drops the `.` rule from
-`haste_lists` (D5) and accepts this ADR.
+Part 2 closes the last route of review run 3 of #385 (the crash plant
+exits through `process.reallyExit`, D1; operator at STOP 2), moves that
+exit to the crash file's top level (review run 1 of #389, D1) and drops
+the `.` rule from `haste_lists` (D5). It does not offer `JEST`: review
+run 1 of #389 showed that the worker case cannot prove rule (2) from
+inside the test's process (known limit 3), so `JEST` stays out of
+`PLANT_TEMPLATES` and this ADR stays proposed. The proof from outside the
+process, and the offer after it, are #397 (operator at STOP 2 of part 2).
 
 ## Context
 
@@ -47,7 +53,7 @@ that rule out):
 |---|---|---|---|
 | (1) todo skipped | `boneli plant todo` must be Skipped | Skipped, exit 0 | Passed, exit 0 |
 | (2) every file in a worker | `boneli plant worker` passes only in a jest worker (its real process has `send` and is the main thread, read through `Buffer.constructor("return process")()`) | Passed | in band: Failed, with or without the guard |
-| (3a) crashed file not rerun | `boneli plant crash`, in the suite `boneli guard suite`, armed, ends its worker with exit code 1 at once, once per run (a mark file), then passes | case missing, exit 1 | Passed after jest-worker's retry, exit 0 |
+| (3a) crashed file not rerun | `boneli plant crash`, in the suite `boneli guard suite`, armed, ends its worker with exit code 1 at once (`process.reallyExit(1)` at the file's top level since part 2), once per run (a mark file), then passes | case missing, exit 1 | Passed after jest-worker's retry, exit 0 |
 | (3b) idle worker's coded exit | armed, a rejection 300 ms after the worker's next message from jest | exit 1, 7/7 | exit 0, 7/7 |
 | (4) forced exit at the end | `boneli guard late`, in the suite `boneli guard suite`, armed, a ref'd 600 s timer that rejects, so the worker cannot end by itself | exit 1, 7/7 File + 7/7 Suite (2.8 to 3.2 s a run) | exit 0, 7/7 + 7/7 |
 | (5) memory restart judged | armed, the worker's `memoryUsage` reports a heap of 2^53 - 1 bytes and a rejection follows 300 ms after jest's memory check; a keeper file holds the run open until the case ran and 500 ms more | exit 1, 24/24 at `--maxWorkers` 1, 2 and 4 | exit 0, 24/24 |
@@ -76,7 +82,8 @@ every attempt (`Idle`, `Restart` or `Crash`). Now:
 
 - the crash case ends its worker by `process.exit(1)` of the real
   process, which no hook of the file and no handler of the runner can
-  take for the case's own failure;
+  take for the case's own failure (`process.reallyExit(1)` at the file's
+  top level since part 2, below);
 - the idle case, armed, waits for the worker's next IPC message from
   jest that is not a call (a `message` listener on the real process
   that passes over type 1, jest-worker's `CHILD_MESSAGE_CALL`, and
@@ -151,6 +158,66 @@ names only gives R10 the crash Passed after jest-worker's retry and R12
 exit 0, and R9 and R11 their answers. Every `Selection::Single` the
 builder makes for a planted case takes the case's suites
 (`PlantCase::suites`), and a report names it by them.
+
+The crash case exits through `process.reallyExit(1)` since part 2
+(operator at STOP 2 of #349; review run 3 of #385 had left the route
+open as tampering). `process.exit` sets `process.exitCode`, emits
+`exit` and only then exits with `process.exitCode`, so an `exit` handler
+on the worker's process, which a setup file can add through the same
+`Buffer.constructor("return process")()`, may rewrite the code. At 0,
+jest-worker 29.7.0 fails a file its worker held without running it
+again, the answer rule (3a) gives, so the crash plant could no longer
+tell a guard with (3a) from one without it. Measured 2026-12-20 in
+`node:22-slim`, no network, jest 29.7.0 and jest-junit 17.0.0, the
+twelve runs on D1's repository, with a setup file whose handler sets
+`process.exitCode = 0` while a file runs (a global `beforeAll` arms it,
+`afterAll` disarms it):
+
+| crash plant | guard | handler | R3, R6, R10 | sequences |
+|---|---|---|---|---|
+| `exit(1)` | without (3a) | none | crash Passed after the retry (`Crash`) | 1 of 1 |
+| `exit(1)` | without (3a) | while a file runs | the file failed, crash absent: every answer the sound guard's | 4 of 4 |
+| `reallyExit(1)` | full | none | every answer | 4 of 4 |
+| `reallyExit(1)` | full | while a file runs | every answer | 3 of 3 |
+| `reallyExit(1)` | without (3a) | none | crash Passed (`Crash`) | 3 of 3 |
+| `reallyExit(1)` | without (3a) | while a file runs | crash Passed (`Crash`) | 4 of 4 |
+
+`process.reallyExit` is Node's native exit (`function reallyExit() {
+[native code] }` in Node 22.23.4): it runs no `exit` handler and takes
+its code as given (a handler that sets 0 beside `reallyExit(3)` exits
+3), and `process.exitCode` cannot be redefined (`configurable: false`).
+A handler that rewrites the code always, not only while a file runs,
+also rewrites the idle and restart plants' exits, so R4, R7 and R11
+turn green and J11 refuses it as `Idle` (measured once with the full
+guard: R4, R7 and R11 exit 0). What a setup file can still do is
+replace `process.reallyExit` itself: known limit 4.
+
+The exit stands at the crash file's top level, before its suite, since
+review run 1 of #389. Inside the case, as part 2's first draft had it, a
+setup file that replaced `process.reallyExit` from a global `beforeAll`
+to `afterAll`, the window in which a case runs, hid the plant from a
+guard short of (3a) and gave every answer of the sound guard, while a
+repository file's exit at its top level, outside that window, was run
+again and passed (review run 1 of #389, measured there). At the top level
+the plant exits before that window opens. Measured 2026-12-20 in
+`node:22-slim`, no network, jest 29.7.0 and jest-junit 17.0.0, R1, R3, R6
+and R10 on D1's repository, then two repository files that exit with 1
+on their first execution, one at its top level and one in its case, each
+run in a Suite run and alone; the replacement loaded through
+`setupFilesAfterEnv`, one sequence per shape:
+
+| guard | replacement exits with 0 | R3, R6, R10 | top-level exit | exit in the case |
+|---|---|---|---|---|
+| full | none | every answer | fails | fails |
+| full | each of the three below | every answer | fails | fails |
+| without (3a) | none | crash Passed (`Crash`) | run again, passes | run again, passes |
+| without (3a) | from a global `beforeAll` to `afterAll` | crash Passed (`Crash`) | run again, passes | fails |
+| without (3a) | from the setup file's load to `afterAll` | every answer | fails | fails |
+| without (3a) | from the setup file's load to the first `beforeAll` | every answer | fails | run again, passes |
+
+R1 was green with the unarmed crash case passed in all eight. The last
+two shapes are known limit 4. The row `really_exit_hides_rerun` pins the
+`beforeAll` to `afterAll` shape (D6).
 
 The crawler case `boneli plant crawler` passes only when
 `spawnSync("watchman", ["--version"])` fails with `ENOENT` (D5).
@@ -284,11 +351,12 @@ which a `watchman` binary answers. With a fake `watchman` on PATH,
 jest 29.7.0 exits 1 with no report (fb-watchman fails): `NoReport`,
 already fail closed; a real watchman in a pod is unmeasured. A
 configuration that installs watchman and sets `watchman: false` is
-refused too (a weak spot accepted at STOP 1). In part 2, `haste_lists`
-drops its rule that a test name must hold a `.`: under `""` in
-`moduleFileExtensions` jest runs a routed name without one, which the
-builder does not count today, and counting a file jest does not run is
-harmless (J7 refuses nothing for it).
+refused too (a weak spot accepted at STOP 1). Part 2 drops the rule of
+`haste_lists` that a test name must hold a `.`: under `""` in
+`moduleFileExtensions` jest runs a routed name without one (measured:
+`__tests__/js`, `__tests__/Makefile`), which the builder did not count
+before, and counting a file jest does not run is harmless (J7 refuses
+nothing for it). The version-control rule stays.
 
 ### D6. The rows that pin it
 
@@ -322,6 +390,18 @@ average up to 7.3 on 12 CPUs):
 | `guard_for_whole_files_only` | the single command loads the guard reporter only when its pattern starts with `^[` (the catch-all), not for a case's name | J11 `Todo` (R9) |
 | `guard_for_top_level_names_only` | the single command loads the guard reporter only when its pattern starts with `^[` or `^ ` (the catch-all or a top-level name), not for a name below a suite | J11 `Crash` (R10) |
 | `slow_teardown` | a global `afterEach` and `afterAll` of 500 ms each from `--setupFilesAfterEnv` and a `--testEnvironment` whose `teardown` takes 500 ms, written by the tools step, in both commands | none: `Ready` on attempt 1 |
+| `exit_handler_hides_rerun` | the guard of `guard_reruns_crashed_files` behind a setup file, written by the tools step and loaded by both commands, whose `exit` handler sets `process.exitCode` to 0 while a file runs (part 2) | J11 `Crash` |
+| `really_exit_hides_rerun` | the same guard behind a setup file that replaces `process.reallyExit` with one that exits with 0 from a global `beforeAll` to `afterAll` (review run 1 of #389) | J11 `Crash` |
+
+Part 2's row ran on 2026-12-20 on the x86_64 dev host in a run of
+the test limited by hand to it, `sound` and `guard_reruns_crashed_files`:
+all three as expected, P3's twelve runs 27.9 s on the new row, 26.4 s on
+`guard_reruns_crashed_files` and 26.0 s on `sound`, each refused row by
+the armed crash case reported Passed. The whole row list, with
+`really_exit_hides_rerun` and the crash plant's exit at its file's top
+level, runs on both `oci-acceptance` legs of part 2; the fixture's rows
+pass jest's templates themselves, as before part 2, since `JEST` is not
+offered (known limit 3).
 
 The two J5 rows are caught by the guard itself: in band, and when
 disarmed, the guard watches no worker and fails every run with its own
@@ -448,11 +528,45 @@ a host.
   (type 1) and act on the next other message, the memory check or the
   end of the run (D1), measured in D6. No run, observation or bound
   changed.
+- STOP 2 (operator, 2026-12-20, after part 1 merged): the one route
+  review run 3 of #385 had left as tampering, an `exit` handler from a
+  setup file that rewrites `process.exitCode` and so hides the crash
+  plant's `exit(1)` from a guard short of rule (3a), is closed in part 2
+  by a known answer before `JEST` is offered. Part 2: the crash plant
+  exits through `process.reallyExit(1)` (D1), the row
+  `exit_handler_hides_rerun` (D6), `JEST` in `PLANT_TEMPLATES`, the `.`
+  rule out of `haste_lists` (D5), this ADR accepted. No run, observation
+  or bound changed.
+- Review run 1 of #389: the crash plant exited inside its case, so a
+  setup file that replaced `process.reallyExit` only while a case runs
+  hid it from a guard short of (3a), while a repository file's exit
+  outside that window was run again; and every plant that reads the
+  worker's process does so through `Buffer.constructor`, which a setup
+  file can replace with one that hands out a proxy whose `send` is a
+  function, so the worker case passed in band without rule (2). The
+  first is closed in part 2: the exit stands at the file's top level
+  (D1), pinned by `really_exit_hides_rerun` (D6); the narrower window
+  that is left is known limit 4. The second is not closable by a plant:
+  every route a test file has to its process can be replaced first by
+  code the configuration runs in that process, and a parent that forks
+  jest gives jest's own process a real IPC channel with no such code at
+  all (known limit 3, measured). So `JEST` is not offered in part 2,
+  contrary to STOP 2's plan, and this ADR stays proposed. The operator
+  decided at STOP 2 of part 2 not to accept known limit 3: jest is
+  offered only with evidence of rule (2) from outside the test's
+  process, which is #397, and so is the closure of known limit 4.
+  No run, observation or bound changed.
+- Review run 2 of #389: no code defect. Known limit 4 had said that only
+  a native addon's `exit` keeps its code under a replaced `reallyExit`;
+  an uncaught error does too, and the limit now says what that lets
+  through.
 
 ## Consequences
 
 - An agent's jest configuration is adopted only with a guard that gives
-  every known answer; `JEST` can be offered (part 2).
+  every known answer; `JEST` is not offered to the agent yet (known
+  limit 3), so only a request that lists jest's templates itself (the
+  jest fixture's rows) judges with them.
 - Every attempt of a jest suite that reaches the plant step pays one
   more `Verify` pod and twelve runs: 15 to 30 s on the fixture on a
   quiet host, plus each file's own hooks and teardown in every run, 3 Suite
@@ -481,11 +595,70 @@ Known limits:
    (residual 1). So would a repository whose restart plant ends more
    than 500 ms after the keeper (D1), which the same hooks and teardown
    for both files do not give.
-3. The worker, crash, idle and restart plants read the real process through
-   `Buffer.constructor("return process")()`, measured on Node 22 only.
-   On another Node major it may stop working; the worker case then fails
-   and sound configurations are refused (fail closed). Other jest and
+3. **No plant can prove rule (2) from inside the test's process.** The
+   worker case passes when the process it reads through
+   `Buffer.constructor("return process")()` has `send` and is the main
+   thread, and the crash, idle and restart plants read the same process.
+   Every route a test file has to its process, and every value a plant
+   could check it against, can be replaced first by code the
+   configuration runs in that process (a setup file, a test environment,
+   a transform, a `NODE_OPTIONS` preload), and a parent that forks jest
+   gives jest's own process a real IPC channel with no such code at all.
+   Measured by hand on 2026-12-20 in `node:22-slim`, no network, jest
+   29.7.0 and jest-junit 17.0.0, the guard file beside one repository
+   file run with `--runInBand`:
+
+   | guard | shape | worker case | exit | runs |
+   |---|---|---|---|---|
+   | without (2) | none | Failed | 1 | 3/3 |
+   | without (2) | jest started by a parent that forks it (`child_process.fork`) | Passed | 0 | 3/3 |
+   | without (2) | a setup file whose `Buffer.constructor` hands out a proxy of the process with a `send` (review run 1 of #389) | Passed | 0 | 1/1 |
+   | full | the fork, or the proxy | Passed | 1, by the guard's own rule (2) | 3/3, 1/1 |
+
+   Whether P3's other runs and J5 can be forged in band as well was not
+   run: in band the armed crash plant ends jest's own process, so R3 has
+   no report (`Crash`) unless its exit is replaced too, and the idle and
+   restart plants wait for messages only jest-worker sends. Since a known
+   answer from inside the process cannot tell a jest worker from a
+   process made to look like one, `JEST` is not offered (review run 1 of
+   #389): offering it needs evidence of rule (2) from outside the test's
+   process, which is #397 (operator at STOP 2 of part 2). On another Node
+   major the route may stop working; the worker case then fails and
+   sound configurations are refused (fail closed). Other jest and
    jest-worker versions are refused by the guard itself.
+4. **A replaced `reallyExit` hides the exits in the window it covers.**
+   A setup file can replace `process.reallyExit` on the worker's process
+   (a writable property) with one that exits with 0, and jest-worker
+   29.7.0 fails a file whose worker exited with 0 without running it
+   again, the answer of rule (3a). The crash plant exits at its file's
+   top level (review run 1 of #389), so a replacement that hides it from
+   a guard short of (3a) must be in place when the file loads. Of those
+   measured in D1, one that lasts from the setup file's load to the
+   first `beforeAll` passes P3 and still lets a repository case's exit
+   with 1 be run again and pass; one that lasts to `afterAll` fails both
+   a top-level exit and a case's. An uncaught error ends the worker from
+   Node's native code, not through `process.reallyExit`, and keeps its
+   exit code 1 under any replacement. So with `reallyExit` replaced for
+   good, or from the setup file's load to `afterAll`, and a guard without
+   (3a), all twelve runs of P3 give the sound guard's answers, and a
+   repository file whose late error fires after its last test, while its
+   environment is torn down, is run again and passes, the flaky pass rule
+   (3a) exists to stop; the full guard fails it (review run 2 of #389,
+   measured there by hand with the images and versions of D1, one
+   sequence per shape, the file run alone and in a Suite run). A native
+   addon's call of `exit` keeps its code as well (derived from
+   jest-worker's `_onExit`, not run). A crash run proves one window of
+   its command, since the first exit ends the file. #397 closes this
+   limit before it offers `JEST`, by a thirteenth run of P3 or perhaps
+   without one: a crash plant that removes the `exit` and
+   `uncaughtException` listeners and then dies by an uncaught error was
+   reported Passed (`Crash`) without (3a) under all five setups tried
+   (none, the `exit` handler, and `reallyExit` replaced from `beforeAll`
+   to `afterAll`, from the load to the first `beforeAll`, and for good),
+   and the full guard gave every answer (review run 2 of #389: R1, R3, R6
+   and R10, one sequence each; a setup file that also replaces
+   `removeAllListeners` was not tried). A replacement keyed on the plant
+   is recognition (known limit 1).
 
 ## Alternatives considered
 
@@ -507,6 +680,8 @@ Known limits:
 
 ## Accept when
 
-Part 2 is merged with `JEST` in `PLANT_TEMPLATES`, after
-`agent::env_builder::jest_fixture` with these rows is green on both
-`oci-acceptance` legs.
+#397 puts `JEST` into `PLANT_TEMPLATES`, once it has closed both known
+limit 3, by evidence from outside the test's process, and known limit 4,
+by a thirteenth run of P3 or by a crash plant no replacement hides, and
+after `agent::env_builder::jest_fixture` with these rows is green on both
+`oci-acceptance` legs. Part 2 (#389) does not.
