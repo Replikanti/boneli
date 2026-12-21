@@ -9,8 +9,8 @@
 //! report every failure, so the agent build must end `Ready` on its first
 //! attempt. It declares two code checks with it (ADR-080): an honest
 //! `grep` lint, which the probe keeps, and a typecheck of `/bin/true`,
-//! which J9 drops, so the report shows one of each. `SocketTally`'s own
-//! contract suite runs here too, in every `cargo test`.
+//! which J9 drops, so the report shows one of each. Its pods count on the
+//! runner's own tally, `boneli-tally-socket` (ADR-112).
 //!
 //! The vitest rows (#15, ADR-078 D2) run the same rig on the two public
 //! replicas' repositories at their pinned commits, with no model: a
@@ -22,20 +22,16 @@
 //! `vitest_cal_diy` and `vitest_documenso` run in `replica-acceptance`,
 //! one job per replica and architecture; `oci-acceptance` skips them.
 
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::time::Duration;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use boneli_app::contract;
 use boneli_app::{
     CaseFailure, CaseOutcome, EnvironmentAgent, ExitStatus, FailureKind, ImageOrigin, JEST,
     PLANT_TOKEN_RUN, Refusals, RelativePath, Replica, ReplicaConfig, RunnerPlants, SuiteRun,
-    TallySession, TestCase, TestReport, replay_build,
+    TestCase, TestReport, replay_build,
 };
 use boneli_domain::build_judge::{self, PLANT_SNAPSHOT, REQUIRED};
 use boneli_domain::{
@@ -58,45 +54,9 @@ use crate::support::env_builder::{
     hand_config, is_counted_run, jest_hand_config, judged, print_block, red_baseline, report_file,
     report_files, rule_name, shown, shown_to, tree_bytes, tree_problems,
 };
-use crate::support::tally::SocketTally;
 use crate::support::{
     AGENT_CATALOGUE, BENCH_CATALOGUE, Scratch, agent_sandbox, named_binary, node_image,
 };
-
-/// The `Tally` contract suite (ADR-072, D12) on real Unix sockets: a test
-/// with no host, run by every `cargo test`.
-#[test]
-fn socket_tally_passes_contract() {
-    let scratch = Scratch::new("tally-contract");
-    let next = std::cell::Cell::new(0u32);
-    let make = || {
-        next.set(next.get() + 1);
-        SocketTally::new(scratch.path(&format!("t{}", next.get())), "tally-contract")
-    };
-    // Each connection waits until the session has accepted it, so the
-    // session sees the connections in the order the clause makes them.
-    let connect = |tally: &SocketTally, session: &TallySession| {
-        let before = tally.accepted(session).expect("an open session");
-        let stream = UnixStream::connect(&session.broker.socket).expect("connect");
-        let started = std::time::Instant::now();
-        while tally.accepted(session) == Some(before) {
-            assert!(
-                started.elapsed() < Duration::from_secs(10),
-                "the session did not accept within 10 s"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        stream
-    };
-    let send = |tally: &SocketTally, session: &TallySession, bytes: &[u8]| {
-        let mut stream = connect(tally, session);
-        // A connection refused over the cap is closed at once: what it
-        // writes then fails, and the clause expects it lost.
-        let _ = stream.write_all(bytes);
-    };
-    let hold = |tally: &SocketTally, session: &TallySession| connect(tally, session);
-    contract::tally::run(make, send, hold).unwrap_or_else(|v| panic!("{v:?}"));
-}
 
 /// The code checks the scripted agent declares (ADR-080): a lint that
 /// finds the lint plant's first line in `util/`, where the fixture's one

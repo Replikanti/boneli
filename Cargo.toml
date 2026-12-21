@@ -52,3 +52,4 @@ boneli-replica-toml = { path = "crates/boneli-replica-toml" }
 boneli-cases-toml = { path = "crates/boneli-cases-toml" }
 boneli-verifier-replica = { path = "crates/boneli-verifier-replica" }
 boneli-egress-process = { path = "crates/boneli-egress-process" }
+boneli-tally-socket = { path = "crates/boneli-tally-socket" }

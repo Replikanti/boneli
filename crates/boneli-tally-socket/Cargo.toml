@@ -1,0 +1,28 @@
+[package]
+name = "boneli-tally-socket"
+description = "Boneli adapter: the Tally port on Unix sockets, one socket and one reading thread per session in the runner (ADR-072 D12, ADR-112)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The `Tally` port this crate adapts and its bounds (ADR-072, D12). An
+# adapter depends on the core; no external edge.
+boneli-app.workspace = true
+# `poll`, `receive` and `inline_out_of_band`: one wait over every
+# connection, reads that take out-of-band bytes in line and close any
+# passed descriptor at once (ADR-112, D1). A support crate, no new
+# external edge, and no `unsafe` here.
+boneli-sys.workspace = true
+
+[dev-dependencies]
+# `send_out_of_band` and `send_with_descriptor` behind `test-seam`: the
+# tests send what a hostile pod sends, and only boneli-sys may hold the
+# `unsafe` that takes. Resolver 3 keeps the feature out of normal builds.
+boneli-sys = { workspace = true, features = ["test-seam"] }

@@ -29,9 +29,9 @@ ports (ADR-072, D8 and D9):
 - **`Tally`**: a Unix socket per counted run that the planted cases write
   a line to on every execution, so a rerun the agent's command makes is
   counted outside the pod (ADR-072, D12). The production adapter is
-  #32's; the live acceptance has a test adapter
-  (`tests/support/tally.rs`, `SocketTally`) that passes the port's
-  contract suite.
+  `boneli-tally-socket` (`UnixTally`, ADR-112 D1): a socket and a thread
+  per session in the runner, with a byte cap per session and a bounded
+  `close`; the live acceptance and the scripted rows run on it.
 - **`BuildStore`**: the build logs, `FsStore` of `boneli-store-fs`
   (ADR-072, D10).
 - **`Evidence`**, a **`Clock`** and **`Ids`**.

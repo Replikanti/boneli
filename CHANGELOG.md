@@ -3703,9 +3703,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   nothing; a refused key is a `config.error` naming
   `forge.github.key_file`. `docs/cli.md` and `docs/forge-github.md`,
   "The CLI's keys".
+- `boneli-tally-socket` (ADR-112 D1, proposed; #339 part 1): `UnixTally`,
+  the production adapter of the `Tally` port. One socket `t<n>.sock` and
+  one reading thread per session in a private directory the runner
+  names (paths up to 107 bytes, an existing path refused and left as it
+  was); every connection read through `boneli_sys::init::receive` with
+  out-of-band bytes in line and passed descriptors closed; D12's line and
+  connection bounds; a cap of 16,777,216 bytes per session, past which
+  every connection and the listener close and the record is incomplete;
+  `close` bounded at 5,000 + 1,000 ms, after which the record is the lines
+  read so far, marked incomplete; nothing ever written to a connection.
+  The `Tally` contract suite and fourteen adapter tests run in every
+  `cargo test`. `boneli_sys::init` gains `send_out_of_band` and
+  `send_with_descriptor` behind `test-seam`.
 
 ### Changed
 
+- `boneli-acceptance` (#339 part 1): the env builder's rig counts on
+  `UnixTally` of `boneli-tally-socket`; the test adapter `SocketTally` is
+  removed, and `support/tally.rs` keeps only the rig's socket directory.
+  `oci-acceptance` runs on every PR that touches
+  `crates/boneli-tally-socket/**`.
 - `[base] upstream` (ADR-100 D2, #16 part 5): the owner may hold `.`
   (not at either end), as GitLab groups and Gitea or Forgejo owners may,
   and an owner holding one of the leak scan's forge hosts in any ASCII

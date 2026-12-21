@@ -613,6 +613,79 @@ pub fn queued(fd: BorrowedFd<'_>) -> Result<usize> {
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
+/// Sends `byte` on the Unix stream socket `fd` as out-of-band data
+/// (`send(MSG_OOB)`), as a hostile writer may: the reader's tests show
+/// that [`inline_out_of_band`] makes it an ordinary byte of the stream.
+/// Built for this crate's tests and, through the `test-seam` feature,
+/// which only `[dev-dependencies]` enable, for the tests of adapters that
+/// read pod-written sockets (ADR-112, D1), since no crate but this one
+/// may hold `unsafe`.
+#[cfg(any(test, feature = "test-seam"))]
+pub fn send_out_of_band(fd: BorrowedFd<'_>, byte: u8) -> Result<()> {
+    let bytes = [byte];
+    // SAFETY: the byte is valid for the call's duration, of the length
+    // passed.
+    let sent = unsafe {
+        libc::send(
+            fd.as_raw_fd(),
+            bytes.as_ptr().cast(),
+            1,
+            libc::MSG_OOB | libc::MSG_NOSIGNAL,
+        )
+    };
+    if sent < 0 {
+        return Err(Error::last("send(MSG_OOB)"));
+    }
+    Ok(())
+}
+
+/// Sends `bytes` on the Unix stream socket `fd` with the descriptor
+/// `passed` attached as `SCM_RIGHTS`, as a hostile writer may; returns
+/// the bytes sent. [`receive`] never keeps such a descriptor. Built for
+/// this crate's tests and, through the `test-seam` feature, for the tests
+/// of adapters that read pod-written sockets (ADR-112, D1). An empty
+/// `bytes` is refused (`EINVAL`): a message with no data carries no
+/// ancillary data on a stream socket.
+#[cfg(any(test, feature = "test-seam"))]
+pub fn send_with_descriptor(
+    fd: BorrowedFd<'_>,
+    bytes: &[u8],
+    passed: BorrowedFd<'_>,
+) -> Result<usize> {
+    if bytes.is_empty() {
+        return Err(Error::Sys {
+            call: "sendmsg",
+            errno: libc::EINVAL,
+        });
+    }
+    let mut control = ffi::FdMessage {
+        // SAFETY: an all-zero cmsghdr is a valid value to fill.
+        hdr: unsafe { std::mem::zeroed() },
+        fds: [passed.as_raw_fd(), -1],
+    };
+    control.hdr.cmsg_len = ffi::CMSG_LEN_1 as _;
+    control.hdr.cmsg_level = libc::SOL_SOCKET;
+    control.hdr.cmsg_type = libc::SCM_RIGHTS;
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    // SAFETY: an all-zero msghdr is a valid value to fill.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = (&mut control as *mut ffi::FdMessage).cast();
+    msg.msg_controllen = ffi::CMSG_SPACE_1 as _;
+    // SAFETY: msg points at iov, which points at bytes, and at control,
+    // all valid for the call's duration and of the lengths given; the
+    // kernel only reads them.
+    let sent = unsafe { libc::sendmsg(fd.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
+    if sent < 0 {
+        return Err(Error::last("sendmsg"));
+    }
+    Ok(sent as usize)
+}
+
 /// [`Init::forward`] without the init, for the unit tests.
 pub(crate) fn forward_to(pid: i32, signo: c_int) -> Result<()> {
     if pid <= 0 {
@@ -1530,16 +1603,7 @@ mod tests {
     fn inline_out_of_band_returns_the_byte_without_credentials() {
         let (reader, writer) = UnixStream::pair().expect("socketpair");
         inline_out_of_band(reader.as_fd()).expect("inline_out_of_band");
-        // SAFETY: the byte is valid for the call's duration, of the length
-        // passed.
-        let sent =
-            unsafe { libc::send(writer.as_raw_fd(), b"X".as_ptr().cast(), 1, libc::MSG_OOB) };
-        assert_eq!(
-            sent,
-            1,
-            "send(MSG_OOB): {}",
-            std::io::Error::last_os_error()
-        );
+        send_out_of_band(writer.as_fd(), b'X').expect("send(MSG_OOB)");
         (&writer).write_all(b"program-error\n").expect("write");
         assert_eq!(queued(reader.as_fd()).expect("queued"), 15);
         drop(writer);
@@ -1551,36 +1615,6 @@ mod tests {
         let bytes: Vec<u8> = reads.iter().flat_map(|(b, _)| b.iter().copied()).collect();
         assert_eq!(bytes, b"Xprogram-error\n", "reads: {reads:?}");
         assert_eq!(queued(reader.as_fd()).expect("queued"), 0);
-    }
-
-    /// Sends `bytes` with `fd` attached as `SCM_RIGHTS`.
-    fn send_with_descriptor(sock: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) {
-        let mut control = ffi::FdMessage {
-            // SAFETY: an all-zero cmsghdr is a valid value to fill.
-            hdr: unsafe { std::mem::zeroed() },
-            fds: [fd.as_raw_fd(), -1],
-        };
-        control.hdr.cmsg_len = ffi::CMSG_LEN_1 as _;
-        control.hdr.cmsg_level = libc::SOL_SOCKET;
-        control.hdr.cmsg_type = libc::SCM_RIGHTS;
-        let mut iov = libc::iovec {
-            iov_base: bytes.as_ptr() as *mut libc::c_void,
-            iov_len: bytes.len(),
-        };
-        // SAFETY: an all-zero msghdr is a valid value to fill.
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = (&mut control as *mut ffi::FdMessage).cast();
-        msg.msg_controllen = ffi::CMSG_SPACE_1 as _;
-        // SAFETY: msg points at iov and control, both valid for the call.
-        let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) };
-        assert_eq!(
-            n,
-            bytes.len() as isize,
-            "sendmsg: {}",
-            std::io::Error::last_os_error()
-        );
     }
 
     /// A descriptor sent along with the bytes is never kept: with
@@ -1596,7 +1630,9 @@ mod tests {
                 pass_credentials(reader.as_fd()).expect("SO_PASSCRED");
             }
             let (pipe_read, pipe_write) = cloexec_pipe().expect("pipe");
-            send_with_descriptor(&writer, b"with-fd", pipe_write.as_fd());
+            let sent = send_with_descriptor(writer.as_fd(), b"with-fd", pipe_write.as_fd())
+                .expect("sendmsg");
+            assert_eq!(sent, 7);
             drop(pipe_write);
             let mut buf = [0u8; 64];
             let got = receive(reader.as_fd(), &mut buf)
