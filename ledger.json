@@ -4258,7 +4258,7 @@
    "title": "Patch policy: cap BaseLinkMalformed violations in the stored verdict",
    "epic": null,
    "order": 168,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "e03f93f2",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4267,7 +4267,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-21T10:14:41+00:00",
+   "updated_at": "2026-12-21T10:20:05+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4306,14 +4306,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T18:51:42+00:00",
-   "issue": 32,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "cd2ea30c",
-   "note": "PR 5 #369 + docs #399 merged, ADR-106 accepted; PR 6 image policy in implementation; then PR 7 release"
-  },
   {
    "at": "2026-12-20T19:30:42+00:00",
    "issue": 15,
@@ -4705,6 +4697,14 @@
    "to": "accepting",
    "by": "0080c58f",
    "note": "PR C #395 merged. Rows 1-2 (cal-diy, documenso) scheduled after the 17:00 usage reset on 12-21 on the laptop (performance mode, dispatcher paused, quiet host). Then checkpoint STOP, draw, 18 rows, PR D."
+  },
+  {
+   "at": "2026-12-21T10:20:05+00:00",
+   "issue": 408,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "e03f93f2",
+   "note": null
   }
  ],
  "open": [
@@ -4740,7 +4740,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T10:16:19+00:00",
+ "updated_at": "2026-12-21T10:20:05+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
