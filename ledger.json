@@ -4282,7 +4282,7 @@
    "title": "Case repository rule: refuse git directories whose refs or objects link into this repository",
    "epic": null,
    "order": 169,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "17ae053c",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4291,7 +4291,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-21T10:21:24+00:00",
+   "updated_at": "2026-12-21T16:02:03+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -4306,14 +4306,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T20:07:58+00:00",
-   "issue": 32,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 6 #400 (image policy, ADR-110) review run 1 + QA; then PR 7 release"
-  },
   {
    "at": "2026-12-20T20:44:31+00:00",
    "issue": 375,
@@ -4705,6 +4697,14 @@
    "to": "implementing",
    "by": "e03f93f2",
    "note": null
+  },
+  {
+   "at": "2026-12-21T16:02:03+00:00",
+   "issue": 407,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "17ae053c",
+   "note": null
   }
  ],
  "open": [
@@ -4740,7 +4740,7 @@
   409
  ],
  "xopen": [],
- "updated_at": "2026-12-21T16:01:14+00:00",
+ "updated_at": "2026-12-21T16:02:03+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
