@@ -21,12 +21,13 @@ use boneli_app::{
     SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, Verifier, WorkspaceBytes, WorkspaceExport,
 };
 use boneli_domain::gate::{fix_gate, reproduction_gate};
-use boneli_domain::patch::patch_policy;
+use boneli_domain::patch::{MAX_TARGET, patch_policy};
 use boneli_domain::{
     BaseLink, Change, CheckStatus, Citation, CitationStatus, CodeCheckFailure, CodeCheckStatus,
-    CommitSha, Entry, EntryKind, FixCheck, FixChecks, GateFailure, GateOutcome, Misses,
-    NotConfiguredReason, Patch, PatchLimits, PatchVerdict, RunId, Sample, SwitchBasis, TestStatus,
-    UnknownCause, UnreadablePath,
+    CommitSha, Entry, EntryKind, FixCheck, FixChecks, ForbiddenClass, GateFailure, GateOutcome,
+    Misses, NotConfiguredReason, Patch, PatchLimits, PatchVerdict, PatchViolation,
+    ProtectedEverywhere, RunId, Sample, SwitchBasis, TestDisabling, TestStatus, UnknownCause,
+    UnreadablePath,
 };
 use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, unpack_tree};
 
@@ -36,7 +37,9 @@ use crate::outcome::{
     reproduces_alike,
 };
 use crate::previously_green::{Side, clean, previously_green};
-use crate::{ReplicaVerifier, VerifierConfig};
+use crate::{
+    BaseCheck, BaseProblem, CaseCounts, MAX_NAMED_VIOLATIONS, ReplicaVerifier, VerifierConfig,
+};
 
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 const OTHER: &str = "89abcdef0123456789abcdef0123456789abcdef";
@@ -15319,19 +15322,20 @@ fn input_refusals_are_the_workloads() {
         ("fix.rs", "return Err(input_refused(failure(", 'W', RULE),
         (
             "fix.rs",
+            ")?;",
+            '-',
+            "the call of `pod_b`, decided in `pod_b` below",
+        ),
+        (
+            "fix.rs",
             ".map_err(|e| replica_failure(\"runner_paths\", &e))?;",
             '-',
             PORT,
         ),
+        ("fix.rs", ".map_err(input_refused)?;", 'W', RULE),
         (
             "fix.rs",
-            "runner_paths::check(\"the reproduction test\", &test_patch, &runner).map_err(input_refused)?;",
-            'W',
-            RULE,
-        ),
-        (
-            "fix.rs",
-            "runner_paths::check(\"the fix\", &fix_patch, &runner).map_err(input_refused)?;",
+            "runner_paths::check(\"the fix\", gate.fix_patch, &runner).map_err(input_refused)?;",
             'W',
             RULE,
         ),
@@ -15369,7 +15373,7 @@ fn input_refusals_are_the_workloads() {
         ),
         (
             "fix.rs",
-            "runner_paths::check_config_names(\"the fix\", &fix_patch).map_err(input_refused)?;",
+            "runner_paths::check_config_names(\"the fix\", gate.fix_patch).map_err(input_refused)?;",
             'W',
             RULE,
         ),
@@ -15394,12 +15398,6 @@ fn input_refusals_are_the_workloads() {
         ),
         (
             "fix.rs",
-            ")?);",
-            '-',
-            "inside `excluded_runs`, which only pods B and later call",
-        ),
-        (
-            "fix.rs",
             ".map_err(|e| git_failure(\"snapshot (the base)\", &e))?;",
             '-',
             GIT,
@@ -15412,7 +15410,7 @@ fn input_refusals_are_the_workloads() {
         ),
         (
             "fix.rs",
-            "shape::snapshot_file_on_base(&file, &base_tree).map_err(input_refused)?;",
+            "shape::snapshot_file_on_base(gate.file, &base_tree).map_err(input_refused)?;",
             'W',
             RULE,
         ),
@@ -15429,7 +15427,8 @@ fn input_refusals_are_the_workloads() {
         (file, &src[start..end])
     };
     // In call order: the fetch, the body up to the first pod, and in
-    // `verify_fix` the two helpers it calls before pod B.
+    // `verify_fix` its body up to `pod_b`, then `pod_b` up to pod B with the
+    // two helpers it calls (#338: pod B is shared with the base check).
     let bodies = [
         between(
             "lib.rs",
@@ -15444,10 +15443,12 @@ fn input_refusals_are_the_workloads() {
             "let pod = replica",
         ),
         between("lib.rs", lib, "fn verify_fix(", "fix::verify("),
+        between("fix.rs", fix, "pub(crate) fn verify<", "} = pod_b("),
+        between("fix.rs", fix, "} = pod_b(", "let checks_first"),
         between(
             "fix.rs",
             fix,
-            "pub(crate) fn verify<",
+            "pub(crate) fn pod_b<",
             "let checks = declared(",
         ),
         between("fix.rs", fix, "let checks = declared(", "let commands = if"),
@@ -15468,8 +15469,8 @@ fn input_refusals_are_the_workloads() {
         between(
             "fix.rs",
             fix,
-            "\n    };\n    // A fix that changes",
-            "let ((b_checks",
+            "\n    };\n    let all = vec!",
+            "let ((outcomes",
         ),
     ];
     // A line is an exit when its code (string contents removed, so a
@@ -15572,7 +15573,8 @@ fn input_refusals_are_the_workloads() {
         out
     };
     let fetch = named("lib.rs", "fn fetch(&self", "/// A failure of one step");
-    let mut fix_sites = named("fix.rs", "pub(crate) fn verify<", "let ((b_checks");
+    let mut fix_sites = named("fix.rs", "pub(crate) fn verify<", "} = pod_b(");
+    fix_sites.extend(named("fix.rs", "pub(crate) fn pod_b<", "let ((outcomes"));
     fix_sites.extend(named("fix.rs", "fn declared<", "\n}\n"));
     fix_sites.extend(named("fix.rs", "fn commands<", "\n}\n"));
     fix_sites.extend(fetch.iter().cloned());
@@ -18021,4 +18023,1000 @@ fn without_code_status_table() {
     ]);
     assert_eq!(at(&timed, &timed), TestStatus::Passed);
     assert_eq!(both(&timed, &reproduced()), (Unknown, Unknown));
+}
+
+// ---------------------------------------------- The base check (#338) ---
+
+/// The base check on `gate`'s base and `replica`: the result and the
+/// verifier.
+fn base_check(
+    gate: &Gate,
+    replica: TreeReplica,
+) -> (
+    Result<BaseCheck, String>,
+    ReplicaVerifier<TestGit, TreeReplica, TestIds>,
+) {
+    base_check_on(gate.git(), replica)
+}
+
+fn base_check_on(
+    git: TestGit,
+    replica: TreeReplica,
+) -> (
+    Result<BaseCheck, String>,
+    ReplicaVerifier<TestGit, TreeReplica, TestIds>,
+) {
+    let v = verifier(git, replica);
+    let got = v
+        .check_base(&sha(BASE))
+        .map_err(|f| String::from(f.detail()));
+    (got, v)
+}
+
+/// A green base: the baseline and the excluded file green, both checks
+/// clean, so no problem. One pod, pod B, through `open_checked`, which runs
+/// what the gate's pod B runs and nothing else; no id is drawn.
+#[test]
+fn base_check_green() {
+    let gate = Gate::excluding();
+    let replica = gate
+        .replica()
+        .checking(&[CodeCheck::Typecheck, CodeCheck::Lint]);
+    let (got, v) = base_check(&gate, replica);
+    assert_eq!(
+        got,
+        Ok(BaseCheck {
+            green: true,
+            baseline: CaseCounts {
+                passed: 1,
+                failed: 0,
+                errored: 0,
+                skipped: 0,
+            },
+            problems: Vec::new(),
+        })
+    );
+    assert_eq!(
+        v.git.calls(),
+        vec![
+            "fetch_base",
+            "patch_between checkout-1 checkout-1",
+            "read test/excluded.test.js",
+            "snapshot checkout-1",
+            "files checkout-1",
+            "changes_between",
+        ]
+    );
+    let id = prepared();
+    let pod = ReplicaPodId::new(String::from("pod-1"));
+    let test = |run: &str, selection: Selection| Call::Test {
+        pod: pod.clone(),
+        run: String::from(run),
+        selection,
+    };
+    assert_eq!(
+        v.replica.calls(),
+        vec![
+            Call::RunnerPaths(id.clone()),
+            Call::ExcludedFiles(id.clone()),
+            Call::CodeChecks(id.clone()),
+            Call::CheckCommands(id.clone()),
+            Call::OpenChecked {
+                prepared: id,
+                workspace: gate.b(),
+            },
+            Call::Checked {
+                pod: pod.clone(),
+                check: CodeCheck::Lint,
+            },
+            Call::Checked {
+                pod: pod.clone(),
+                check: CodeCheck::Typecheck,
+            },
+            Call::Export(pod.clone()),
+            test("verify-baseline", Selection::Baseline),
+            test("verify-excluded-0", file_of(EXCLUDED)),
+            Call::Close(pod),
+        ]
+    );
+    assert!(v.ids.drawn().is_empty());
+    // Without a declared check: `open`, a `Verify` pod with no broker.
+    let gate = Gate::new();
+    let (got, v) = base_check(&gate, gate.replica());
+    assert!(got.expect("observed").green);
+    let calls = v.replica.calls();
+    assert!(
+        calls.contains(&Call::Open {
+            prepared: prepared(),
+            phase: Phase::Verify,
+            brokers: 0,
+            workspace: gate.b(),
+        }),
+        "{calls:?}"
+    );
+    assert_eq!(v.replica.opens(), 1);
+    assert_eq!(closes(&calls), 1);
+}
+
+/// A baseline that is not green is a problem: a failed case, or every
+/// case passed under `min_passed` (the adapter's `green` false). A report
+/// the adapter could not give is the job's failure, as in the gate.
+#[test]
+fn base_check_red_baseline() {
+    let gate = Gate::new();
+    let failed = report(
+        ExitStatus::Code(1),
+        vec![
+            case(UNIT, "top level", CaseOutcome::Passed),
+            case(UNIT, "breaks", CaseOutcome::Failed),
+            case(UNIT, "throws", CaseOutcome::Errored),
+            case(UNIT, "later", CaseOutcome::Skipped),
+        ],
+    );
+    let mut under_min = base_baseline();
+    under_min.green = false;
+    for (what, baseline, counts) in [
+        (
+            "a failed case",
+            failed,
+            CaseCounts {
+                passed: 1,
+                failed: 1,
+                errored: 1,
+                skipped: 1,
+            },
+        ),
+        (
+            "min_passed not met",
+            under_min,
+            CaseCounts {
+                passed: 1,
+                failed: 0,
+                errored: 0,
+                skipped: 0,
+            },
+        ),
+    ] {
+        let replica = gate
+            .replica()
+            .on(&gate.b(), Selection::Baseline, vec![Ok(baseline)]);
+        let (got, v) = base_check(&gate, replica);
+        assert_eq!(
+            got,
+            Ok(BaseCheck {
+                green: false,
+                baseline: counts,
+                problems: vec![BaseProblem::BaselineNotGreen],
+            }),
+            "{what}"
+        );
+        assert_eq!(closes(&v.replica.calls()), 1, "{what}");
+    }
+    let replica = gate.replica().on(
+        &gate.b(),
+        Selection::Baseline,
+        vec![Err(ReplicaError::NoReport {
+            detail: String::from("an unhandled rejection"),
+            origin: FaultOrigin::Workload,
+        })],
+    );
+    let (got, v) = base_check(&gate, replica);
+    let detail = got.expect_err("no report");
+    assert!(
+        detail.starts_with("test verify-baseline (pod B): "),
+        "{detail}"
+    );
+    assert!(detail.contains("unhandled rejection"), "{detail}");
+    assert_eq!(closes(&v.replica.calls()), 1);
+}
+
+/// An excluded file that is not clean alone on the base is a problem that
+/// names its suite and file: a failed case, an exit that is not 0, no case.
+#[test]
+fn base_check_red_excluded_file() {
+    let gate = Gate::excluding();
+    for (what, file) in [
+        (
+            "a failed case",
+            report(
+                ExitStatus::Code(1),
+                vec![case(EXCLUDED, "doubles", CaseOutcome::Failed)],
+            ),
+        ),
+        (
+            "exit 1, every case passed",
+            report(
+                ExitStatus::Code(1),
+                vec![case(EXCLUDED, "doubles", CaseOutcome::Passed)],
+            ),
+        ),
+        ("no case", report(ExitStatus::Code(0), vec![])),
+    ] {
+        let replica = gate
+            .replica()
+            .on(&gate.b(), file_of(EXCLUDED), vec![Ok(file)]);
+        let (got, _) = base_check(&gate, replica);
+        let got = got.expect(what);
+        assert!(!got.green, "{what}");
+        assert_eq!(
+            got.problems,
+            vec![BaseProblem::ExcludedFileNotClean {
+                suite: String::from("unit"),
+                file: rel(EXCLUDED),
+            }],
+            "{what}"
+        );
+    }
+    // An excluded file that is no regular file at the base is the
+    // configuration's failure, before any pod, as in the gate.
+    let replica = gate
+        .replica()
+        .excluding(&[("unit", &["test/absent.test.js"])]);
+    let (got, v) = base_check(&gate, replica);
+    assert!(got.expect_err("absent").starts_with("excluded_files: "));
+    assert_eq!(v.replica.opens(), 0);
+}
+
+/// A declared check that is not clean on the base is a problem naming the
+/// check and its outcome: lint `Findings`, typecheck `Broken`, and an
+/// adapter whose outcome contradicts its exit, which the gate takes as
+/// `Broken` too. Both problems are named, lint first.
+#[test]
+fn base_check_red_code_check() {
+    let gate = Gate::new();
+    let lying = CodeCheckRun {
+        status: ExitStatus::Code(0),
+        ..check_run(CodeCheck::Typecheck, CodeCheckOutcome::Findings)
+    };
+    for (what, typecheck) in [
+        (
+            "broken",
+            check_run(CodeCheck::Typecheck, CodeCheckOutcome::Broken),
+        ),
+        ("findings with exit 0", lying),
+    ] {
+        let replica = gate
+            .replica()
+            .checking(&[CodeCheck::Lint, CodeCheck::Typecheck])
+            .check_on(
+                &gate.b(),
+                CodeCheck::Lint,
+                Ok(check_run(CodeCheck::Lint, CodeCheckOutcome::Findings)),
+            )
+            .check_on(&gate.b(), CodeCheck::Typecheck, Ok(typecheck));
+        let (got, _) = base_check(&gate, replica);
+        let got = got.expect(what);
+        assert!(!got.green, "{what}");
+        assert_eq!(
+            got.problems,
+            vec![
+                BaseProblem::CheckNotClean {
+                    check: CodeCheck::Lint,
+                    outcome: CodeCheckOutcome::Findings,
+                },
+                BaseProblem::CheckNotClean {
+                    check: CodeCheck::Typecheck,
+                    outcome: CodeCheckOutcome::Broken,
+                },
+            ],
+            "{what}"
+        );
+    }
+    // A check the configuration does not declare is never a problem.
+    let replica = gate.replica().checking(&[CodeCheck::Lint]).check_on(
+        &gate.b(),
+        CodeCheck::Typecheck,
+        Ok(check_run(CodeCheck::Typecheck, CodeCheckOutcome::Broken)),
+    );
+    assert!(base_check(&gate, replica).0.expect("observed").green);
+}
+
+/// An open that wrote into the base's tree is the job's failure, as in
+/// the gate's pod B (ADR-079): no run starts in the pod, and it is closed.
+#[test]
+fn base_check_open_writes() {
+    let gate = Gate::new();
+    let replica = gate
+        .replica()
+        .writing(1, &[("setup/vitest.ts", Some(b"// AGENT-BYTES"))]);
+    let (got, v) = base_check(&gate, replica);
+    let detail = got.expect_err("R1");
+    assert!(detail.starts_with("the open of pod B: "), "{detail}");
+    assert!(detail.contains("(ADR-079, R1)"), "{detail}");
+    let calls = v.replica.calls();
+    assert!(runs_by_pod(&calls)[0].is_empty(), "{calls:?}");
+    assert_eq!(closes(&calls), 1);
+    // A listed node at a runner path the base lacks (R2, ADR-089).
+    let mut replica = gate
+        .replica()
+        .skipping(1, &[("vitest.config.ts", SkippedKind::Fifo)]);
+    replica.runner_paths = Ok(vec![rel("setup/vitest.ts"), rel("vitest.config.ts")]);
+    let detail = base_check(&gate, replica).0.expect_err("R2");
+    assert!(detail.contains("(ADR-079, R2)"), "{detail}");
+}
+
+/// Pod B closes on every path; a close that fails discards the verdict, so
+/// no `BaseCheck` comes from a pod that may still hold a run.
+#[test]
+fn base_check_closes_its_pod() {
+    let gate = Gate::excluding();
+    let failed = || ReplicaError::Failed {
+        detail: String::from("destroy failed"),
+        origin: FaultOrigin::Host,
+        timed_out: false,
+    };
+    // A run that fails.
+    let replica = gate.replica().on(
+        &gate.b(),
+        file_of(EXCLUDED),
+        vec![Err(ReplicaError::Failed {
+            detail: String::from("exec failed"),
+            origin: FaultOrigin::Host,
+            timed_out: false,
+        })],
+    );
+    let (got, v) = base_check(&gate, replica);
+    let detail = got.expect_err("run");
+    assert!(
+        detail.starts_with("test verify-excluded-0 (pod B): "),
+        "{detail}"
+    );
+    assert_eq!(closes(&v.replica.calls()), 1);
+    // A close that fails after a green base.
+    let mut replica = gate.replica();
+    replica.close_fault = Some(failed());
+    let (got, v) = base_check(&gate, replica);
+    let detail = got.expect_err("close");
+    assert!(detail.starts_with("close (pod B): "), "{detail}");
+    assert!(detail.contains("discarded"), "{detail}");
+    assert_eq!(closes(&v.replica.calls()), 1);
+    // A check run the adapter did not list, inside the pod.
+    let mut replica = gate.replica().checking(&[CodeCheck::Lint]);
+    replica.runs_override = Some(vec![check_run(
+        CodeCheck::Typecheck,
+        CodeCheckOutcome::Clean,
+    )]);
+    let (got, v) = base_check(&gate, replica);
+    assert!(
+        got.expect_err("unlisted")
+            .starts_with("open_checked (pod B): ")
+    );
+    assert_eq!(closes(&v.replica.calls()), 1);
+    // An open that fails leaves no pod to close.
+    let mut replica = gate.replica();
+    replica.open_fault = Some(ReplicaError::Setup {
+        detail: String::from("seed failed"),
+        origin: FaultOrigin::Workload,
+        timed_out: false,
+    });
+    let (got, v) = base_check(&gate, replica);
+    assert!(got.expect_err("open").starts_with("open (pod B): "));
+    assert_eq!(closes(&v.replica.calls()), 0);
+}
+
+/// The base check agrees with the gate's pod B on every base this suite
+/// scripts for it: the baseline green, failing or under `min_passed`, the
+/// excluded file clean, failing or without a case, and each declared check
+/// clean, with findings or broken. The base is red exactly when the fix
+/// gate, on a fix that passes everything else and whose checks have
+/// findings on F, gives `previously_green_tests` `Unknown` (B gives no
+/// reference) or a check `Unknown(Outcomes)` (B not clean; on a clean B
+/// the same F is `Failed(Findings)`), each problem matching its field.
+#[test]
+fn base_check_agrees_with_pod_b() {
+    let gate = Gate::excluding();
+    let mut under_min = base_baseline();
+    under_min.green = false;
+    let baselines = [
+        ("green", base_baseline()),
+        (
+            "failing",
+            report(
+                ExitStatus::Code(1),
+                vec![case(UNIT, "top level", CaseOutcome::Failed)],
+            ),
+        ),
+        ("under min_passed", under_min),
+    ];
+    let files = [
+        ("clean", excluded_clean(EXCLUDED)),
+        (
+            "failing",
+            report(
+                ExitStatus::Code(1),
+                vec![case(EXCLUDED, "doubles", CaseOutcome::Failed)],
+            ),
+        ),
+        ("no case", report(ExitStatus::Code(0), vec![])),
+    ];
+    let outcomes = [
+        CodeCheckOutcome::Clean,
+        CodeCheckOutcome::Findings,
+        CodeCheckOutcome::Broken,
+    ];
+    let mut red = 0;
+    let mut combinations = 0;
+    for (b_what, baseline) in &baselines {
+        for (f_what, file) in &files {
+            for lint in outcomes {
+                for typecheck in outcomes {
+                    let what = format!("baseline {b_what}, file {f_what}, {lint:?}/{typecheck:?}");
+                    let replica = || {
+                        gate.replica()
+                            .checking(&[CodeCheck::Lint, CodeCheck::Typecheck])
+                            .on(&gate.b(), Selection::Baseline, vec![Ok(baseline.clone())])
+                            .on(&gate.b(), file_of(EXCLUDED), vec![Ok(file.clone())])
+                            .check_on(
+                                &gate.b(),
+                                CodeCheck::Lint,
+                                Ok(check_run(CodeCheck::Lint, lint)),
+                            )
+                            .check_on(
+                                &gate.b(),
+                                CodeCheck::Typecheck,
+                                Ok(check_run(CodeCheck::Typecheck, typecheck)),
+                            )
+                            .check_on(
+                                &gate.f(),
+                                CodeCheck::Lint,
+                                Ok(check_run(CodeCheck::Lint, CodeCheckOutcome::Findings)),
+                            )
+                            .check_on(
+                                &gate.f(),
+                                CodeCheck::Typecheck,
+                                Ok(check_run(CodeCheck::Typecheck, CodeCheckOutcome::Findings)),
+                            )
+                    };
+                    let base = base_check(&gate, replica()).0.expect(&what);
+                    let fix = gate.verify(replica()).0.expect(&what);
+                    assert_eq!(fix.reproduction_test, TestStatus::Passed, "{what}");
+                    assert_eq!(
+                        fix.reproduction_test_unchanged,
+                        CheckStatus::Passed,
+                        "{what}"
+                    );
+                    let no_reference = base.problems.iter().any(|p| {
+                        matches!(
+                            p,
+                            BaseProblem::BaselineNotGreen
+                                | BaseProblem::ExcludedFileNotClean { .. }
+                        )
+                    });
+                    assert_eq!(
+                        fix.previously_green_tests == CheckStatus::Unknown,
+                        no_reference,
+                        "{what}"
+                    );
+                    if !no_reference {
+                        assert_eq!(fix.previously_green_tests, CheckStatus::Passed, "{what}");
+                    }
+                    for (check, status) in [
+                        (CodeCheck::Lint, fix.lint),
+                        (CodeCheck::Typecheck, fix.typecheck),
+                    ] {
+                        let not_clean = base.problems.iter().any(|p| {
+                            matches!(p, BaseProblem::CheckNotClean { check: c, .. } if *c == check)
+                        });
+                        let want = if not_clean { OUTCOMES } else { FINDINGS };
+                        assert_eq!(status, want, "{what}: {check}");
+                    }
+                    let gate_says_red = fix.previously_green_tests == CheckStatus::Unknown
+                        || fix.lint == OUTCOMES
+                        || fix.typecheck == OUTCOMES;
+                    assert_eq!(base.green, !gate_says_red, "{what}");
+                    assert_eq!(base.green, base.problems.is_empty(), "{what}");
+                    red += usize::from(!base.green);
+                    combinations += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(combinations, 81);
+    // Only the all-green row passes: 1 of 3 baselines × 1 of 3 files ×
+    // 1 of 9 check pairs.
+    assert_eq!(red, 80);
+}
+
+/// `git` with the base's own links, the patch from the base (`checkout-1`)
+/// to itself, as `links`.
+fn base_links_git(gate: &Gate, links: Result<Patch, UnreadablePath>) -> TestGit {
+    let mut git = gate.git();
+    git.faults
+        .patch_to
+        .insert(String::from("checkout-1"), Ok(links));
+    git
+}
+
+/// A base link that may come back into the workspace (ADR-088) makes the
+/// base red: the gate refuses every fix on it before any pod (the
+/// fix-gate test above), and the base check names it with the gate's own
+/// detail. Pod B still runs, so its problems come with it.
+#[test]
+fn base_check_refuses_a_base_link_back_through_proc() {
+    let gate = Gate::new();
+    let git = base_links_git(&gate, patch(vec![], links_back_through_proc()));
+    let (got, v) = base_check_on(git, gate.replica());
+    let got = got.expect("pod B runs");
+    assert!(!got.green);
+    let [BaseProblem::BaseLinkRefused { detail }] = got.problems.as_slice() else {
+        panic!("{:?}", got.problems);
+    };
+    assert!(
+        detail.starts_with("the base: symlink 1 of the base, \"p/q/l\", leaves the workspace"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("no diff on this base can be judged"),
+        "{detail}"
+    );
+    assert_eq!(v.replica.opens(), 1);
+    assert_eq!(closes(&v.replica.calls()), 1);
+}
+
+/// A base link at a TypeScript configuration name is refused by the
+/// runner-path rule on every replica, and with a declared check by the
+/// code-check name rule too: both are named, in the gate's order. A link
+/// at a code-check configuration name only matters with a declared check.
+#[test]
+fn base_check_refuses_config_name_links() {
+    let gate = Gate::new();
+    let link = |path: &str, target: &[u8]| {
+        patch(
+            vec![],
+            vec![BaseLink {
+                path: String::from(path),
+                target: target.to_vec(),
+            }],
+        )
+    };
+    let tsconfig = || link("pkg/tsconfig.json", b"../tsconfig.base.json");
+    let (got, _) = base_check_on(base_links_git(&gate, tsconfig()), gate.replica());
+    let got = got.expect("pod B runs");
+    let [BaseProblem::BaseLinkRefused { detail }] = got.problems.as_slice() else {
+        panic!("{:?}", got.problems);
+    };
+    assert!(
+        detail.starts_with("the base: symlink 0 of the base is at a TypeScript configuration"),
+        "{detail}"
+    );
+    let (got, _) = base_check_on(
+        base_links_git(&gate, tsconfig()),
+        gate.replica().checking(&[CodeCheck::Lint]),
+    );
+    let got = got.expect("pod B runs");
+    let [
+        BaseProblem::BaseLinkRefused { detail: names },
+        BaseProblem::BaseLinkRefused { detail: checks },
+    ] = got.problems.as_slice()
+    else {
+        panic!("{:?}", got.problems);
+    };
+    assert!(names.contains("so a tool reads a target"), "{names}");
+    assert!(
+        checks.contains("so a code check reads a target"),
+        "{checks}"
+    );
+    let biome = || link("apps/web/biome.json", b"elsewhere");
+    let (got, _) = base_check_on(base_links_git(&gate, biome()), gate.replica());
+    assert!(got.expect("pod B runs").green);
+    let (got, _) = base_check_on(
+        base_links_git(&gate, biome()),
+        gate.replica().checking(&[CodeCheck::Lint]),
+    );
+    assert!(!got.expect("pod B runs").green);
+}
+
+/// A base whose links cannot be read (a path that is not UTF-8) is red:
+/// the gate refuses every test whose patch it cannot read. An error of the
+/// port is a failure of the check, before any pod.
+#[test]
+fn base_check_unreadable_links() {
+    let gate = Gate::new();
+    let git = base_links_git(&gate, Err(UnreadablePath::BaseLink { index: 0 }));
+    let (got, v) = base_check_on(git, gate.replica());
+    let got = got.expect("pod B runs");
+    assert_eq!(
+        got.problems,
+        vec![BaseProblem::BaseLinkRefused {
+            detail: String::from(
+                "the base: a path of the tree is not UTF-8 (BaseLink { index: 0 }), so no rule \
+                 of the gate can read a test or a fix on it"
+            ),
+        }]
+    );
+    assert_eq!(v.replica.opens(), 1);
+    let mut git = gate.git();
+    git.faults.patch = Some(Err(GitError::UnknownCheckout));
+    let (got, v) = base_check_on(git, gate.replica());
+    let detail = got.expect_err("the port's error");
+    assert!(detail.starts_with("patch_between (the base): "), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
+}
+
+/// Base links named with a backslash, which the workspace carries but the
+/// path rule refuses (ADR-018, D5): the run's patch policy refuses every
+/// fix on such a base before the gate, so the base is red, with the
+/// policy's own violations, the first [`MAX_NAMED_VIOLATIONS`] named and
+/// the rest counted. Pod B still runs.
+#[test]
+fn base_check_refuses_backslash_named_links() {
+    assert_eq!(MAX_NAMED_VIOLATIONS, 32);
+    let gate = Gate::new();
+    let links = |n: usize| -> Vec<BaseLink> {
+        (0..n)
+            .map(|i| BaseLink {
+                path: format!("lib\\link{i:02}.js"),
+                target: b"sum.js".to_vec(),
+            })
+            .collect()
+    };
+    let policy = |n: usize| match patch_policy(
+        &Patch {
+            changes: vec![change(
+                "lib/sum.js",
+                Some(file_entry(EntryKind::File, base_files()[0].1)),
+                Some(file_entry(EntryKind::File, FIXED_SUM)),
+            )],
+            base_links: links(n),
+        },
+        &PatchLimits::DEFAULT,
+    ) {
+        PatchVerdict::Reject(violations) => violations,
+        pass @ PatchVerdict::Pass { .. } => panic!("{pass:?}"),
+    };
+    for (n, named, left_out) in [(1, 1, 0), (32, 32, 0), (33, 32, 1), (40, 32, 8)] {
+        let git = base_links_git(&gate, patch(vec![], links(n)));
+        let (got, v) = base_check_on(git, gate.replica());
+        let got = got.expect("pod B runs");
+        assert!(!got.green, "{n}");
+        let all = policy(n);
+        assert_eq!(all.len(), n, "{n}");
+        assert!(
+            all.iter()
+                .all(|v| matches!(v, PatchViolation::BaseLinkMalformed { .. })),
+            "{n}"
+        );
+        assert_eq!(
+            got.problems,
+            vec![BaseProblem::BaseLinksMalformed {
+                violations: all[..named].to_vec(),
+                left_out,
+            }],
+            "{n}"
+        );
+        assert_eq!(v.replica.opens(), 1, "{n}");
+    }
+}
+
+/// The base check and the patch policy cannot drift on base links. On
+/// every set of base links below (each path and target alone, every
+/// ordered pair of paths, each protected path with each target, a link
+/// both malformed and protected, and the cases where the policy gives up
+/// a protected link's resolution: a target not UTF-8, one over
+/// `MAX_TARGET`, 2^10 case-alias branches, the work budget spent):
+///
+/// - the base check's named and counted malformed links are exactly the
+///   `BaseLinkMalformed` violations the policy gives each fix on the base;
+/// - when the base check names no policy problem, an honest one-file fix
+///   of a regular file no protected link reaches passes the policy;
+/// - when it names guards that protect every path, the policy refuses that
+///   fix for each of them: `Forbidden` with the lowest class, and
+///   `TestConfigChanged`.
+#[test]
+fn base_check_agrees_with_the_patch_policy_on_base_links() {
+    let gate = Gate::new();
+    let paths = [
+        "a",
+        "b",
+        "lib\\x.js",
+        "",
+        ".",
+        "..",
+        "a//b",
+        "/abs",
+        "a/./b",
+        "a/",
+        ".git/x",
+    ];
+    let targets: [&[u8]; 3] = [b"x", b"", b"a\0b"];
+    let link = |path: &str, target: &[u8]| BaseLink {
+        path: String::from(path),
+        target: target.to_vec(),
+    };
+    let mut sets: Vec<Vec<BaseLink>> = vec![vec![]];
+    for path in paths {
+        for target in targets {
+            sets.push(vec![link(path, target)]);
+        }
+    }
+    for first in paths {
+        for second in paths {
+            sets.push(vec![link(first, b"x"), link(second, b"x")]);
+        }
+    }
+    let long = vec![b'a'; MAX_TARGET + 1];
+    let protected = [
+        ".github/workflows/ci.yml",
+        "CODEOWNERS",
+        "Dockerfile",
+        "package.json",
+        "vitest.config.ts",
+        "test/x.test.js",
+    ];
+    let protected_targets: [&[u8]; 5] = [b"x", b"../x", b"x\xffy", b"\xfe", &long];
+    for path in protected {
+        for target in protected_targets {
+            sets.push(vec![link(path, target)]);
+        }
+    }
+    // Malformed and protected: step 3 refuses, step 4 never runs.
+    sets.push(vec![
+        link(".github/workflows/ci.yml", b"\xfe"),
+        link("lib\\x.js", b"x"),
+    ]);
+    // Case aliases: every `l<i>`/`L<i>` pair doubles the branches, 2^10
+    // over `MAX_STATES`, all UTF-8 and well formed.
+    let mut aliases = vec![link(".github/ci.yml", b"../l0/x")];
+    for upper in [true, false] {
+        for i in 0..10 {
+            let (name, next) = if upper {
+                (format!("L{i}"), format!("l{}", i + 1))
+            } else {
+                (format!("l{i}"), format!("L{}", i + 1))
+            };
+            aliases.push(link(&name, next.as_bytes()));
+        }
+    }
+    sets.push(aliases);
+    // The work budget: 300 protected links whose targets each walk 2,000
+    // components, 4,000 bytes, together over `MAX_STEPS`.
+    let deep = vec!["a"; 2_000].join("/");
+    sets.push(
+        (0..300)
+            .map(|i| link(&format!(".github/workflows/w{i:03}.yml"), deep.as_bytes()))
+            .collect(),
+    );
+    let honest = vec![change(
+        "lib/sum.js",
+        Some(file_entry(EntryKind::File, base_files()[0].1)),
+        Some(file_entry(EntryKind::File, FIXED_SUM)),
+    )];
+    let fixes = [
+        honest.clone(),
+        vec![
+            honest[0].clone(),
+            change(
+                REPRO,
+                None,
+                Some(file_entry(EntryKind::File, &repro_bytes())),
+            ),
+        ],
+    ];
+    let (mut malformed, mut everywhere, mut clean) = (0, 0, 0);
+    let mut guards_of_set = Vec::new();
+    for set in &sets {
+        let what = format!("{:?}", set.iter().map(|l| &l.path).collect::<Vec<_>>());
+        let (base, _) = base_check_on(
+            base_links_git(&gate, patch(vec![], set.clone())),
+            gate.replica(),
+        );
+        let base = base.expect(&what);
+        let mut named: Vec<PatchViolation> = Vec::new();
+        let mut guards: Vec<ProtectedEverywhere> = Vec::new();
+        for problem in &base.problems {
+            match problem {
+                BaseProblem::BaseLinksMalformed {
+                    violations,
+                    left_out,
+                } => {
+                    assert_eq!(*left_out, 0, "{what}");
+                    named.clone_from(violations);
+                }
+                BaseProblem::BaseLinksProtectEveryPath { guards: g } => guards.clone_from(g),
+                _ => {}
+            }
+        }
+        let verdicts: Vec<PatchVerdict> = fixes
+            .iter()
+            .map(|changes| {
+                patch_policy(
+                    &Patch {
+                        changes: changes.clone(),
+                        base_links: set.clone(),
+                    },
+                    &PatchLimits::DEFAULT,
+                )
+            })
+            .collect();
+        for verdict in &verdicts {
+            let by_links: Vec<PatchViolation> = match verdict {
+                PatchVerdict::Reject(violations) => violations
+                    .iter()
+                    .filter(|v| matches!(v, PatchViolation::BaseLinkMalformed { .. }))
+                    .cloned()
+                    .collect(),
+                PatchVerdict::Pass { .. } => Vec::new(),
+            };
+            assert_eq!(named, by_links, "{what}");
+        }
+        let honest_verdict = &verdicts[0];
+        if !named.is_empty() {
+            assert!(guards.is_empty(), "{what}: step 4 never runs");
+            assert!(!base.green, "{what}");
+            malformed += 1;
+        } else if guards.is_empty() {
+            assert!(
+                matches!(honest_verdict, PatchVerdict::Pass { .. }),
+                "{what}: {honest_verdict:?}"
+            );
+            clean += 1;
+        } else {
+            let PatchVerdict::Reject(violations) = honest_verdict else {
+                panic!("{what}: {honest_verdict:?}");
+            };
+            let lowest = guards
+                .iter()
+                .filter_map(|g| match g {
+                    ProtectedEverywhere::Class(class) => Some(*class),
+                    ProtectedEverywhere::TestConfig => None,
+                })
+                .min();
+            if let Some(class) = lowest {
+                assert!(
+                    violations.contains(&PatchViolation::Forbidden { index: 0, class }),
+                    "{what}: {violations:?}"
+                );
+            }
+            assert_eq!(
+                violations.contains(&PatchViolation::DisablesTests {
+                    index: 0,
+                    reason: TestDisabling::TestConfigChanged,
+                }),
+                guards.contains(&ProtectedEverywhere::TestConfig),
+                "{what}: {violations:?}"
+            );
+            assert!(!base.green, "{what}");
+            everywhere += 1;
+        }
+        guards_of_set.push(guards);
+    }
+    assert_eq!(sets.len(), 1 + 11 * 3 + 11 * 11 + 6 * 5 + 3);
+    let ci = vec![ProtectedEverywhere::Class(ForbiddenClass::Ci)];
+    let at = |i: usize| guards_of_set[i].clone();
+    let first_protected = 1 + 11 * 3 + 11 * 11;
+    // ci.yml with a target not UTF-8 (two of them) or over `MAX_TARGET`.
+    for t in 2..5 {
+        assert_eq!(at(first_protected + t), ci, "ci.yml target {t}");
+    }
+    // vitest.config.ts -> "\xfe".
+    assert_eq!(
+        at(first_protected + 4 * 5 + 3),
+        vec![ProtectedEverywhere::TestConfig]
+    );
+    // A test file's guard alone protects test files only.
+    assert_eq!(at(first_protected + 5 * 5 + 3), vec![]);
+    // The case aliases and the spent budget.
+    assert_eq!(at(sets.len() - 2), ci);
+    assert_eq!(at(sets.len() - 1), ci);
+    // Malformed: the 148 of the plain sets and the mixed one. Every path:
+    // 5 protected paths × 3 targets the walk gives up on, the aliases and
+    // the budget. Clean: 7 plain sets, each protected path with `x` and
+    // `../x` (12), and the test file with the 3 others.
+    assert_eq!((malformed, everywhere, clean), (149, 5 * 3 + 2, 7 + 12 + 3));
+}
+
+/// The base check and the fix gate cannot drift on base links: on every
+/// set of base links below, with and without a declared check, the base
+/// check names a refused link exactly when the gate refuses a test and a
+/// fix that touch none of them before any pod, and with the gate's own
+/// detail (the diff's name aside). A link that leads to a runner path is
+/// refused only with a change on its way, so it leaves both green.
+#[test]
+fn base_check_agrees_with_the_gate_on_base_links() {
+    let gate = Gate::new();
+    let links = |list: &[(&str, &[u8])]| -> Vec<BaseLink> {
+        list.iter()
+            .map(|(path, target)| BaseLink {
+                path: String::from(*path),
+                target: target.to_vec(),
+            })
+            .collect()
+    };
+    let sets: Vec<(&str, Result<Vec<BaseLink>, UnreadablePath>)> = vec![
+        ("none", Ok(vec![])),
+        ("plain", Ok(links(&[("lib/link.js", b"sum.js")]))),
+        ("back through /proc", Ok(links_back_through_proc())),
+        ("ends in the root", Ok(links(&[("lib/up", b"../..")]))),
+        ("into /tmp", Ok(links(&[("lib/t", b"/tmp/x")]))),
+        ("above a runner path", Ok(links(&[("setup", b"elsewhere")]))),
+        (
+            "at a runner path",
+            Ok(links(&[("setup/vitest.ts", b"x.ts")])),
+        ),
+        (
+            "leads to a runner path",
+            Ok(links(&[("x/b", b"../setup/vitest.ts")])),
+        ),
+        ("macro name", Ok(links(&[("lib/x.macro.js", b"y.js")]))),
+        (
+            "tsconfig",
+            Ok(links(&[("pkg/tsconfig.json", b"../tsconfig.base.json")])),
+        ),
+        (
+            "jsconfig",
+            Ok(links(&[("jsconfig.json", b"cfg/jsconfig.json")])),
+        ),
+        ("swc", Ok(links(&[("a/.swcrc", b"../swc.json")]))),
+        ("biome", Ok(links(&[("apps/web/biome.json", b"elsewhere")]))),
+        (
+            "oxlint look-alike",
+            Ok(links(&[("a/x.oxlintrc.json", b"y")])),
+        ),
+        ("not UTF-8", Err(UnreadablePath::BaseLink { index: 0 })),
+    ];
+    let strip = |detail: &str| -> String {
+        ["the base: ", "the reproduction test: ", "the fix: "]
+            .iter()
+            .find_map(|p| detail.strip_prefix(p))
+            .unwrap_or(detail)
+            .to_owned()
+    };
+    let mut refused = 0;
+    for (what, set) in &sets {
+        for checks in [&[][..], &[CodeCheck::Lint][..]] {
+            let what = format!("{what}, checks {checks:?}");
+            let with = |changes: Vec<Change>| match set {
+                Ok(set) => patch(changes, set.clone()),
+                Err(unreadable) => Err(*unreadable),
+            };
+            let (base, _) = base_check_on(
+                base_links_git(&gate, with(vec![])),
+                gate.replica().checking(checks),
+            );
+            let base = base.expect(&what);
+            let mut git = gate.git();
+            git.faults.patch_to.insert(
+                String::from("checkout-2"),
+                Ok(with(vec![change(
+                    REPRO,
+                    None,
+                    Some(file_entry(EntryKind::File, &repro_bytes())),
+                )])),
+            );
+            git.faults.patch_to.insert(
+                String::from("checkout-3"),
+                Ok(with(vec![
+                    change(
+                        "lib/sum.js",
+                        Some(file_entry(EntryKind::File, base_files()[0].1)),
+                        Some(file_entry(EntryKind::File, FIXED_SUM)),
+                    ),
+                    change(
+                        REPRO,
+                        None,
+                        Some(file_entry(EntryKind::File, &repro_bytes())),
+                    ),
+                ])),
+            );
+            let (fix, v) = gate.verify_on(git, gate.replica().checking(checks));
+            let first = base.problems.iter().find_map(|p| match p {
+                BaseProblem::BaseLinkRefused { detail } => Some(detail),
+                _ => None,
+            });
+            match (&fix, first) {
+                (Ok(_), None) => assert!(base.green, "{what}: {:?}", base.problems),
+                (Err(gate_says), Some(base_says)) => {
+                    assert_eq!(v.replica.opens(), 0, "{what}");
+                    if set.is_ok() {
+                        assert_eq!(strip(gate_says), strip(base_says), "{what}");
+                    }
+                    refused += 1;
+                }
+                _ => panic!("{what}: gate {fix:?}, base {:?}", base.problems),
+            }
+        }
+    }
+    // Refused on every replica: /proc, root, /tmp, above, at, macro,
+    // tsconfig, jsconfig, swc, not UTF-8 (10 × 2); with a check: biome.
+    assert_eq!(refused, 21);
 }

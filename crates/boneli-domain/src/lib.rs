@@ -101,8 +101,9 @@ pub use gate::{
     SwitchBasis, TestStatus, UnknownCause,
 };
 pub use patch::{
-    BaseLink, Change, ChangeProblem, Entry, EntryKind, LinkProblem, NotText, Patch, PatchLimits,
-    PatchVerdict, PatchViolation, TestDisabling, UnreadablePath, patch_policy,
+    BaseLink, BaseLinkRefusals, Change, ChangeProblem, Entry, EntryKind, LinkProblem, NotText,
+    Patch, PatchLimits, PatchVerdict, PatchViolation, ProtectedEverywhere, TestDisabling,
+    UnreadablePath, base_link_refusals, base_link_violations, patch_policy,
 };
 pub use patch_directive::Directive;
 pub use patch_js::Marker;

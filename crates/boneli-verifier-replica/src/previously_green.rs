@@ -84,9 +84,16 @@ pub(crate) fn clean(report: &TestReport) -> bool {
             .all(|c| matches!(c.outcome, CaseOutcome::Passed | CaseOutcome::Skipped))
 }
 
+/// Whether B's side is a reference to compare with: its baseline green
+/// and every excluded file it ran clean. The base check (#338) stops a run
+/// on a base that is none, since every fix gate on it is `Unknown` here.
+pub(crate) fn reference(b: &Side<'_>) -> bool {
+    b.baseline.green && b.files.iter().all(|r| clean(r))
+}
+
 /// "Previously green" from B's side and A's side.
 pub(crate) fn previously_green(b: &Side<'_>, a: &Side<'_>) -> CheckStatus {
-    if !b.baseline.green || b.suites() != a.suites() || !b.files.iter().all(|r| clean(r)) {
+    if !reference(b) || b.suites() != a.suites() {
         return CheckStatus::Unknown;
     }
     if !a.baseline.green || !a.files.iter().all(|r| clean(r)) {

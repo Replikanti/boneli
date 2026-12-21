@@ -282,6 +282,62 @@ fn forge_failed(detail: String) -> RunEvent {
     }
 }
 
+/// The previous run's questions (ADR-004, D6): it exists, its log
+/// replays, it ended as `NeedsInformation`, and it is about the same
+/// ticket (source and key compared exactly; title and body may change).
+///
+/// The check [`DebugTicket::run`] makes of `DebugRequest::previous` before
+/// it takes an id, given on its own so that a composition root can refuse
+/// a previous run before it makes anything (#338); it loads the log and
+/// writes nothing. A load that fails with `UnknownRun` or `InvalidRunId`
+/// is [`PreviousRunError::Unknown`]; any other store error is
+/// [`DebugTicketError::Store`].
+pub fn previous_run(
+    events: &dyn EventStore,
+    id: &RunId,
+    ticket: &Ticket,
+) -> Result<PreviousTriage, DebugTicketError> {
+    let previous = |error| DebugTicketError::PreviousRun(error);
+    let log = match events.load(id) {
+        Ok(log) => log,
+        Err(StoreError::UnknownRun | StoreError::InvalidRunId) => {
+            return Err(previous(PreviousRunError::Unknown));
+        }
+        Err(error) => return Err(DebugTicketError::Store(error)),
+    };
+    let (run, _) =
+        replay(id, &log).map_err(|error| previous(PreviousRunError::Unreplayable(error)))?;
+    let outcome = match run.stage() {
+        Stage::Done(outcome @ Outcome::NeedsInformation { .. }) => outcome,
+        stage => return Err(previous(PreviousRunError::NotNeedsInformation(stage))),
+    };
+    let mut asked = None;
+    let mut questions = None;
+    for event in log.events {
+        match event {
+            RunEvent::TicketReceived { ticket, .. } => asked = Some(ticket),
+            RunEvent::TriageFinished {
+                verdict: TriageVerdict::NeedsInformation { questions: q },
+                ..
+            } => questions = Some(q),
+            _ => {}
+        }
+    }
+    // A log that replays to NeedsInformation holds both events; fail
+    // closed if it ever does not.
+    let (Some(asked), Some(questions)) = (asked, questions) else {
+        return Err(previous(PreviousRunError::NotNeedsInformation(run.stage())));
+    };
+    if asked.source != ticket.source || asked.key != ticket.key {
+        return Err(previous(PreviousRunError::DifferentTicket));
+    }
+    Ok(PreviousTriage {
+        run: id.clone(),
+        outcome,
+        questions,
+    })
+}
+
 impl DebugTicket<'_> {
     /// Runs one ticket to its outcome.
     ///
@@ -341,53 +397,14 @@ impl DebugTicket<'_> {
         }
     }
 
-    /// The previous run's questions (ADR-004, D6): it exists, its log
-    /// replays, it ended as `NeedsInformation`, and it is about the same
-    /// ticket (source and key compared exactly; title and body may change).
+    /// The previous run's questions: [`previous_run`] on the run's event
+    /// store.
     fn previous_triage(
         &self,
         id: &RunId,
         ticket: &Ticket,
     ) -> Result<PreviousTriage, DebugTicketError> {
-        let previous = |error| DebugTicketError::PreviousRun(error);
-        let log = match self.events.load(id) {
-            Ok(log) => log,
-            Err(StoreError::UnknownRun | StoreError::InvalidRunId) => {
-                return Err(previous(PreviousRunError::Unknown));
-            }
-            Err(error) => return Err(DebugTicketError::Store(error)),
-        };
-        let (run, _) =
-            replay(id, &log).map_err(|error| previous(PreviousRunError::Unreplayable(error)))?;
-        let outcome = match run.stage() {
-            Stage::Done(outcome @ Outcome::NeedsInformation { .. }) => outcome,
-            stage => return Err(previous(PreviousRunError::NotNeedsInformation(stage))),
-        };
-        let mut asked = None;
-        let mut questions = None;
-        for event in log.events {
-            match event {
-                RunEvent::TicketReceived { ticket, .. } => asked = Some(ticket),
-                RunEvent::TriageFinished {
-                    verdict: TriageVerdict::NeedsInformation { questions: q },
-                    ..
-                } => questions = Some(q),
-                _ => {}
-            }
-        }
-        // A log that replays to NeedsInformation holds both events; fail
-        // closed if it ever does not.
-        let (Some(asked), Some(questions)) = (asked, questions) else {
-            return Err(previous(PreviousRunError::NotNeedsInformation(run.stage())));
-        };
-        if asked.source != ticket.source || asked.key != ticket.key {
-            return Err(previous(PreviousRunError::DifferentTicket));
-        }
-        Ok(PreviousTriage {
-            run: id.clone(),
-            outcome,
-            questions,
-        })
+        previous_run(self.events, id, ticket)
     }
 
     /// Executes one command as one job and returns the event it produced.

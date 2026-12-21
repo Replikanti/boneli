@@ -40,7 +40,7 @@ use boneli_app::{
 };
 use boneli_domain::{BuildEvent, BuildId, EvidenceRef, RunEvent, RunId};
 
-pub use codec::{MAX_DEPTH, MAX_LINE_BYTES, MAX_VALUES};
+pub use codec::{MAX_DEPTH, MAX_LINE_BYTES, MAX_PATCH_FILES, MAX_VALUES};
 
 /// Why [`FsStore::open`] refused a root.
 #[derive(Debug)]

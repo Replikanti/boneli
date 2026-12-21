@@ -3658,6 +3658,32 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `boneli-cases-toml` or the case and bench files of `boneli-app` and
   `boneli-domain`. `docs/cases.md`, "Building a case set by hand".
   ADR-100 accepted, on both `oci-acceptance` legs.
+- Library pieces of `boneli debug` (#338 part 1):
+  `ReplicaVerifier::check_base` runs the fix gate's pod B alone on a base,
+  and the gate's rules on the base's own links, through the gate's own
+  code (`pod_b` in the verifier's `fix.rs`), judges those links by the
+  patch policy's own judgement of a base's links alone
+  (`boneli_domain::base_link_refusals`: the validation step's
+  `base_link_violations`, which the policy now calls, and the guards the
+  policy's link resolution protects every path with when it gives up on
+  a protected base link), and names every reason any of them gives that
+  no fix on it could pass: malformed base links (at most
+  `MAX_NAMED_VIOLATIONS`, 32, named, the rest counted), base links that
+  make the policy refuse every change, a base link
+  the gate refuses (the runner-path rule, a link that may come back into
+  the workspace, the code-check name rule, a path that is not UTF-8), a
+  baseline that is not green, an excluded file that is not clean, a
+  declared check that is not clean (`BaseCheck`, `BaseProblem`,
+  `CaseCounts`); tests pin that it agrees with the gate on every base the
+  verifier's suite scripts and on 15 sets of base links, and with the
+  patch policy on 188 sets of base links (an honest one-file fix passes
+  the policy exactly when the base check names no policy problem). `boneli_app::previous_run` is the
+  previous-run check of `DebugTicket` on its own, so a composition root
+  can refuse `--previous` before it makes anything;
+  `boneli_store_fs::MAX_PATCH_FILES` (324) is the most changed files a
+  patch verdict can name and still fit one log line by its violations per
+  change (a base with many malformed links can still make the line too
+  long, which fails the run closed on a store error).
 
 ### Changed
 

@@ -57,11 +57,19 @@
 //!   the base's own open does not make, is a [`JobFailure`] with no run
 //!   started.
 //!
+//! - **The base check** (#338, [`ReplicaVerifier::check_base`]): the fix
+//!   gate's pod B alone, through the gate's own code, before a run's first
+//!   paid job: a base link the patch policy or one of the gate's rules
+//!   refuses, a baseline that is not green, an excluded file that is not
+//!   clean or a declared check that is not clean on the base is named as a
+//!   [`BaseProblem`], since no fix on such a base can pass the gate.
+//!
 //! Every call fetches the base itself, so calls are stateless and none
 //! trusts an earlier one. The verifier spends no provider budget: every
 //! failure costs 0 µUSD.
 #![doc(test(attr(forbid(unsafe_code))))]
 
+mod base;
 mod citations;
 mod code_checks;
 mod code_split;
@@ -86,6 +94,8 @@ use boneli_app::{
     RepoUrl, Verifier,
 };
 use boneli_domain::{Citation, CitationStatus, CommitSha, FixChecks, TestStatus};
+
+pub use base::{BaseCheck, BaseProblem, CaseCounts, MAX_NAMED_VIOLATIONS};
 
 /// What one run's verifier works on: the run's repository and the replica
 /// prepared from the run's base. Both are per run: the composition root
@@ -140,6 +150,18 @@ impl<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized> ReplicaVerifier<G, R
         self.git
             .fetch_base(&self.config.repo, base)
             .map_err(|e| git_failure("fetch_base", &e))
+    }
+
+    /// The base check (#338, [`base`]): fetches `base`, runs the fix
+    /// gate's pod B on it and the gate's rules on its own links through
+    /// the gate's own code, judges its links by the patch policy's own
+    /// judgement of a base's links alone, and names every reason any of them gives that no
+    /// fix on this base could pass the policy and the gate. A composition
+    /// root runs it before a run's first paid job; it is no job of the run
+    /// and spends no provider budget.
+    pub fn check_base(&self, base: &CommitSha) -> Result<BaseCheck, JobFailure> {
+        let checkout = self.fetch(base)?;
+        base::check(&*self.git, &*self.replica, &self.config.prepared, &checkout)
     }
 }
 

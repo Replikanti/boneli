@@ -383,17 +383,101 @@ fn path_problems(path: &str, previous: Option<&str>) -> impl Iterator<Item = Cha
     .flatten()
 }
 
-/// Step 3 of [`patch_policy`]: every problem of the changes, then of the
-/// base links.
-fn validate(patch: &Patch) -> Vec<PatchViolation> {
+/// The base-link half of step 3 of [`patch_policy`]: a
+/// `BaseLinkMalformed` for every problem of every base link, in index
+/// order (out of order, the path rule, an empty target, NUL in the
+/// target). It reads only the base links, whatever the changes, and the
+/// policy refuses every patch that has one, so a base for which it is not
+/// empty admits no fix (ADR-013, D2; ADR-018, D5). One per problem, so its
+/// length is the base's: up to three per link.
+pub fn base_link_violations(base_links: &[BaseLink]) -> Vec<PatchViolation> {
     let mut base_problems = Vec::new();
     let mut previous: Option<&str> = None;
-    for (index, link) in patch.base_links.iter().enumerate() {
+    for (index, link) in base_links.iter().enumerate() {
         let problems = path_problems(&link.path, previous).chain(target_problems(&link.target));
         base_problems
             .extend(problems.map(|problem| PatchViolation::BaseLinkMalformed { index, problem }));
         previous = Some(&link.path);
     }
+    base_problems
+}
+
+/// What a protected base link protects on every path once the policy gave
+/// up its resolution (step 4, ADR-013 D6): every change of every patch on
+/// the base is refused for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtectedEverywhere {
+    /// A forbidden class: every change is `Forbidden` (with the lowest
+    /// class that protects it).
+    Class(ForbiddenClass),
+    /// Test configuration: every change is
+    /// `DisablesTests(TestConfigChanged)`.
+    TestConfig,
+}
+
+/// The patch policy's whole judgement of a base's links alone, what
+/// [`base_link_refusals`] gives.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BaseLinkRefusals {
+    /// Step 3: [`base_link_violations`], in the policy's order. When it
+    /// is not empty the policy refuses every patch with exactly these and
+    /// step 4 never runs, so `everywhere` is then empty.
+    pub malformed: Vec<PatchViolation>,
+    /// Step 4: the guards whose resolution of an unchanged base link at a
+    /// protected path gave up (a target not UTF-8 or over [`MAX_TARGET`],
+    /// more than `MAX_STATES` states, the patch's `MAX_STEPS` spent), in
+    /// class order, then test configuration. A guard of test files alone
+    /// is left out: it refuses only changes it finds disabling tests, not
+    /// every change.
+    pub everywhere: Vec<ProtectedEverywhere>,
+}
+
+impl BaseLinkRefusals {
+    /// Whether the base's links alone refuse no patch.
+    pub fn is_empty(&self) -> bool {
+        self.malformed.is_empty() && self.everywhere.is_empty()
+    }
+}
+
+/// The patch policy's judgement of a base's links alone: everything in it
+/// that refuses every patch on the base, whatever the changes (#338).
+/// Step 3's half is [`base_link_violations`], which the policy's
+/// validation calls; step 4's is the policy's own `Context` built for the
+/// base with no change, read for the guards it protects every path with.
+/// A patch that changes no base link and adds no link, such as a one-file
+/// fix of a regular file, builds the same link tree, so the policy gives
+/// it those guards too: when this is not empty the policy refuses such a
+/// patch, and when it is empty the base's links refuse such a patch only
+/// at the paths a protected link reaches.
+pub fn base_link_refusals(base_links: &[BaseLink]) -> BaseLinkRefusals {
+    let malformed = base_link_violations(base_links);
+    if !malformed.is_empty() {
+        return BaseLinkRefusals {
+            malformed,
+            everywhere: Vec::new(),
+        };
+    }
+    let base = Patch {
+        changes: Vec::new(),
+        base_links: base_links.to_vec(),
+    };
+    let everywhere = guards_of(Context::new(&base).everywhere)
+        .filter_map(|guard| match guard {
+            Guard::Class(class) => Some(ProtectedEverywhere::Class(class)),
+            Guard::TestConfig => Some(ProtectedEverywhere::TestConfig),
+            Guard::TestFile => None,
+        })
+        .collect();
+    BaseLinkRefusals {
+        malformed,
+        everywhere,
+    }
+}
+
+/// Step 3 of [`patch_policy`]: every problem of the changes, then of the
+/// base links ([`base_link_violations`]).
+fn validate(patch: &Patch) -> Vec<PatchViolation> {
+    let base_problems = base_link_violations(&patch.base_links);
     // Matching a change against the base links needs them sorted and
     // well formed; when they are not, they are refused anyway.
     let base_ok = base_problems.is_empty();

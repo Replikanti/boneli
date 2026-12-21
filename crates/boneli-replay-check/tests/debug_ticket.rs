@@ -7,7 +7,8 @@
 use std::collections::BTreeSet;
 
 use boneli_app::{
-    DebugTicketError, EvidenceError, GitError, PreviousRunError, PreviousTriage, StoreError, replay,
+    DebugRequest, DebugTicket, DebugTicketError, EventStore, EvidenceError, GitError, Ids,
+    PreviousRunError, PreviousTriage, RunLog, RunStart, StoreError, previous_run, replay,
 };
 use boneli_domain::{
     AgentOutputProblem, Budget, BudgetDimension, DomainError, EventKind, FixCheck, ForbiddenClass,
@@ -15,10 +16,13 @@ use boneli_domain::{
     PatchViolation, RunEvent, RunId, Stage, TestDisabling, TicketField, Transcript, UnreadablePath,
     Usage,
 };
-use boneli_memory::{AgentRequest, ForgeRequest, VerifierRequest};
+use boneli_memory::{
+    AgentRequest, ForgeRequest, MemoryAgent, MemoryEventStore, MemoryEvidence, MemoryForge,
+    MemoryGit, MemoryVerifier, StepClock, VerifierRequest,
+};
 use boneli_replay_check::app::{
-    AppScenario, CLOCK_START, Call, FAULT, Fault, FaultKind, Played, STEP_MS, fix_diff, play,
-    questions, scenarios, second_questions, transcript,
+    AppScenario, CLOCK_START, Call, FAULT, Fault, FaultKind, Played, STEP_MS, every_store_error,
+    fix_diff, git_commits, play, questions, scenarios, second_questions, ticket, transcript,
 };
 
 type Want = Result<(Stage, Usage), DebugTicketError>;
@@ -1713,6 +1717,244 @@ fn failure_before_agent_call_is_not_run() {
             run.transcripts().last(),
             Some(&entry(awaiting, Transcript::NotRun)),
             "{name}"
+        );
+    }
+}
+
+/// Ids from `run-1000` on, so a run of [`ticket_previous`] never takes an
+/// id a stored log already has.
+struct LaterIds(std::sync::Mutex<u64>);
+
+impl Ids for LaterIds {
+    fn run_id(&self) -> RunId {
+        let mut next = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *next += 1;
+        RunId::new(format!("run-{next}"))
+    }
+}
+
+/// An event store whose `load` fails with `error`; `inner` takes the rest.
+struct LoadFails {
+    inner: MemoryEventStore,
+    error: StoreError,
+}
+
+impl EventStore for LoadFails {
+    fn create(&self, id: &RunId, start: &RunStart) -> Result<(), StoreError> {
+        self.inner.create(id, start)
+    }
+    fn append(&self, id: &RunId, event: &RunEvent) -> Result<(), StoreError> {
+        self.inner.append(id, event)
+    }
+    fn load(&self, _id: &RunId) -> Result<RunLog, StoreError> {
+        Err(self.error.clone())
+    }
+}
+
+/// A store holding `logs`.
+fn store_of(logs: &[(RunId, RunLog)]) -> MemoryEventStore {
+    let store = MemoryEventStore::new();
+    for (id, log) in logs {
+        store.create(id, &log.start).expect("create");
+        for event in &log.events {
+            store.append(id, event).expect("append");
+        }
+    }
+    store
+}
+
+/// What `DebugTicket` made of `request.previous` on `events`, with
+/// `scenario`'s scripts on fresh adapters: the error it returned for it,
+/// or the previous triage its triage request carried (`None` when no
+/// triage request was made).
+fn ticket_previous(
+    scenario: &AppScenario,
+    events: &dyn EventStore,
+    request: &DebugRequest,
+) -> Result<Option<PreviousTriage>, DebugTicketError> {
+    let agent = MemoryAgent::new(scenario.agent.clone());
+    let verifier = MemoryVerifier::new(scenario.verifier.clone());
+    let forge = MemoryForge::scripted(scenario.forge.clone());
+    let git = MemoryGit::new(git_commits());
+    let evidence = MemoryEvidence::new();
+    let clock = StepClock::new(CLOCK_START, STEP_MS);
+    let ids = LaterIds(std::sync::Mutex::new(999));
+    let use_case = DebugTicket {
+        agent: &agent,
+        verifier: &verifier,
+        forge: &forge,
+        git: &git,
+        events,
+        evidence: &evidence,
+        clock: &clock,
+        ids: &ids,
+    };
+    match use_case.run(request.clone()) {
+        // The store fails only on `load` here, so a store error is the
+        // previous run's.
+        Err(e @ (DebugTicketError::PreviousRun(_) | DebugTicketError::Store(_))) => Err(e),
+        _ => Ok(agent
+            .requests()
+            .into_iter()
+            .find_map(|r| match r {
+                AgentRequest::Triage(triage) => Some(triage.previous),
+                _ => None,
+            })
+            .flatten()),
+    }
+}
+
+/// `boneli_app::previous_run` (#338) is the check `DebugTicket` makes of
+/// `DebugRequest::previous`: for every request with a previous run in
+/// every scenario of the corpus, hand-written and fault matrix, on a store
+/// holding the logs as they stood before that request (and failing its
+/// `load` where the scenario injects a fault there), it gives exactly
+/// the error `DebugTicket` returns, or the previous triage its triage
+/// request carries; and so on stores the corpus has no scenario for: a
+/// log that does not replay, ids that cannot name a run, and every store
+/// error on `load`.
+#[test]
+fn previous_run_matches_debug_ticket() {
+    let mut seen = BTreeSet::new();
+    for scenario in scenarios() {
+        let full = play(&scenario);
+        for (k, request) in scenario.requests.iter().enumerate() {
+            let Some(id) = &request.previous else {
+                continue;
+            };
+            let before = play(&AppScenario {
+                requests: scenario.requests[..k].to_vec(),
+                ..scenario.clone()
+            });
+            let loads_before = full
+                .calls
+                .iter()
+                .filter(|(j, call)| *j < k && *call == Call::Load)
+                .count();
+            let load_fault = scenario.fault.as_ref().and_then(|f| match &f.kind {
+                FaultKind::Store(e) if f.call == Call::Load && f.occurrence == loads_before + 1 => {
+                    Some(e.clone())
+                }
+                _ => None,
+            });
+            let inner = store_of(&before.logs);
+            let events: Box<dyn EventStore> = match load_fault {
+                Some(error) => Box::new(LoadFails { inner, error }),
+                None => Box::new(inner),
+            };
+            let got = previous_run(&*events, id, &request.ticket);
+            let what = format!("{} request {k}", scenario.name);
+            match &got {
+                Ok(p) => assert_eq!(
+                    ticket_previous(&scenario, &*events, request),
+                    Ok(Some(p.clone())),
+                    "{what}"
+                ),
+                Err(e) => {
+                    assert_eq!(
+                        ticket_previous(&scenario, &*events, request),
+                        Err(e.clone()),
+                        "{what}"
+                    );
+                    // The corpus run returned the same for this request.
+                    assert_eq!(full.results[k], Err(e.clone()), "{what}");
+                }
+            }
+            seen.insert(match got {
+                Ok(_) => "ok",
+                Err(DebugTicketError::PreviousRun(PreviousRunError::Unknown)) => "unknown",
+                Err(DebugTicketError::PreviousRun(PreviousRunError::NotNeedsInformation(_))) => {
+                    "not-needs-information"
+                }
+                Err(DebugTicketError::PreviousRun(PreviousRunError::DifferentTicket)) => {
+                    "different-ticket"
+                }
+                Err(DebugTicketError::Store(_)) => "store",
+                Err(_) => "other",
+            });
+        }
+    }
+    assert_eq!(
+        seen,
+        BTreeSet::from([
+            "different-ticket",
+            "not-needs-information",
+            "ok",
+            "store",
+            "unknown"
+        ])
+    );
+    // Beyond the corpus: a log that does not replay, ids that name no run,
+    // and every store error on `load`.
+    let scenario = scenarios()
+        .into_iter()
+        .find(|s| s.name == "rerun-after-questions")
+        .expect("the scenario exists");
+    let request = &scenario.requests[1];
+    let id = request.previous.clone().expect("a rerun");
+    let mut twice = RunLog {
+        start: RunStart {
+            budget: request.budget,
+            previous: None,
+        },
+        events: Vec::new(),
+    };
+    let received = RunEvent::TicketReceived {
+        ticket: ticket(),
+        base: request.base.clone(),
+    };
+    twice.events = vec![received.clone(), received];
+    let unreplayable = store_of(&[(id.clone(), twice)]);
+    let got = previous_run(&unreplayable, &id, &request.ticket);
+    assert!(
+        matches!(
+            got,
+            Err(DebugTicketError::PreviousRun(
+                PreviousRunError::Unreplayable(_)
+            ))
+        ),
+        "{got:?}"
+    );
+    assert_eq!(
+        ticket_previous(&scenario, &unreplayable, request),
+        got.clone().map(Some)
+    );
+    let empty = MemoryEventStore::new();
+    for name in ["../run-x", "run-X", "", "run-1"] {
+        let mut asked = request.clone();
+        asked.previous = Some(RunId::new(String::from(name)));
+        let got = previous_run(&empty, &RunId::new(String::from(name)), &asked.ticket);
+        assert_eq!(
+            got,
+            Err(DebugTicketError::PreviousRun(PreviousRunError::Unknown)),
+            "{name:?}"
+        );
+        assert_eq!(
+            ticket_previous(&scenario, &empty, &asked),
+            got.clone().map(Some),
+            "{name:?}"
+        );
+    }
+    for error in every_store_error() {
+        let events = LoadFails {
+            inner: MemoryEventStore::new(),
+            error: error.clone(),
+        };
+        let got = previous_run(&events, &id, &request.ticket);
+        let want = match &error {
+            StoreError::UnknownRun | StoreError::InvalidRunId => {
+                DebugTicketError::PreviousRun(PreviousRunError::Unknown)
+            }
+            other => DebugTicketError::Store(other.clone()),
+        };
+        assert_eq!(got, Err(want), "{error:?}");
+        assert_eq!(
+            ticket_previous(&scenario, &events, request),
+            got.clone().map(Some),
+            "{error:?}"
         );
     }
 }

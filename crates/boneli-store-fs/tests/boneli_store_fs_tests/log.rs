@@ -9,7 +9,7 @@ use boneli_domain::{
     PatchCheck, PatchLimits, PatchVerdict, PatchViolation, RunEvent, RunId, TestDisabling, Ticket,
     TicketSource, Transcript, TriageVerdict, Usage,
 };
-use boneli_store_fs::{FsStore, MAX_DEPTH, MAX_LINE_BYTES, MAX_VALUES};
+use boneli_store_fs::{FsStore, MAX_DEPTH, MAX_LINE_BYTES, MAX_PATCH_FILES, MAX_VALUES};
 
 use crate::support::{
     Fresh, TempDir, append_raw, id, log_path, marker, names_in, sha256_hex, start,
@@ -665,23 +665,27 @@ fn worst_case_check(files: usize) -> RunEvent {
     }
 }
 
-/// The log-line bound of a verdict (ADR-023, D7; ADR-081, D5): 17 values
-/// for the event and the size violation, 202 per change (134 before, plus
-/// 17 `SuppressesChecks` of 4 values each), so 324 changes are 65,465
-/// values and append, and 325 are 65,667, above `MAX_VALUES`, and are
-/// refused before the file is touched. The worst case nests at
-/// `MAX_DEPTH`.
+/// The log-line bound of a verdict (ADR-023, D7; ADR-081, D5), exported as
+/// `MAX_PATCH_FILES` (#338): 17 values for the event and the size
+/// violation, 202 per change (134 before, plus 17 `SuppressesChecks` of 4
+/// values each), so `MAX_PATCH_FILES` = 324 changes are 65,465 values and
+/// append, and one more, 65,667, is above `MAX_VALUES` and refused before
+/// the file is touched. The worst case nests at `MAX_DEPTH`.
 #[test]
 fn patch_verdict_line_bound() {
     assert_eq!((MAX_VALUES, MAX_DEPTH), (65_536, 6));
+    assert_eq!(MAX_PATCH_FILES, 324);
     assert_eq!(134 + 17 * 4, 202);
     assert_eq!(17 + 202 * 324, 65_465);
     assert_eq!(17 + 202 * 325, 65_667);
+    let files = usize::try_from(MAX_PATCH_FILES).expect("fits");
     let (fresh, run, path) = one_run("verdict-bound");
-    let fits = worst_case_check(324);
-    fresh.append(&run, &fits).expect("324 changes fit");
+    let fits = worst_case_check(files);
+    fresh
+        .append(&run, &fits)
+        .expect("MAX_PATCH_FILES changes fit");
     let before = std::fs::read(&path).expect("read");
-    let refused = unwritable_detail(fresh.append(&run, &worst_case_check(325)));
+    let refused = unwritable_detail(fresh.append(&run, &worst_case_check(files + 1)));
     assert!(refused.contains("TooManyValues"), "{refused}");
     assert_eq!(std::fs::read(&path).expect("read"), before);
     assert_eq!(fresh.load(&run), Ok(log_of(vec![marker(1), fits])));
