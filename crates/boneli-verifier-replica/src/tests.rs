@@ -21,7 +21,7 @@ use boneli_app::{
     SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, Verifier, WorkspaceBytes, WorkspaceExport,
 };
 use boneli_domain::gate::{fix_gate, reproduction_gate};
-use boneli_domain::patch::{MAX_TARGET, patch_policy};
+use boneli_domain::patch::{MAX_TARGET, base_link_violations, patch_policy};
 use boneli_domain::{
     BaseLink, Change, CheckStatus, Citation, CitationStatus, CodeCheckFailure, CodeCheckStatus,
     CommitSha, Entry, EntryKind, FixCheck, FixChecks, ForbiddenClass, GateFailure, GateOutcome,
@@ -18637,7 +18637,8 @@ fn base_check_unreadable_links() {
 /// path rule refuses (ADR-018, D5): the run's patch policy refuses every
 /// fix on such a base before the gate, so the base is red, with the
 /// policy's own violations, the first [`MAX_NAMED_VIOLATIONS`] named and
-/// the rest counted. Pod B still runs.
+/// the rest counted, as the policy's verdict names and counts them. Pod B
+/// still runs.
 #[test]
 fn base_check_refuses_backslash_named_links() {
     assert_eq!(MAX_NAMED_VIOLATIONS, 32);
@@ -18669,7 +18670,7 @@ fn base_check_refuses_backslash_named_links() {
         let (got, v) = base_check_on(git, gate.replica());
         let got = got.expect("pod B runs");
         assert!(!got.green, "{n}");
-        let all = policy(n);
+        let all = base_link_violations(&links(n));
         assert_eq!(all.len(), n, "{n}");
         assert!(
             all.iter()
@@ -18684,6 +18685,13 @@ fn base_check_refuses_backslash_named_links() {
             }],
             "{n}"
         );
+        // The policy's verdict names the same ones and counts the same
+        // rest (#408).
+        let mut verdict = all[..named].to_vec();
+        if left_out > 0 {
+            verdict.push(PatchViolation::BaseLinksLeftOut { count: left_out });
+        }
+        assert_eq!(policy(n), verdict, "{n}");
         assert_eq!(v.replica.opens(), 1, "{n}");
     }
 }

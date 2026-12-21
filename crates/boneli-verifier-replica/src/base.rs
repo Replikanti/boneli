@@ -80,14 +80,11 @@ use crate::previously_green::{Side, clean, reference};
 use crate::{failure, git_failure};
 
 /// The most patch-policy violations [`BaseProblem::BaseLinksMalformed`]
-/// names. Their number is the base's (up to three per link), so a list
-/// left whole could make a line of the run log too long to append (a
-/// verdict over 10,921 of them already is, `MAX_PATCH_FILES` in
-/// boneli-store-fs). One violation is at most 6 values in the run log's
-/// encoding of a violation, so 32 are at most 192 of its 65,536 values
-/// per line; such links have one cause the operator removes (a checkout
-/// with names the workspace cannot carry), which the first 32 show.
-pub const MAX_NAMED_VIOLATIONS: usize = 32;
+/// names: the patch policy's own cap on the `BaseLinkMalformed` a verdict
+/// names (#408), so the base check names the same ones the policy's
+/// verdict on any fix of that base does and counts the same rest. Its
+/// reasoning is at the constant in `boneli_domain`.
+pub use boneli_domain::MAX_NAMED_VIOLATIONS;
 
 /// The number of cases per outcome in a report, over every suite's run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

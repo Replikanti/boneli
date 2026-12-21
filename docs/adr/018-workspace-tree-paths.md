@@ -201,7 +201,10 @@ Consequences, recorded so they are not discovered in a run:
   repository: the policy checks every base link (`BaseLinkMalformed`, or
   the input error for a non-UTF-8 path). An unchanged regular file at such
   a path is no part of the patch, so this repository's case passes
-  (`patch_between_with_uncitable_paths`).
+  (`patch_between_with_uncitable_paths`). Since #408 the verdict names at
+  most 32 `BaseLinkMalformed` and counts the rest (ADR-013 D2 step 3), so
+  a base with thousands of such links still gives a verdict the run log
+  appends.
 
 ### D6. The contract clause `uncitable-paths-carried`
 
