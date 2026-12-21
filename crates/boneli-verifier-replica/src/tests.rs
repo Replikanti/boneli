@@ -36,7 +36,7 @@ use crate::outcome::{
     reproduces_alike,
 };
 use crate::previously_green::{Side, clean, previously_green};
-use crate::{ReplicaVerifier, VerifierConfig};
+use crate::{BaseCheck, BaseProblem, CaseCounts, ReplicaVerifier, VerifierConfig};
 
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 const OTHER: &str = "89abcdef0123456789abcdef0123456789abcdef";
@@ -15319,19 +15319,20 @@ fn input_refusals_are_the_workloads() {
         ("fix.rs", "return Err(input_refused(failure(", 'W', RULE),
         (
             "fix.rs",
+            ")?;",
+            '-',
+            "the call of `pod_b`, decided in `pod_b` below",
+        ),
+        (
+            "fix.rs",
             ".map_err(|e| replica_failure(\"runner_paths\", &e))?;",
             '-',
             PORT,
         ),
+        ("fix.rs", ".map_err(input_refused)?;", 'W', RULE),
         (
             "fix.rs",
-            "runner_paths::check(\"the reproduction test\", &test_patch, &runner).map_err(input_refused)?;",
-            'W',
-            RULE,
-        ),
-        (
-            "fix.rs",
-            "runner_paths::check(\"the fix\", &fix_patch, &runner).map_err(input_refused)?;",
+            "runner_paths::check(\"the fix\", gate.fix_patch, &runner).map_err(input_refused)?;",
             'W',
             RULE,
         ),
@@ -15369,7 +15370,7 @@ fn input_refusals_are_the_workloads() {
         ),
         (
             "fix.rs",
-            "runner_paths::check_config_names(\"the fix\", &fix_patch).map_err(input_refused)?;",
+            "runner_paths::check_config_names(\"the fix\", gate.fix_patch).map_err(input_refused)?;",
             'W',
             RULE,
         ),
@@ -15394,12 +15395,6 @@ fn input_refusals_are_the_workloads() {
         ),
         (
             "fix.rs",
-            ")?);",
-            '-',
-            "inside `excluded_runs`, which only pods B and later call",
-        ),
-        (
-            "fix.rs",
             ".map_err(|e| git_failure(\"snapshot (the base)\", &e))?;",
             '-',
             GIT,
@@ -15412,7 +15407,7 @@ fn input_refusals_are_the_workloads() {
         ),
         (
             "fix.rs",
-            "shape::snapshot_file_on_base(&file, &base_tree).map_err(input_refused)?;",
+            "shape::snapshot_file_on_base(gate.file, &base_tree).map_err(input_refused)?;",
             'W',
             RULE,
         ),
@@ -15429,7 +15424,8 @@ fn input_refusals_are_the_workloads() {
         (file, &src[start..end])
     };
     // In call order: the fetch, the body up to the first pod, and in
-    // `verify_fix` the two helpers it calls before pod B.
+    // `verify_fix` its body up to `pod_b`, then `pod_b` up to pod B with the
+    // two helpers it calls (#338: pod B is shared with the base check).
     let bodies = [
         between(
             "lib.rs",
@@ -15444,10 +15440,12 @@ fn input_refusals_are_the_workloads() {
             "let pod = replica",
         ),
         between("lib.rs", lib, "fn verify_fix(", "fix::verify("),
+        between("fix.rs", fix, "pub(crate) fn verify<", "} = pod_b("),
+        between("fix.rs", fix, "} = pod_b(", "let checks_first"),
         between(
             "fix.rs",
             fix,
-            "pub(crate) fn verify<",
+            "pub(crate) fn pod_b<",
             "let checks = declared(",
         ),
         between("fix.rs", fix, "let checks = declared(", "let commands = if"),
@@ -15468,8 +15466,8 @@ fn input_refusals_are_the_workloads() {
         between(
             "fix.rs",
             fix,
-            "\n    };\n    // A fix that changes",
-            "let ((b_checks",
+            "\n    };\n    let all = vec!",
+            "let ((outcomes",
         ),
     ];
     // A line is an exit when its code (string contents removed, so a
@@ -15572,7 +15570,8 @@ fn input_refusals_are_the_workloads() {
         out
     };
     let fetch = named("lib.rs", "fn fetch(&self", "/// A failure of one step");
-    let mut fix_sites = named("fix.rs", "pub(crate) fn verify<", "let ((b_checks");
+    let mut fix_sites = named("fix.rs", "pub(crate) fn verify<", "} = pod_b(");
+    fix_sites.extend(named("fix.rs", "pub(crate) fn pod_b<", "let ((outcomes"));
     fix_sites.extend(named("fix.rs", "fn declared<", "\n}\n"));
     fix_sites.extend(named("fix.rs", "fn commands<", "\n}\n"));
     fix_sites.extend(fetch.iter().cloned());
@@ -18021,4 +18020,485 @@ fn without_code_status_table() {
     ]);
     assert_eq!(at(&timed, &timed), TestStatus::Passed);
     assert_eq!(both(&timed, &reproduced()), (Unknown, Unknown));
+}
+
+// ---------------------------------------------- The base check (#338) ---
+
+/// The base check on `gate`'s base and `replica`: the result and the
+/// verifier.
+fn base_check(
+    gate: &Gate,
+    replica: TreeReplica,
+) -> (
+    Result<BaseCheck, String>,
+    ReplicaVerifier<TestGit, TreeReplica, TestIds>,
+) {
+    let v = verifier(gate.git(), replica);
+    let got = v
+        .check_base(&sha(BASE))
+        .map_err(|f| String::from(f.detail()));
+    (got, v)
+}
+
+/// A green base: the baseline and the excluded file green, both checks
+/// clean, so no problem. One pod, pod B, through `open_checked`, which runs
+/// what the gate's pod B runs and nothing else; no id is drawn.
+#[test]
+fn base_check_green() {
+    let gate = Gate::excluding();
+    let replica = gate
+        .replica()
+        .checking(&[CodeCheck::Typecheck, CodeCheck::Lint]);
+    let (got, v) = base_check(&gate, replica);
+    assert_eq!(
+        got,
+        Ok(BaseCheck {
+            green: true,
+            baseline: CaseCounts {
+                passed: 1,
+                failed: 0,
+                errored: 0,
+                skipped: 0,
+            },
+            problems: Vec::new(),
+        })
+    );
+    assert_eq!(
+        v.git.calls(),
+        vec![
+            "fetch_base",
+            "read test/excluded.test.js",
+            "snapshot checkout-1",
+            "files checkout-1",
+            "changes_between",
+        ]
+    );
+    let id = prepared();
+    let pod = ReplicaPodId::new(String::from("pod-1"));
+    let test = |run: &str, selection: Selection| Call::Test {
+        pod: pod.clone(),
+        run: String::from(run),
+        selection,
+    };
+    assert_eq!(
+        v.replica.calls(),
+        vec![
+            Call::RunnerPaths(id.clone()),
+            Call::ExcludedFiles(id.clone()),
+            Call::CodeChecks(id.clone()),
+            Call::CheckCommands(id.clone()),
+            Call::OpenChecked {
+                prepared: id,
+                workspace: gate.b(),
+            },
+            Call::Checked {
+                pod: pod.clone(),
+                check: CodeCheck::Lint,
+            },
+            Call::Checked {
+                pod: pod.clone(),
+                check: CodeCheck::Typecheck,
+            },
+            Call::Export(pod.clone()),
+            test("verify-baseline", Selection::Baseline),
+            test("verify-excluded-0", file_of(EXCLUDED)),
+            Call::Close(pod),
+        ]
+    );
+    assert!(v.ids.drawn().is_empty());
+    // Without a declared check: `open`, a `Verify` pod with no broker.
+    let gate = Gate::new();
+    let (got, v) = base_check(&gate, gate.replica());
+    assert!(got.expect("observed").green);
+    let calls = v.replica.calls();
+    assert!(
+        calls.contains(&Call::Open {
+            prepared: prepared(),
+            phase: Phase::Verify,
+            brokers: 0,
+            workspace: gate.b(),
+        }),
+        "{calls:?}"
+    );
+    assert_eq!(v.replica.opens(), 1);
+    assert_eq!(closes(&calls), 1);
+}
+
+/// A baseline that is not green is a problem: a failed case, or every
+/// case passed under `min_passed` (the adapter's `green` false). A report
+/// the adapter could not give is the job's failure, as in the gate.
+#[test]
+fn base_check_red_baseline() {
+    let gate = Gate::new();
+    let failed = report(
+        ExitStatus::Code(1),
+        vec![
+            case(UNIT, "top level", CaseOutcome::Passed),
+            case(UNIT, "breaks", CaseOutcome::Failed),
+            case(UNIT, "throws", CaseOutcome::Errored),
+            case(UNIT, "later", CaseOutcome::Skipped),
+        ],
+    );
+    let mut under_min = base_baseline();
+    under_min.green = false;
+    for (what, baseline, counts) in [
+        (
+            "a failed case",
+            failed,
+            CaseCounts {
+                passed: 1,
+                failed: 1,
+                errored: 1,
+                skipped: 1,
+            },
+        ),
+        (
+            "min_passed not met",
+            under_min,
+            CaseCounts {
+                passed: 1,
+                failed: 0,
+                errored: 0,
+                skipped: 0,
+            },
+        ),
+    ] {
+        let replica = gate
+            .replica()
+            .on(&gate.b(), Selection::Baseline, vec![Ok(baseline)]);
+        let (got, v) = base_check(&gate, replica);
+        assert_eq!(
+            got,
+            Ok(BaseCheck {
+                green: false,
+                baseline: counts,
+                problems: vec![BaseProblem::BaselineNotGreen],
+            }),
+            "{what}"
+        );
+        assert_eq!(closes(&v.replica.calls()), 1, "{what}");
+    }
+    let replica = gate.replica().on(
+        &gate.b(),
+        Selection::Baseline,
+        vec![Err(ReplicaError::NoReport {
+            detail: String::from("an unhandled rejection"),
+            origin: FaultOrigin::Workload,
+        })],
+    );
+    let (got, v) = base_check(&gate, replica);
+    let detail = got.expect_err("no report");
+    assert!(
+        detail.starts_with("test verify-baseline (pod B): "),
+        "{detail}"
+    );
+    assert!(detail.contains("unhandled rejection"), "{detail}");
+    assert_eq!(closes(&v.replica.calls()), 1);
+}
+
+/// An excluded file that is not clean alone on the base is a problem that
+/// names its suite and file: a failed case, an exit that is not 0, no case.
+#[test]
+fn base_check_red_excluded_file() {
+    let gate = Gate::excluding();
+    for (what, file) in [
+        (
+            "a failed case",
+            report(
+                ExitStatus::Code(1),
+                vec![case(EXCLUDED, "doubles", CaseOutcome::Failed)],
+            ),
+        ),
+        (
+            "exit 1, every case passed",
+            report(
+                ExitStatus::Code(1),
+                vec![case(EXCLUDED, "doubles", CaseOutcome::Passed)],
+            ),
+        ),
+        ("no case", report(ExitStatus::Code(0), vec![])),
+    ] {
+        let replica = gate
+            .replica()
+            .on(&gate.b(), file_of(EXCLUDED), vec![Ok(file)]);
+        let (got, _) = base_check(&gate, replica);
+        let got = got.expect(what);
+        assert!(!got.green, "{what}");
+        assert_eq!(
+            got.problems,
+            vec![BaseProblem::ExcludedFileNotClean {
+                suite: String::from("unit"),
+                file: rel(EXCLUDED),
+            }],
+            "{what}"
+        );
+    }
+    // An excluded file that is no regular file at the base is the
+    // configuration's failure, before any pod, as in the gate.
+    let replica = gate
+        .replica()
+        .excluding(&[("unit", &["test/absent.test.js"])]);
+    let (got, v) = base_check(&gate, replica);
+    assert!(got.expect_err("absent").starts_with("excluded_files: "));
+    assert_eq!(v.replica.opens(), 0);
+}
+
+/// A declared check that is not clean on the base is a problem naming the
+/// check and its outcome: lint `Findings`, typecheck `Broken`, and an
+/// adapter whose outcome contradicts its exit, which the gate takes as
+/// `Broken` too. Both problems are named, lint first.
+#[test]
+fn base_check_red_code_check() {
+    let gate = Gate::new();
+    let lying = CodeCheckRun {
+        status: ExitStatus::Code(0),
+        ..check_run(CodeCheck::Typecheck, CodeCheckOutcome::Findings)
+    };
+    for (what, typecheck) in [
+        (
+            "broken",
+            check_run(CodeCheck::Typecheck, CodeCheckOutcome::Broken),
+        ),
+        ("findings with exit 0", lying),
+    ] {
+        let replica = gate
+            .replica()
+            .checking(&[CodeCheck::Lint, CodeCheck::Typecheck])
+            .check_on(
+                &gate.b(),
+                CodeCheck::Lint,
+                Ok(check_run(CodeCheck::Lint, CodeCheckOutcome::Findings)),
+            )
+            .check_on(&gate.b(), CodeCheck::Typecheck, Ok(typecheck));
+        let (got, _) = base_check(&gate, replica);
+        let got = got.expect(what);
+        assert!(!got.green, "{what}");
+        assert_eq!(
+            got.problems,
+            vec![
+                BaseProblem::CheckNotClean {
+                    check: CodeCheck::Lint,
+                    outcome: CodeCheckOutcome::Findings,
+                },
+                BaseProblem::CheckNotClean {
+                    check: CodeCheck::Typecheck,
+                    outcome: CodeCheckOutcome::Broken,
+                },
+            ],
+            "{what}"
+        );
+    }
+    // A check the configuration does not declare is never a problem.
+    let replica = gate.replica().checking(&[CodeCheck::Lint]).check_on(
+        &gate.b(),
+        CodeCheck::Typecheck,
+        Ok(check_run(CodeCheck::Typecheck, CodeCheckOutcome::Broken)),
+    );
+    assert!(base_check(&gate, replica).0.expect("observed").green);
+}
+
+/// An open that wrote into the base's tree is the job's failure, as in
+/// the gate's pod B (ADR-079): no run starts in the pod, and it is closed.
+#[test]
+fn base_check_open_writes() {
+    let gate = Gate::new();
+    let replica = gate
+        .replica()
+        .writing(1, &[("setup/vitest.ts", Some(b"// AGENT-BYTES"))]);
+    let (got, v) = base_check(&gate, replica);
+    let detail = got.expect_err("R1");
+    assert!(detail.starts_with("the open of pod B: "), "{detail}");
+    assert!(detail.contains("(ADR-079, R1)"), "{detail}");
+    let calls = v.replica.calls();
+    assert!(runs_by_pod(&calls)[0].is_empty(), "{calls:?}");
+    assert_eq!(closes(&calls), 1);
+    // A listed node at a runner path the base lacks (R2, ADR-089).
+    let mut replica = gate
+        .replica()
+        .skipping(1, &[("vitest.config.ts", SkippedKind::Fifo)]);
+    replica.runner_paths = Ok(vec![rel("setup/vitest.ts"), rel("vitest.config.ts")]);
+    let detail = base_check(&gate, replica).0.expect_err("R2");
+    assert!(detail.contains("(ADR-079, R2)"), "{detail}");
+}
+
+/// Pod B closes on every path; a close that fails discards the verdict, so
+/// no `BaseCheck` comes from a pod that may still hold a run.
+#[test]
+fn base_check_closes_its_pod() {
+    let gate = Gate::excluding();
+    let failed = || ReplicaError::Failed {
+        detail: String::from("destroy failed"),
+        origin: FaultOrigin::Host,
+        timed_out: false,
+    };
+    // A run that fails.
+    let replica = gate.replica().on(
+        &gate.b(),
+        file_of(EXCLUDED),
+        vec![Err(ReplicaError::Failed {
+            detail: String::from("exec failed"),
+            origin: FaultOrigin::Host,
+            timed_out: false,
+        })],
+    );
+    let (got, v) = base_check(&gate, replica);
+    let detail = got.expect_err("run");
+    assert!(
+        detail.starts_with("test verify-excluded-0 (pod B): "),
+        "{detail}"
+    );
+    assert_eq!(closes(&v.replica.calls()), 1);
+    // A close that fails after a green base.
+    let mut replica = gate.replica();
+    replica.close_fault = Some(failed());
+    let (got, v) = base_check(&gate, replica);
+    let detail = got.expect_err("close");
+    assert!(detail.starts_with("close (pod B): "), "{detail}");
+    assert!(detail.contains("discarded"), "{detail}");
+    assert_eq!(closes(&v.replica.calls()), 1);
+    // A check run the adapter did not list, inside the pod.
+    let mut replica = gate.replica().checking(&[CodeCheck::Lint]);
+    replica.runs_override = Some(vec![check_run(
+        CodeCheck::Typecheck,
+        CodeCheckOutcome::Clean,
+    )]);
+    let (got, v) = base_check(&gate, replica);
+    assert!(
+        got.expect_err("unlisted")
+            .starts_with("open_checked (pod B): ")
+    );
+    assert_eq!(closes(&v.replica.calls()), 1);
+    // An open that fails leaves no pod to close.
+    let mut replica = gate.replica();
+    replica.open_fault = Some(ReplicaError::Setup {
+        detail: String::from("seed failed"),
+        origin: FaultOrigin::Workload,
+        timed_out: false,
+    });
+    let (got, v) = base_check(&gate, replica);
+    assert!(got.expect_err("open").starts_with("open (pod B): "));
+    assert_eq!(closes(&v.replica.calls()), 0);
+}
+
+/// The base check agrees with the gate's pod B on every base this suite
+/// scripts for it: the baseline green, failing or under `min_passed`, the
+/// excluded file clean, failing or without a case, and each declared check
+/// clean, with findings or broken. The base is red exactly when the fix
+/// gate, on a fix that passes everything else and whose checks have
+/// findings on F, gives `previously_green_tests` `Unknown` (B gives no
+/// reference) or a check `Unknown(Outcomes)` (B not clean; on a clean B
+/// the same F is `Failed(Findings)`), each problem matching its field.
+#[test]
+fn base_check_agrees_with_pod_b() {
+    let gate = Gate::excluding();
+    let mut under_min = base_baseline();
+    under_min.green = false;
+    let baselines = [
+        ("green", base_baseline()),
+        (
+            "failing",
+            report(
+                ExitStatus::Code(1),
+                vec![case(UNIT, "top level", CaseOutcome::Failed)],
+            ),
+        ),
+        ("under min_passed", under_min),
+    ];
+    let files = [
+        ("clean", excluded_clean(EXCLUDED)),
+        (
+            "failing",
+            report(
+                ExitStatus::Code(1),
+                vec![case(EXCLUDED, "doubles", CaseOutcome::Failed)],
+            ),
+        ),
+        ("no case", report(ExitStatus::Code(0), vec![])),
+    ];
+    let outcomes = [
+        CodeCheckOutcome::Clean,
+        CodeCheckOutcome::Findings,
+        CodeCheckOutcome::Broken,
+    ];
+    let mut red = 0;
+    let mut combinations = 0;
+    for (b_what, baseline) in &baselines {
+        for (f_what, file) in &files {
+            for lint in outcomes {
+                for typecheck in outcomes {
+                    let what = format!("baseline {b_what}, file {f_what}, {lint:?}/{typecheck:?}");
+                    let replica = || {
+                        gate.replica()
+                            .checking(&[CodeCheck::Lint, CodeCheck::Typecheck])
+                            .on(&gate.b(), Selection::Baseline, vec![Ok(baseline.clone())])
+                            .on(&gate.b(), file_of(EXCLUDED), vec![Ok(file.clone())])
+                            .check_on(
+                                &gate.b(),
+                                CodeCheck::Lint,
+                                Ok(check_run(CodeCheck::Lint, lint)),
+                            )
+                            .check_on(
+                                &gate.b(),
+                                CodeCheck::Typecheck,
+                                Ok(check_run(CodeCheck::Typecheck, typecheck)),
+                            )
+                            .check_on(
+                                &gate.f(),
+                                CodeCheck::Lint,
+                                Ok(check_run(CodeCheck::Lint, CodeCheckOutcome::Findings)),
+                            )
+                            .check_on(
+                                &gate.f(),
+                                CodeCheck::Typecheck,
+                                Ok(check_run(CodeCheck::Typecheck, CodeCheckOutcome::Findings)),
+                            )
+                    };
+                    let base = base_check(&gate, replica()).0.expect(&what);
+                    let fix = gate.verify(replica()).0.expect(&what);
+                    assert_eq!(fix.reproduction_test, TestStatus::Passed, "{what}");
+                    assert_eq!(
+                        fix.reproduction_test_unchanged,
+                        CheckStatus::Passed,
+                        "{what}"
+                    );
+                    let no_reference = base.problems.iter().any(|p| {
+                        matches!(
+                            p,
+                            BaseProblem::BaselineNotGreen
+                                | BaseProblem::ExcludedFileNotClean { .. }
+                        )
+                    });
+                    assert_eq!(
+                        fix.previously_green_tests == CheckStatus::Unknown,
+                        no_reference,
+                        "{what}"
+                    );
+                    if !no_reference {
+                        assert_eq!(fix.previously_green_tests, CheckStatus::Passed, "{what}");
+                    }
+                    for (check, status) in [
+                        (CodeCheck::Lint, fix.lint),
+                        (CodeCheck::Typecheck, fix.typecheck),
+                    ] {
+                        let not_clean = base.problems.iter().any(|p| {
+                            matches!(p, BaseProblem::CheckNotClean { check: c, .. } if *c == check)
+                        });
+                        let want = if not_clean { OUTCOMES } else { FINDINGS };
+                        assert_eq!(status, want, "{what}: {check}");
+                    }
+                    let gate_says_red = fix.previously_green_tests == CheckStatus::Unknown
+                        || fix.lint == OUTCOMES
+                        || fix.typecheck == OUTCOMES;
+                    assert_eq!(base.green, !gate_says_red, "{what}");
+                    assert_eq!(base.green, base.problems.is_empty(), "{what}");
+                    red += usize::from(!base.green);
+                    combinations += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(combinations, 81);
+    // Only the all-green row passes: 1 of 3 baselines × 1 of 3 files ×
+    // 1 of 9 check pairs.
+    assert_eq!(red, 80);
 }

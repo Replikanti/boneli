@@ -93,7 +93,7 @@ pub use check_probe::{
 pub use clock::Clock;
 pub use data::{DataError, DataSnapshot, DatabaseCopy, SnapshotId, SnapshotSource};
 pub use debug_ticket::{
-    DebugReport, DebugRequest, DebugTicket, DebugTicketError, PreviousRunError,
+    DebugReport, DebugRequest, DebugTicket, DebugTicketError, PreviousRunError, previous_run,
 };
 pub use egress::{Egress, EgressError, EgressRecord, EgressSession, EgressSessionId};
 pub use environment::{

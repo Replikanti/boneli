@@ -3658,6 +3658,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `boneli-cases-toml` or the case and bench files of `boneli-app` and
   `boneli-domain`. `docs/cases.md`, "Building a case set by hand".
   ADR-100 accepted, on both `oci-acceptance` legs.
+- Library pieces of `boneli debug` (#338 part 1):
+  `ReplicaVerifier::check_base` runs the fix gate's pod B alone on a base,
+  through the gate's own code (`pod_b` in the verifier's `fix.rs`), and
+  names every reason no fix on it could pass: a baseline that is not
+  green, an excluded file that is not clean, a declared check that is not
+  clean (`BaseCheck`, `BaseProblem`, `CaseCounts`); a test pins that it
+  agrees with the gate on every base the verifier's suite scripts.
+  `boneli_app::previous_run` is the previous-run check of `DebugTicket`
+  on its own, so a composition root can refuse `--previous` before it
+  makes anything; `boneli_store_fs::MAX_PATCH_FILES` (324) is the most
+  changed files a patch verdict can name and still fit one log line.
 
 ### Changed
 

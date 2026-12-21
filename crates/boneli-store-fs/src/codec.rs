@@ -97,6 +97,16 @@ pub const MAX_DEPTH: usize = 6;
 /// per question, `RootCauseProposed` 10 plus 5 per citation.
 pub const MAX_VALUES: usize = 65_536;
 
+/// The most changed files a patch verdict can name and still fit one log
+/// line (ADR-023, D7; ADR-081, D5): a rejected `PatchChecked` is 17 values
+/// for the event and the size violation, plus at most 202 per change (134
+/// before ADR-081, plus 17 `SuppressesChecks` of 4 values each). So 324
+/// changes are 17 + 202 × 324 = 65,465 values, within [`MAX_VALUES`], and
+/// 325 are 65,667, above it: a verdict on more files could not be appended
+/// and the run would stop on a store error. A patch file limit above this
+/// bound is therefore refused by the CLI (#338).
+pub const MAX_PATCH_FILES: u32 = 324;
+
 /// The `format` of the header.
 const FORMAT: &str = "boneli-run-log";
 
