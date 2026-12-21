@@ -15,10 +15,12 @@ workspace = true
 # The `Tally` port this crate adapts and its bounds (ADR-072, D12). An
 # adapter depends on the core; no external edge.
 boneli-app.workspace = true
-# `poll`, `receive` and `inline_out_of_band`: one wait over every
-# connection, reads that take out-of-band bytes in line and close any
-# passed descriptor at once (ADR-112, D1). A support crate, no new
-# external edge, and no `unsafe` here.
+# `poll`, `listen_refusing_descriptors`, `refuse_descriptors`,
+# `receive_no_control` and `inline_out_of_band`: one wait over every
+# connection, a listener that refuses passed descriptors from its first
+# connection on, and reads that take out-of-band bytes in line and mark
+# the record if ancillary data arrives all the same (ADR-112, D1). A
+# support crate, no new external edge, and no `unsafe` here.
 boneli-sys.workspace = true
 
 [dev-dependencies]

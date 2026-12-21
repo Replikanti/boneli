@@ -3707,8 +3707,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the production adapter of the `Tally` port. One socket `t<n>.sock` and
   one reading thread per session in a private directory the runner
   names (paths up to 107 bytes, an existing path refused and left as it
-  was); out-of-band bytes read in line; passed descriptors refused at
-  the listener (`SO_PASSRIGHTS` 0), so a lingering TCP socket a pod
+  was); out-of-band bytes read in line; passed descriptors refused by
+  the session's socket from before its `bind` (`SO_PASSRIGHTS` 0), so
+  every connection inherits the setting and a lingering TCP socket a pod
   passes cannot hold the reader, and a read that carries one all the
   same marks the record. The adapter needs Linux 6.16 for that option:
   `UnixTally::new` refuses on an older kernel with
@@ -3716,12 +3717,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   naming `REQUIRED_KERNEL`; the sandbox's floor stays 6.1. D12's line
   and connection bounds; caps of 16,777,216 bytes and 4,160 accepted
   connections per session, past which every connection and the listener
-  close and the record is incomplete; `close` bounded at 5,000 + 1,000 ms, after which the record is the lines
-  read so far, marked incomplete; nothing ever written to a connection.
+  close and the record is incomplete; `close` bounded at 5,000 +
+  1,000 ms, after which the record is the lines read so far, marked
+  incomplete; nothing ever written to a connection.
   The `Tally` contract suite and nineteen adapter tests run in every
   `cargo test` (on a kernel before 6.16 the ones that need a running
   adapter say so and pass). `boneli_sys::init` gains
-  `refuse_descriptors` and `receive_no_control`, and `send_out_of_band`
+  `refuse_descriptors`, `listen_refusing_descriptors` and
+  `receive_no_control`, and `send_out_of_band`
   and `send_with_descriptor` behind `test-seam`.
 
 ### Changed

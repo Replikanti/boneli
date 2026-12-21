@@ -11,8 +11,9 @@
 //! - a connection's end is read before the next connection is accepted,
 //!   and a connection over [`MAX_TALLY_CONNECTIONS`] is accepted and closed
 //!   at once, its bytes never read, the record marked;
-//! - the listener refuses passed descriptors
-//!   ([`boneli_sys::init::refuse_descriptors`], `SO_PASSRIGHTS` 0), so a
+//! - the listener refuses passed descriptors, set on its socket before
+//!   `bind` ([`boneli_sys::init::listen_refusing_descriptors`],
+//!   `SO_PASSRIGHTS` 0) so that every connection inherits it, and a
 //!   writer that passes one fails in its own `sendmsg`; the option needs
 //!   Linux 6.16, and on a kernel without it [`UnixTally::new`] and every
 //!   `open` refuse ([`REQUIRED_KERNEL`]);
@@ -241,16 +242,6 @@ impl UnixTally {
     /// Starts the session's thread on a bound listener; on an error the
     /// caller removes the socket.
     fn start(&self, n: u64, listener: UnixListener) -> Result<Running, TallyError> {
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| failed(format!("a non-blocking listener: {e}")))?;
-        // Before the session's path is handed out, so every connection
-        // inherits it, also one that writes before it is accepted.
-        match self.hooks.refuse_descriptors(listener.as_fd()) {
-            Ok(true) => {}
-            Ok(false) => return Err(failed(HostError::NoPassRights.to_string())),
-            Err(e) => return Err(failed(format!("refusing passed descriptors: {e}"))),
-        }
         let (wake, woken) =
             UnixStream::pair().map_err(|e| failed(format!("the wake-up pair: {e}")))?;
         woken
@@ -293,10 +284,16 @@ impl Tally for UnixTally {
             .map_err(|e| failed(format!("the broker name {TALLY_BROKER}: {e}")))?;
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let (socket, text) = self.socket(n)?;
-        // `bind` refuses a path that exists by now as well, and never
-        // replaces it; from here on the path is this session's.
-        let listener =
-            UnixListener::bind(&socket).map_err(|e| failed(format!("bind {text}: {e}")))?;
+        // Descriptors are refused on the socket before `bind`, so every
+        // connection inherits the setting, also one made before `listen`
+        // returns or before the session accepts it (ADR-112, D1). `bind`
+        // refuses a path that exists by now as well, and never replaces
+        // it; from here on the path is this session's.
+        let listener = match self.hooks.listen(&socket) {
+            Ok(Some(listener)) => listener,
+            Ok(None) => return Err(failed(HostError::NoPassRights.to_string())),
+            Err(e) => return Err(failed(format!("listen at {text}: {e}"))),
+        };
         let mut running = match self.start(n, listener) {
             Ok(running) => running,
             Err(e) => {

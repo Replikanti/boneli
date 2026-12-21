@@ -66,19 +66,24 @@ A new adapter crate, `boneli-tally-socket`, implements `Tally` as
    behind it on the same connection, so nothing ends the hold, not even
    the pod's end (review run 1 of this PR: the thread, its listener, its
    connection and both TCP sockets were still there 20 s after `close`).
-   So the listener refuses descriptors before its path is handed out
-   (`boneli_sys::init::refuse_descriptors`, `SO_PASSRIGHTS` 0). Every
-   connection inherits it, one still in the backlog included, and a
-   writer that passes a descriptor fails in its own `sendmsg` with
-   `EPERM` (both measured on Linux 7.3.6), so no descriptor of the pod's
-   ever reaches the runner and no close of one can hold the thread.
+   So the session's socket refuses descriptors (`SO_PASSRIGHTS` 0) from
+   before its `bind` (`boneli_sys::init::listen_refusing_descriptors`).
+   A connection takes the setting the listener has when the connection
+   is made, one still in the backlog included, and a writer that passes
+   a descriptor then fails in its own `sendmsg` with `EPERM`; a
+   connection made before the setting does not take it and passes one
+   (review run 3 of this PR found that window between `bind` and the
+   setting; all three measured on Linux 7.3.6, the last pinned by a
+   boneli-sys test). Set before `bind`, no connection can be made without
+   it, so no descriptor of the pod's ever reaches the runner and no close
+   of one can hold the thread.
 
    `SO_PASSRIGHTS` came with Linux 6.16, and **the adapter needs it**:
    `UnixTally::new` refuses with `HostError::NoPassRights` on a kernel
    that answers `ENOPROTOOPT` (checked on a socket pair of its own, so
    the runner learns it before any build), and every `open` that cannot
    set it on its listener is refused with `TallyError::Failed` naming
-   `REQUIRED_KERNEL` ("Linux 6.16"), nothing left at its path and no
+   `REQUIRED_KERNEL` ("Linux 6.16"), nothing bound at its path and no
    thread started. The reads take no ancillary data
    (`boneli_sys::init::receive_no_control`); a read that carried some all
    the same (`MSG_CTRUNC`; the kernel closed it in this thread) marks the
@@ -152,7 +157,9 @@ A new adapter crate, `boneli-tally-socket`, implements `Tally` as
    `cargo test` (`unix_tally_passes_contract`), and so do the edge cases
    of this decision, one test each: the 65th connection, lines kept as
    written, an overlong encoding, an out-of-band byte, a passed
-   descriptor refused (also on a connection not yet accepted), a kernel
+   descriptor refused (also on a connection not yet accepted, and in
+   boneli-sys on a connection made at once after `bind`, with the other
+   order as its control), a kernel
    without `SO_PASSRIGHTS` refused at `new` and at `open` (a seam
    answers as `ENOPROTOOPT` does), a descriptor that arrives all the same
    marking the record (on a socket pair without the setting), the flood

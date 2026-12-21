@@ -107,6 +107,20 @@ impl Hooks {
         boneli_sys::init::refuse_descriptors(fd)
     }
 
+    /// [`boneli_sys::init::listen_refusing_descriptors`] at `path`, but
+    /// `Ok(None)`, nothing bound, when a test says the kernel lacks the
+    /// option.
+    pub(crate) fn listen(
+        &self,
+        path: &std::path::Path,
+    ) -> boneli_sys::Result<Option<UnixListener>> {
+        #[cfg(test)]
+        if self.no_pass_rights.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        boneli_sys::init::listen_refusing_descriptors(path)
+    }
+
     fn before_read(&self) {
         #[cfg(test)]
         while self.stall.load(Ordering::SeqCst) {
