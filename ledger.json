@@ -3580,7 +3580,7 @@
    "note": "",
    "updated_at": "2026-12-21T00:51:44+00:00",
    "priority": "P1",
-   "size": "medium",
+   "size": "large",
    "deps": [
     17,
     32
@@ -3607,7 +3607,7 @@
    "note": "",
    "updated_at": "2026-12-21T00:51:41+00:00",
    "priority": "P1",
-   "size": "medium",
+   "size": "large",
    "deps": [
     14,
     32
@@ -3925,16 +3925,16 @@
    "title": "Flaky acceptance test agent::replica_pod::no_process_reaches_the_writers: plant (a) never ran (arm64)",
    "epic": null,
    "order": 154,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "e7758ba1",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-21T00:28:47+00:00",
+   "pr": 405,
+   "note": "PR #405 open",
+   "updated_at": "2026-12-21T00:58:33+00:00",
    "priority": "P2",
    "size": "?",
    "deps": [],
@@ -4231,14 +4231,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-20T13:54:22+00:00",
-   "issue": 392,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-20T13:54:22+00:00",
    "issue": 391,
@@ -4630,6 +4622,14 @@
    "to": "implementing",
    "by": "827ff39a",
    "note": null
+  },
+  {
+   "at": "2026-12-21T00:58:33+00:00",
+   "issue": 373,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #405 open"
   }
  ],
  "open": [
@@ -4666,7 +4666,7 @@
   403
  ],
  "xopen": [],
- "updated_at": "2026-12-21T00:51:44+00:00",
+ "updated_at": "2026-12-21T00:58:33+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
