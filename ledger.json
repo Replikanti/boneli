@@ -3371,7 +3371,7 @@
    "title": "Flaky host-load test: witness_records_units_and_stops_on_drop needs 10 units in 1 s",
    "epic": null,
    "order": 132,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "3c5926bd",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3380,7 +3380,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-22T16:15:39+00:00",
+   "updated_at": "2026-12-22T16:20:45+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [],
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T04:35:13+00:00",
-   "issue": 403,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "a3ffa65f",
-   "note": null
-  },
-  {
    "at": "2026-12-22T04:38:16+00:00",
    "issue": 338,
    "from": "pr-review",
@@ -4804,6 +4796,14 @@
    "to": "claimed",
    "by": "3c5926bd",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-22T16:20:45+00:00",
+   "issue": 326,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "3c5926bd",
+   "note": null
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T16:16:09+00:00",
+ "updated_at": "2026-12-22T16:20:45+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
