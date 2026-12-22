@@ -451,8 +451,21 @@ the command pass on both `oci-acceptance` legs.
   egress logs in the store (the prepare's to registry.npmjs.org:443, each
   job's to api.anthropic.com:443 alone), every transcript of the
   replayed run log in the store, no layer kept after the release, nothing
-  pushed to the scratch repository and nothing left in `work`. The
-  `oci-acceptance` legs: PLACEHOLDER (this PR's run).
+  pushed to the scratch repository and nothing left in `work`.
+- 2026-12-22, the same tests on both `oci-acceptance` legs of part 4's
+  pull request, in the CLI step beside the rest of the CLI host suite
+  (20 passed on each leg), the same assertions:
+
+  | Leg, run | seal | prepare | base | triage | reproduction | root cause | fix | whole |
+  |---|---|---|---|---|---|---|---|---|
+  | x86_64, right | 29.5 | 10.8 | 1.1 | 1.3 | 2.4 | 1.3 | 7.4 | 54.0 |
+  | x86_64, wrong | 28.3 | 10.6 | 1.1 | 1.3 | 2.5 | 1.3 | 5.2 | 50.5 |
+  | arm64, right | 52.3 | 24.6 | 1.2 | 1.4 | 2.6 | 1.5 | 8.3 | 92.1 |
+  | arm64, wrong | 52.4 | 24.5 | 1.2 | 1.4 | 2.7 | 1.5 | 5.8 | 90.0 |
+
+  The CLI step took 164 s on x86_64 and 270 s on arm64 (66 and 81 s in
+  part 3's run), and the whole job 35 and 40 minutes, against the job's
+  `timeout-minutes` of 75, which stays.
 - PLACEHOLDER: the live run in the forge live test's repository
   (decision 6 of STOP 1): date, attempt, outcome and the pull request,
   each stage's time, each job's charge and turns, the egress hosts of
