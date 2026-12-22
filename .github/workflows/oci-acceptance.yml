@@ -175,7 +175,12 @@ name: oci-acceptance
 # And for `crates/boneli-cli/**` and `crates/boneli-egress-process/**`
 # (ADR-093): the program's adapter, its sweep of a killed process's pod and
 # the egress adapter on the real proxy run only here, in a step of their
-# own, and `boneli run` end to end on the fixture replica (ADR-106). `boneli trust refresh` against both TUF
+# own, and `boneli run` end to end on the fixture replica (ADR-106) and
+# `boneli debug --dry-run` on it twice (ADR-114): each of the three pulls
+# node:22 and postgres:17 into a store of its own (index and manifest of
+# each), 12 Docker Hub requests per architecture per run, read from the
+# tests' code as for the jest fixture, and runs one `npm ci` through
+# registry.npmjs.org. `boneli trust refresh` against both TUF
 # repositories (ADR-095, `trust::trust_refresh_live`) runs in the TUF step
 # instead, next to boneli-tuf's own refreshes, with the same requests per
 # architecture per run as those: 9 to tuf-repo-cdn.sigstore.dev and 15 to
@@ -375,6 +380,14 @@ jobs:
       # fake Messages API (`run::run_end_to_end_on_the_fake_api`): it pulls
       # the fixture's two images into a store of its own and installs one
       # package through the real egress, about 90 s on the dev host.
+      # ADR-114: `boneli debug --dry-run` end to end on the same fixture with
+      # a planted bug, twice (`debug::debug_end_to_end_on_the_fake_api`,
+      # which must deliver, and `debug::wrong_fix_fails_the_gate_on_the_fake_api`,
+      # which the real fix gate must refuse): each pulls the two images into
+      # a store of its own, prepares through the real egress, runs four
+      # claude jobs on fake Messages APIs and the real gates' pods, and
+      # prints its stage times; 134 to 347 s each on the dev host. The three
+      # fixture runs hold one lock, so they run one after another.
       - name: Run the CLI and its egress adapter
         if: ${{ !cancelled() }}
         run: |

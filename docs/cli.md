@@ -698,6 +698,73 @@ logs, each job's record and transcript, the exemptions and the layers'
 disk. It holds no token, no transcript text and no ticket text. Exit 0
 means the run delivered or asked questions (ADR-114 D9).
 
+### The debug run by hand
+
+A live debug run opens a real pull request, so it runs against a
+repository the operator owns and can clean up after.
+
+1. The host, the binaries, the pinned Claude Code build, the token file
+   and the playbooks of "The M0 demo by hand", steps 1 to 5. The
+   example playbooks of [`playbooks.md`](playbooks.md) are format
+   examples; a run that should reach a fix needs the operator's own.
+2. The GitHub App, its key and its installation on the repository, as
+   [`forge-github.md`](forge-github.md) says, with branch protection on
+   the branch pull requests go into.
+3. The configuration of "The run" with `[debug.budget]` and
+   `[forge.github]` added:
+
+   ```toml
+   [debug.budget]
+   cost_micro_usd = 1000000
+   duration_ms = 7200000
+
+   [forge.github]
+   client_id = "Iv23li..."
+   installation_id = 12345678
+   key_file = "/etc/boneli/app.pem"
+   repository = "owner/name"
+   commit_name = "<app-slug>[bot]"
+   commit_email = "<id>+<app-slug>[bot]@users.noreply.github.com"
+   base_branch = "main"
+   ```
+
+   With the example's job limits (600,000 ms for triage, 1,800,000 for
+   each other job, so 6,000 s) the duration has to hold those 6,000 s,
+   four job pods' opens and both gates (ADR-114 D6); 7,200 s leaves
+   1,200 s for the opens and the gates, which on the fixture replica took
+   at most 71 s together with the four jobs on the fake API (ADR-114
+   Record); on Cal.diy or Twenty they need the sum D6 works out. The cost
+   bounds the run at the budget plus one job's
+   `max_job_cost_micro_usd`, here 1,250,000 µUSD plus claude's one-turn
+   overshoot.
+4. The replica's configuration with `[repository] url =
+   "https://github.com/owner/name.git"`, byte for byte the forge's
+   repository, and a ticket with `key = "owner/name#N"` of an open issue
+   there, so the pull request carries `Fixes #N` ([`forge-github.md`](forge-github.md),
+   "GitHub ticket keys").
+5. `boneli check --config debug.toml` ends with 0: it reads the App's
+   key, and asks GitHub for nothing.
+6. In a scope as in the M0 demo: `boneli debug --config debug.toml
+   --replica replica.toml --ticket ticket.toml --base <sha>`, where
+   `<sha>` is a full lower-case commit that `base_branch` contains.
+   Expected: exit 0 and `ok: run run-<hex> outcome delivered
+   pull_request <url> summary sha256:<hex> store <store root>`. Exit 0
+   with `outcome needs_information` and `questions <url>` means triage
+   asked; answer on the issue and run again with `--previous run-<hex>`.
+   Exit 2 refused before any stage and spent nothing; exit 1 names its
+   outcome or failure in the summary.
+7. The summary is the file `evidence/sha256/<hex>` below the store root
+   the line names (ADR-012): its `jobs` give each job's charge and turns,
+   its `egress_logs` each job's connections, and its `gates` what the
+   pull request was judged on.
+8. Review the pull request as any other; close it and delete its
+   `boneli/` branch when it was a test.
+
+`--dry-run` runs the same line on the memory forge: without
+`[forge.github]` it takes any public or `file://` repository, so the
+whole line can be tried before an App exists. Its pull request
+reference is `pull-1`, and nothing is pushed or posted.
+
 ## Refreshing the trusted roots
 
 ```sh

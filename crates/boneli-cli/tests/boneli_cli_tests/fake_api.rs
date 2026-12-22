@@ -1,5 +1,6 @@
 //! A copy of `boneli-acceptance`'s `tests/agent/fake_api.rs` for the run
-//! of `boneli run` on the fake API (ADR-106, D10): a composition root
+//! of `boneli run` on the fake API (ADR-106, D10) and the debug runs, one
+//! fake per job session, each with its job's script (ADR-114): a composition root
 //! depends on no other root, so the two cannot share it. What follows is
 //! its text, unchanged but for the hash helper, so the parts this run
 //! does not use stay.
@@ -29,7 +30,10 @@
 //! the value) and the body. std only, plus boneli-json and boneli-https's
 //! SHA-256: no new crate.
 
-#![allow(dead_code, reason = "a whole copy: the run uses one script")]
+#![allow(
+    dead_code,
+    reason = "a whole copy: the run and debug tests use part of it"
+)]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};

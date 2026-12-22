@@ -41,24 +41,24 @@ use boneli_sandbox_linux::SHIM_PATH;
 use boneli_store_fs::FsStore;
 
 use crate::fake_api::{FakeApi, Turn, input};
-use crate::support::{Cgroup, Scratch, config_in, named_binary};
+use crate::support::{Cgroup, Scratch, config_in, named_binary, one_fixture_line};
 
 /// Set to the scratch directory when this binary runs the run.
 const RUN_VAR: &str = "BONELI_CLI_TEST_RUN";
 
 /// The URL the replica names; the git view maps it to the scratch
 /// repository.
-const FIXTURE_URL: &str = "https://example.org/boneli/replica-node-fixture";
+pub(crate) const FIXTURE_URL: &str = "https://example.org/boneli/replica-node-fixture";
 
 /// The fixture's base, kept for the git view.
-const REPO_DIR: &str = "repo";
+pub(crate) const REPO_DIR: &str = "repo";
 
-fn fixture_dir() -> PathBuf {
+pub(crate) fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../boneli-acceptance/fixtures/replica-node")
 }
 
 /// The host's git, for the scratch repository only.
-fn host_git() -> PathBuf {
+pub(crate) fn host_git() -> PathBuf {
     let path = std::env::var_os("PATH").expect("PATH");
     std::env::split_paths(&path)
         .map(|dir| dir.join("git"))
@@ -66,7 +66,7 @@ fn host_git() -> PathBuf {
         .expect("git on PATH")
 }
 
-fn git(cwd: &Path, args: &[&str]) -> String {
+pub(crate) fn git(cwd: &Path, args: &[&str]) -> String {
     let out = Process::new(host_git())
         .args(args)
         .current_dir(cwd)
@@ -85,7 +85,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
 
 /// The fixture, but its `replica.toml`, committed in a scratch
 /// repository; the commit.
-fn fixture_repository(dir: &Path) -> String {
+pub(crate) fn fixture_repository(dir: &Path) -> String {
     fn copy(from: &Path, to: &Path) {
         fs::create_dir_all(to).expect("mkdir");
         for entry in fs::read_dir(from).expect("the fixture") {
@@ -108,7 +108,7 @@ fn fixture_repository(dir: &Path) -> String {
 
 /// Installs `from` at `to` with `mode`, through a child, so that no other
 /// fork holds a write descriptor to a file that is executed.
-fn install(from: &Path, to: &Path, mode: &str) {
+pub(crate) fn install(from: &Path, to: &Path, mode: &str) {
     let status = Process::new("install")
         .args(["-m", mode])
         .arg(from)
@@ -120,7 +120,7 @@ fn install(from: &Path, to: &Path, mode: &str) {
 
 /// The four playbooks with a marker in their system text, which the fake
 /// API keys its main-loop turns on.
-fn playbooks(dir: &Path, marker: &str) {
+pub(crate) fn playbooks(dir: &Path, marker: &str) {
     fs::create_dir(dir).expect("mkdir");
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("chmod");
     for stage in ["triage", "reproduction", "root_cause", "fix"] {
@@ -136,7 +136,7 @@ fn playbooks(dir: &Path, marker: &str) {
     }
 }
 
-fn random_text(n: usize) -> String {
+pub(crate) fn random_text(n: usize) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut raw = vec![0u8; n];
     boneli_https::fill_random(&mut raw).expect("random");
@@ -151,6 +151,7 @@ fn random_text(n: usize) -> String {
 #[ignore = "host: needs a delegated cgroup, the static shim, the egress and the pinned claude \
             (CLAUDE.md, \"Host tests (boneli-cli)\")"]
 fn run_end_to_end_on_the_fake_api() {
+    let _line = one_fixture_line();
     let scratch = Scratch::new();
     let dir = scratch.path();
     install(
@@ -425,10 +426,10 @@ impl Git for Mapped<'_> {
 
 /// The sandbox port with claude's exec pointed at the fake API: its base
 /// URL on the shim's loopback port, which `NO_PROXY` keeps direct.
-struct Pointed<'a> {
-    inner: &'a dyn Sandbox,
-    port: u16,
-    claude_execs: Arc<Mutex<usize>>,
+pub(crate) struct Pointed<'a> {
+    pub(crate) inner: &'a dyn Sandbox,
+    pub(crate) port: u16,
+    pub(crate) claude_execs: Arc<Mutex<usize>>,
 }
 
 impl Sandbox for Pointed<'_> {
@@ -481,19 +482,19 @@ impl Sandbox for Pointed<'_> {
     }
 }
 
-fn object(value: Option<&Value>) -> &Object {
+pub(crate) fn object(value: Option<&Value>) -> &Object {
     match value {
         Some(Value::Object(o)) => o,
         other => panic!("no object: {other:?}"),
     }
 }
 
-fn flag(o: &Object, key: &str) -> bool {
+pub(crate) fn flag(o: &Object, key: &str) -> bool {
     o.get(key) == Some(&Value::from(true))
 }
 
 /// A private file in `dir`.
-fn file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+pub(crate) fn file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);
     fs::write(&path, bytes).expect("write");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
