@@ -389,7 +389,7 @@ jobs:
       # which the real fix gate must refuse): each pulls the two images into
       # a store of its own, prepares through the real egress, runs four
       # claude jobs on fake Messages APIs and the real gates' pods, and
-      # prints its stage times; 134 to 347 s each on the dev host. The four
+      # prints its stage times; 134 to 347 s each on the dev host. The five
       # fixture runs, `boneli onboard` and `boneli case build` below among
       # them, hold one lock, so they run one after another.
       # ADR-112 D4: `boneli onboard` end to end on the fixture project with the

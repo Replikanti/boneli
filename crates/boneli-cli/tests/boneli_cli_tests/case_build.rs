@@ -305,8 +305,10 @@ impl Sessions for Seen<'_> {
 }
 
 /// What the Linux adapter held when the last user let it go, before it
-/// cleans up after itself: `pods, layers, kept bytes, sealing bytes`.
-static HELD: Mutex<Option<(usize, usize, u64, u64)>> = Mutex::new(None);
+/// cleans up after itself: `pods, layers, kept bytes, sealing bytes`, and
+/// the git roots beside its directory, which the process's directory would
+/// take with it unseen a moment later.
+static HELD: Mutex<Option<(usize, usize, u64, u64, usize)>> = Mutex::new(None);
 
 /// The Linux adapter, which says in [`HELD`] what it held at its end.
 const WATCHED: &[Adapter] = &[("linux", watched)];
@@ -333,8 +335,14 @@ impl Drop for Watched {
         let count =
             |name: &str| fs::read_dir(self.root.join(name)).map_or(usize::MAX, Iterator::count);
         let disk = disk_now(&self.disk).map_or((u64::MAX, u64::MAX), |d| (d.kept, d.sealing));
+        let roots = self.root.parent().map_or(usize::MAX, |process| {
+            names(process)
+                .iter()
+                .filter(|name| name.starts_with("git-"))
+                .count()
+        });
         *HELD.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((count("pods"), count("layers"), disk.0, disk.1));
+            Some((count("pods"), count("layers"), disk.0, disk.1, roots));
     }
 }
 
@@ -436,7 +444,11 @@ fn runs_a_stage() {
         fs::write(dir.join(format!("{stage}.code")), code.to_string()).expect("write");
     }
     let held = HELD.lock().unwrap_or_else(PoisonError::into_inner).take();
-    assert_eq!(held, Some((0, 0, 0, 0)), "pods, layers, kept, sealing");
+    assert_eq!(
+        held,
+        Some((0, 0, 0, 0, 0)),
+        "pods, layers, kept, sealing, git roots"
+    );
     let calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
     let calls: Vec<String> = calls.iter().map(|(f, p)| format!("{f} {p}")).collect();
     fs::write(dir.join(format!("{stage}.git")), calls.join("\n")).expect("write");
@@ -503,7 +515,12 @@ fn stage(dir: &Path, name: &str) {
         ],
     );
     command.env(DIR_VAR, dir).env(STAGE_VAR, name);
+    let started = Instant::now();
     let (code, stdout) = output_of(command, &cgroup);
+    println!(
+        "case e2e: {name} took {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
     assert_eq!(code, Some(0), "the stage {name} failed");
     assert!(stdout.contains(&format!("case e2e: {name} held")), "{name}");
     left_nothing(dir, name);
