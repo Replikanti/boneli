@@ -70,8 +70,8 @@ travels further than the file.
     `GitHubForge::new` holds them to. Each is checked beside a value that
     passes, so a problem names its own key;
   - `base_branch`, the one optional key, through `base_branch_problem`.
-    Without it the forge reads the repository's default branch at every
-    pull request, as ADR-014 does, which is the right answer for every
+    Without it the forge reads the repository's default branch, once per
+    run since part 3 (D3), which is the right answer for every
     repository whose fixes go to its default branch.
 - Another forge's table (`[forge.gitlab]`), an unknown key and a value of
   the wrong type are refused, naming the key, as everywhere in the file.
@@ -158,13 +158,20 @@ gained the method for it, with the contract clause `base-containment` (a
 commit on the branch is `true`, one off it `false`, a failure never
 `true`) and its mutant (invariant 7). `GitHubForge` asks GitHub's
 comparison of the branch with the commit, `GET
-/repos/{o}/{r}/compare/{branch}...{sha}?per_page=1`, a sixth endpoint
-beside ADR-014 D7's five: `ahead_by` counts the commits of the base the
+/repos/{o}/{r}/compare/refs/heads/{branch}...{sha}?per_page=1`, a sixth
+endpoint beside ADR-014 D7's five. The branch is named in full: git
+resolves a bare name to a tag before a branch, so a tag of the same name
+could otherwise answer for the branch the pull request goes into. `ahead_by` counts the commits of the base the
 branch lacks, so 0 is contained, and `status` must agree (`identical` or
 `behind` with 0, `ahead` or `diverged` with more), any other answer is
-unusable. It reads the default branch the way the pull request will;
-the branch moving between the check and the pull request is not
-guarded, as the pull request's own read is not. The in-memory forge of a
+unusable. The forge reads the default branch once and keeps it, so a
+default branch switched during the run does not move the pull request to
+a branch the base was never compared with; and `open_pull_request`
+compares again on that branch after the push and right before the
+create, creating nothing unless the base is still contained, so a branch
+force-pushed during the run is caught where it matters. That second
+comparison costs one GET per pull request, and a refusal leaves the
+pushed `boneli/` branch for a human to delete. The in-memory forge of a
 dry run contains every commit, since its pull request goes nowhere, so a
 dry run does not check this. A failed comparison is no refusal of the
 base itself but is still exit 2: no stage ran.

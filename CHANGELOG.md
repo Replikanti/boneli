@@ -3769,7 +3769,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `run` alike (the `agent` origin is gone); the repository rule and a
   refused App key log no repository name or key path; a dry run's id is
   `dry-…` and a live run refuses it as `--previous`; the adapters'
-  refusals at start exit 2.
+  refusals at start exit 2. `GitHubForge` reads the default branch once,
+  compares `refs/heads/<branch>` and compares again after the push,
+  before the create, opening nothing on a branch that lost the base.
 
 ### Changed
 

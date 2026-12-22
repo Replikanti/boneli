@@ -67,7 +67,7 @@ takes no value (ADR-114 D8).
 |---|---|
 | 0 | done |
 | 1 | a check or a run did not hold: a root that `trust refresh` did not refresh, a stage of `run` that failed or a cleanup after it; a `debug` run that did not deliver or ask questions, failed a stage or a cleanup, or whose summary was not stored |
-| 2 | the command line, the configuration, a file of `run` or `debug`, the forge's repository rule, the App key, `--previous` or the host was refused, or for `debug` an adapter did not open or the forge's branch does not contain `--base`: nothing was run, and `debug` stored no summary |
+| 2 | the command line, the configuration, a file of `run` or `debug`, the forge's repository rule, the App key, `--previous` or the host was refused, or for `debug` an adapter did not open or the forge's branch does not contain `--base` or GitHub could not be asked (a 5xx, a rate limit, a failed connection during the comparison): nothing was run, and `debug` stored no summary |
 
 ## Starting it
 
@@ -255,7 +255,7 @@ user = 999
 | `forge.github.repository` | `owner/name` | required in `[forge.github]` | The one repository the App's tokens are scoped to and a pull request goes to |
 | `forge.github.commit_name` | text | required in `[forge.github]` | The fix commit's author and committer name: 1 to 128 bytes, not blank, no control character, `<` or `>` |
 | `forge.github.commit_email` | text | required in `[forge.github]` | Their email: 3 to 254 bytes of visible ASCII with an `@` and no `<` or `>` |
-| `forge.github.base_branch` | branch | the repository's default branch | The branch a pull request goes into, under git's branch name rules. Without it the forge reads the default branch at each pull request (ADR-014) |
+| `forge.github.base_branch` | branch | the repository's default branch | The branch a pull request goes into, under git's branch name rules. Without it the forge reads the default branch, once per run (ADR-014, ADR-114 D3) |
 
 **The two programs**, `egress.binary` and `sandbox.linux.shim`, are checked
 at every start by the same rules: the path has no symlink in it, the file
@@ -649,7 +649,9 @@ branch contains: `forge.github.base_branch`, else the repository's
 default branch. A pull request on any other commit would also carry the
 commits between that branch and the base, which no gate judged, so the
 forge is asked first and a base off the branch is a `base.error` and
-exit 2 (ADR-114 D3). The configuration needs `[debug.budget]` and
+exit 2 (ADR-114 D3); it is asked again right before the pull request is
+created. A dry run's memory forge contains every commit, so a dry run
+does not check this. The configuration needs `[debug.budget]` and
 `[agent.claude_code]`, and `[forge.github]` unless the run is dry. With
 `[forge.github]` the replica's `[repository] url` must be exactly
 `https://github.com/<owner>/<name>.git` of `forge.github.repository`, byte

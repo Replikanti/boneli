@@ -73,8 +73,10 @@ pub enum Endpoint {
         /// The issue.
         issue: u64,
     },
-    /// `GET /repos/{owner}/{name}/compare/{branch}...{head}?per_page=1`:
+    /// `GET /repos/{owner}/{name}/compare/refs/heads/{branch}...{head}?per_page=1`:
     /// whether the pull requests' branch contains a commit (ADR-114, D3).
+    /// The branch is named in full, so a tag of the same name, which git
+    /// would prefer for a bare name, cannot answer for it.
     Compare {
         /// The branch, as [`crate::base_branch_problem`] passed it.
         branch: String,
@@ -116,7 +118,7 @@ impl Endpoint {
             ),
             Endpoint::IssueComment { issue } => format!("{repo}/issues/{issue}/comments"),
             Endpoint::Compare { branch, head } => format!(
-                "{repo}/compare/{}...{}?per_page=1",
+                "{repo}/compare/refs/heads/{}...{}?per_page=1",
                 path_encoded(branch),
                 head.as_str()
             ),
