@@ -50,6 +50,9 @@ boneli-replica-toml.workspace = true
 boneli-git-cli.workspace = true
 boneli-data-postgres.workspace = true
 boneli-store-fs.workspace = true
+# `boneli onboard` (ADR-112, D1): the production `Tally` the env
+# builder's counted pods report to. An adapter, no new external edge.
+boneli-tally-socket.workspace = true
 # `[forge.github]` (#338): the key types each value goes through
 # (`ClientId`, `GitHubRepository`, `base_branch_problem`) and `App`, which
 # `boneli check` opens to read the App key (ADR-014, D6). An adapter, no

@@ -112,7 +112,9 @@ pub use git::{
 pub use ids::Ids;
 pub use image::{ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, Pulled, RootfsRef};
 pub use job::{JobFailure, MAX_DETAIL_BYTES, cap_detail, cap_text};
-pub use onboard_repo::{OnboardRepo, OnboardRequest, Onboarded};
+pub use onboard_repo::{
+    OnboardRepo, OnboardRequest, Onboarded, ReadyError, outcome_kind, ready_config,
+};
 pub use path::{RelativePath, TreePath, TreePathProblem, Uncitable};
 pub use replica::{
     Adopted, Adoption, AgentPolicy, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome,

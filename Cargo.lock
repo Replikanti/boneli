@@ -103,6 +103,7 @@ dependencies = [
  "boneli-sigstore",
  "boneli-store-fs",
  "boneli-sys",
+ "boneli-tally-socket",
  "boneli-toml",
  "boneli-tuf",
  "boneli-verifier-replica",

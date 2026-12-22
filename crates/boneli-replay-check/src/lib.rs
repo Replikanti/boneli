@@ -207,6 +207,7 @@ pub const RENDERED_APP_FMT_IMPLS: &[&str] = &[
     "evidence.rs: impl fmt::Display for EvidenceError {",
     "git.rs: impl fmt::Display for GitError {",
     "image.rs: impl fmt::Display for ImageError {",
+    "onboard_repo.rs: impl fmt::Display for ReadyError {",
     "path.rs: impl fmt::Debug for TreePath {",
     "replica.rs: impl fmt::Display for ReplicaError {",
     "run_bench.rs: impl fmt::Display for RunBenchError {",
