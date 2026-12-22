@@ -1277,8 +1277,9 @@ workflow and runs by hand; it prints one line per case and step from
 numbers and enums only, and the private report in the work directory
 maps each case's number to its id. Its input and output rules
 (`bench::cases::`) run in every `cargo test`. The same code,
-`support::case::build_cases_with`, builds five synthetic cases three
-times and runs two oracle rounds, the decoy and questions controls and
+`support::case::build_cases_with`, builds six synthetic cases three
+times (the sixth refused by the verifier's rules that need no pod
+before its first push, ADR-116) and runs two oracle rounds, the decoy and questions controls and
 three scripted measured rounds over them in the sandbox target's
 `case::fixture_end_to_end` (270.3 s in a run of its own on the dev
 host on 2026-12-21), and `case::files::` run the case set's file

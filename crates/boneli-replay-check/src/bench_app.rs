@@ -1030,6 +1030,19 @@ impl CaseRigs for Rigs<'_> {
         }
     }
 
+    /// The builds run before recording starts and `RunBench` never calls
+    /// it, so it judges nothing: the scenarios' cases are sound.
+    fn check_inputs(
+        &self,
+        _view: &CaseView,
+        _git: &dyn Git,
+        _base: &CheckoutId,
+        _test: &[u8],
+        _fix: &[u8],
+    ) -> Result<(), JobFailure> {
+        Ok(())
+    }
+
     fn open(
         &self,
         view: &CaseView,

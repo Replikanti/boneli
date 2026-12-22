@@ -64,6 +64,15 @@
 //!   clean or a declared check that is not clean on the base is named as a
 //!   [`BaseProblem`], since no fix on such a base can pass the gate.
 //!
+//! - **The rules before anything is prepared** (#403, ADR-116,
+//!   [`check_inputs`]): both gates' rules that need no pod, run through the
+//!   gates' own functions on a checkout the caller made, with the
+//!   replica's values from its configuration alone
+//!   (`Replica::gate_inputs`): `BuildCase` judges a case's `B0` by them
+//!   before its first push, so a refusal leaves no branch behind. It
+//!   opens no pod and takes no snapshot; the gates still run every rule
+//!   themselves.
+//!
 //! Every call fetches the base itself, so calls are stateless and none
 //! trusts an earlier one. The verifier spends no provider budget: every
 //! failure costs 0 µUSD.
@@ -75,6 +84,7 @@ mod code_checks;
 mod code_split;
 mod fix;
 pub mod fix_probe;
+mod inputs;
 mod lockfile;
 mod manifest;
 pub mod open_writes;
@@ -96,6 +106,7 @@ use boneli_app::{
 use boneli_domain::{Citation, CitationStatus, CommitSha, FixChecks, TestStatus};
 
 pub use base::{BaseCheck, BaseProblem, CaseCounts, MAX_NAMED_VIOLATIONS};
+pub use inputs::check_inputs;
 
 /// What one run's verifier works on: the run's repository and the replica
 /// prepared from the run's base. Both are per run: the composition root

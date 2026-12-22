@@ -1756,6 +1756,16 @@ impl CaseRigs for NoRigs {
     ) -> Result<Box<dyn CaseRig + '_>, RigFailure> {
         unreachable!("a build that ends at the rig's check opens none")
     }
+    fn check_inputs(
+        &self,
+        _view: &CaseView,
+        _git: &dyn boneli_app::Git,
+        _base: &boneli_app::CheckoutId,
+        _test: &[u8],
+        _fix: &[u8],
+    ) -> Result<(), boneli_app::JobFailure> {
+        unreachable!("a build that ends at the rig's check judges no inputs")
+    }
 }
 
 /// The repository rule and `BuildCase` judge one read of the case

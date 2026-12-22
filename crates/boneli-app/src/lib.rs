@@ -117,10 +117,10 @@ pub use path::{RelativePath, TreePath, TreePathProblem, Uncitable};
 pub use replica::{
     Adopted, Adoption, AgentPolicy, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome,
     CatalogueImage, CheckCommand, CodeCheck, CodeCheckOutcome, CodeCheckRun, ExcludedFiles,
-    FailureKind, MAX_ADOPTED_CONFIG_BYTES, MAX_ADOPTED_MIN_PASSED, MAX_PLANT_BYTES, NamedFiles,
-    PrepareReport, PreparedId, ProbeFile, ProbedChecks, PulledExemption, Replica, ReplicaConfig,
-    ReplicaError, ReplicaPodId, RunData, Selection, SuiteInfo, SuiteRun, TestCase, TestReport,
-    adopted_values, plant_problem,
+    FailureKind, GateInputs, MAX_ADOPTED_CONFIG_BYTES, MAX_ADOPTED_MIN_PASSED, MAX_PLANT_BYTES,
+    NamedFiles, PrepareReport, PreparedId, ProbeFile, ProbedChecks, PulledExemption, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Selection, SuiteInfo, SuiteRun, TestCase,
+    TestReport, adopted_values, plant_problem,
 };
 pub use run_bench::{
     BenchGitCall, Calibration, CaseResult, Round, RoundAgent, RoundReport, RunBench, RunBenchError,

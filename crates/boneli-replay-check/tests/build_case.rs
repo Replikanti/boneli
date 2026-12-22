@@ -260,11 +260,73 @@ fn hand_written_outcomes() {
     assert!(matches!(error(&played), BuildCaseError::Leak(_)));
     assert_local(&played, "leak");
 
-    // A rule of the verifier that needs no pod refuses the case in the
-    // first fix gate, after both pushes: the author's, by its typed
-    // origin; both branches stay and no record is written. The next run
-    // reads, runs the rules before the push again and ends at the push
-    // attempt, with nothing after it.
+    // The verifier's rules that need no pod refuse the case on `B0`,
+    // before any push (#403, ADR-116): the author's, by its typed origin;
+    // no branch, no rig, no record. The next run, the case corrected (the
+    // fault gone), builds it from the start.
+    let played = named("refused-before-the-push");
+    let first = played.results[0].as_ref().expect_err("refused");
+    assert!(
+        matches!(
+            first,
+            BuildCaseError::Verifier {
+                call: VerifierCall::Inputs,
+                ..
+            }
+        ),
+        "{first:?}"
+    );
+    assert_eq!(first.side(), Side::Author);
+    assert_eq!(
+        format!("{first}"),
+        "the verifier's Inputs failed (Workload)"
+    );
+    let run = |n: usize| -> Vec<CaseCall> {
+        played
+            .calls
+            .iter()
+            .filter(|(r, _)| *r == n)
+            .map(|(_, c)| *c)
+            .collect()
+    };
+    let refused_run = run(0);
+    assert_eq!(refused_run.last(), Some(&CaseCall::CheckInputs));
+    for after in [CaseCall::Push, CaseCall::RigOpen, CaseCall::WriteBuilt] {
+        assert!(
+            !refused_run.contains(&after),
+            "{after:?} in {refused_run:?}"
+        );
+    }
+    assert!(played.pushes.iter().all(|(r, _, _)| *r == 1));
+    assert!(matches!(played.results[1], Ok(BuildOutcome::Built { .. })));
+    assert_eq!((played.opened.len(), played.closed), (1, 1));
+    assert_eq!(made(&played, CaseCall::CheckInputs), 2);
+
+    // The same refusal over the branches an earlier build left: the
+    // rules' refusal, not `AlreadyPushed`, since they come before the
+    // pushes; nothing pushed, no record.
+    let played = named("refused-before-the-push-over-branches");
+    assert!(
+        matches!(
+            played.results[0],
+            Err(BuildCaseError::Verifier {
+                call: VerifierCall::Inputs,
+                ..
+            })
+        ),
+        "{:?}",
+        played.results[0]
+    );
+    assert!(played.pushes.is_empty());
+    assert_eq!(made(&played, CaseCall::Push), 0);
+    assert_eq!(played.records[0], (String::from(REAL), Ok(None)));
+    assert_eq!((played.opened.len(), played.closed), (0, 0));
+
+    // A refusal after both pushes, now reachable only if the pushed base
+    // differs from `B0`, which the `Git` contract's `push-keeps-the-tree`
+    // rules out: the author's, by its typed origin; both branches stay
+    // and no record is written. The next run reads, runs the rules before
+    // the push again and ends at the push attempt, with nothing after it.
     let played = named("refused-by-the-verifier");
     let first = played.results[0].as_ref().expect_err("refused");
     assert!(
@@ -363,6 +425,7 @@ fn the_matrix_covers_every_call_the_builder_makes() {
         CaseCall::Read,
         CaseCall::WriteBuilt,
         CaseCall::RigCheck,
+        CaseCall::CheckInputs,
         CaseCall::RigOpen,
         CaseCall::RigClose,
         CaseCall::CheckReproduction,
@@ -430,13 +493,15 @@ fn the_matrix_covers_every_call_the_builder_makes() {
 
 /// The fault matrix's size: 197 since the validation patch (#16 part 4,
 /// review run 1) added four git calls per base and the verifier's faults
-/// three origins.
-const MATRIX: usize = 197;
+/// three origins; 203 since the pod-less rules before the pushes (#403)
+/// added `CheckInputs`'s three kinds on each of the two bases.
+const MATRIX: usize = 203;
 
-/// The rigs the whole corpus opens: one per run that reaches step 9 (a
+/// The rigs the whole corpus opens: one per run that reaches step 10 (a
 /// fault before the pushes in `real-built`'s first run lets its second run
-/// build).
-const OPENED: usize = 98;
+/// build). 102 since #403: each of `real-built`'s three `CheckInputs`
+/// faults, and `refused-before-the-push`, lets a second run build.
+const OPENED: usize = 102;
 
 /// The Git call a base's `n`-th call of `call` in a run is, by the order
 /// `BuildCase` makes them.
@@ -491,6 +556,7 @@ fn expected_error(base: &str, call: CaseCall, nth: usize, kind: &CaseFaultKind) 
         },
         CaseFaultKind::Fails(origin) => BuildCaseError::Verifier {
             call: match nth {
+                _ if call == CaseCall::CheckInputs => VerifierCall::Inputs,
                 1 if call == CaseCall::CheckReproduction => VerifierCall::Reproduction,
                 1 => VerifierCall::FirstFix,
                 _ => VerifierCall::SecondFix,
@@ -704,7 +770,7 @@ fn every_opened_rig_is_closed_once() {
         );
         opened += played.opened.len();
     }
-    // Not vacuous: rigs were opened, on every path of step 9 included.
+    // Not vacuous: rigs were opened, on every path of step 10 included.
     assert_eq!(opened, OPENED);
 }
 
@@ -1652,7 +1718,9 @@ fn errors_hold_no_hidden_value() {
             _ => false,
         })
         .count();
-    assert_eq!(held, 6);
+    // Six since #16; three more since #403, the pod-less rules' failure
+    // with each origin and none.
+    assert_eq!(held, 9);
 }
 
 // ------------------------------------------------------------------ Step 7

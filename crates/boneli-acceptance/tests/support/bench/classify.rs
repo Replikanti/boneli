@@ -231,6 +231,11 @@ impl Replica for RecReplica<'_> {
         self.log.replica(&out);
         out
     }
+    fn gate_inputs(&self, config: &ReplicaConfig) -> Result<boneli_app::GateInputs, ReplicaError> {
+        let out = self.inner.gate_inputs(config);
+        self.log.replica(&out);
+        out
+    }
     fn code_checks(
         &self,
         prepared: &PreparedId,

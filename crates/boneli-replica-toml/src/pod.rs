@@ -134,10 +134,10 @@ use std::time::{Duration, Instant};
 use boneli_app::{
     Adoption, AgentPolicy, Broker, CODE_CHECK_TAIL_BYTES, CheckCommand, CodeCheck,
     CodeCheckOutcome, CodeCheckRun, Command, ContainerName, ContainerSpec, DataSnapshot,
-    DatabaseCopy, ExcludedFiles, ExecResult, ExitStatus, FaultOrigin, ImageError, ImageExemption,
-    ImageOrigin, ImageRef, ImageStore, LayerRef, Limits, NamedFiles, Phase, PodLimits,
-    PrepareReport, PreparedId, ProbeFile, ProbedChecks, PulledExemption, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
+    DatabaseCopy, ExcludedFiles, ExecResult, ExitStatus, FaultOrigin, GateInputs, ImageError,
+    ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits, NamedFiles, Phase,
+    PodLimits, PrepareReport, PreparedId, ProbeFile, ProbedChecks, PulledExemption, RelativePath,
+    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
     SandboxSpec, Selection, SnapshotId, SnapshotSource, SuiteInfo, TALLY_BROKER, TestReport,
     WorkspaceBytes, WorkspaceExport, cap_detail, output_names, overlapping_paths, plant_problem,
 };
@@ -3568,6 +3568,18 @@ enum Opening<'a> {
     Probe(&'a [ProbeFile]),
 }
 
+/// What the gates' pod-less rules read of a loaded configuration on the
+/// platform `arch` (#403, ADR-116): `runner_paths`, `code_checks` and
+/// `excluded_files` of a layer prepared from it give exactly these, and
+/// `gate_inputs` gives them before any layer exists.
+fn gate_inputs_of(config: &Config, arch: Arch) -> GateInputs {
+    GateInputs {
+        runner_paths: config.runner_paths(),
+        code_checks: config.checks.declared().map(|(check, _)| check).collect(),
+        excluded_files: config.tests.excluded_files(arch),
+    }
+}
+
 impl<I, S, D> Replica for ReplicaPods<I, S, D>
 where
     I: ImageStore + ?Sized,
@@ -3610,7 +3622,7 @@ where
         self.state()
             .prepared
             .get(prepared.as_str())
-            .map(|p| p.config.runner_paths())
+            .map(|p| gate_inputs_of(&p.config, self.arch).runner_paths)
             .ok_or(ReplicaError::UnknownPrepared)
     }
 
@@ -3618,7 +3630,7 @@ where
         self.state()
             .prepared
             .get(prepared.as_str())
-            .map(|p| p.config.checks.declared().map(|(check, _)| check).collect())
+            .map(|p| gate_inputs_of(&p.config, self.arch).code_checks)
             .ok_or(ReplicaError::UnknownPrepared)
     }
 
@@ -3650,8 +3662,15 @@ where
         self.state()
             .prepared
             .get(prepared.as_str())
-            .map(|p| p.config.tests.excluded_files(self.arch))
+            .map(|p| gate_inputs_of(&p.config, self.arch).excluded_files)
             .ok_or(ReplicaError::UnknownPrepared)
+    }
+
+    fn gate_inputs(&self, config: &ReplicaConfig) -> Result<GateInputs, ReplicaError> {
+        // The configuration `prepare` would load and keep, on this
+        // adapter's own platform: the same function the prepared layer's
+        // answers come from, so the two cannot drift (#403, ADR-116).
+        self.load(config).map(|c| gate_inputs_of(&c, self.arch))
     }
 
     fn open(

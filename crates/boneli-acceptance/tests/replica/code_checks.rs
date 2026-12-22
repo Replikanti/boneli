@@ -1617,6 +1617,12 @@ impl Replica for ProbeTimes<'_> {
     ) -> Result<Vec<boneli_app::ExcludedFiles>, ReplicaError> {
         self.inner.excluded_files(prepared)
     }
+    fn gate_inputs(
+        &self,
+        config: &boneli_app::ReplicaConfig,
+    ) -> Result<boneli_app::GateInputs, ReplicaError> {
+        self.inner.gate_inputs(config)
+    }
     fn open(
         &self,
         prepared: &PreparedId,

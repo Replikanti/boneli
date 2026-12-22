@@ -3606,6 +3606,7 @@ pub mod git {
         "changes-refuse-an-unreadable-workspace",
         "with-files-extends-the-tree",
         "snapshot-holds-only-the-base",
+        "push-keeps-the-tree",
     ];
 
     /// The sub-checks of `workspace-metadata-inert`, each with its own
@@ -3631,6 +3632,11 @@ pub mod git {
     /// The sub-checks of `patch-uncitable-paths`, each with its own mutant
     /// (ADR-004, D2; ADR-023, D6).
     pub const PATCH_UNCITABLE_CHECKS: &[&str] = &["uncitable-carried", "unreadable-refused"];
+
+    /// The sub-checks of `push-keeps-the-tree`, each with its own mutant
+    /// (ADR-004, D2; #403, ADR-116): every path kept, every entry's kind
+    /// and bytes kept.
+    pub const PUSH_TREE_CHECKS: &[&str] = &["paths", "entries"];
 
     /// The sub-checks of `snapshot-holds-only-the-base`, each with its own
     /// mutant (ADR-004, D2; ADR-100, D1).
@@ -3850,7 +3856,10 @@ pub mod git {
         // After the patch clauses: it reads its result through
         // `patch_between`.
         with_files_extends_the_tree(&make())?;
-        snapshot_holds_only_the_base(&make(), &edit, history)
+        snapshot_holds_only_the_base(&make(), &edit, history)?;
+        // Last: it compares through `snapshot` and `changes_between`,
+        // which the clauses above pin (#403).
+        push_keeps_the_tree(&make(), &edit, remote)
     }
 
     /// A content path as the `edit` hook takes it.
@@ -5116,6 +5125,73 @@ pub mod git {
         let (base, after) = applied(r, clause, edit)?;
         let sha = call(clause, "push", r.adapter.push(&after, &branch, &commit))?;
         Ok((base, after, branch, sha))
+    }
+
+    /// A pushed commit checked out again holds the whole tree of the
+    /// checkout that was pushed, every path with its kind (file,
+    /// executable, symlink) and bytes, not only the path the diff edited:
+    /// `BuildCase` judges the base by the verifier's pod-less rules on its
+    /// checkout before the push, so a push that altered the tree would let
+    /// that verdict differ from the one on the pushed base (#403,
+    /// ADR-116). The two snapshots are compared by `changes_between`,
+    /// leaving out repository metadata, which a checkout of another commit
+    /// holds otherwise by design. The fixture's base tree must hold its
+    /// uncitable paths, which the diff does not touch, so a push that
+    /// carries the edited path alone, or rewrites the rest, is seen.
+    fn push_keeps_the_tree<G: Git>(
+        r: &Repository<G>,
+        edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
+        remote: &impl Remote<G>,
+    ) -> Result<(), Violation> {
+        let clause = "push-keeps-the-tree";
+        let (base, after, _, sha) = pushed(r, clause, edit, remote)?;
+        let listed = call(clause, "files", r.adapter.files(&base))?;
+        let uncitable = r
+            .uncitable
+            .iter()
+            .all(|(path, _)| listed.others.contains(path));
+        ensure(!r.uncitable.is_empty() && uncitable, PORT, clause, || {
+            format!(
+                "fixture: the base tree must hold every uncitable path ({}), paths the diff \
+                 does not touch; files gives {listed:?}",
+                r.uncitable.len()
+            )
+        })?;
+        let fetched = call(clause, "fetch_base", r.adapter.fetch_base(&r.repo, &sha))?;
+        let pushed = call(clause, "snapshot", r.adapter.snapshot(&after))?;
+        let again = call(clause, "snapshot", r.adapter.snapshot(&fetched))?;
+        let changes = call(
+            clause,
+            "changes_between",
+            r.adapter.changes_between(&pushed, &again),
+        )?;
+        let content = |paths: &[TreePath]| -> Vec<TreePath> {
+            paths
+                .iter()
+                .filter(|p| !p.is_repository_metadata())
+                .cloned()
+                .collect()
+        };
+        let (changed, removed, added) = (
+            content(&changes.changed),
+            content(&changes.removed),
+            content(&changes.added),
+        );
+        let [paths, entries] = PUSH_TREE_CHECKS else {
+            return Err(violation(PORT, clause, String::from("sub-check names")));
+        };
+        ensure(removed.is_empty() && added.is_empty(), PORT, clause, || {
+            format!(
+                "{paths}: the pushed commit checked out again lacks {removed:?} and adds \
+                 {added:?}"
+            )
+        })?;
+        ensure(changed.is_empty(), PORT, clause, || {
+            format!(
+                "{entries}: the pushed commit checked out again holds {changed:?} with another \
+                 kind or other bytes"
+            )
+        })
     }
 
     /// A pushed commit is the branch's tip on the remote, and checked out
@@ -6711,9 +6787,9 @@ pub mod replica {
     use crate::path::RelativePath;
     use crate::replica::{
         Adoption, CaseOutcome, CatalogueImage, CheckCommand, CodeCheck, CodeCheckOutcome,
-        CodeCheckRun, ExcludedFiles, FailureKind, MAX_ADOPTED_MIN_PASSED, PreparedId, ProbeFile,
-        ProbedChecks, PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-        Selection, SuiteInfo, SuiteRun, TestCase, TestReport,
+        CodeCheckRun, ExcludedFiles, FailureKind, GateInputs, MAX_ADOPTED_MIN_PASSED, PreparedId,
+        ProbeFile, ProbedChecks, PulledExemption, Replica, ReplicaConfig, ReplicaError,
+        ReplicaPodId, Selection, SuiteInfo, SuiteRun, TestCase, TestReport,
     };
     use crate::sandbox::{
         Broker, ExitStatus, FaultOrigin, Phase, SkippedKind, SkippedNode, WorkspaceBytes,
@@ -6735,6 +6811,8 @@ pub mod replica {
         "code-checks-are-declared",
         "check-commands-are-the-declared-checks",
         "code-check-paths-are-runner-paths",
+        "gate-inputs-are-the-prepared-layers",
+        "gate-inputs-of-refused-is-config",
         "open-checked-runs-the-declared-checks",
         "code-check-outcome-follows-exit",
         "agent-checks-within-policy",
@@ -6829,6 +6907,11 @@ pub mod replica {
     /// The four sub-checks of `probe-checks-names-what-its-output-names`;
     /// each violation detail starts with its name (#314, ADR-091 D2).
     pub const PROBE_NAMED_CHECKS: &[&str] = &["named", "unnamed", "whole-output", "in-order"];
+
+    /// The three sub-checks of `gate-inputs-are-the-prepared-layers`, one
+    /// per answer `gate_inputs` gives; each violation detail starts with
+    /// its name (#403, ADR-116).
+    pub const GATE_INPUTS_CHECKS: &[&str] = &["runner-paths", "code-checks", "excluded-files"];
 
     /// The two sub-checks of `agent-checks-within-policy`; each violation
     /// detail starts with its name (ADR-080, D7).
@@ -7207,6 +7290,8 @@ pub mod replica {
         code_checks_are_declared(&make())?;
         check_commands_are_the_declared_checks(&make())?;
         code_check_paths_are_runner_paths(&make())?;
+        gate_inputs_are_the_prepared_layers(&make())?;
+        gate_inputs_of_refused_is_config(&make())?;
         open_checked_runs_the_declared_checks(&make())?;
         code_check_outcome_follows_exit(&make())?;
         agent_checks_within_policy(&make(), probe)?;
@@ -7861,6 +7946,70 @@ pub mod replica {
             clause,
             || format!("code_checks of a released layer gave {gone:?}, expected UnknownPrepared"),
         )
+    }
+
+    /// `gate_inputs` of a configuration is what `runner_paths`,
+    /// `code_checks` and `excluded_files` give for a layer prepared from
+    /// it, each whole (order and suite grouping included), on the plain
+    /// configuration, the excluding one and the one with both checks
+    /// (#403, ADR-116). `BuildCase` judges a case by the gates' pod-less
+    /// rules on these values before its first push, so a value that
+    /// differs from the prepared layer's makes the pre-push judgement
+    /// differ from the gates': a dropped runner path, check or excluded
+    /// file passes a case the gates then refuse after the push. All three
+    /// layers are prepared before any is asked.
+    fn gate_inputs_are_the_prepared_layers<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "gate-inputs-are-the-prepared-layers";
+        let configs = [
+            (&r.config, "the configuration"),
+            (&r.with_exclusion, "the excluding configuration"),
+            (&r.with_checks, "the configuration with both checks"),
+        ];
+        let mut prepared = Vec::new();
+        for (config, _) in configs {
+            prepared.push(prepare(r, clause, config)?);
+        }
+        for ((config, what), prepared) in configs.into_iter().zip(&prepared) {
+            let want = GateInputs {
+                runner_paths: call(clause, "runner_paths", r.adapter.runner_paths(prepared))?,
+                code_checks: call(clause, "code_checks", r.adapter.code_checks(prepared))?,
+                excluded_files: call(clause, "excluded_files", r.adapter.excluded_files(prepared))?,
+            };
+            let got = call(clause, "gate_inputs", r.adapter.gate_inputs(config))?;
+            let [runner, checks, excluded] = GATE_INPUTS_CHECKS else {
+                return Err(violation(PORT, clause, String::from("sub-check names")));
+            };
+            for (sub, same) in [
+                (runner, got.runner_paths == want.runner_paths),
+                (checks, got.code_checks == want.code_checks),
+                (excluded, got.excluded_files == want.excluded_files),
+            ] {
+                ensure(same, PORT, clause, || {
+                    format!(
+                        "{sub}: gate_inputs of {what} gave {got:?}, the prepared layer \
+                         {want:?}"
+                    )
+                })?;
+            }
+        }
+        for prepared in &prepared {
+            call(clause, "release", r.adapter.release(prepared))?;
+        }
+        Ok(())
+    }
+
+    /// `gate_inputs` of a configuration `check` refuses is `Config`, never
+    /// values: `BuildCase` would judge a case by the rules of a
+    /// configuration no layer can be prepared from (#403, ADR-116).
+    fn gate_inputs_of_refused_is_config<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "gate-inputs-of-refused-is-config";
+        let got = r.adapter.gate_inputs(&r.refused);
+        ensure(refused_with_detail(&got), PORT, clause, || {
+            format!(
+                "gate_inputs of a configuration check refuses gave {got:?}, expected Config with \
+                 a detail"
+            )
+        })
     }
 
     /// `runner_paths` of a configuration with code checks is its runner

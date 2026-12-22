@@ -23,22 +23,27 @@
 //! | U1 to U4, F's tree | in the slots the P pods leave under 4: an unchanged file a changed file stopped importing, then one unchanged importer of a changed file | the declared checks in `probe_checks`, the file planted around them | 0 |
 //! | PB, the base | for a check clean on F that missed a place or U file the base can carry, whatever B gave | the declared checks in `probe_checks`, its missed files planted, an added place as a new file of its plants | 0 |
 //!
-//! Before any pod: the test's shape (D4) on T's patch, the fix's patch
-//! (a path that is not UTF-8 is a [`JobFailure`]), `unchanged`, the
-//! runner-path rule (D5) on both patches, one `Git::read` at the base
-//! per excluded file (`Replica::excluded_files`): no regular file there is
-//! a [`JobFailure`] that names the suite and the file, both the operator's,
-//! and the declared code checks (`Replica::code_checks`): an error or a
-//! check listed twice is a [`JobFailure`], and when any is declared, the
-//! code-check name rule on the fix's patch (`runner_paths`, ADR-075 D1)
-//! and the checks' commands (`Replica::check_commands`): an error, or not
-//! exactly the declared checks each once, is a [`JobFailure`].
+//! Before any pod, the rules that need none ([`rules`], shared with
+//! `check_inputs`, #403, ADR-116): the test's shape (D4) on T's patch, the
+//! fix's patch (a path that is not UTF-8 is a [`JobFailure`]), the
+//! runner-path rule (D5) on both patches, one `Git::read` at the base per
+//! excluded file (`Replica::excluded_files`): no regular file there is a
+//! [`JobFailure`] that names the suite and the file, both the operator's,
+//! the declared code checks (`Replica::code_checks`): an error or a check
+//! listed twice is a [`JobFailure`], and when any is declared, the
+//! code-check name rule on the fix's patch (`runner_paths`, ADR-075 D1);
+//! then the base's listing and the snapshot rule (ADR-104, D4). After
+//! them, with a declared check, the checks' commands
+//! (`Replica::check_commands`): an error, or not exactly the declared
+//! checks each once, is a [`JobFailure`]; then the base's snapshot.
+//! `unchanged` is computed from the two patches.
 //!
-//! Pod B and every read before it are [`pod_b`], which the base check
-//! (`ReplicaVerifier::check_base`, #338) runs alone, so the two judge pod
-//! B alike; the gate's own rules on the test and the fix run inside it
-//! ([`GateInputs`]), each at the point it always ran, and under the base
-//! check the same rules run on the base's own links ([`Inputs::Base`]).
+//! Pod B's reads are [`base_rules`] and pod B itself [`pod_b`], which the
+//! base check (`ReplicaVerifier::check_base`, #338) runs alone, so the two
+//! judge pod B alike; the gate's own rules on the test and the fix run
+//! inside [`base_rules`] ([`GatePatches`]), each at the point it always
+//! ran, and under the base check the same rules run on the base's own
+//! links ([`Inputs::Base`]).
 //!
 //! With a declared check, B and F come from `Replica::open_checked`, which
 //! runs every declared check at its time: one that needs no setup output
@@ -54,7 +59,8 @@
 //! ([`open_writes`], ADR-079); the read-back lists the empty folders,
 //! FIFOs, sockets and devices the export skips, and they count as added
 //! paths (ADR-089, D3). The listing of each checkout, which that
-//! check needs, is taken with the checkout's first snapshot.
+//! check needs, is taken once, next to the checkout's first snapshot
+//! (the base's before it, among the rules that need no pod).
 //!
 //! - `reproduction_test`: [`outcome::fix_status`] of R, C and what ran on
 //!   F: nothing for a fix that changes no code file outside the test's
@@ -113,6 +119,7 @@ use boneli_domain::{
 };
 
 use crate::fix_probe::{self, Fix, ProbedCheck};
+use crate::inputs::{Prepared, RuleInputs};
 use crate::open_writes::{self, OpenAdded, Opened};
 use crate::outcome::{FixRuns, Later};
 use crate::previously_green::{Side, previously_green};
@@ -207,29 +214,6 @@ pub(crate) fn check_outcomes(
                 })
         })
         .collect()
-}
-
-/// The declared checks in the gate's order, lint first, whatever order the
-/// adapter gave; a check listed twice is a [`JobFailure`].
-fn declared<R: Replica + ?Sized>(
-    replica: &R,
-    prepared: &PreparedId,
-) -> Result<Vec<CodeCheck>, JobFailure> {
-    let listed = replica
-        .code_checks(prepared)
-        .map_err(|e| replica_failure("code_checks", &e))?;
-    for (index, check) in listed.iter().enumerate() {
-        if listed[..index].contains(check) {
-            return Err(failure(
-                "code_checks",
-                &format!("the adapter listed the {check} check twice ({listed:?})"),
-            ));
-        }
-    }
-    Ok(CodeCheck::ALL
-        .into_iter()
-        .filter(|check| listed.contains(check))
-        .collect())
 }
 
 /// The commands of the declared `checks` (ADR-084, D3): exactly those
@@ -380,7 +364,7 @@ fn excluded_runs<R: Replica + ?Sized>(
 /// runner-path rule (D5) once the runner paths are read, the code-check
 /// name rule (ADR-075, D1) once a declared check is known, the snapshot
 /// rule (ADR-104, D4) once the base's files are listed.
-pub(crate) struct GateInputs<'a> {
+pub(crate) struct GatePatches<'a> {
     pub(crate) test_patch: &'a Patch,
     pub(crate) fix_patch: &'a Patch,
     /// The test's path.
@@ -390,9 +374,9 @@ pub(crate) struct GateInputs<'a> {
 /// Whose pod B [`pod_b`] reads and runs.
 #[derive(Clone, Copy)]
 pub(crate) enum Inputs<'a> {
-    /// The fix gate's: each of its rules runs at the point [`GateInputs`]
+    /// The fix gate's: each of its rules runs at the point [`GatePatches`]
     /// names, and a refusal ends the gate before any pod.
-    Gate(&'a GateInputs<'a>),
+    Gate(&'a GatePatches<'a>),
     /// The base check's: the base's own links, the patch from the base to
     /// itself (no change, every base link), or none when a path of the
     /// tree is not UTF-8. The gate's rules on base links, the runner-path
@@ -400,6 +384,25 @@ pub(crate) enum Inputs<'a> {
     /// (ADR-075, D1), run on it at the same points; each refusal is kept
     /// in [`PodB::refused`] and pod B still runs.
     Base(Option<&'a Patch>),
+}
+
+/// What [`base_rules`] read and judged on the base: the inputs pod B
+/// takes, and under [`Inputs::Base`] the refusals of the gate's rules on
+/// the base's own links.
+pub(crate) struct BaseRead {
+    /// The runner paths (D5).
+    pub(crate) runner: Vec<RelativePath>,
+    /// The excluded files, flattened as (suite, file), each a regular file
+    /// at the base.
+    pub(crate) excluded: Vec<(String, RelativePath)>,
+    /// The declared code checks, lint first.
+    pub(crate) checks: Vec<CodeCheck>,
+    /// The base's files.
+    pub(crate) base_tree: TreeFiles,
+    /// Under [`Inputs::Base`], the refusals of the gate's rules on the
+    /// base's own links, in the gate's order; under [`Inputs::Gate`]
+    /// always empty, since a refusal there ends the gate.
+    pub(crate) refused: Vec<JobFailure>,
 }
 
 /// Pod B and what was read to open it: one code path for the fix gate and
@@ -432,44 +435,40 @@ pub(crate) struct PodB {
     pub(crate) refused: Vec<JobFailure>,
 }
 
-/// Reads pod B's inputs and runs pod B on the base: the runner paths, the
-/// excluded files with one `Git::read` each (no regular file there is the
-/// configuration's [`JobFailure`]), the declared checks and their
-/// commands, the base's snapshot and files, then pod B, opened through
-/// `open_checked` when a check is declared, with the baseline and each
-/// excluded file run alone. Under [`Inputs::Gate`], each of the fix
-/// gate's rules runs at the point [`GateInputs`] names, so its refusals
-/// come before any pod and in the order the gate always had; under
-/// [`Inputs::Base`], the same functions run on the base's own links at the
-/// same points, and their refusals are kept instead.
-pub(crate) fn pod_b<G: Git + ?Sized, R: Replica + ?Sized>(
+/// Reads pod B's inputs on the base, with no pod and no snapshot: the
+/// runner paths, the excluded files with one `Git::read` each (no regular
+/// file there is the configuration's [`JobFailure`]), the declared checks
+/// and the base's files. Under [`Inputs::Gate`], each of the fix gate's
+/// rules runs at the point [`GatePatches`] names, so its refusals come in
+/// the order the gate always had; under [`Inputs::Base`], the same
+/// functions run on the base's own links at the same points, and their
+/// refusals are kept instead. The values come from `inputs`: the prepared
+/// layer in the gate and the base check, the configuration alone in
+/// `check_inputs` (#403, ADR-116).
+pub(crate) fn base_rules<G: Git + ?Sized, I: RuleInputs + ?Sized>(
     git: &G,
-    replica: &R,
-    prepared: &PreparedId,
+    inputs: &I,
     base: &CheckoutId,
-    inputs: Inputs<'_>,
-) -> Result<PodB, JobFailure> {
-    let gate = match inputs {
+    rules: Inputs<'_>,
+) -> Result<BaseRead, JobFailure> {
+    let gate = match rules {
         Inputs::Gate(gate) => Some(gate),
         Inputs::Base(_) => None,
     };
     let mut refused = Vec::new();
     // What writes the report (D5), on both patches, before any pod.
-    let runner = replica
-        .runner_paths(prepared)
-        .map_err(|e| replica_failure("runner_paths", &e))?;
+    let runner = inputs.runner_paths()?;
     if let Some(gate) = gate {
         runner_paths::check("the reproduction test", gate.test_patch, &runner)
             .map_err(input_refused)?;
         runner_paths::check("the fix", gate.fix_patch, &runner).map_err(input_refused)?;
     }
-    if let Inputs::Base(Some(links)) = inputs {
+    if let Inputs::Base(Some(links)) = rules {
         refused.extend(runner_paths::check("the base", links, &runner).err());
     }
     // The excluded files, each a regular file at the base.
-    let excluded: Vec<(String, RelativePath)> = replica
-        .excluded_files(prepared)
-        .map_err(|e| replica_failure("excluded_files", &e))?
+    let excluded: Vec<(String, RelativePath)> = inputs
+        .excluded_files()?
         .into_iter()
         .flat_map(|list| {
             let suite = list.suite;
@@ -495,24 +494,15 @@ pub(crate) fn pod_b<G: Git + ?Sized, R: Replica + ?Sized>(
         }
     }
     // The code checks the configuration declares (ADR-075, D2).
-    let checks = declared(replica, prepared)?;
-    let commands = if checks.is_empty() {
-        Vec::new()
-    } else {
+    let checks = inputs.declared()?;
+    if !checks.is_empty() {
         if let Some(gate) = gate {
             runner_paths::check_config_names("the fix", gate.fix_patch).map_err(input_refused)?;
         }
-        if let Inputs::Base(Some(links)) = inputs {
+        if let Inputs::Base(Some(links)) = rules {
             refused.extend(runner_paths::check_config_names("the base", links).err());
         }
-        commands(replica, prepared, &checks)?
-    };
-    let all = vec![true; excluded.len()];
-
-    // Pod B: the base.
-    let workspace = git
-        .snapshot(base)
-        .map_err(|e| git_failure("snapshot (the base)", &e))?;
+    }
     let base_tree = git
         .files(base)
         .map_err(|e| git_failure("files (the base)", &e))?;
@@ -521,6 +511,44 @@ pub(crate) fn pod_b<G: Git + ?Sized, R: Replica + ?Sized>(
     if let Some(gate) = gate {
         shape::snapshot_file_on_base(gate.file, &base_tree).map_err(input_refused)?;
     }
+    Ok(BaseRead {
+        runner,
+        excluded,
+        checks,
+        base_tree,
+        refused,
+    })
+}
+
+/// Runs pod B on the base from what [`base_rules`] read: the declared
+/// checks' commands, the base's snapshot, then pod B, opened through
+/// `open_checked` when a check is declared, with the baseline and each
+/// excluded file run alone.
+pub(crate) fn pod_b<G: Git + ?Sized, R: Replica + ?Sized>(
+    git: &G,
+    replica: &R,
+    prepared: &PreparedId,
+    base: &CheckoutId,
+    read: BaseRead,
+) -> Result<PodB, JobFailure> {
+    let BaseRead {
+        runner,
+        excluded,
+        checks,
+        base_tree,
+        refused,
+    } = read;
+    let commands = if checks.is_empty() {
+        Vec::new()
+    } else {
+        commands(replica, prepared, &checks)?
+    };
+    let all = vec![true; excluded.len()];
+
+    // Pod B: the base.
+    let workspace = git
+        .snapshot(base)
+        .map_err(|e| git_failure("snapshot (the base)", &e))?;
     let checks_first = !checks.is_empty();
     let ((outcomes, baseline, files), added) = in_pod(
         git,
@@ -558,15 +586,30 @@ pub(crate) fn pod_b<G: Git + ?Sized, R: Replica + ?Sized>(
     })
 }
 
-pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
+/// What [`rules`] read and judged: T's and F's checkouts and patches, the
+/// test's path and pod B's inputs.
+pub(crate) struct FixRules {
+    pub(crate) with_test: CheckoutId,
+    pub(crate) test_patch: Patch,
+    pub(crate) file: RelativePath,
+    pub(crate) with_fix: CheckoutId,
+    pub(crate) fix_patch: Patch,
+    pub(crate) read: BaseRead,
+}
+
+/// The fix gate's rules that need no pod, in its order: the test's shape
+/// (D4) on T's patch, the fix's patch (a path that is not UTF-8 is a
+/// refusal), then [`base_rules`] with both patches. A refusal is the
+/// workload's ([`input_refused`]), a port error names its step and
+/// carries no origin. No snapshot is taken. Shared by the gate and
+/// `check_inputs` (#403, ADR-116).
+pub(crate) fn rules<G: Git + ?Sized, I: RuleInputs + ?Sized>(
     git: &G,
-    replica: &R,
-    ids: &I,
-    prepared: &PreparedId,
+    inputs: &I,
     base: &CheckoutId,
     diff: &[u8],
     test: &[u8],
-) -> Result<FixChecks, JobFailure> {
+) -> Result<FixRules, JobFailure> {
     // T and the test's path (D4).
     let with_test = git
         .apply(base, test)
@@ -594,6 +637,44 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
             )));
         }
     };
+    // The rules on the test and the fix that need pod B's inputs.
+    let read = base_rules(
+        git,
+        inputs,
+        base,
+        Inputs::Gate(&GatePatches {
+            test_patch: &test_patch,
+            fix_patch: &fix_patch,
+            file: &file,
+        }),
+    )?;
+    Ok(FixRules {
+        with_test,
+        test_patch,
+        file,
+        with_fix,
+        fix_patch,
+        read,
+    })
+}
+
+pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
+    git: &G,
+    replica: &R,
+    ids: &I,
+    prepared: &PreparedId,
+    base: &CheckoutId,
+    diff: &[u8],
+    test: &[u8],
+) -> Result<FixChecks, JobFailure> {
+    let FixRules {
+        with_test,
+        test_patch,
+        file,
+        with_fix,
+        fix_patch,
+        read,
+    } = rules(git, &Prepared { replica, prepared }, base, diff, test)?;
     // Unchanged: F's change at the test's path is T's change there.
     let at = |patch: &Patch| {
         patch
@@ -609,8 +690,7 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
     } else {
         CheckStatus::Failed
     };
-    // Pod B, with the rules on the test and the fix that need its inputs,
-    // each before any pod.
+    // Pod B.
     let PodB {
         runner,
         excluded,
@@ -622,17 +702,7 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
         files: b_files,
         added: base_added,
         refused: _,
-    } = pod_b(
-        git,
-        replica,
-        prepared,
-        base,
-        Inputs::Gate(&GateInputs {
-            test_patch: &test_patch,
-            fix_patch: &fix_patch,
-            file: &file,
-        }),
-    )?;
+    } = pod_b(git, replica, prepared, base, read)?;
     let checks_first = !checks.is_empty();
     // A fix that changes no code file outside the test's path cannot
     // have fixed anything a module could: the file is not run on F

@@ -15,10 +15,11 @@ use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
     Adoption, AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckCommand, CheckoutId,
     CodeCheck, CodeCheckOutcome, CodeCheckRun, CommitInfo, ExcludedFiles, ExitStatus, FailureKind,
-    FaultOrigin, Git, GitError, Ids, Limits, NamedFiles, Phase, PodLimits, PrepareReport,
-    PreparedId, ProbeFile, ProbedChecks, Refusals, RelativePath, Replica, ReplicaConfig,
-    ReplicaError, ReplicaPodId, RepoUrl, RunData, SandboxId, Selection, SkippedKind, SkippedNode,
-    SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, Verifier, WorkspaceBytes, WorkspaceExport,
+    FaultOrigin, GateInputs, Git, GitError, Ids, Limits, NamedFiles, Phase, PodLimits,
+    PrepareReport, PreparedId, ProbeFile, ProbedChecks, Refusals, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData, SandboxId, Selection, SkippedKind,
+    SkippedNode, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, Verifier, WorkspaceBytes,
+    WorkspaceExport,
 };
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::patch::{MAX_TARGET, base_link_violations, patch_policy};
@@ -119,6 +120,9 @@ struct GitFaults {
     /// `snapshot` and `files` faults of the checkout with this id only.
     snapshot_of: BTreeMap<String, GitError>,
     files_of: BTreeMap<String, GitError>,
+    /// `push` goes to `MemoryGit`: `BuildCase`'s own pushes in the tests
+    /// of #403 (the verifier never pushes).
+    pushes: bool,
 }
 
 /// `MemoryGit` that records every call and can fail or answer otherwise.
@@ -301,13 +305,16 @@ impl Git for TestGit {
 
     fn push(
         &self,
-        _checkout: &CheckoutId,
-        _branch: &BranchName,
-        _commit: &CommitInfo,
+        checkout: &CheckoutId,
+        branch: &BranchName,
+        commit: &CommitInfo,
     ) -> Result<CommitSha, GitError> {
         self.record(String::from("push"));
         if let Some(e) = self.injected() {
             return Err(e);
+        }
+        if self.faults.pushes {
+            return self.inner.push(checkout, branch, commit);
         }
         Err(GitError::Failed {
             detail: String::from("the verifier never pushes"),
@@ -320,6 +327,8 @@ impl Git for TestGit {
 /// One call the verifier made on [`TreeReplica`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Call {
+    /// `gate_inputs`: the rule values from the configuration (#403).
+    GateInputs,
     RunnerPaths(PreparedId),
     ExcludedFiles(PreparedId),
     CodeChecks(PreparedId),
@@ -737,6 +746,17 @@ impl Replica for TreeReplica {
                 output_bytes: 0,
             },
         }
+    }
+
+    /// The same three lists the prepared layer's calls give (#403): this
+    /// double holds one configuration.
+    fn gate_inputs(&self, _config: &ReplicaConfig) -> Result<GateInputs, ReplicaError> {
+        self.record(Call::GateInputs);
+        Ok(GateInputs {
+            runner_paths: self.runner_paths.clone()?,
+            code_checks: self.checks.clone()?,
+            excluded_files: self.excluded.clone()?,
+        })
     }
 
     fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
@@ -6294,16 +6314,17 @@ fn reproduction_pod_is_verify_without_brokers() {
         ]
     );
     // The Git side, in order: the base, the test on it, the patch between
-    // them, the snapshot and the listing of the tree with the test, and
-    // what the open changed in the snapshot, nothing else.
+    // them, the listing and the snapshot of the tree with the test (the
+    // listing among the rules that need no pod, #403), and what the open
+    // changed in the snapshot, nothing else.
     assert_eq!(
         v.git.calls(),
         vec![
             "fetch_base",
             "apply checkout-1",
             "patch_between checkout-1 checkout-2",
-            "snapshot checkout-2",
             "files checkout-2",
+            "snapshot checkout-2",
             "changes_between",
         ]
     );
@@ -8393,8 +8414,8 @@ fn fix_operation_order() {
             "apply checkout-1",
             "patch_between checkout-1 checkout-3",
             "read test/excluded.test.js",
-            "snapshot checkout-1",
             "files checkout-1",
+            "snapshot checkout-1",
             "changes_between",
             "snapshot checkout-2",
             "files checkout-2",
@@ -15236,6 +15257,12 @@ fn input_refusals_are_the_workloads() {
         ("lib.rs", "let checkout = self.fetch(base)?;", '-', GIT),
         (
             "reproduction.rs",
+            "} = rules(git, &Prepared { replica, prepared }, base, test)?;",
+            '-',
+            "decided in `reproduction::rules` below",
+        ),
+        (
+            "reproduction.rs",
             ".map_err(|e| git_failure(\"apply\", &e))?;",
             '-',
             GIT,
@@ -15254,7 +15281,13 @@ fn input_refusals_are_the_workloads() {
         ),
         (
             "reproduction.rs",
-            ".map_err(|e| replica_failure(\"runner_paths\", &e))?;",
+            "let runner = inputs.runner_paths()?;",
+            '-',
+            "decided in `Prepared::runner_paths` below",
+        ),
+        (
+            "inputs.rs",
+            ".map_err(|e| replica_failure(\"runner_paths\", &e))",
             '-',
             PORT,
         ),
@@ -15263,12 +15296,6 @@ fn input_refusals_are_the_workloads() {
             "runner_paths::check(\"the reproduction test\", &patch, &runner).map_err(input_refused)?;",
             'W',
             RULE,
-        ),
-        (
-            "reproduction.rs",
-            ".map_err(|e| git_failure(\"snapshot\", &e))?;",
-            '-',
-            GIT,
         ),
         (
             "reproduction.rs",
@@ -15282,7 +15309,19 @@ fn input_refusals_are_the_workloads() {
             'W',
             RULE,
         ),
+        (
+            "reproduction.rs",
+            ".map_err(|e| git_failure(\"snapshot\", &e))?;",
+            '-',
+            GIT,
+        ),
         ("lib.rs", "let checkout = self.fetch(base)?;", '-', GIT),
+        (
+            "fix.rs",
+            "} = rules(git, &Prepared { replica, prepared }, base, diff, test)?;",
+            '-',
+            "decided in `fix::rules` below",
+        ),
         (
             "fix.rs",
             ".map_err(|e| git_failure(\"apply (the test)\", &e))?;",
@@ -15324,13 +15363,13 @@ fn input_refusals_are_the_workloads() {
             "fix.rs",
             ")?;",
             '-',
-            "the call of `pod_b`, decided in `pod_b` below",
+            "the call of `base_rules`, decided in `base_rules` below",
         ),
         (
             "fix.rs",
-            ".map_err(|e| replica_failure(\"runner_paths\", &e))?;",
+            "let runner = inputs.runner_paths()?;",
             '-',
-            PORT,
+            "decided in `Prepared::runner_paths` below",
         ),
         ("fix.rs", ".map_err(input_refused)?;", 'W', RULE),
         (
@@ -15341,9 +15380,9 @@ fn input_refusals_are_the_workloads() {
         ),
         (
             "fix.rs",
-            ".map_err(|e| replica_failure(\"excluded_files\", &e))?",
+            ".excluded_files()?",
             '-',
-            PORT,
+            "decided in `Prepared::excluded_files` below",
         ),
         (
             "fix.rs",
@@ -15354,22 +15393,9 @@ fn input_refusals_are_the_workloads() {
         ("fix.rs", "return Err(input_refused(failure(", 'W', RULE),
         (
             "fix.rs",
-            "let checks = declared(replica, prepared)?;",
+            "let checks = inputs.declared()?;",
             '-',
-            "decided in `declared` below",
-        ),
-        (
-            "fix.rs",
-            ".map_err(|e| replica_failure(\"code_checks\", &e))?;",
-            '-',
-            PORT,
-        ),
-        ("fix.rs", "return Err(failure(", '-', ADAPTER),
-        (
-            "fix.rs",
-            ".collect())",
-            '-',
-            "the tail of `declared`: `Ok` of the listed checks, no failure",
+            "decided in `RuleInputs::declared` below",
         ),
         (
             "fix.rs",
@@ -15379,9 +15405,64 @@ fn input_refusals_are_the_workloads() {
         ),
         (
             "fix.rs",
+            ".map_err(|e| git_failure(\"files (the base)\", &e))?;",
+            '-',
+            GIT,
+        ),
+        (
+            "fix.rs",
+            "shape::snapshot_file_on_base(gate.file, &base_tree).map_err(input_refused)?;",
+            'W',
+            RULE,
+        ),
+        (
+            "inputs.rs",
+            ".map_err(|e| replica_failure(\"runner_paths\", &e))",
+            '-',
+            PORT,
+        ),
+        (
+            "inputs.rs",
+            ".map_err(|e| replica_failure(\"excluded_files\", &e))",
+            '-',
+            PORT,
+        ),
+        (
+            "inputs.rs",
+            "let listed = self.code_checks()?;",
+            '-',
+            "decided in `Prepared::code_checks` below",
+        ),
+        ("inputs.rs", "return Err(failure(", '-', ADAPTER),
+        (
+            "inputs.rs",
+            ".collect())",
+            '-',
+            "the tail of `declared`: `Ok` of the listed checks, no failure",
+        ),
+        (
+            "inputs.rs",
+            ".map_err(|e| replica_failure(\"code_checks\", &e))",
+            '-',
+            PORT,
+        ),
+        (
+            "fix.rs",
+            "} = pod_b(git, replica, prepared, base, read)?;",
+            '-',
+            "the call of `pod_b`, decided in `pod_b` below",
+        ),
+        (
+            "fix.rs",
             "commands(replica, prepared, &checks)?",
             '-',
             "decided in `commands` below",
+        ),
+        (
+            "fix.rs",
+            ".map_err(|e| git_failure(\"snapshot (the base)\", &e))?;",
+            '-',
+            GIT,
         ),
         (
             "fix.rs",
@@ -15396,28 +15477,11 @@ fn input_refusals_are_the_workloads() {
             '-',
             "the tail of `commands`: `Ok`, no failure",
         ),
-        (
-            "fix.rs",
-            ".map_err(|e| git_failure(\"snapshot (the base)\", &e))?;",
-            '-',
-            GIT,
-        ),
-        (
-            "fix.rs",
-            ".map_err(|e| git_failure(\"files (the base)\", &e))?;",
-            '-',
-            GIT,
-        ),
-        (
-            "fix.rs",
-            "shape::snapshot_file_on_base(gate.file, &base_tree).map_err(input_refused)?;",
-            'W',
-            RULE,
-        ),
     ];
     let lib = include_str!("lib.rs");
     let reproduction = include_str!("reproduction.rs");
     let fix = include_str!("fix.rs");
+    let inputs = include_str!("inputs.rs");
     let between = |file: &'static str, src: &'static str, from: &str, to: &str| {
         let start = src.find(from).unwrap_or_else(|| panic!("{file}: {from}"));
         let end = start
@@ -15426,9 +15490,28 @@ fn input_refusals_are_the_workloads() {
                 .unwrap_or_else(|| panic!("{file}: {to}"));
         (file, &src[start..end])
     };
-    // In call order: the fetch, the body up to the first pod, and in
-    // `verify_fix` its body up to `pod_b`, then `pod_b` up to pod B with the
-    // two helpers it calls (#338: pod B is shared with the base check).
+    // The port's readings of a prepared layer (`Prepared`, inputs.rs),
+    // each a helper whose tail is its only exit.
+    let prepared_helper = |name: &str| {
+        let from: &'static str = match name {
+            "runner_paths" => {
+                "fn runner_paths(&self) -> Result<Vec<RelativePath>, JobFailure> {\n        self.replica"
+            }
+            "excluded_files" => {
+                "fn excluded_files(&self) -> Result<Vec<ExcludedFiles>, JobFailure> {\n        self.replica"
+            }
+            _ => {
+                "fn code_checks(&self) -> Result<Vec<CodeCheck>, JobFailure> {\n        self.replica"
+            }
+        };
+        between("inputs.rs", inputs, from, "\n    }\n")
+    };
+    // In call order: the fetch, the gate's body up to its rules, the
+    // shared rules (#403: `reproduction::rules`, `fix::rules` and
+    // `fix::base_rules`, which `check_inputs` runs too) with the port
+    // readings they make, then the body up to the first pod: in
+    // `verify_fix` `pod_b` up to pod B with the helper it calls (#338: pod
+    // B is shared with the base check).
     let bodies = [
         between(
             "lib.rs",
@@ -15440,38 +15523,43 @@ fn input_refusals_are_the_workloads() {
             "reproduction.rs",
             reproduction,
             "pub(crate) fn check<",
+            "let workspace = git",
+        ),
+        between(
+            "reproduction.rs",
+            reproduction,
+            "pub(crate) fn rules<",
+            "runner_paths::check(\"the reproduction test\"",
+        ),
+        prepared_helper("runner_paths"),
+        between(
+            "reproduction.rs",
+            reproduction,
+            "runner_paths::check(\"the reproduction test\"",
+            "Ok(Judged {",
+        ),
+        between(
+            "reproduction.rs",
+            reproduction,
+            "let workspace = git",
             "let pod = replica",
         ),
         between("lib.rs", lib, "fn verify_fix(", "fix::verify("),
-        between("fix.rs", fix, "pub(crate) fn verify<", "} = pod_b("),
+        between("fix.rs", fix, "pub(crate) fn verify<", "// Unchanged:"),
+        between("fix.rs", fix, "pub(crate) fn rules<", "Ok(FixRules {"),
+        between("fix.rs", fix, "pub(crate) fn base_rules<", "Ok(BaseRead {"),
+        prepared_helper("runner_paths"),
+        prepared_helper("excluded_files"),
+        between(
+            "inputs.rs",
+            inputs,
+            "fn declared(&self) -> Result<Vec<CodeCheck>, JobFailure> {",
+            "\n    }\n}\n",
+        ),
+        prepared_helper("code_checks"),
         between("fix.rs", fix, "} = pod_b(", "let checks_first"),
-        between(
-            "fix.rs",
-            fix,
-            "pub(crate) fn pod_b<",
-            "let checks = declared(",
-        ),
-        between("fix.rs", fix, "let checks = declared(", "let commands = if"),
-        between("fix.rs", fix, "fn declared<", "\n}\n"),
-        between(
-            "fix.rs",
-            fix,
-            "let commands = if",
-            "commands(replica, prepared, &checks)?",
-        ),
-        between(
-            "fix.rs",
-            fix,
-            "commands(replica, prepared, &checks)?",
-            "    };\n",
-        ),
+        between("fix.rs", fix, "pub(crate) fn pod_b<", "let ((outcomes"),
         between("fix.rs", fix, "fn commands<", "\n}\n"),
-        between(
-            "fix.rs",
-            fix,
-            "\n    };\n    let all = vec!",
-            "let ((outcomes",
-        ),
     ];
     // A line is an exit when its code (string contents removed, so a
     // `{e:?}` or a `?` in a message is no operator) holds a `return`, an
@@ -15559,6 +15647,7 @@ fn input_refusals_are_the_workloads() {
         let src = match file {
             "lib.rs" => lib,
             "reproduction.rs" => reproduction,
+            "inputs.rs" => inputs,
             _ => fix,
         };
         let start = src.find(from).expect(from);
@@ -15573,17 +15662,52 @@ fn input_refusals_are_the_workloads() {
         out
     };
     let fetch = named("lib.rs", "fn fetch(&self", "/// A failure of one step");
-    let mut fix_sites = named("fix.rs", "pub(crate) fn verify<", "} = pod_b(");
-    fix_sites.extend(named("fix.rs", "pub(crate) fn pod_b<", "let ((outcomes"));
-    fix_sites.extend(named("fix.rs", "fn declared<", "\n}\n"));
+    // `base_rules` and `pod_b` up to pod B, `rules`, `commands` and the
+    // prepared layer's readings.
+    let mut fix_sites = named("fix.rs", "pub(crate) fn base_rules<", "let ((outcomes");
+    fix_sites.extend(named("fix.rs", "pub(crate) fn rules<", "Ok(FixRules {"));
     fix_sites.extend(named("fix.rs", "fn commands<", "\n}\n"));
+    fix_sites.extend(named(
+        "inputs.rs",
+        "impl<R: Replica + ?Sized> RuleInputs for Prepared",
+        "/// The values `Replica::gate_inputs`",
+    ));
     fix_sites.extend(fetch.iter().cloned());
+    // `rules` and `check` up to the pod (one span: `check` follows
+    // `rules`) and the runner paths' reading.
     let mut repro_sites = named(
         "reproduction.rs",
-        "pub(crate) fn check<",
+        "pub(crate) fn rules<",
         "let pod = replica",
     );
+    repro_sites.extend(named(
+        "inputs.rs",
+        "fn runner_paths(&self) -> Result<Vec<RelativePath>, JobFailure> {\n        self.replica",
+        "\n    }\n",
+    ));
     repro_sites.extend(fetch);
+    // The drift guard (#403): every refusal by a rule sits in a shared
+    // rule function, which `check_inputs` runs before `BuildCase`'s first
+    // push, never inline in a gate's own body.
+    let shared = [
+        between(
+            "reproduction.rs",
+            reproduction,
+            "pub(crate) fn rules<",
+            "Ok(Judged {",
+        )
+        .1,
+        between("fix.rs", fix, "pub(crate) fn rules<", "Ok(FixRules {").1,
+        between("fix.rs", fix, "pub(crate) fn base_rules<", "Ok(BaseRead {").1,
+    ];
+    for (file, line, mark, _) in table {
+        if *mark == 'W' {
+            assert!(
+                shared.iter().any(|body| body.contains(line)),
+                "{file}: {line}: a pod-less refusal outside the shared rules"
+            );
+        }
+    }
     assert_eq!(walked, fix_sites, "the fix gate's port calls before pod B");
     assert_eq!(
         walked_repro, repro_sites,
@@ -15636,7 +15760,7 @@ fn sum_case() -> boneli_memory::MemoryCase {
     }
 }
 
-/// `BuildCase`'s step 9 inputs on the real verifier (ADR-100, D6; #16
+/// `BuildCase`'s step 8 and step 10 inputs on the real verifier (ADR-100, D6; #16
 /// part 4, review run 1): `BuildCase` runs on in-memory adapters over a
 /// case made of this harness's base, fix and test, with a rig whose
 /// verifier records what it is handed; then the recorded test and diff go
@@ -15645,6 +15769,7 @@ fn sum_case() -> boneli_memory::MemoryCase {
 /// which the fixed branch carries, does not.
 #[test]
 fn build_case_inputs_pass_the_real_fix_gate() {
+    use boneli_app::Cases;
     use boneli_app::{
         BuildCase, BuildOutcome, CaseRig, CaseRigs, CaseView, ControlAnswers, JobFailure,
         RigFailure,
@@ -15693,7 +15818,10 @@ fn build_case_inputs_pass_the_real_fix_gate() {
             })
         }
     }
-    struct Rigs(Recorded);
+    /// What step 8 handed `check_inputs` (#403): the test, the fix and
+    /// `B0`'s snapshot through the git it was given.
+    type Judged = (Vec<u8>, Vec<u8>, Vec<u8>);
+    struct Rigs(Recorded, TreeReplica, Mutex<Vec<Judged>>);
     struct Rig<'a>(&'a Recorded);
     impl CaseRig for Rig<'_> {
         fn verifier(&self) -> &dyn Verifier {
@@ -15710,6 +15838,19 @@ fn build_case_inputs_pass_the_real_fix_gate() {
     impl CaseRigs for Rigs {
         fn check(&self, _view: &CaseView) -> Result<(), RigFailure> {
             Ok(())
+        }
+        /// The real pod-less rules on the gate's replica double.
+        fn check_inputs(
+            &self,
+            view: &CaseView,
+            git: &dyn Git,
+            base: &CheckoutId,
+            test: &[u8],
+            fix: &[u8],
+        ) -> Result<(), JobFailure> {
+            let tree = git.snapshot(base).expect("B0's snapshot");
+            lock(&self.2).push((test.to_vec(), fix.to_vec(), tree));
+            crate::check_inputs(git, &self.1, view.replica(), base, test, fix)
         }
         fn open(
             &self,
@@ -15732,7 +15873,7 @@ fn build_case_inputs_pass_the_real_fix_gate() {
     let fix_alone = pack_diff(&[(tree_path("lib/sum.js"), Some(FIXED_SUM.to_vec()))]);
     let cases = MemoryCases::new();
     cases.put("case-0001", sum_case());
-    let rigs = Rigs(Recorded::default());
+    let rigs = Rigs(Recorded::default(), gate.replica(), Mutex::new(Vec::new()));
     let clock = StepClock::new(1_000, 10);
     let outcome = BuildCase {
         cases: &cases,
@@ -15754,6 +15895,23 @@ fn build_case_inputs_pass_the_real_fix_gate() {
     assert_eq!(fixes[0], fixes[1]);
     let (validation, test) = fixes[0].clone();
     assert_eq!(test, repro_test());
+
+    // Step 8 judged exactly step 10's inputs, on `B0`, whose tree is the
+    // pushed base's (#403, ADR-116): the real rules passed them.
+    let judged = lock(&rigs.2).clone();
+    assert_eq!(judged.len(), 1);
+    assert_eq!((&judged[0].0, &judged[0].1), (&test, &validation));
+    let built = cases
+        .read(&boneli_domain::CaseId::parse("case-0001").expect("id"))
+        .ok()
+        .and_then(|case| case.built)
+        .expect("a build record");
+    let pushed = git
+        .fetch_base(&RepoUrl::new(String::from(REPO)), &built.base)
+        .and_then(|checkout| git.snapshot(&checkout))
+        .expect("the pushed base");
+    assert_eq!(judged[0].2, pushed);
+    assert!(rigs.1.calls().contains(&Call::GateInputs));
 
     // The pre-check's input reproduces on the real verifier.
     let v = verifier(
@@ -15880,6 +16038,19 @@ fn run_bench_scoring_inputs_pass_the_real_verifier() {
     impl CaseRigs for Rigs {
         fn check(&self, _view: &CaseView) -> Result<(), RigFailure> {
             Ok(())
+        }
+        /// The real pod-less rules (#403) on a replica double with the
+        /// gate's runner path.
+        fn check_inputs(
+            &self,
+            view: &CaseView,
+            git: &dyn Git,
+            base: &CheckoutId,
+            test: &[u8],
+            fix: &[u8],
+        ) -> Result<(), JobFailure> {
+            let replica = TreeReplica::new(&["setup/vitest.ts"]);
+            crate::check_inputs(git, &replica, view.replica(), base, test, fix)
         }
         fn open(
             &self,
@@ -18082,8 +18253,8 @@ fn base_check_green() {
             "fetch_base",
             "patch_between checkout-1 checkout-1",
             "read test/excluded.test.js",
-            "snapshot checkout-1",
             "files checkout-1",
+            "snapshot checkout-1",
             "changes_between",
         ]
     );
@@ -19027,4 +19198,598 @@ fn base_check_agrees_with_the_gate_on_base_links() {
     // Refused on every replica: /proc, root, /tmp, above, at, macro,
     // tsconfig, jsconfig, swc, not UTF-8 (10 × 2); with a check: biome.
     assert_eq!(refused, 21);
+}
+
+// ------------------------------------------- The rules before the push ---
+
+/// One case of the gates' rules that need no pod (#403, ADR-116): the
+/// gate case, the test the reproduction gate is handed, the replica and
+/// the git faults. `faults` gets the id of the checkout that holds the
+/// fix's tree in that run: the fix gate applies the fix third, after the
+/// fetch and the test, and `check_inputs` fourth, after the reproduction
+/// gate's test and the fix gate's.
+struct InputsRow {
+    name: &'static str,
+    gate: Gate,
+    test: Vec<u8>,
+    replica: Box<dyn Fn(&Gate) -> TreeReplica>,
+    faults: Box<RowFaults>,
+}
+
+/// The git faults of an [`InputsRow`], given the fix's checkout id.
+type RowFaults = dyn Fn(&mut GitFaults, &str);
+
+impl InputsRow {
+    fn new(name: &'static str, gate: Gate) -> InputsRow {
+        InputsRow {
+            name,
+            gate,
+            test: repro_test(),
+            replica: Box::new(Gate::replica),
+            faults: Box::new(|_, _| {}),
+        }
+    }
+
+    fn test(mut self, test: Vec<u8>) -> InputsRow {
+        self.test = test;
+        self
+    }
+
+    fn replica(mut self, replica: impl Fn(&Gate) -> TreeReplica + 'static) -> InputsRow {
+        self.replica = Box::new(replica);
+        self
+    }
+
+    fn faults(mut self, faults: impl Fn(&mut GitFaults, &str) + 'static) -> InputsRow {
+        self.faults = Box::new(faults);
+        self
+    }
+
+    fn git(&self, fix_at: &str) -> TestGit {
+        let mut git = self.gate.git();
+        (self.faults)(&mut git.faults, fix_at);
+        git
+    }
+
+    /// What the gates say before their first pod: the reproduction gate's
+    /// failure with no pod opened, else the fix gate's, else `None`.
+    fn gates(&self) -> Option<boneli_app::JobFailure> {
+        let v = verifier_from(
+            self.git("checkout-3"),
+            (self.replica)(&self.gate),
+            self.gate.first_id,
+        );
+        if let Err(failure) = v.check_reproduction(&sha(BASE), &self.test)
+            && v.replica.opens() == 0
+        {
+            return Some(failure);
+        }
+        let v = verifier_from(
+            self.git("checkout-3"),
+            (self.replica)(&self.gate),
+            self.gate.first_id,
+        );
+        match v.verify_fix(&sha(BASE), &self.gate.diff(), &self.test) {
+            Err(failure) if v.replica.opens() == 0 => Some(failure),
+            _ => None,
+        }
+    }
+
+    /// `check_inputs` on the base, with the git and the replica it ran on.
+    fn inputs(&self) -> (Result<(), boneli_app::JobFailure>, TestGit, TreeReplica) {
+        let git = self.git("checkout-4");
+        let replica = (self.replica)(&self.gate);
+        let got = run_inputs(&git, &replica, &self.test, &self.gate.diff());
+        (got, git, replica)
+    }
+}
+
+/// `check_inputs` on a fresh checkout of `BASE` in `git`.
+fn run_inputs(
+    git: &TestGit,
+    replica: &TreeReplica,
+    test: &[u8],
+    diff: &[u8],
+) -> Result<(), boneli_app::JobFailure> {
+    let base = git
+        .fetch_base(&RepoUrl::new(String::from(REPO)), &sha(BASE))
+        .expect("the base");
+    let config = ReplicaConfig {
+        bytes: b"replica".to_vec(),
+        origin: boneli_app::ImageOrigin::Operator,
+    };
+    crate::check_inputs(git, replica, &config, &base, test, diff)
+}
+
+/// A replica double of the gate case with these runner paths.
+fn with_runner(paths: &'static [&'static str]) -> impl Fn(&Gate) -> TreeReplica {
+    move |gate| {
+        let mut replica = gate.replica();
+        replica.runner_paths = Ok(paths.iter().map(|p| rel(p)).collect());
+        replica
+    }
+}
+
+/// The base links of `links_back_through_proc` beside one new file, as
+/// every patch of the run gives them.
+fn links_back(faults: &mut GitFaults, _fix_at: &str) {
+    faults.patch = Some(Ok(patch(
+        vec![change(REPRO, None, Some(file_entry(EntryKind::File, b"x")))],
+        links_back_through_proc(),
+    )));
+}
+
+/// Each rule the gates apply before their first pod, on a case it
+/// refuses (#403, ADR-116 D2).
+fn refused_rows() -> Vec<InputsRow> {
+    let snapshot = |path: &'static str| {
+        let mut gate = Gate::new();
+        gate.base.push((path, b"exports[`x 1`] = `2`;\n".to_vec()));
+        gate
+    };
+    vec![
+        InputsRow::new("oracle beneath a runner path", Gate::new())
+            .test(add("setup/vitest.ts/x.test.js", MARK.as_bytes())),
+        InputsRow::new("oracle at an absent runner path", Gate::new())
+            .test(add("vitest.config.ts", MARK.as_bytes()))
+            .replica(with_runner(&["setup/vitest.ts", "vitest.config.ts"])),
+        InputsRow::new(
+            "fix at a runner path",
+            Gate::new().fixing("setup/vitest.ts", Some(b"export const x = 1;\n")),
+        ),
+        InputsRow::new(
+            "fix at tsconfig.json, no runner path",
+            Gate::new().fixing("tsconfig.json", Some(b"{}\n")),
+        )
+        .replica(with_runner(&[])),
+        InputsRow::new(
+            "fix at a macro name",
+            Gate::new().fixing("lib/x.macro.js", Some(b"module.exports = 1;\n")),
+        ),
+        InputsRow::new("a base link that may come back", Gate::new()).faults(links_back),
+        InputsRow::new(
+            "the oracle's __snapshots__ file",
+            snapshot("test/__snapshots__/repro.test.js.snap"),
+        ),
+        InputsRow::new(
+            "the oracle's Node snapshot",
+            snapshot("test/repro.test.js.snapshot"),
+        ),
+        InputsRow::new("a linked snapshot folder", Gate::new()).faults(|faults, _| {
+            faults.others = vec![tree_path("test/__snapshots__")];
+        }),
+        InputsRow::new("a fix path that is not UTF-8", Gate::new()).faults(|faults, fix_at| {
+            faults.patch_to.insert(
+                String::from(fix_at),
+                Ok(Err(UnreadablePath::Change { index: 1 })),
+            );
+        }),
+        InputsRow::new("an excluded file absent at the base", Gate::new()).replica(|gate| {
+            gate.replica()
+                .excluding(&[("unit", &["test/absent.test.js"])])
+        }),
+        InputsRow::new("an excluded file that is a link at the base", Gate::new())
+            .replica(|gate| {
+                gate.replica()
+                    .excluding(&[("unit", &["test/link.test.js"])])
+            })
+            .faults(|faults, _| faults.others = vec![tree_path("test/link.test.js")]),
+        InputsRow::new(
+            "biome.json with a lint declared",
+            Gate::new().fixing("apps/web/biome.json", Some(b"{\"root\": false}\n")),
+        )
+        .replica(|gate| gate.replica().checking(&[CodeCheck::Lint])),
+    ]
+}
+
+/// What the gates pass before their first pod (#403, ADR-116 D2).
+fn passed_rows() -> Vec<InputsRow> {
+    vec![
+        InputsRow::new("a valid case", Gate::new()),
+        InputsRow::new("a valid case with an excluded file", Gate::excluding()),
+        InputsRow::new(
+            "biome.json with no check declared",
+            Gate::new().fixing("apps/web/biome.json", Some(b"{\"root\": false}\n")),
+        ),
+        InputsRow::new(
+            "a base link that may come back, no runner path",
+            Gate::new(),
+        )
+        .replica(with_runner(&[]))
+        .faults(links_back),
+    ]
+}
+
+/// Every rule that needs no pod refuses before anything is prepared: the
+/// workload's refusal (ADR-087), with only `gate_inputs` asked of the
+/// replica, so no pod and no prepared layer, and no snapshot taken.
+#[test]
+fn inputs_refuse_each_pod_less_rule() {
+    let rows = refused_rows();
+    assert_eq!(rows.len(), 13);
+    for row in rows {
+        let (got, git, replica) = row.inputs();
+        let failure = got.expect_err(row.name);
+        assert_eq!(
+            failure.origin(),
+            Some(FaultOrigin::Workload),
+            "{}: {}",
+            row.name,
+            failure.detail()
+        );
+        assert!(!failure.detail().contains(MARK), "{}", row.name);
+        assert_eq!(replica.calls(), vec![Call::GateInputs], "{}", row.name);
+        assert!(
+            !git.calls()
+                .iter()
+                .any(|c| c.starts_with("snapshot") || c == "push" || c == "diff"),
+            "{}: {:?}",
+            row.name,
+            git.calls()
+        );
+    }
+}
+
+/// What the gates pass before their first pod passes here too.
+#[test]
+fn inputs_pass_what_the_gates_pass() {
+    for row in passed_rows() {
+        let (got, _, replica) = row.inputs();
+        assert_eq!(got, Ok(()), "{}", row.name);
+        assert_eq!(replica.opens(), 0, "{}", row.name);
+    }
+}
+
+/// Parity: on every row of both tables `check_inputs` gives exactly the
+/// failure a gate gives before its first pod (detail and origin), the
+/// reproduction gate's first, or passes where both gates reach a pod.
+#[test]
+fn pod_less_rules_agree_with_the_gates() {
+    let mut refused = 0;
+    for row in refused_rows().into_iter().chain(passed_rows()) {
+        let gates = row.gates();
+        let (got, _, _) = row.inputs();
+        refused += usize::from(gates.is_some());
+        match gates {
+            Some(failure) => assert_eq!(got, Err(failure), "{}", row.name),
+            None => assert_eq!(got, Ok(()), "{}", row.name),
+        }
+    }
+    // Not vacuous: the gates refused every row of the first table.
+    assert_eq!(refused, 13);
+}
+
+/// A case both gates refuse is named by the reproduction gate's rule, as
+/// the pre-check comes first in `BuildCase`: the oracle's snapshot file,
+/// not the fix's macro name, though the fix gate checks names first.
+#[test]
+fn inputs_judge_the_oracle_first() {
+    let mut gate = Gate::new().fixing("lib/x.macro.js", Some(b"module.exports = 1;\n"));
+    gate.base.push((
+        "test/__snapshots__/repro.test.js.snap",
+        b"exports[`x 1`] = `2`;\n".to_vec(),
+    ));
+    let row = InputsRow::new("both", gate);
+    let (got, _, _) = row.inputs();
+    let detail = String::from(got.expect_err("refused").detail());
+    assert!(detail.contains("snapshot"), "{detail}");
+    assert!(!detail.contains("macro"), "{detail}");
+    // The guard: the fix alone is refused by its name.
+    let row = InputsRow::new(
+        "fix alone",
+        Gate::new().fixing("lib/x.macro.js", Some(b"module.exports = 1;\n")),
+    );
+    let (got, _, _) = row.inputs();
+    assert!(got.expect_err("refused").detail().contains("macro"));
+}
+
+/// A port error is no rule's: `gate_inputs` failing, or the k-th git call
+/// of a full run failing for every k, is a failure with no origin, before
+/// any pod.
+#[test]
+fn inputs_port_errors_carry_no_origin() {
+    let gate = Gate::excluding();
+    let mut replica = gate.replica();
+    replica.runner_paths = Err(ReplicaError::UnknownPrepared);
+    let got = run_inputs(&gate.git(), &replica, &repro_test(), &gate.diff());
+    let failure = got.expect_err("gate_inputs");
+    assert!(
+        failure.detail().starts_with("gate_inputs: "),
+        "{}",
+        failure.detail()
+    );
+    assert_eq!(failure.origin(), None);
+    assert_eq!(replica.calls(), vec![Call::GateInputs]);
+
+    let clean = gate.git();
+    assert_eq!(
+        run_inputs(&clean, &gate.replica(), &repro_test(), &gate.diff()),
+        Ok(())
+    );
+    let calls = clean.calls().len();
+    assert!(calls > 8, "{:?}", clean.calls());
+    // Call 1 is the test's own fetch.
+    for k in 2..=calls {
+        let mut git = gate.git();
+        git.faults.fail_call = Some(k);
+        let replica = gate.replica();
+        let got = run_inputs(&git, &replica, &repro_test(), &gate.diff());
+        let failure = got.expect_err("an injected fault");
+        assert_eq!(failure.origin(), None, "call {k}: {}", failure.detail());
+        assert!(failure.detail().contains("injected"), "call {k}");
+        assert_eq!(replica.opens(), 0, "call {k}");
+    }
+}
+
+/// The calls of one run, written out (ADR-116 D3): the reproduction
+/// rules apply, compare and list once; the fix rules apply and compare
+/// twice, list once and read each excluded file; no snapshot, no fetch
+/// of their own, no pod and nothing prepared.
+#[test]
+fn check_inputs_call_counts() {
+    for (gate, n) in [
+        (Gate::new(), 0),
+        (Gate::excluding().with_excluded("test/other.test.js"), 2),
+    ] {
+        let git = gate.git();
+        let replica = gate.replica();
+        assert_eq!(
+            run_inputs(&git, &replica, &repro_test(), &gate.diff()),
+            Ok(()),
+            "n = {n}"
+        );
+        let calls = git.calls();
+        let count = |name: &str| {
+            calls
+                .iter()
+                .filter(|c| c.split(' ').next() == Some(name))
+                .count()
+        };
+        assert_eq!(
+            [
+                count("fetch_base"),
+                count("apply"),
+                count("patch_between"),
+                count("files"),
+                count("read"),
+                count("snapshot"),
+                count("diff"),
+                count("push"),
+            ],
+            [1, 3, 3, 2, n, 0, 0, 0],
+            "n = {n}: {calls:?}"
+        );
+        assert_eq!(replica.calls(), vec![Call::GateInputs], "n = {n}");
+    }
+}
+
+/// A verifier that answers as a case that validates.
+struct Validating;
+
+impl Verifier for Validating {
+    fn check_reproduction(
+        &self,
+        _base: &CommitSha,
+        _test: &[u8],
+    ) -> Result<TestStatus, boneli_app::JobFailure> {
+        Ok(TestStatus::FailedOnAssertion)
+    }
+    fn verify_citations(
+        &self,
+        _base: &CommitSha,
+        _citations: &[Citation],
+    ) -> Result<Vec<CitationStatus>, boneli_app::JobFailure> {
+        panic!("BuildCase verifies no citation")
+    }
+    fn verify_fix(
+        &self,
+        _base: &CommitSha,
+        _diff: &[u8],
+        _test: &[u8],
+    ) -> Result<FixChecks, boneli_app::JobFailure> {
+        Ok(passing())
+    }
+}
+
+/// Rigs that hold no git of their own: `check_inputs` runs the real
+/// rules on the replica double through the git `BuildCase` hands it, and
+/// the rig's verifier validates.
+struct InputsRigs {
+    replica: TreeReplica,
+    verifier: Validating,
+    judged: Mutex<usize>,
+}
+
+struct InputsRig<'a>(&'a Validating);
+
+impl boneli_app::CaseRig for InputsRig<'_> {
+    fn verifier(&self) -> &dyn Verifier {
+        self.0
+    }
+    fn agent(&self) -> &dyn boneli_app::Agent {
+        panic!("BuildCase asks no agent")
+    }
+    fn forge(&self) -> &dyn boneli_app::Forge {
+        panic!("BuildCase asks no forge")
+    }
+    fn close(self: Box<Self>) {}
+}
+
+impl boneli_app::CaseRigs for InputsRigs {
+    fn check(&self, _view: &boneli_app::CaseView) -> Result<(), boneli_app::RigFailure> {
+        Ok(())
+    }
+    fn check_inputs(
+        &self,
+        view: &boneli_app::CaseView,
+        git: &dyn Git,
+        base: &CheckoutId,
+        test: &[u8],
+        fix: &[u8],
+    ) -> Result<(), boneli_app::JobFailure> {
+        *lock(&self.judged) += 1;
+        crate::check_inputs(git, &self.replica, view.replica(), base, test, fix)
+    }
+    fn open(
+        &self,
+        _view: &boneli_app::CaseView,
+        _base: &CommitSha,
+        _control: Option<boneli_app::ControlAnswers>,
+    ) -> Result<Box<dyn boneli_app::CaseRig + '_>, boneli_app::RigFailure> {
+        Ok(Box::new(InputsRig(&self.verifier)))
+    }
+}
+
+/// `BuildCase` on `case` over `git` with [`InputsRigs`] on `replica`.
+fn build_with_inputs(
+    git: &TestGit,
+    case: boneli_memory::MemoryCase,
+    replica: TreeReplica,
+) -> (
+    Result<boneli_app::BuildOutcome, boneli_app::BuildCaseError>,
+    boneli_memory::MemoryCases,
+    InputsRigs,
+) {
+    let cases = boneli_memory::MemoryCases::new();
+    cases.put("case-0001", case);
+    let rigs = InputsRigs {
+        replica,
+        verifier: Validating,
+        judged: Mutex::new(0),
+    };
+    let clock = boneli_memory::StepClock::new(1_000, 10);
+    let got = boneli_app::BuildCase {
+        cases: &cases,
+        git,
+        rigs: &rigs,
+        clock: &clock,
+    }
+    .run(&boneli_domain::CaseId::parse("case-0001").expect("id"));
+    (got, cases, rigs)
+}
+
+/// A rig that holds no git of its own judges through the git `BuildCase`
+/// hands it (ADR-116 D3), and the whole build's calls are written out: a
+/// real case applies 2 + 3 = 5 times and compares 3 + 3 = 6 trees, and
+/// only the rules list trees (2) and read excluded files (n).
+#[test]
+fn check_inputs_uses_the_given_git() {
+    for (gate, n) in [
+        (Gate::new(), 0),
+        (Gate::excluding().with_excluded("test/other.test.js"), 2),
+    ] {
+        let mut git = gate.git();
+        git.faults.pushes = true;
+        let (got, _, rigs) = build_with_inputs(&git, sum_case(), gate.replica());
+        assert!(
+            matches!(got, Ok(boneli_app::BuildOutcome::Built { .. })),
+            "{got:?}"
+        );
+        let judged = *lock(&rigs.judged);
+        assert_eq!(judged, 1);
+        assert_eq!(rigs.replica.calls(), vec![Call::GateInputs]);
+        let calls = git.calls();
+        let count = |name: &str| {
+            calls
+                .iter()
+                .filter(|c| c.split(' ').next() == Some(name))
+                .count()
+        };
+        assert_eq!(
+            [
+                count("apply"),
+                count("patch_between"),
+                count("files"),
+                count("read")
+            ],
+            [5, 6, 2, n + 1],
+            "n = {n}: {calls:?}"
+        );
+    }
+}
+
+/// An injected case is judged on `B0`, the source with the injection, not
+/// on the source commit (ADR-116 D2): an injection that adds the oracle's
+/// default snapshot file is refused before any push, so neither branch
+/// exists and no record is written; the same oracle and fix judged on the
+/// source commit pass.
+#[test]
+fn injected_case_is_judged_on_its_base_tree() {
+    const SNAP: &str = "test/__snapshots__/repro.test.js.snap";
+    let source: Vec<(&str, &[u8])> = vec![
+        ("lib/sum.js", FIXED_SUM),
+        ("setup/vitest.ts", b"export {};\n"),
+        ("test/unit.test.js", b"test('top level', () => {});\n"),
+    ];
+    let git = TestGit {
+        inner: MemoryGit::new(vec![GitCommit {
+            repo: RepoUrl::new(String::from(REPO)),
+            sha: sha(OTHER),
+            files: tree(&source),
+        }]),
+        faults: GitFaults::default(),
+        calls: Mutex::new(Vec::new()),
+    };
+    let mut case = sum_case();
+    case.text.kind = String::from("injected");
+    case.text.commit = String::from(OTHER);
+    case.text.fix_commits = None;
+    case.text.fixed_on = None;
+    case.text.upstream = None;
+    case.fix = None;
+    case.injection = Some(pack_diff(&[
+        (
+            tree_path("lib/sum.js"),
+            Some(b"module.exports = (a, b) => a + b + 1;\n".to_vec()),
+        ),
+        (tree_path(SNAP), Some(b"exports[`x 1`] = `2`;\n".to_vec())),
+    ]));
+    let (got, cases, rigs) =
+        build_with_inputs(&git, case.clone(), TreeReplica::new(&["setup/vitest.ts"]));
+    let error = got.expect_err("refused before the push");
+    let boneli_app::BuildCaseError::Verifier { call, failure } = &error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(*call, boneli_app::VerifierCall::Inputs);
+    assert_eq!(failure.get().origin(), Some(FaultOrigin::Workload));
+    assert!(failure.get().detail().contains("snapshot"));
+    assert_eq!(error.side(), boneli_app::Side::Author);
+    let judged = *lock(&rigs.judged);
+    assert_eq!(judged, 1);
+    assert!(
+        !git.calls().iter().any(|c| c == "push"),
+        "{:?}",
+        git.calls()
+    );
+    let id = boneli_domain::CaseId::parse("case-0001").expect("id");
+    let (base, fixed) = boneli_app::branch_names(&id).expect("names");
+    let repo = RepoUrl::new(String::from(REPO));
+    assert_eq!(git.inner.branch(&repo, &base), None);
+    assert_eq!(git.inner.branch(&repo, &fixed), None);
+    assert_eq!(
+        boneli_app::Cases::read(&cases, &id).map(|c| c.built.is_none()),
+        Ok(true)
+    );
+    // The guard: the same oracle and the fix (the buggy line reversed)
+    // judged on the source commit, which lacks the snapshot file, pass.
+    let checkout = git.fetch_base(&repo, &sha(OTHER)).expect("the source");
+    let fix = pack_diff(&[
+        (tree_path("lib/sum.js"), Some(FIXED_SUM.to_vec())),
+        (tree_path(REPRO), Some(repro_bytes())),
+    ]);
+    let config = ReplicaConfig {
+        bytes: b"replica".to_vec(),
+        origin: boneli_app::ImageOrigin::Operator,
+    };
+    assert_eq!(
+        crate::check_inputs(
+            &git,
+            &TreeReplica::new(&["setup/vitest.ts"]),
+            &config,
+            &checkout,
+            &repro_test(),
+            &fix
+        ),
+        Ok(())
+    );
 }

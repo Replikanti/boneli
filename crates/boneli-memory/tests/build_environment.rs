@@ -1696,6 +1696,9 @@ impl Replica for Faulty<'_> {
     fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
         self.inner.excluded_files(prepared)
     }
+    fn gate_inputs(&self, config: &ReplicaConfig) -> Result<boneli_app::GateInputs, ReplicaError> {
+        self.inner.gate_inputs(config)
+    }
     fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
         self.inner.code_checks(prepared)
     }
@@ -3058,6 +3061,9 @@ impl Replica for Bloated<'_> {
     }
     fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
         self.inner.excluded_files(prepared)
+    }
+    fn gate_inputs(&self, config: &ReplicaConfig) -> Result<boneli_app::GateInputs, ReplicaError> {
+        self.inner.gate_inputs(config)
     }
     fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
         self.inner.code_checks(prepared)

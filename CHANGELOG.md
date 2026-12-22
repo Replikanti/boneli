@@ -3787,6 +3787,25 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   attempt, for 5,161 µUSD; the first two, on the format example's
   playbooks, failed the citations gate on citations of the run's own
   reproduction test. Figures in its Record.
+- The verifier's rules that need no pod before a case's first push
+  (#403, ADR-116 proposed): `BuildCase` takes eleven steps, the new step
+  8 `CaseRigs::check_inputs` on `B0` with the oracle's diff and the
+  validation patch, before the pushes, so a case one of those rules
+  refuses leaves no branch, no rig and no record and builds on the next
+  run once corrected (`VerifierCall::Inputs`, its side from the
+  failure's origin). `boneli_verifier_replica::check_inputs` runs the
+  reproduction gate's rules, then the fix gate's, through the same
+  functions the gates run (`reproduction::rules`, `fix::rules`,
+  `fix::base_rules`), with no pod and no prepare; the source scan
+  requires every pod-less refusal to sit in them. New `Replica` operation
+  `gate_inputs(config)` (`GateInputs`: runner paths, code checks,
+  excluded files from the configuration alone) with the contract
+  clauses `gate-inputs-are-the-prepared-layers` and
+  `gate-inputs-of-refused-is-config`; new `Git` clause
+  `push-keeps-the-tree` (Replica 65 to 67 clauses, Git 27 to 28, each
+  with its mutants). The gates take their first snapshot after the
+  rules. The acceptance build prints an `inputs` line per case, and
+  `case::fixture_end_to_end` gains `case-0006`, refused before its push.
 
 ### Changed
 

@@ -210,6 +210,22 @@ pub struct ExcludedFiles {
     pub files: Vec<RelativePath>,
 }
 
+/// What the gates' rules that need no pod read of a replica, from its
+/// configuration alone (#403, ADR-116): [`Replica::gate_inputs`] gives
+/// for a configuration what [`Replica::runner_paths`],
+/// [`Replica::code_checks`] and [`Replica::excluded_files`] give for a
+/// layer this adapter prepares from it, so `BuildCase` judges a case by
+/// those rules before its first push, with no pod and no prepared layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GateInputs {
+    /// [`Replica::runner_paths`]' answer.
+    pub runner_paths: Vec<RelativePath>,
+    /// [`Replica::code_checks`]' answer.
+    pub code_checks: Vec<CodeCheck>,
+    /// [`Replica::excluded_files`]' answer.
+    pub excluded_files: Vec<ExcludedFiles>,
+}
+
 /// What [`Replica::adopt`] replaces in a configuration (ADR-072, D5): every
 /// suite's minimum of passed cases, by suite name, the prepare egress
 /// entries the configuration keeps, and the code checks it keeps
@@ -831,6 +847,14 @@ pub trait Replica {
     /// configuration excludes is never taken as covered by its suite. An
     /// unknown handle is `UnknownPrepared`.
     fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError>;
+
+    /// What [`Replica::runner_paths`], [`Replica::code_checks`] and
+    /// [`Replica::excluded_files`] give for a layer this adapter prepares
+    /// from `config`, on this adapter's platform, each as whole as there
+    /// (order and suite grouping included), read from the configuration
+    /// alone (#403, ADR-116): it starts no pod and makes no pull. A
+    /// configuration [`Replica::check`] refuses is refused the same way.
+    fn gate_inputs(&self, config: &ReplicaConfig) -> Result<GateInputs, ReplicaError>;
 
     /// Opens an `Agent` or `Verify` pod from the prepared layer with
     /// `workspace` copied in: starts the services and waits for them,

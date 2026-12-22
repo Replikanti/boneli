@@ -334,3 +334,67 @@ fn every_branch_name_passes_check_ref_format() {
         );
     }
 }
+
+/// The pushed commit keeps the whole tree, not only the edited path
+/// (#403, ADR-116 D4): every entry the edit leaves alone is the base's,
+/// a symlink with its target bytes, an executable with its bit and the
+/// uncitable paths among them, so the verifier's rules on `B0` before the
+/// push judged the tree the gates later fetch. `MemoryGit` cannot hold a
+/// link or a bit, so its `push-keeps-the-tree` clause pins paths and bytes
+/// only; this pins the two kinds on the real adapter.
+#[test]
+fn push_keeps_links_and_executables() {
+    let tmp = TempDir::new("push-keeps");
+    let source = Source::new(&tmp, "keeps", false);
+    source.write("src/lib.rs", LIB, false);
+    source.write("bin/run.sh", b"#!/bin/sh\nexit 0\n", true);
+    source.link("lib", "src/lib.rs");
+    source.link("dangling", "../outside");
+    for (p, data) in crate::support::uncitable() {
+        source.write_bytes(p.as_bytes(), &data, false);
+    }
+    let base = source.commit("base");
+    let git = cli(&tmp);
+    let (_, after) = edited(&git, &source, &base);
+    git.push(&after, &branch("boneli/keeps"), &info())
+        .expect("push");
+    let (tip, _) = branch_at(&source.dir, "boneli/keeps").expect("the branch");
+    // `ls-tree -r -z`: mode, type, object and path of every entry.
+    let entries = |commit: &str| -> BTreeSet<Vec<u8>> {
+        let out = std::process::Command::new(host_git())
+            .current_dir(&source.dir)
+            .args(["ls-tree", "-r", "-z", "--full-tree", commit])
+            .output()
+            .expect("ls-tree");
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+            .split(|b| *b == 0)
+            .filter(|e| !e.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    let before = entries(&base);
+    let pushed = entries(&tip);
+    let edited_path = |e: &Vec<u8>| e.ends_with(b"\tsrc/lib.rs");
+    let untouched = |set: &BTreeSet<Vec<u8>>| -> BTreeSet<Vec<u8>> {
+        set.iter().filter(|e| !edited_path(e)).cloned().collect()
+    };
+    assert_eq!(untouched(&pushed), untouched(&before));
+    assert_eq!(before.len(), 7, "{before:?}");
+    // Not vacuous: the kinds are there, and the edit is pushed.
+    let mode_of = |path: &[u8]| -> Vec<u8> {
+        let tab = [b"\t".as_slice(), path].concat();
+        let entry = pushed
+            .iter()
+            .find(|e| e.ends_with(&tab))
+            .unwrap_or_else(|| panic!("{path:?} in {pushed:?}"));
+        entry[..6].to_vec()
+    };
+    assert_eq!(mode_of(b"lib"), b"120000");
+    assert_eq!(mode_of(b"dangling"), b"120000");
+    assert_eq!(mode_of(b"bin/run.sh"), b"100755");
+    let at = |p: &str| fgit(&source.dir, &["show", &format!("{tip}:{p}")]);
+    assert_eq!(at("lib"), "src/lib.rs");
+    assert_eq!(at("dangling"), "../outside");
+    assert_eq!(format!("{}\n", at("src/lib.rs")).as_bytes(), EDITED);
+}

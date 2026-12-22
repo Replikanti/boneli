@@ -131,6 +131,16 @@ impl CaseRigs for Rigs {
     fn check(&self, _view: &CaseView) -> Result<(), RigFailure> {
         Ok(())
     }
+    fn check_inputs(
+        &self,
+        _view: &CaseView,
+        _git: &dyn boneli_app::Git,
+        _base: &boneli_app::CheckoutId,
+        _test: &[u8],
+        _fix: &[u8],
+    ) -> Result<(), boneli_app::JobFailure> {
+        Ok(())
+    }
     fn open(
         &self,
         _view: &CaseView,
