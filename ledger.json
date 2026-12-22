@@ -3596,7 +3596,7 @@
    "title": "boneli onboard: run the env builder from the CLI and keep its result",
    "epic": 24,
    "order": 141,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "006c63bc",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3604,8 +3604,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 410,
-   "note": "",
-   "updated_at": "2026-12-21T16:34:35+00:00",
+   "note": "PR 1 #410 merged d8f854b; PR 2 (settings + oci pin mode) next",
+   "updated_at": "2026-12-22T01:30:55+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -4359,14 +4359,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-21T02:42:49+00:00",
-   "issue": 16,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "aaca5fc2",
-   "note": "PR 6 of 6 open (#404, closes #16): review and QA"
-  },
-  {
    "at": "2026-12-21T02:47:13+00:00",
    "issue": 373,
    "from": "pr-review",
@@ -4757,6 +4749,14 @@
    "to": "implementing",
    "by": "90a0b212",
    "note": null
+  },
+  {
+   "at": "2026-12-22T01:30:55+00:00",
+   "issue": 339,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "006c63bc",
+   "note": "PR 1 #410 merged d8f854b; PR 2 (settings + oci pin mode) next"
   }
  ],
  "open": [
@@ -4793,7 +4793,7 @@
   418
  ],
  "xopen": [],
- "updated_at": "2026-12-22T01:18:04+00:00",
+ "updated_at": "2026-12-22T01:30:55+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
