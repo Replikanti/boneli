@@ -4303,41 +4303,57 @@
     "bench"
    ],
    "manual": false
+  },
+  {
+   "issue": 418,
+   "title": "Case repository rule: refuse single files shared with this repository outside objects/",
+   "epic": null,
+   "order": 170,
+   "state": "claimed",
+   "owner": "3e84f3c1",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-22T00:54:47+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "bench"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 417,
+   "title": "Case repository rule: take a case-side entry that vanished during the walk as gone",
+   "epic": null,
+   "order": 171,
+   "state": "claimed",
+   "owner": "6d7e720f",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-22T00:54:47+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "bench"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-21T00:05:01+00:00",
-   "issue": 339,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "006c63bc",
-   "note": null
-  },
-  {
-   "at": "2026-12-21T00:05:17+00:00",
-   "issue": 338,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "827ff39a",
-   "note": null
-  },
-  {
-   "at": "2026-12-21T00:05:29+00:00",
-   "issue": 373,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "e7758ba1",
-   "note": null
-  },
-  {
-   "at": "2026-12-21T00:28:47+00:00",
-   "issue": 373,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "e7758ba1",
-   "note": null
-  },
   {
    "at": "2026-12-21T00:48:25+00:00",
    "issue": 16,
@@ -4705,6 +4721,38 @@
    "to": "pr-review",
    "by": "827ff39a",
    "note": "part 3 PR #416 in review"
+  },
+  {
+   "at": "2026-12-22T00:54:47+00:00",
+   "issue": 418,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-22T00:54:47+00:00",
+   "issue": 417,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-22T00:54:47+00:00",
+   "issue": 418,
+   "from": "ready",
+   "to": "claimed",
+   "by": "3e84f3c1",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-22T00:54:47+00:00",
+   "issue": 417,
+   "from": "ready",
+   "to": "claimed",
+   "by": "6d7e720f",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4736,10 +4784,12 @@
   397,
   403,
   407,
-  409
+  409,
+  417,
+  418
  ],
  "xopen": [],
- "updated_at": "2026-12-22T00:39:50+00:00",
+ "updated_at": "2026-12-22T00:54:47+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
