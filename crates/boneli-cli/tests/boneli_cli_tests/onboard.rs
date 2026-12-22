@@ -605,7 +605,8 @@ fn onboards_the_fixture_live() {
     };
     let started = std::time::Instant::now();
     let mut out = Vec::new();
-    let code = with(&files, ADAPTERS, seams, &mut out, &Log::stderr());
+    let logged = Tee::default();
+    let code = with(&files, ADAPTERS, seams, &mut out, &Log::to(logged.clone()));
     let line = String::from_utf8(out).expect("UTF-8");
     println!(
         "onboard-live: exit {code} after {:.1} s: {}",
@@ -614,7 +615,10 @@ fn onboards_the_fixture_live() {
     );
     let words: Vec<&str> = line.split_whitespace().collect();
     let [_, _, build, kind, _, record_ref] = words[..] else {
-        panic!("the line: {line}");
+        panic!(
+            "onboard-live: exit {code} without a build; its errors:\n{}",
+            logged.errors()
+        );
     };
     let store = FsStore::open(&dir.join("s")).expect("the store");
     let build = BuildId::new(build.to_owned()).expect("a build id");
@@ -677,8 +681,9 @@ fn live_path(var: &str) -> PathBuf {
 /// environment playbook from `books` (`system.md`, `task.md`) and four
 /// placeholders for the debugging line, which `onboard` never runs.
 fn live_playbooks(books: &Path, to: &Path) {
-    fs::create_dir(to).expect("mkdir");
-    fs::set_permissions(to, fs::Permissions::from_mode(0o700)).expect("chmod");
+    // The end-to-end test's five, whose texts the loader takes, then the
+    // operator's environment playbook over its placeholder.
+    playbooks(to, &format!("boneli-live-{}", random_text(24)));
     let read = |name: &str| {
         fs::read_to_string(books.join(name))
             .unwrap_or_else(|e| panic!("{LIVE_PLAYBOOK_VAR}/{name}: {e}"))
@@ -690,12 +695,35 @@ fn live_playbooks(books: &Path, to: &Path) {
         toml_text(&read("task.md"))
     );
     file(to, "environment.toml", environment.as_bytes());
-    for stage in ["triage", "reproduction", "root_cause", "fix"] {
-        let text = format!(
-            "format = 1\nid = \"live-{stage}\"\nstage = \"{stage}\"\nagent = \"claude-code\"\n\
-             system = 'Not run by onboard.'\ntask = 'Not run by onboard ({stage}).'\n"
-        );
-        file(to, &format!("{stage}.toml"), text.as_bytes());
+}
+
+/// The log on standard error, and a copy of it the test reads back.
+#[derive(Clone, Default)]
+struct Tee(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Tee {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        std::io::stderr().write_all(buf)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stderr().flush()
+    }
+}
+
+impl Tee {
+    /// The log's error lines, one per line.
+    fn errors(&self) -> String {
+        let all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&all)
+            .lines()
+            .filter(|l| l.contains("\"level\":\"error\""))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
