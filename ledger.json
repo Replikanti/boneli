@@ -3345,16 +3345,16 @@
    "title": "Gates: links the checkout does not hold (sealed dependency folders, links the open adds) can lead a base link back unseen",
    "epic": null,
    "order": 131,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "6a2379c6",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-16T21:07:22+00:00",
+   "note": "",
+   "updated_at": "2026-12-22T16:14:11+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T02:42:10+00:00",
-   "issue": 409,
-   "from": "pr-review",
-   "to": "done",
-   "by": "a9e0ed52",
-   "note": null
-  },
-  {
    "at": "2026-12-22T02:56:58+00:00",
    "issue": 360,
    "from": "implementing",
@@ -4804,6 +4796,14 @@
    "to": "stopped",
    "by": "d1d8b99a",
    "note": "scout RESCOPE: too big for one implementation; deps closed, no duplicate. Proposed: plan with measurement + ADR first, then services/data/baseline"
+  },
+  {
+   "at": "2026-12-22T16:14:11+00:00",
+   "issue": 321,
+   "from": "ready",
+   "to": "claimed",
+   "by": "6a2379c6",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T16:13:57+00:00",
+ "updated_at": "2026-12-22T16:14:11+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
