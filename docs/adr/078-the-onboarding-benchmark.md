@@ -1161,10 +1161,14 @@ JSON goes through `boneli-json`.
   is cut by stars (`[lo, 2lo − 1]` and `[2lo, ∞)` first, then halves)
   and, at one star count, by push date; each slice is read in pages of
   100. The union must hold `total_count` candidates; while it does not,
-  every slice whose count changed is read again, at most 3 times, then
-  the run stops. Step k walks only the candidates no earlier step's pool
-  holds, by ascending salted hash; the list's `pool` is the size of the
-  union of the pools up to its step.
+  the whole query's `total_count` is read again, then every slice whose
+  count changed is read again, at most 3 times, then the run stops. A
+  pool is taken only when its union equals the count read in the same
+  round as the slices' counts: the pool moves during the minutes the
+  slices take, so a union that follows it never equals a count read
+  before the move (#15, seen on a live listing). Step k walks only the
+  candidates no earlier step's pool holds, by ascending salted hash; the
+  list's `pool` is the size of the union of the pools up to its step.
 - **Calls per candidate:** none for `excluded` and `license` (the search
   item's fields); else REST `commits?sha=<default
   branch>&until=<date>T00:00:00Z&per_page=1`, REST
@@ -1238,8 +1242,9 @@ JSON goes through `boneli-json`.
 - **Fixtures** (`bench::screen_edge::`, every `cargo test`): every line
   form, class, criterion and the attribution order; a fake GitHub API on
   a fake clock for the calls, the caps, the waits, the stop on a second
-  failure, the pacing, the slicing and its re-read, the listing date,
-  the resume of a torn log, a directory of another date, a renamed
+  failure, the pacing, the slicing and its re-read (a pool that moves
+  once between the count and its slices, one that keeps moving), the
+  listing date, the resume of a torn log, a directory of another date, a renamed
   repository and the list the harness reads back. Seven
   hand-applied mutants of the client (no repeat of a 5xx, no re-read of
   short slices, no cut of a torn line, no rate-limit wait, a listing on
