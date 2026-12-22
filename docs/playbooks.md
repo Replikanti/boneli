@@ -41,8 +41,8 @@ entry, with the rule it breaks (ADR-099 D4). Besides:
 
 It needs one playbook for each of the four stages of the debugging line,
 `triage`, `reproduction`, `root_cause` and `fix`, and may have one for
-`environment`, the env builder's job (ADR-072 D11), which this version
-loads and checks but does not run. A stage that is missing, or that two
+`environment`, the env builder's job (ADR-072 D11), which `boneli
+onboard` runs and needs for an agent's build (ADR-112 D4). A stage that is missing, or that two
 files give, is refused. The file names are free; the stage is a key.
 
 A checkout made under the usual umask has 0755 directories and 0644

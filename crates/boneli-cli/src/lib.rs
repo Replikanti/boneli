@@ -30,6 +30,9 @@
 //!   and its summary, and `debug::wire`: the adapters it runs on;
 //!   [`forge`] opens the GitHub App and gives git its token for the
 //!   forge's repository only, [`clock`] measures the jobs.
+//! - [`onboard`]: the stages, the sweep and the record of `boneli onboard`
+//!   over the ports (ADR-112, D4), and [`wire::onboard`]: the adapters it
+//!   runs on.
 //!
 //! `docs/cli.md` is the operator's side of it.
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -45,6 +48,7 @@ pub mod forge;
 pub mod ids;
 pub mod images;
 pub mod log;
+pub mod onboard;
 mod places;
 pub mod playbooks;
 pub mod pods;
@@ -125,6 +129,20 @@ pub fn run(args: impl IntoIterator<Item = OsString>, out: &mut dyn Write, log: &
                 dry_run,
             };
             debug::wire::command(&files, &args, out, log)
+        }
+        Invocation::Onboard {
+            config,
+            repo,
+            commit,
+            replica,
+        } => {
+            let files = wire::onboard::Files {
+                config: &config,
+                repo: &repo,
+                commit: &commit,
+                replica: replica.as_deref(),
+            };
+            wire::onboard::command(&files, out, log)
         }
         Invocation::TrustRefresh { config, root } => trust::command(&config, root, out, log),
     }

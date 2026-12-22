@@ -11,7 +11,9 @@ use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
+use boneli_app::RepoUrl;
 use boneli_domain::{CommitSha, RunId};
+use boneli_git_cli::Transports;
 
 use crate::log::escaped;
 use crate::trust::RootName;
@@ -24,6 +26,8 @@ usage: boneli check --config <file>
        boneli run --config <file> --replica <file> --ticket <file>
        boneli debug --config <file> --replica <file> --ticket <file>
                     --base <sha> [--previous <run>] [--dry-run]
+       boneli onboard --config <file> --repository <url> --commit <sha>
+                      [--replica <file>]
        boneli trust refresh --config <file> [--root sigstore|github]
        boneli --help
 
@@ -39,26 +43,34 @@ commands:
                   checked first, then triage, reproduction, root cause, the
                   fix and its gates, and a pull request or triage questions
                   on the forge; a summary in the run store
+  onboard         build the repository's replica configuration at its
+                  commit: the environment agent proposes it (or --replica
+                  gives it), the builder checks it in real pods, and a
+                  record of the build goes to the run store
   trust refresh   refresh trusted_root.json of every configured TUF root
                   through TUF, sigstore first, or of the one --root names;
                   a root that fails does not stop the other
 
 options:
   --config <file>   the configuration file (docs/cli.md lists its keys)
-  --replica <file>  run and debug: the replica's configuration
+  --replica <file>  run and debug: the replica's configuration; onboard:
+                    the operator's configuration, built without an agent
   --ticket <file>   run and debug: the ticket
   --base <sha>      debug only: the full commit SHA to debug at
   --previous <run>  debug only: the run whose triage questions the ticket
                     now answers
   --dry-run         debug only: no GitHub App and no token; the pull
                     request or the questions stay in memory
+  --repository <url> onboard only: the repository, https:// only
+  --commit <sha>    onboard only: the commit, 40 or 64 hex digits
   --root <name>     trust refresh only: sigstore or github
   --help            this text
 
 exit codes:
   0   done (debug: delivered, or triage asked questions)
-  1   a check or a run did not hold (a root that did not refresh, a debug
-      run that ended in any other way)
+  1   a check, a run or an onboarding did not hold (a root that did not
+      refresh, a debug run that ended in any other way, a build that did
+      not end ready)
   2   the command line, the configuration or the host was refused
 
 The log goes to standard error, one JSON object per line.
@@ -98,6 +110,19 @@ pub enum Invocation {
         /// `--dry-run`.
         dry_run: bool,
     },
+    /// `onboard`: one build of a repository's replica configuration
+    /// (ADR-112, D4).
+    Onboard {
+        /// `--config`.
+        config: PathBuf,
+        /// `--repository`, checked by `Transports::Https`.
+        repo: RepoUrl,
+        /// `--commit`.
+        commit: CommitSha,
+        /// `--replica`: the operator's configuration; `None` for an
+        /// agent's build.
+        replica: Option<PathBuf>,
+    },
     /// `trust refresh`: refresh the configured TUF roots (ADR-095).
     TrustRefresh {
         /// `--config`.
@@ -124,16 +149,24 @@ fn refused(message: impl Into<String>) -> UsageError {
 }
 
 /// The commands, as the words that name them.
-const COMMANDS: [&[&[u8]]; 4] = [&[b"check"], &[b"run"], &[b"debug"], &[b"trust", b"refresh"]];
+const COMMANDS: [&[&[u8]]; 5] = [
+    &[b"check"],
+    &[b"run"],
+    &[b"debug"],
+    &[b"onboard"],
+    &[b"trust", b"refresh"],
+];
 
 /// The flags that take a value.
-const FLAGS: [&str; 6] = [
+const FLAGS: [&str; 8] = [
     "--config",
     "--replica",
     "--ticket",
     "--root",
     "--base",
     "--previous",
+    "--repository",
+    "--commit",
 ];
 
 /// The one switch: a flag that takes no value.
@@ -144,7 +177,7 @@ const DRY_RUN: &str = "--dry-run";
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, UsageError> {
     let mut args = args.into_iter().enumerate();
     let mut words: Vec<&[u8]> = Vec::new();
-    let mut values: [Option<OsString>; 6] = Default::default();
+    let mut values: [Option<OsString>; 8] = Default::default();
     let mut dry_run = false;
     while let Some((at, arg)) = args.next() {
         match arg.as_bytes() {
@@ -205,11 +238,27 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             }
         }
     }
-    let [config, replica, ticket, root, base, previous] = values;
+    let [
+        config,
+        replica,
+        ticket,
+        root,
+        base,
+        previous,
+        repository,
+        commit,
+    ] = values;
     let path = |value: Option<OsString>, name: &str| {
         value
             .map(PathBuf::from)
             .ok_or_else(|| refused(format!("{name} is missing")))
+    };
+    let text = |value: Option<&OsString>, name: &str| {
+        let value = value.ok_or_else(|| refused(format!("{name} is missing")))?;
+        value
+            .to_str()
+            .map(String::from)
+            .ok_or_else(|| refused(format!("{name} is not UTF-8")))
     };
     let foreign = |given: bool, name: &str, of: &str| {
         if given {
@@ -219,7 +268,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
         }
     };
     let run_flags = |command: &str| {
-        foreign(replica.is_some(), "--replica", "run and debug")
+        foreign(replica.is_some(), "--replica", "run, debug and onboard")
             .and_then(|()| foreign(ticket.is_some(), "--ticket", "run and debug"))
             .map_err(|e| refused(format!("{e}, not to {command}")))
     };
@@ -229,12 +278,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             .and_then(|()| foreign(dry_run, DRY_RUN, "debug"))
             .map_err(|e| refused(format!("{e}, not to {command}")))
     };
+    let onboard_flags = |command: &str| {
+        foreign(repository.is_some(), "--repository", "onboard")
+            .and_then(|()| foreign(commit.is_some(), "--commit", "onboard"))
+            .map_err(|e| refused(format!("{e}, not to {command}")))
+    };
     match words[..] {
         [] => Err(refused("no command is given (--help lists them)")),
         [b"check"] => {
             foreign(root.is_some(), "--root", "trust refresh")?;
             run_flags("check")?;
             debug_flags("check")?;
+            onboard_flags("check")?;
             Ok(Invocation::Check {
                 config: path(config, "--config")?,
             })
@@ -242,6 +297,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
         [b"run"] => {
             foreign(root.is_some(), "--root", "trust refresh")?;
             debug_flags("run")?;
+            onboard_flags("run")?;
             Ok(Invocation::Run {
                 config: path(config, "--config")?,
                 replica: path(replica.clone(), "--replica")?,
@@ -250,6 +306,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
         }
         [b"debug"] => {
             foreign(root.is_some(), "--root", "trust refresh")?;
+            onboard_flags("debug")?;
             let config = path(config, "--config")?;
             let replica = path(replica.clone(), "--replica")?;
             let ticket = path(ticket.clone(), "--ticket")?;
@@ -275,12 +332,32 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
                 dry_run,
             })
         }
+        [b"onboard"] => {
+            foreign(root.is_some(), "--root", "trust refresh")?;
+            debug_flags("onboard")?;
+            foreign(ticket.is_some(), "--ticket", "run and debug")
+                .map_err(|e| refused(format!("{e}, not to onboard")))?;
+            let repo = text(repository.as_ref(), "--repository")?;
+            Transports::Https
+                .check(&repo)
+                .map_err(|e| refused(format!("--repository is refused: {e}")))?;
+            let commit = text(commit.as_ref(), "--commit")?;
+            let commit = CommitSha::parse(&commit)
+                .map_err(|_| refused("--commit must be 40 or 64 lower-case hexadecimal digits"))?;
+            Ok(Invocation::Onboard {
+                config: path(config, "--config")?,
+                repo: RepoUrl::new(repo),
+                commit,
+                replica: replica.clone().map(PathBuf::from),
+            })
+        }
         [b"trust"] => Err(refused(
             "trust needs its command, refresh (--help lists it)",
         )),
         _ => {
             run_flags("trust refresh")?;
             debug_flags("trust refresh")?;
+            onboard_flags("trust refresh")?;
             let root = match root.as_ref().map(|r| r.as_bytes()) {
                 None => None,
                 Some(name) => Some(
@@ -528,7 +605,7 @@ mod tests {
             ),
             (
                 &["check", "--config", "/c", "--replica", "/r"],
-                "--replica belongs to run and debug, not to check",
+                "--replica belongs to run, debug and onboard, not to check",
             ),
             (
                 &["trust", "refresh", "--config", "/c", "--ticket", "/t"],
@@ -768,5 +845,208 @@ mod tests {
         );
         let got = with(OsString::from_vec(b"run-\xff".to_vec()));
         assert_eq!(got, Err(refused("--previous must be UTF-8 text")));
+    }
+
+    fn onboard(repo: &str, replica: Option<&str>) -> Invocation {
+        Invocation::Onboard {
+            config: PathBuf::from("/c"),
+            repo: RepoUrl::new(String::from(repo)),
+            commit: CommitSha::parse(SHA).expect("a sha"),
+            replica: replica.map(PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn onboard_takes_a_repository_and_a_commit() {
+        let url = "https://example.org/app.git";
+        for args in [
+            &[
+                "onboard",
+                "--config",
+                "/c",
+                "--repository",
+                url,
+                "--commit",
+                SHA,
+            ][..],
+            &[
+                "--commit",
+                SHA,
+                "--repository",
+                url,
+                "--config",
+                "/c",
+                "onboard",
+            ],
+        ] {
+            assert_eq!(parse_text(args), Ok(onboard(url, None)), "{args:?}");
+        }
+        let args = [
+            "onboard",
+            "--config",
+            "/c",
+            "--repository",
+            url,
+            "--commit",
+            SHA,
+            "--replica",
+            "/r",
+        ];
+        assert_eq!(parse_text(&args), Ok(onboard(url, Some("/r"))));
+        for (args, want) in [
+            (
+                &["onboard", "--config", "/c", "--commit", SHA][..],
+                "--repository is missing",
+            ),
+            (
+                &["onboard", "--repository", url, "--commit", SHA],
+                "--config is missing",
+            ),
+            (
+                &[
+                    "onboard",
+                    "--config",
+                    "/c",
+                    "--repository",
+                    url,
+                    "--commit",
+                    SHA,
+                    "--ticket",
+                    "/t",
+                ],
+                "--ticket belongs to run and debug, not to onboard",
+            ),
+            (
+                &[
+                    "onboard",
+                    "--config",
+                    "/c",
+                    "--repository",
+                    url,
+                    "--commit",
+                    SHA,
+                    "--root",
+                    "github",
+                ],
+                "--root belongs to trust refresh",
+            ),
+            (
+                &[
+                    "onboard",
+                    "--config",
+                    "/c",
+                    "--repository",
+                    url,
+                    "--commit",
+                    SHA,
+                    "--base",
+                    SHA,
+                ],
+                "--base belongs to debug, not to onboard",
+            ),
+            (
+                &["check", "--config", "/c", "--repository", url],
+                "--repository belongs to onboard, not to check",
+            ),
+            (
+                &[
+                    "run",
+                    "--config",
+                    "/c",
+                    "--replica",
+                    "/r",
+                    "--ticket",
+                    "/t",
+                    "--commit",
+                    SHA,
+                ],
+                "--commit belongs to onboard, not to run",
+            ),
+        ] {
+            let why = why(args);
+            assert!(why.starts_with(want), "{args:?}: {why}");
+        }
+    }
+
+    /// `--repository` is refused before anything runs, naming the rule and
+    /// never the URL.
+    #[test]
+    fn onboard_repository_must_be_https() {
+        for (url, rule) in [
+            ("HTTPS://example.org/secret-app", "scheme"),
+            ("http://example.org/secret-app", "scheme"),
+            ("file:///srv/secret-app", "scheme"),
+            ("https://user:token@example.org/secret-app", "userinfo"),
+            ("https://example.org/secret app", "whitespace"),
+            ("https://example.org/secret\0app", "NUL"),
+            ("https://secret-app", "no host or no path"),
+        ] {
+            let why = why(&[
+                "onboard",
+                "--config",
+                "/c",
+                "--repository",
+                url,
+                "--commit",
+                SHA,
+            ]);
+            assert!(why.starts_with("--repository is refused"), "{url:?}: {why}");
+            assert!(why.contains(rule), "{url:?}: {why}");
+            assert!(!why.contains("secret"), "{url:?}: {why}");
+            assert!(!why.contains("token"), "{url:?}: {why}");
+        }
+        let not_utf8 = parse([
+            OsString::from("onboard"),
+            OsString::from("--config"),
+            OsString::from("/c"),
+            OsString::from("--repository"),
+            OsString::from_vec(b"https://example.org/\xff".to_vec()),
+            OsString::from("--commit"),
+            OsString::from(SHA),
+        ]);
+        assert_eq!(
+            not_utf8.map_err(|e| e.to_string()),
+            Err(String::from("--repository is not UTF-8"))
+        );
+    }
+
+    #[test]
+    fn onboard_commit_rules() {
+        let url = "https://example.org/app.git";
+        let upper = SHA.to_uppercase();
+        for commit in [
+            upper.as_str(),
+            &SHA[..39],
+            &SHA[..7],
+            "",
+            "0123456789abcdef0123456789abcdef0123456g",
+        ] {
+            let why = why(&[
+                "onboard",
+                "--config",
+                "/c",
+                "--repository",
+                url,
+                "--commit",
+                commit,
+            ]);
+            assert_eq!(
+                why, "--commit must be 40 or 64 lower-case hexadecimal digits",
+                "{commit:?}"
+            );
+        }
+        let why = why(&["onboard", "--config", "/c", "--repository", url]);
+        assert_eq!(why, "--commit is missing");
+        let long = "a".repeat(64);
+        let args = [
+            "onboard",
+            "--config",
+            "/c",
+            "--repository",
+            url,
+            "--commit",
+            long.as_str(),
+        ];
+        assert!(parse_text(&args).is_ok());
     }
 }

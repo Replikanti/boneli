@@ -883,6 +883,20 @@ pub fn render_app_errors() -> String {
     for error in build {
         let _ = writeln!(out, "display app: {error}\n{error:?}");
     }
+    // `ready_config`'s errors (ADR-112, D4), every variant.
+    let ready = [
+        boneli_app::ReadyError::Unknown,
+        boneli_app::ReadyError::Store(StoreError::UnknownRun),
+        boneli_app::ReadyError::Replay(DomainError::InvalidCommitSha),
+        boneli_app::ReadyError::NotFinished,
+        boneli_app::ReadyError::NotReady {
+            outcome: "question",
+        },
+        boneli_app::ReadyError::Evidence(EvidenceError::Corrupted),
+    ];
+    for error in ready {
+        let _ = writeln!(out, "display app: {error}\n{error:?}");
+    }
     for error in sandbox {
         let _ = writeln!(out, "display app: {error}\n{error:?}");
     }

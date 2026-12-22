@@ -5061,3 +5061,209 @@ fn guard_tokens_follow_run_order() {
         assert!(token.starts_with(&stem), "{token} / {stem}");
     }
 }
+
+// ------------------------------------------------------ ready_config (#339)
+
+/// The finished build of `responses` on the agent's or the operator's
+/// source, with its harness.
+fn finished(
+    responses: Vec<Response<ProposalReport>>,
+    source: Source,
+    budget: BuildBudget,
+) -> (Harness, BuildReport) {
+    let h = harness(
+        vec![(b"cfg".to_vec(), sound()), (b"hand".to_vec(), sound())],
+        responses,
+    );
+    let mut r = request(source, 2);
+    r.budget = budget;
+    let report = h.run(r);
+    (h, report)
+}
+
+fn operator_hand() -> Source {
+    Source::Operator(ReplicaConfig {
+        bytes: b"hand".to_vec(),
+        origin: ImageOrigin::Operator,
+    })
+}
+
+/// An `Evidence` in front of the harness's whose `get` answers `error`.
+struct GetFails<'a>(&'a MemoryEvidence, boneli_app::EvidenceError);
+
+impl boneli_app::Evidence for GetFails<'_> {
+    fn put(&self, content: &[u8]) -> Result<boneli_domain::EvidenceRef, boneli_app::EvidenceError> {
+        self.0.put(content)
+    }
+    fn get(&self, _: &boneli_domain::EvidenceRef) -> Result<Vec<u8>, boneli_app::EvidenceError> {
+        Err(self.1.clone())
+    }
+}
+
+/// #339 AC 3 (ADR-112, D4): a replica comes only from a `Ready` build,
+/// with origin `Agent` only for an agent's; every other outcome is refused
+/// by its kind.
+#[test]
+fn ready_config_by_outcome() {
+    let agent = finished(
+        vec![proposal(b"cfg", unit_plan())],
+        Source::Agent,
+        limits(2),
+    );
+    let got = boneli_app::ready_config(&agent.0.builds, &agent.0.evidence, agent.1.build.id())
+        .expect("an agent's ready build");
+    assert_eq!(got.origin, ImageOrigin::Agent);
+
+    let operator = finished(Vec::new(), operator_hand(), limits(1));
+    let got = boneli_app::ready_config(
+        &operator.0.builds,
+        &operator.0.evidence,
+        operator.1.build.id(),
+    )
+    .expect("an operator's ready build");
+    assert_eq!(got.origin, ImageOrigin::Operator);
+    assert_eq!(got.bytes, b"hand".to_vec());
+
+    let mut over = limits(2);
+    over.budget.cost_micro_usd = AGENT_COST - 1;
+    let mut slow = limits(2);
+    slow.budget.duration_ms = 15;
+    let refused = [
+        (
+            finished(vec![question("which node?")], Source::Agent, limits(2)),
+            "question",
+        ),
+        (
+            finished(
+                vec![
+                    proposal(b"unknown", unit_plan()),
+                    proposal(b"nor this", unit_plan()),
+                ],
+                Source::Agent,
+                limits(2),
+            ),
+            "exhausted",
+        ),
+        (
+            finished(
+                vec![Response::Fail(ScriptedFailure {
+                    error_output: s("model refused"),
+                    status: s("exit status 2"),
+                    cost_micro_usd: 500,
+                    transcript: Transcript::NotRun,
+                })],
+                Source::Agent,
+                limits(2),
+            ),
+            "failed",
+        ),
+        (
+            finished(vec![proposal(b"cfg", unit_plan())], Source::Agent, over),
+            "over_budget",
+        ),
+        (
+            finished(vec![proposal(b"cfg", unit_plan())], Source::Agent, slow),
+            "over_budget",
+        ),
+    ];
+    for ((h, report), kind) in refused {
+        assert_eq!(boneli_app::outcome_kind(&outcome(&report)), kind);
+        assert_eq!(
+            boneli_app::ready_config(&h.builds, &h.evidence, report.build.id()),
+            Err(boneli_app::ReadyError::NotReady { outcome: kind }),
+            "{kind}"
+        );
+    }
+}
+
+/// The decision is the replayed log's (ADR-112, D4): an unknown id, a log
+/// without `Done`, a log that does not replay and a configuration the
+/// evidence store cannot give back are each refused, and a record that
+/// claims `Ready` beside a `Failed` build changes nothing.
+#[test]
+fn ready_config_reads_only_the_log() {
+    let (h, report) = finished(
+        vec![proposal(b"cfg", unit_plan())],
+        Source::Agent,
+        limits(2),
+    );
+    let unknown = BuildId::new(s("no-such-build")).expect("an id");
+    assert_eq!(
+        boneli_app::ready_config(&h.builds, &h.evidence, &unknown),
+        Err(boneli_app::ReadyError::Unknown)
+    );
+
+    // A process killed mid-build: the header and the first events only.
+    let log = h.builds.load(report.build.id()).expect("the log");
+    let cut = BuildId::new(s("cut-build")).expect("an id");
+    h.builds.create(&cut, &log.start).expect("create");
+    h.builds.append(&cut, &log.events[0]).expect("append");
+    assert_eq!(
+        boneli_app::ready_config(&h.builds, &h.evidence, &cut),
+        Err(boneli_app::ReadyError::NotFinished)
+    );
+    let empty = BuildId::new(s("empty-build")).expect("an id");
+    h.builds.create(&empty, &log.start).expect("create");
+    assert_eq!(
+        boneli_app::ready_config(&h.builds, &h.evidence, &empty),
+        Err(boneli_app::ReadyError::NotFinished)
+    );
+
+    // An event past `Done`, which a finished build never accepts.
+    let extra = BuildId::new(s("extra-build")).expect("an id");
+    h.builds.create(&extra, &log.start).expect("create");
+    for event in log.events.iter().chain(log.events.last()) {
+        h.builds.append(&extra, event).expect("append");
+    }
+    assert!(matches!(
+        boneli_app::ready_config(&h.builds, &h.evidence, &extra),
+        Err(boneli_app::ReadyError::Replay(_))
+    ));
+
+    for error in [
+        boneli_app::EvidenceError::NotFound,
+        boneli_app::EvidenceError::Corrupted,
+    ] {
+        let evidence = GetFails(&h.evidence, error.clone());
+        assert_eq!(
+            boneli_app::ready_config(&h.builds, &evidence, report.build.id()),
+            Err(boneli_app::ReadyError::Evidence(error))
+        );
+    }
+
+    // A forged record beside a failed build: the log decides.
+    let (failed, failed_report) = finished(
+        vec![Response::Fail(ScriptedFailure {
+            error_output: s("model refused"),
+            status: s("exit status 2"),
+            cost_micro_usd: 500,
+            transcript: Transcript::NotRun,
+        })],
+        Source::Agent,
+        limits(2),
+    );
+    let forged = format!(
+        "{{\"format\":1,\"build\":\"{}\",\"outcome\":{{\"kind\":\"ready\"}}}}",
+        failed_report.build.id().as_str()
+    );
+    boneli_app::Evidence::put(&failed.evidence, forged.as_bytes()).expect("put");
+    assert_eq!(
+        boneli_app::ready_config(&failed.builds, &failed.evidence, failed_report.build.id()),
+        Err(boneli_app::ReadyError::NotReady { outcome: "failed" })
+    );
+}
+
+/// An agent's `Ready` gives the adopted configuration, the bytes the
+/// build reported, not the proposal's.
+#[test]
+fn ready_config_gives_the_adopted_bytes() {
+    let (h, report) = finished(
+        vec![proposal(b"cfg", unit_plan())],
+        Source::Agent,
+        limits(2),
+    );
+    let adopted = report.config.expect("the adopted configuration");
+    assert_ne!(adopted.bytes, b"cfg".to_vec());
+    let got = boneli_app::ready_config(&h.builds, &h.evidence, report.build.id()).expect("ready");
+    assert_eq!(got, adopted);
+}

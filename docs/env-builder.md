@@ -309,9 +309,13 @@ checks, cleanup }`:
 The build log (`builds/<SHA-256 of the build id>.log` under the store
 root) keeps every proposal as written, every trial and confirmation, the
 plant runs with the judge's verdict, the adoption and every job's cost
-and duration; `replay_build` gives the build back from it. Persisting
-`Onboarded` and choosing which replica a run uses is #32's; #17's
-verifier takes an `Agent`-origin replica only from a `Ready` build.
+and duration; `replay_build` gives the build back from it. `boneli
+onboard` (`docs/cli.md`, "The onboarding", ADR-112 D4) runs a build and
+stores a record of its `Onboarded` beside the log; a later command takes
+a replica from a build only through `boneli_app::ready_config`, which
+replays that log and gives the configuration of a `Ready` build alone,
+with origin `Agent` only for the agent's. #17's verifier takes an
+`Agent`-origin replica only from a `Ready` build.
 
 ## Costs
 

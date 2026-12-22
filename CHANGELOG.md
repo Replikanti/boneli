@@ -3703,7 +3703,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   nothing; a refused key is a `config.error` naming
   `forge.github.key_file`. `docs/cli.md` and `docs/forge-github.md`,
   "The CLI's keys".
-- `boneli-tally-socket` (ADR-112 D1, proposed; #339 part 1): `UnixTally`,
+- `boneli-tally-socket` (ADR-112 D1; #339 part 1): `UnixTally`,
   the production adapter of the `Tally` port. One socket `t<n>.sock` and
   one reading thread per session in a private directory the runner
   names (paths up to 107 bytes, an existing path refused and left as it
@@ -3726,8 +3726,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `refuse_descriptors`, `listen_refusing_descriptors` and
   `receive_no_control`, and `send_out_of_band`
   and `send_with_descriptor` behind `test-seam`.
-- `boneli-cli`: `[replica.agent]` and `[env_builder]` (ADR-112 D2,
-  proposed; #339 part 2), every key required and every problem named by
+- `boneli-cli`: `[replica.agent]` and `[env_builder]` (ADR-112 D2; #339 part 2), every key required and every problem named by
   its key. `[[replica.agent.images]]` is both the loader's catalogue
   (`Config::load_policy`, `LoadPolicy::default()` without the table) and
   the image store's agent pins, made by the store's own reading of each
@@ -3806,6 +3805,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with its mutants). The gates take their first snapshot after the
   rules. The acceptance build prints an `inputs` line per case, and
   `case::fixture_end_to_end` gains `case-0006`, refused before its push.
+- `boneli onboard --config <file> --repository <url> --commit <sha>
+  [--replica <file>]` (ADR-112 D4, accepted; #339 part 3): one env
+  builder build on the real adapters, `UnixTally` and the onboarding
+  policy; an agent's build needs `[agent.claude_code]`, its
+  `environment` playbook, `[replica.agent]` and `[env_builder]`, an
+  operator's (`--replica`) runs no agent. Decorators on the `Replica`,
+  `Egress` and `Tally` ports end every pod, prepared layer and session
+  the build still holds after it returns (`onboard.left_open`,
+  `onboard.swept`, `onboard.cleanup_failed`), and the binary's layer and
+  the git directory are tried twice. A strict, bounded JSON record
+  (`format` 1) of every build with an outcome goes into the evidence
+  store; standard output and the log carry ids, kinds and references
+  only, never agent text. Exit 0 only for `Ready` with the record stored
+  and nothing left. The fault matrix `every_fault_leaves_nothing_open`
+  (164 plays) runs in every `cargo test`, and
+  `onboard::onboard_end_to_end_on_the_fake_api` in `oci-acceptance`'s
+  CLI step. `docs/cli.md`, "The onboarding".
+- `boneli-app`: `ready_config(builds, evidence, build)` and `ReadyError`
+  (ADR-112 D4): the replica configuration of a build, from its replayed
+  build log only, for a `Ready` build alone, with origin `Agent` only
+  for the agent's; `outcome_kind`.
 
 ### Changed
 

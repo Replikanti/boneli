@@ -1,6 +1,8 @@
 # ADR-112: The onboarding command
 
-- Status: proposed
+- Status: accepted (2026-12-22, with PR 3 of #339: `boneli onboard` built
+  the fixture project end to end on the fake Messages API, counted pods
+  on `UnixTally` in real pods)
 - Date: 2026-12-21
 
 Builds on ADR-072 (the env builder and its `Tally` port, D12), ADR-050
@@ -200,9 +202,12 @@ limits and pod).
    pins (`SignaturePolicy::with_agent_pins`, ADR-072 D15). The pins are
    made from the entries by the store's own reading of a reference
    (`Reference::parse`, then `select` over `images.registries`), so a pin
-   matches exactly the pulls the loader lets that entry through: the
-   loader compares `image` byte for byte, and the store resolves that same
-   string to one registry, repository and digest. An entry whose
+   matches every pull the loader lets that entry through: the loader
+   compares `image` byte for byte, and the store resolves that same string
+   to one registry, repository and digest. The store also admits every
+   other spelling of that registry, repository and digest
+   (`docker.io/library/node`, `registry-1.docker.io/library/node`): the
+   same image. Only the loader compares the string byte for byte. An entry whose
    registry `images.registries` does not list is refused at load, and so
    are two entries that are one pin written two ways (`library/node` and
    `docker.io/library/node` at one digest), which would let the loader
@@ -265,6 +270,93 @@ rule and no exemption covers it, so every build naming it fails at the
 first pull) is refused when the policy is built, at the start, naming
 its entry.
 
+### D4. `boneli onboard`, its record, the sweep and `ready_config`
+
+`boneli onboard --config <file> --repository <url> --commit <sha>
+[--replica <file>]` runs one `OnboardRepo` build (ADR-072) on the real
+adapters of `boneli run` (ADR-106) plus `UnixTally` (D1) on the
+process directory, with the loader's policy and the store's pins of D2
+and D3 (`docs/cli.md`, "The onboarding").
+
+1. **Flags before anything is made.** `--repository` must pass the git
+   adapter's https rule (`Transports::Https`) and `--commit` must be 40
+   or 64 lower-case hexadecimal digits; a problem names the flag, never
+   the value (ADR-093 D2). `--root` and `--ticket` belong to other
+   commands and are refused.
+2. **Two modes.** Without `--replica` the agent builds: the command needs
+   `[agent.claude_code]`, its token file, the `environment` playbook
+   (ADR-099) and `[env_builder]` with `[replica.agent]`, and refuses the
+   start, naming every missing one, before any port opens. With
+   `--replica` the operator's file runs unjudged (`Operator` origin, as
+   ADR-072 D3 has it); a `[repository]` in it that names another
+   repository or commit than the flags is refused, and the agent's
+   environment job is wired as a port that fails if the builder ever
+   asks it, so no layer is sealed and no API session opened.
+3. **Order.** Pull the `[env_builder.pod]` image (`Operator` origin), seal
+   the pinned claude binary on it (`prepare_binary`, which checks the pin
+   first), open the API egress phase `environment` with
+   `api.anthropic.com:443` alone, build the agent, run `OnboardRepo`,
+   sweep (item 4), end the API session, store the record (item 5),
+   release the binary's layer and remove the git root (`git-<build>`,
+   named by the build id, which is drawn first). The binary's release and
+   the git root's removal are tried a second time when the first fails
+   (`onboard.retried`), as the sweep tries a second end of what the
+   builder failed to end; only a second failure is left and fails the
+   command (the fault test fails each first try once).
+4. **The sweep.** The builder ends what it opens on every path and says
+   what it could not end (`BuildReport::cleanup`). The command does not
+   take its word: decorators on the `Replica`, `Egress` and `Tally` ports
+   the builder sees keep every pod, prepared layer and session until the
+   port ended it, and after `OnboardRepo::run` returns, however it
+   returned, each one still held is ended on the undecorated port, pods
+   first. One whose end the builder never tried is a builder bug, logged
+   `onboard.left_open`; one whose end still fails is named in the
+   record's `left` and logged `onboard.cleanup_failed`. Either fails the
+   command (exit 1) whatever the outcome, so a `Ready` that left a pod
+   behind is not reported as one. `every_fault_leaves_nothing_open`
+   plays the agent's and the operator's build on the in-memory adapters
+   once per port call (164 plays) with that call failing and requires
+   nothing open after each and nothing left to the sweep; it found no
+   leak in the builder, so `BuildEnvironment` is unchanged.
+5. **The record** (`format` 1, JSON through `boneli-json`) is stored in
+   the evidence store of the build log's root after every build that
+   returned an outcome: the build id, the outcome with every field
+   (`OverBudget` with its dimension, spent and budget), the adopted
+   configuration's reference and origin, passes per suite, the adopted
+   checks, the builder's cleanup list, what the sweep left, the API
+   session's egress log and the budget. Its parser is strict (unknown,
+   missing or repeated keys, another `format`, trailing bytes refused)
+   and bounded (16 MiB: the largest field, a failure detail of 1 MiB,
+   escaped at up to 6 bytes per byte, plus the rest). Standard output
+   gets one line (`ok` or `failed`, the build, the outcome's kind and the
+   record's reference) and the log names stages, kinds, ids and port
+   errors; neither ever holds agent text (a question, a failure detail, a
+   declared command), which only the record holds. A build that ended in
+   an error without an outcome stores no record; its build log stays.
+   Exit 0 only for `Ready` with the record stored and nothing left.
+6. **`ready_config` decides, not the record.** The evidence store also
+   holds blobs an agent wrote (transcripts, proposals, egress logs),
+   addressed only by hash, so a record read from it cannot prove the
+   runner wrote it. A later command takes a replica from a build through
+   `boneli_app::ready_config(builds, evidence, build)`, which loads the
+   build's own log, replays it (`replay_build`), requires `Done(Ready)`
+   and gets the configuration by its reference (`FsStore` re-hashes on
+   `get`); origin `Agent` only for an agent's `Ready`. A build without
+   `Done`, an unknown id, a log that does not replay, another outcome and
+   a missing or corrupted configuration are each their own `ReadyError`,
+   and a forged record claiming `Ready` next to a failed build changes
+   nothing (`ready_config_reads_only_the_log`).
+7. **Tests.** The stages, the sweep, the record and the exit codes run on
+   `boneli-memory` in every `cargo test` (`onboard::tests`,
+   `onboard::record::tests`, `wire::onboard::tests`); the command end to
+   end on the fake Messages API runs in `oci-acceptance`'s CLI step
+   (`onboard::onboard_end_to_end_on_the_fake_api`): the fixture project
+   without its `replica.toml` and `hidden/` in a scratch `file://`
+   repository, the pinned claude in a real pod proposing the fixture's
+   hand configuration, the counted pods on `UnixTally`, then `Ready` with
+   origin `Agent`, the record and `ready_config` from the store, one API
+   session and nothing left in `work` (about 60 s on the dev host).
+
 ## Consequences
 
 - A build costs one runner thread per open tally session, and `close`
@@ -290,6 +382,13 @@ its entry.
   length: a runner whose process directory is longer than 97 bytes has
   fewer than 1,000 sessions per adapter, and one at 102 bytes or more none
   past session 9; `open` says so in its error.
+- An operator reads a question or a failure from the stored record, not
+  from the terminal or the log (D4 item 5); `docs/cli.md` says how.
+- A pod, layer or session the builder leaves behind fails the command
+  even on `Ready` (D4 item 4), so a builder bug costs a rerun, never a
+  leak that the next build inherits.
+- `boneli onboard` needs Linux 6.16 in both modes: the operator's build
+  counts its pods too (ADR-072 D12), so it also runs on `UnixTally`.
 
 ## Alternatives considered
 
@@ -332,6 +431,12 @@ its entry.
   agent's configuration, but an agent's pull reaches the store through
   other paths too (a later port, a bug in the loader); the store's
   refusal is the second wall, and it costs nothing a listed image uses.
+- **The record as the trust decision.** One read and no replay, but the
+  evidence store also holds bytes an agent wrote, addressed by hash
+  only, so a record there proves nothing about who wrote it (D4 item 6).
+- **Trusting `BuildReport::cleanup` alone.** It is the builder's own
+  account; a bug that forgets a pod forgets to report it too. The
+  decorators cost one list per port and see every open.
 
 ## Accept when
 
@@ -339,3 +444,13 @@ its entry.
   Messages API with its counted pods on `UnixTally` in real pods, in
   `oci-acceptance`.
 - The decisions PRs 2 and 3 add hold as written.
+
+## Record
+
+- 2026-12-22, PR 3 of #339: `onboard::onboard_end_to_end_on_the_fake_api`
+  on the dev host (x86_64, Linux 7.3.6) ended `Ready` on the first
+  attempt with origin `Agent` in 59.6 s, the fixture's suite at 5 of 5
+  passed, the record and `ready_config` read back from the store, one
+  API session to `api.anthropic.com:443`, one claude exec and nothing
+  left in `work`. The same test runs in `oci-acceptance`'s CLI step on
+  both architectures.

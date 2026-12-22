@@ -180,7 +180,8 @@ name: oci-acceptance
 # node:22 and postgres:17 into a store of its own (index and manifest of
 # each), 12 Docker Hub requests per architecture per run, read from the
 # tests' code as for the jest fixture, and runs one `npm ci` through
-# registry.npmjs.org. `boneli trust refresh` against both TUF
+# registry.npmjs.org; `boneli onboard` end to end on the fixture project
+# (ADR-112, D4). `boneli trust refresh` against both TUF
 # repositories (ADR-095, `trust::trust_refresh_live`) runs in the TUF step
 # instead, next to boneli-tuf's own refreshes, with the same requests per
 # architecture per run as those: 9 to tuf-repo-cdn.sigstore.dev and 15 to
@@ -386,8 +387,13 @@ jobs:
       # which the real fix gate must refuse): each pulls the two images into
       # a store of its own, prepares through the real egress, runs four
       # claude jobs on fake Messages APIs and the real gates' pods, and
-      # prints its stage times; 134 to 347 s each on the dev host. The three
-      # fixture runs hold one lock, so they run one after another.
+      # prints its stage times; 134 to 347 s each on the dev host. The four
+      # fixture runs, `boneli onboard` below among them, hold one lock, so
+      # they run one after another.
+      # ADR-112 D4: `boneli onboard` end to end on the fixture project with the
+      # pinned claude proposing the fixture's hand configuration on the fake
+      # API (`onboard::onboard_end_to_end_on_the_fake_api`), counted pods on
+      # the production tally, about 60 s on the dev host.
       - name: Run the CLI and its egress adapter
         if: ${{ !cancelled() }}
         run: |
