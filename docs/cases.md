@@ -488,7 +488,16 @@ push writes the branch into `info/refs`), a link one level down
 this repository's git directory; so is a file linked in them (git
 appends to a linked reflog) and a `packed-refs` that is a link or a bind
 mount of this repository's (`git pack-refs`, which `gc` runs, writes
-through it). A case whose configuration names where git keeps its refs
+through it). Nor may a single file in them be one of this repository's by
+device and inode, through a hard link or a bind mount (ADR-120): a push
+appends to a hard-linked reflog. Every file counts but those beneath the
+case's own `objects/`, which a local `git clone` hard-links, so clones of
+this repository pass, default, `--bare`, `--shared` and `--reference`
+alike. Such a case is refused with "a file in its git directories is also
+this repository's". A case repository that `hardlink -c` or `hardlink -t`
+deduplicated against this checkout is refused this way too, although a
+push writes none of the files they share; a copy made with `cp -a` has
+files of its own and passes. A case whose configuration names where git keeps its refs
 (`extensions.refStorage` with a path, read by git with includes) is
 refused too ("its configuration names where git keeps its refs"),
 whatever the path. A case repository whose store is a link of its own
@@ -499,7 +508,8 @@ time touched there, as through the hard-linked objects of a local
 `git clone`). A link in the case's git directories that resolves to
 nothing or loops, a directory the rule cannot list, or more than 100,000
 directories in them is refused too ("a path git writes in a git
-directory cannot be read"), never skipped. When a folder vanishes while
+directory cannot be read"), never skipped, and so is a folder it can list
+but not search once it holds a file. When a folder or a file vanishes while
 the rule reads it, the rule walks the whole case again, up to 50 times
 100 ms apart (ADR-117): the build's push cannot switch off the case
 repository's own background gc, and a repository over git's `gc.auto`
@@ -510,9 +520,9 @@ the walks, which add little in a small repository, brought one of 20,100
 folders to 42.7 s (measured), and take minutes near the 100,000
 (derived). A case refused because its folders kept vanishing that long
 pushed nothing and builds on the next run (see "Repeat runs"). In this
-repository's git directory a ref folder that another git process removes
-while the rule reads it is taken as gone, so branches created and deleted
-by parallel sessions refuse no case.
+repository's git directory a ref folder or a file that another git process
+removes while the rule reads it is taken as gone, so branches created and
+deleted by parallel sessions refuse no case.
 The build reads each case once: the repository rule and `BuildCase`
 judge the same bytes, so a `case.toml` rewritten while an earlier case
 builds is not built from a repository no rule saw. The repository must hold the

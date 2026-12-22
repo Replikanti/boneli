@@ -1334,9 +1334,11 @@ measured rounds over them on the same wiring. The sandbox target's
 adapter in a root of their own under `unshare -Urm` (a mount swapped
 over the root between its checks, mounts inside a set, a record written
 on a full tmpfs) and the case repository rule on a bind mount of the
-git directory and of its `refs` and `packed-refs` (ADR-113);
-`oci-acceptance` runs both. Flags, case repositories, repeat runs and
-exit codes: `docs/cases.md`, "Building a case set".
+git directory, of its `refs` and `packed-refs` (ADR-113) and of single
+files of it, a reflog, a loose ref and `info/refs` (ADR-120), and beside
+files of this repository that come and go; `oci-acceptance` runs both.
+Flags, case repositories, repeat runs and exit codes: `docs/cases.md`,
+"Building a case set".
 `bench::probe_cases` (the Claude Code target, `tests/bench/probe.rs`)
 runs the contamination probe (ADR-115) over an operator's built case set
 by hand: `ProbeCases` with `ClaudeCodeGuesser` on the pinned claude in `node:22` pods, through

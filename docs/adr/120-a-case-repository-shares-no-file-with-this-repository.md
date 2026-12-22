@@ -1,0 +1,252 @@
+# ADR-120: A case repository shares no file with this repository
+
+- Status: proposed
+- Date: 2026-12-22
+
+Amends ADR-113: D1 and D3 (a plain file in the case's git directories is
+not followed), and adds a step to the walk of ADR-117 D1.
+
+## Context
+
+The case repository rule keeps a benchmark case's branches out of this
+repository: a build pushes them into the case's own `file://` repository,
+and the rule refuses one whose git directories share a write path with
+this repository's (ADR-113). It compares directories by device and inode
+and judges where links lead. A plain file it does not look at. So a file
+of the case's git directories that *is* one of this repository's, by a
+hard link or a bind mount of that one file, passes; ADR-113 names this a
+known limit, and #418 closes it.
+
+Measured during planning with git 2.56.1, on a repository with loose and
+packed refs, reflogs, a commit-graph, a multi-pack-index and server info,
+and a full hard-link copy of it (`cp -al`) as the case: one operation on
+the case, then the SHA-256 of every file of the original compared.
+
+| Operation on the case | Files of this repository that changed |
+|---|---|
+| push that creates a branch, no reflog of that name | none |
+| push that creates a branch whose reflog file is left over | that reflog |
+| push to an existing branch | its reflog, and `logs/HEAD` when `HEAD` names it |
+| push that deletes a branch, `gc`, `gc --prune=now`, `pack-refs --all`, `update-server-info -f`, `reflog expire --all`, `commit-graph write --split`, `maintenance run`, `git config` | none (git writes a new file and renames it, which breaks the link) |
+| `git commit`, `git fetch` run by hand in the case | `COMMIT_EDITMSG` and reflogs; `FETCH_HEAD` |
+
+- M1. **In these runs a push wrote through a shared file only at a
+  reflog**: the line it appends carries the case's commit ids. `gc.log`,
+  which a failing detached gc writes, was not exercised.
+- M2. A bind mount of a single file: a bound reflog takes the push's line;
+  a push to a bound loose ref fails (`couldn't set`); `pack-refs` on a
+  bound `packed-refs`, and `git config` on a bound `config`, fail with
+  `Device or resource busy`; a bound `info/refs` stays unchanged. So git
+  2.56.1 does not leak through a bound loose ref or `info/refs`. They are
+  refused by D1's principle, not because a leak was seen.
+- M3. A case reflog that is a hard link of this repository's
+  `objects/info/packs` (mode 0644) took the push's line. Linked to a pack
+  (mode 0444), git failed with `Permission denied`.
+- M4. A linked worktree as the case, whose own git directory holds a folder
+  `objects/l` made by hand, and whose common directory's
+  `logs/refs/heads` is a link to that folder: git resolves both
+  directories, and a push appends to the reflog in `objects/l`.
+
+Layouts that share files by hard link, counted during planning:
+
+| Layout | Files shared outside the case's `objects/` | Under D1 and D2 |
+|---|---|---|
+| `git clone` of this repository: default, `--bare`, `--mirror`, `--shared`, `--reference` (with and without `--dissociate`), `--no-hardlinks`, `file://`, `--template=<dir>` | 0 | passes |
+| the default clone's `objects/` | 9 files beneath it, `objects/info/packs` and the commit-graph files among them | passes |
+| `hardlink` (util-linux 2.41.6), default options | 0 | passes |
+| `hardlink -t` or `-c` over two unrelated repositories | 19 (`hooks/*.sample`, `description`, `info/exclude`, `HEAD`, `config`, `COMMIT_EDITMSG`) | refused |
+| `cp -al` of this repository | 34 | refused |
+
+48 local clones on the dev host had no hard-linked file outside
+`objects/`.
+
+## Decision
+
+### D1. Files are compared by identity too
+
+The walk of ADR-113 already lists every directory of both sides. It now
+also takes the device and inode of every file it lists, and of the file a
+link leads to, and a case with a file of this repository's is refused as
+`SharesFile` ("a file in its git directories is also this repository's").
+Every file counts, not only the reflogs M1 found: a list of names that git
+writes in place is the shape ADR-113 had to extend three times (`logs`,
+`reftable`, `info`), and the next git may write another file in place.
+
+- **By a `stat` of each file's path.** A listing gives an inode number for
+  free, but on a bind mount it is the covered file's, so that file would
+  not be seen. The number of links says nothing either: a bound file has
+  one.
+- **A rule of its own.** Overlaps of directories, links and `packed-refs`
+  stay `ThisRepository` and are judged first. A `hardlink -c` over two
+  unrelated repositories is refused as well, and "this repository's git
+  directory" would name the wrong thing there.
+- **`hardlink`-deduplicated repositories are refused, with no list of
+  exceptions** (operator, 2026-12-22), although a push writes none of the
+  19 files they share. One `cp -a` of the case repository gives it files
+  of its own (checked: 0 shared afterwards), and it fails closed before
+  any push.
+
+### D2. On the case's side the object store is left out, and only that
+
+- **This repository's side: every file**, `objects/` included, by M3. A
+  case reflog that is a hard link of `objects/info/packs` leaks as any
+  other.
+- **The case's side: every file but those beneath `objects/` of its common
+  directory.** A default local `git clone` hard-links them, `objects/`'s
+  own metadata among them, and in the table above no push and no
+  maintenance command wrote one of them in place. Compared, every plain
+  local clone of this repository would be refused.
+- **Only the common directory's.** That folder is git's object store. A
+  folder named `objects` in a linked worktree's own git directory is not,
+  and holds whatever its maker put there (M4).
+- **Read last.** A link elsewhere in the case may lead to a folder beneath
+  `objects/` (`logs/refs/heads` to `objects/l`), and git appends to the
+  reflogs there. The walk records each folder once, so it puts `objects`
+  aside until everything else is read: by then every folder a link names
+  has been read with its files, whatever order the file system lists in.
+  The common directory is the last of the case's two.
+
+A file that a link beneath `objects/` leads to is judged by its path, as
+before (ADR-113 D3), not by its identity.
+
+### D3. A file that vanished
+
+**On the case's side it starts the walk over**, as ADR-117 D1 does for a
+folder: a file renamed between its listing and its `lstat` keeps its inode
+under a new name, and taken as gone, the case would be accepted with the
+file unread (`case_repository_file_renamed_while_walked_is_still_judged`).
+Any other error refuses at once as `GitDirUnreadable`: a folder that can
+be listed but not searched hides which files it holds. The files of the
+case's `objects/` are not read, so the thousands of objects a gc removes
+start no walk over.
+
+**On this repository's side it is taken as gone**, as ADR-113 D4 does for
+a folder. The other sessions of this repository create and remove refs all
+the time, and a strict read here would refuse cases for it. The argument
+of the rename does hold here too, and is left as a known limit: `git
+branch -m` moves a reflog with its inode, and no path gives a hard link
+away. Measured during planning with branches renamed back and forth
+without a pause, a tolerant walk missed the reflog's inode in 287 of
+10,882 walks on btrfs and 981 of 15,965 on tmpfs. Starting over would not
+close it: of as many strict walks run in turn with them, 110 and 833 met
+no `ENOENT` at all and missed it as well, since the file had moved into a
+folder already listed. It takes a link made by hand and a branch renamed
+here in the same milliseconds, and what crosses is a line in a local
+reflog.
+
+This repository's files are read again for every walk, as its directories
+are (ADR-117 D1).
+
+### D4. The bounds of ADR-113 and ADR-117 stay
+
+`MAX_WALKED_DIRS` (100,000) stays the hang bound, and files get no bound
+of their own: a directory's files cost a part of what the directory costs
+(see Cost), and a second bound could only refuse a legitimate repository
+earlier. `WALK_ATTEMPTS` (50) and the pause of 100 ms stay as ADR-117 D3
+derived them; whether they hold with file reads is what the churn below
+measures.
+
+## Measurement
+
+**Vanishing files, during planning**, before #417 was merged: a standalone
+copy of the walk with ADR-117's restart and pauses, not the rule itself,
+one round each.
+
+| Churn in the case | Single strict walks that failed | Longest failing stretch | With the restart |
+|---|---|---|---|
+| 20 files created and removed without a pause, tmpfs | 63,328 of 231,787 (27 %), all on a file | 0.001 s | 765 calls, 248 started over, at most 8 walks, 0 refused |
+| the same, btrfs | 13 of 81,287, all on a file | 0.001 s | 507,515 calls, 152 started over, at most 3 walks, 0 refused |
+| the push's own gc, 12,000 loose objects, 100 loose refs with reflogs, btrfs | directories only: 64 of 42,603; with files: 74 of 38,474, none on a file | 0.094 s; 0.075 s | 39,542 calls, 1 started over, 3 walks, 0 refused |
+| the same with 5,000 loose refs with reflogs | directories only: 4 of 903; with files: 4 of 793, none on a file | 0.183 s; 0.144 s | 769 calls, 1 started over, 2 walks, 0 refused |
+
+**On the rule itself: pending.** The churn probe of ADR-117
+("Measurement") on this change, at least 5 rounds and 2,000 calls; one
+round with 5,000 loose refs with reflogs; and the file churn of the first
+row on tmpfs. More than 25 walks in one call would mean the bound of
+ADR-117 D3 has to be thought over.
+
+### Cost
+
+**During planning**, the standalone copy of the walk, optimized, warm
+cache, btrfs, 200 calls per run, median over 4 runs, on a host that was not
+idle. This repository then had 313 directories and about 2,200 files, 148
+of them outside `objects/`.
+
+| Walk | Median |
+|---|---|
+| directories only (before this change) | 2.0 to 4.7 ms |
+| plus the files outside `objects/` (the case's side, per walk) | 2.1 to 2.8 ms |
+| plus every file (this repository's side, per walk) | 4.1 to 6.2 ms |
+
+The first two rows overlap, so the case's side costs no more than the
+noise of that host. Derived from the table, not run: one attempt reads
+both sides, about 6 to 9 ms; 50 attempts on a small case are 0.3 to 0.45 s
+beside the 4.9 s of pauses.
+
+At the bound of 100,000 directories, a link into a tree with 728,684
+files, measured the same way: 1.1 to 2.0 s without files, 2.4 to 2.9 s
+with them, and 13.0 s on the first pass with a cold cache. Over the bound
+the case is refused at once. A case just under it with a link that stays
+dangling takes 50 such walks: 120 to 145 s against 55 to 100 s without
+files (derived), plus the pauses; ADR-117 D3 accepts minutes there.
+
+**On the rule's own functions: pending**, with the build profile.
+
+## Consequences
+
+- A hard link or a bind mount of a single file of this repository in a
+  case's git directories, a reflog above all, refuses the case; ADR-113's
+  known limit is closed, up to the ones below.
+- Clones of this repository pass as before, default (hard-linked)
+  `objects/` included.
+- A case repository deduplicated against this checkout with `hardlink -c`
+  or `-t` is refused although nothing would leak; `docs/cases.md` gives
+  the remedy.
+- Every case costs one `lstat` per file outside its `objects/` and one per
+  file of this repository, for each walk (see Cost).
+- A folder in either side's git directories that can be listed but not
+  searched refuses the case once it holds a file, where it did so before
+  only for a folder or link in it.
+- The host tests of the bind mounts run in `oci-acceptance`, which is no
+  required check.
+
+Known limits:
+
+- A file of this repository renamed while it is read (D3).
+- A file made here after this repository was read for the last walk and
+  linked into the case during that walk; ADR-117 states the same for a
+  link.
+- A file of the case moved, while the rule walks, from a folder not listed
+  yet into one already listed is read under neither name, with no error;
+  ADR-117 states the same for a folder.
+- By reading, not run: the objects of a nested repository beneath the
+  case's `modules/` count as files outside `objects/`. They refuse a case
+  only when they are hard links of this repository's.
+
+## Accept when
+
+- The host tests `case::files::a_bind_mounted_single_file_is_refused` and
+  `case::files::vanishing_files_of_this_repository_refuse_no_case` passed
+  on both `acceptance` legs.
+- The churn on the rule itself refused no case, with some calls started
+  over and at most 25 walks in one.
+- The cost of the rule's own functions is recorded above.
+
+## Alternatives considered
+
+- **Compare only what git writes in place** (`logs/`): the least refusals
+  with git 2.56.1, and a list of names again, which ADR-113 had to extend
+  three times. It also misses a bound loose ref and `info/refs`, which
+  #418 asks for. Rejected.
+- **Leave `objects/` out on both sides** (the issue's proposal): misses
+  M3. Rejected.
+- **Leave out any folder named `objects` in the case's git directories**:
+  misses M4. Rejected.
+- **Look only at files with more than one link**: saves nothing, since the
+  number of links takes the same `lstat`, and misses every bind mount.
+  Rejected.
+- **An exemption list for the files `hardlink -c` shares** (`hooks/`,
+  `description`, `config`): a list again, to save the operator one
+  `cp -a`. Rejected (operator, 2026-12-22).
+- **Start the walk over on this repository's side too**: measured not to
+  close the rename (D3). Rejected.

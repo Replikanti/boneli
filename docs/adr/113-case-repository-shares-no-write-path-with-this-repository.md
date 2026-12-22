@@ -274,7 +274,8 @@ once and never rewritten, and a push through one only freshens its time
 (D2). A reflog file hard-linked to one of this repository's would take
 the push's line; a local clone links the files under `objects/` only,
 so that needs a link made by hand. Comparing every file's identity would read every loose object of
-both sides on each case.
+both sides on each case. ADR-120 closes this limit: every file outside
+the case's own `objects/` is compared by identity too.
 
 ## Alternatives considered
 
