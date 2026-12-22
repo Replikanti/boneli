@@ -239,3 +239,33 @@ fn onboard_names_every_missing_setting() {
         "{events:?}"
     );
 }
+
+/// A pair a `[repository]` cannot hold is refused before anything starts
+/// also when the caller built `Files` itself, with the flags' words.
+#[test]
+fn onboard_refuses_a_pair_the_format_cannot_hold() {
+    let scratch = Scratch::new();
+    let bare = write(
+        &scratch,
+        "bare.toml",
+        without_repository(&documenso()).as_bytes(),
+    );
+    let config = config_file(&scratch, &format!("{}{}", agent_table(), env_table()));
+    let repo = RepoUrl::new(String::from(DOCUMENSO));
+    let commit = sha(&"a".repeat(64));
+    let files = Files {
+        config: &config,
+        repo: &repo,
+        commit: &commit,
+        replica: Some(&bare),
+    };
+    let (log, lines) = Lines::log();
+    let mut out = Vec::new();
+    let seams = Seams::production().expect("a pinned platform");
+    let code = with(&files, &[], seams, &mut out, &log);
+    assert_eq!(code, crate::EXIT_CONFIG);
+    let objects = lines.objects();
+    let events: Vec<String> = objects.iter().map(|o| text(o, "event")).collect();
+    assert_eq!(events, ["usage.error"], "{events:?}");
+    assert!(text(&objects[0], "error").starts_with("--commit must be 40"));
+}

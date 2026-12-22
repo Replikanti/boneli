@@ -32,7 +32,7 @@ use boneli_app::{
 
 use crate::config::{
     Arch, Argv, Artifact, Config, Environment, LoadPolicy, MAX_CONFIG_BYTES, PostgresServer,
-    ServerAuth, ServiceRun, Source, Step, load, same_repository, writable,
+    ServerAuth, ServiceRun, Source, Step, load, same_repository,
 };
 use crate::template::{Piece, Template};
 
@@ -362,9 +362,7 @@ pub fn adopt(
     // names another was refused by `load`, an `Operator` one is here, and
     // the configuration the adoption gives names the build's.
     same_repository(&replaced, policy)?;
-    if let Some(built) = policy.repository()
-        && writable(built)
-    {
+    if let Some(built) = policy.repository() {
         replaced.repository = Some(built.clone());
     }
     let declared: Vec<CodeCheck> = replaced.checks.declared().map(|(c, _)| c).collect();

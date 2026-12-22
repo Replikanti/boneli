@@ -10,7 +10,8 @@ use boneli_app::{
 };
 
 use crate::config::{
-    Config, LoadPolicy, MAX_CONFIG_BYTES, Repository, ServerAuth, ServiceRun, load,
+    Config, LoadPolicy, MAX_CONFIG_BYTES, Repository, RepositoryProblem, ServerAuth, ServiceRun,
+    load,
 };
 use crate::render::{adopt, render, suite_infos};
 use crate::template::Piece;
@@ -656,7 +657,9 @@ fn fixture_naming(repository: Option<(&str, &str)>) -> ReplicaConfig {
 /// at adoption), and the refusal names neither value.
 #[test]
 fn adopt_writes_the_builds_repository() {
-    let policy = acceptance_policy().for_repository(BUILT_URL, BUILT_COMMIT);
+    let policy = acceptance_policy()
+        .for_repository(BUILT_URL, BUILT_COMMIT)
+        .expect("a pair the format holds");
     let built = Some(Repository {
         url: String::from(BUILT_URL),
         commit: String::from(BUILT_COMMIT),
@@ -695,7 +698,9 @@ fn adopt_writes_the_builds_repository() {
     // An operator's configuration is not held to it at load, but its
     // adoption is (`--replica` is checked before, by the command).
     let cal = operator(&read("replicas/cal-diy.toml"));
-    let built_here = LoadPolicy::default().for_repository(BUILT_URL, BUILT_COMMIT);
+    let built_here = LoadPolicy::default()
+        .for_repository(BUILT_URL, BUILT_COMMIT)
+        .expect("a pair the format holds");
     assert!(load(&cal, &built_here).is_ok());
     let cal_keep = adoption(
         &[("unit", 1), ("timezone", 1), ("integration", 1)],
@@ -705,10 +710,12 @@ fn adopt_writes_the_builds_repository() {
         adopt(&cal, &cal_keep, &built_here),
         Err(ReplicaError::Config { detail }) if detail.starts_with("repository: ")
     ));
-    let cal_policy = LoadPolicy::default().for_repository(
-        "https://github.com/calcom/cal.diy",
-        "ae027bb70e694e2d2c44569f398d6cbcee0389b1",
-    );
+    let cal_policy = LoadPolicy::default()
+        .for_repository(
+            "https://github.com/calcom/cal.diy",
+            "ae027bb70e694e2d2c44569f398d6cbcee0389b1",
+        )
+        .expect("Cal.diy's pair");
     let got = adopt(&cal, &cal_keep, &cal_policy).expect("the same repository");
     assert_eq!(
         load(&got, &cal_policy).expect("loads").repository,
@@ -716,18 +723,37 @@ fn adopt_writes_the_builds_repository() {
     );
 }
 
-/// A commit of 64 digits cannot be written as a `[repository]`: the
-/// adopted configuration names none, and any one an agent names differs.
+/// A pair a `[repository]` cannot hold is no build's (review run 2 of
+/// #421): a commit of 64 digits, a URL with a byte outside visible ASCII
+/// and one over 2,048 bytes are refused, naming the half and no value, so
+/// an adoption never gives a configuration without the build's pair.
 #[test]
-fn a_commit_the_format_cannot_write_is_not_written() {
-    let long = "a".repeat(64);
-    let policy = acceptance_policy().for_repository(BUILT_URL, &long);
-    let keep = adoption(&[("node", 4)], &["registry.npmjs.org:443"]);
-    let got = adopt(&fixture_naming(None), &keep, &policy).expect("adopted");
-    assert_eq!(load(&got, &policy).expect("loads").repository, None);
-    let named = fixture_naming(Some((BUILT_URL, &long[..40])));
-    assert!(matches!(
-        adopt(&named, &keep, &policy),
-        Err(ReplicaError::Config { .. })
-    ));
+fn a_pair_the_format_cannot_hold_is_refused() {
+    let long_url = format!("https://example.org/{}", "a".repeat(2_048));
+    let exact_url = format!("https://example.org/{}", "a".repeat(2_048 - 20));
+    assert_eq!(exact_url.len(), 2_048);
+    let sixty_four = "a".repeat(64);
+    for (url, commit, want) in [
+        (BUILT_URL, sixty_four.as_str(), RepositoryProblem::Commit),
+        (
+            "https://example.org/\u{17e}lu\u{165}",
+            BUILT_COMMIT,
+            RepositoryProblem::Url,
+        ),
+        (long_url.as_str(), BUILT_COMMIT, RepositoryProblem::Url),
+        (
+            "http://example.org/app",
+            BUILT_COMMIT,
+            RepositoryProblem::Url,
+        ),
+    ] {
+        assert_eq!(
+            acceptance_policy().for_repository(url, commit),
+            Err(want),
+            "{url} {commit}"
+        );
+        assert_eq!(Repository::new(url, commit), Err(want));
+        assert!(!want.to_string().contains("example.org"));
+    }
+    assert!(Repository::new(&exact_url, BUILT_COMMIT).is_ok());
 }

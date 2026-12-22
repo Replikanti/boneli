@@ -3832,7 +3832,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `boneli-replica-toml`: `LoadPolicy::for_repository(url, commit)`
   (ADR-112 D4): an `Agent`-origin configuration whose `[repository]`
   names another is refused at load, any at adoption, and the adoption
-  writes the pair as `[repository]` when the format can hold it.
+  writes the pair as `[repository]`; `Repository::new` is the one rule
+  for the pair (https URL of visible ASCII up to 2,048 bytes, a commit of
+  40 digits), which `boneli onboard` also applies to `--repository` and
+  `--commit`, so a 64-digit commit is refused at the flags.
 
 ### Changed
 

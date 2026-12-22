@@ -791,9 +791,10 @@ boneli onboard --config <file> --repository <url> --commit <sha> [--replica <fil
 builds the replica configuration of one repository at one commit with
 the env builder ([`env-builder.md`](env-builder.md), ADR-072), on the
 adapters of `run` and the production tally, under the onboarding policy
-above (ADR-112, D4). `--repository` is an `https://` address and
-`--commit` 40 or 64 lower-case hexadecimal digits; a problem names the
-flag, never the value. Without `--replica` an agent builds: the file
+above (ADR-112, D4). `--repository` is an `https://` address of visible
+ASCII, at most 2,048 bytes, and `--commit` 40 lower-case hexadecimal
+digits, the pair a `[repository]` holds; a problem names the flag, never
+the value. Without `--replica` an agent builds: the file
 needs `[agent.claude_code]` with its token file and playbook directory,
 whose `environment` playbook ([`playbooks.md`](playbooks.md)) is the
 job's instructions, `[replica.agent]` and `[env_builder]`. With
@@ -803,9 +804,9 @@ env builder judges an operator's (no agent, no API session); a
 modes a configuration the build adopts names `--repository` and
 `--commit` as its `[repository]`, and an agent's proposal whose
 `[repository]` names another is refused at the check, so no trial runs
-on it (a commit of 64 digits, which `[repository]` cannot hold, is not
-written). Every missing key or file is named at once and ends the command with 2 before
-any port opens. It needs Linux 6.16 in both modes
+on it; the request the agent reads names both (`repository`, `commit`).
+Every missing key or file is named at once and ends the command with 2
+before any port opens. It needs Linux 6.16 in both modes
 ([`sandbox-linux.md`](sandbox-linux.md) for the rest of the host).
 
 Then, in this order: the `[env_builder.pod]` image is pulled and the

@@ -296,6 +296,18 @@ fn onboards_the_fixture() {
     );
     assert!(api.broken().is_empty(), "{:?}", api.broken());
     assert_eq!(code, 0, "{line}");
+    // The request the agent read names the build's repository and commit,
+    // which an adopted `[repository]` must name (ADR-112, D4).
+    let stated = (
+        format!("\"repository\":\"{FIXTURE_URL}\""),
+        format!("\"commit\":\"{}\"", commit.as_str()),
+    );
+    assert!(
+        api.tool_results()
+            .iter()
+            .any(|(_, _, text)| text.contains(&stated.0) && text.contains(&stated.1)),
+        "no request.json with the build's repository and commit"
+    );
     let words: Vec<&str> = line.split_whitespace().collect();
     let [ok, b, build, ready, r, record_ref] = words[..] else {
         panic!("the line: {line}");
@@ -415,6 +427,7 @@ fn another_repository(dir: &Path, commit: &CommitSha, marker: &str) {
     };
     assert_eq!(*step, TrialStep::Check);
     assert!(detail.contains("repository: names another"), "{detail}");
+    assert_eq!(refusal_key(detail), "repository", "{detail}");
     assert!(!detail.contains(&other), "{detail}");
     assert_eq!(
         boneli_app::ready_config(&store, &store, &build),
@@ -626,19 +639,18 @@ fn onboards_the_fixture_live() {
     let (replayed, _) = replay_build(&build, &log).expect("it replays");
     let spent = replayed.spent();
     println!(
-        "onboard-live: spent {} uUSD in {} ms, {} refused attempt(s) at {:?}",
+        "onboard-live: spent {} uUSD in {} ms, {} refused attempt(s)",
         spent.cost_micro_usd,
         spent.duration_ms,
         replayed.feedback().len(),
-        replayed
-            .feedback()
-            .iter()
-            .map(|f| match &f.refusal {
-                AttemptRefusal::Step { step, .. } => format!("{step:?}"),
-                AttemptRefusal::Unsound(_) => String::from("unsound"),
-            })
-            .collect::<Vec<_>>()
     );
+    for f in replayed.feedback() {
+        let (at, key) = match &f.refusal {
+            AttemptRefusal::Step { step, detail } => (format!("{step:?}"), refusal_key(detail)),
+            AttemptRefusal::Unsound(u) => (String::from("unsound"), format!("{:?}", u.rule)),
+        };
+        println!("onboard-live: attempt {} refused at {at}: {key}", f.attempt);
+    }
     assert_eq!(code, 0, "{line}");
     assert_eq!(kind, "ready", "{line}");
     let record = store
@@ -665,6 +677,24 @@ fn onboards_the_fixture_live() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
     println!("onboard-live: held");
+}
+
+/// The key a check refusal names, never a value: the loader's
+/// `the replica configuration is refused: <key>: ...` gives `<key>` when it
+/// is a key path (`a-z`, `0-9`, `_`, `.`, `[`, `]`), anything else `other`.
+fn refusal_key(detail: &str) -> String {
+    let key = detail
+        .strip_prefix("the replica configuration is refused: ")
+        .and_then(|rest| rest.split_once(": "))
+        .map(|(key, _)| key)
+        .filter(|key| {
+            !key.is_empty()
+                && key.len() <= 64
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.[]".contains(&b))
+        });
+    key.map_or_else(|| String::from("other"), String::from)
 }
 
 /// The absolute path `var` names.

@@ -279,9 +279,13 @@ process directory, with the loader's policy and the store's pins of D2
 and D3 (`docs/cli.md`, "The onboarding").
 
 1. **Flags before anything is made.** `--repository` must pass the git
-   adapter's https rule (`Transports::Https`) and `--commit` must be 40
-   or 64 lower-case hexadecimal digits; a problem names the flag, never
-   the value (ADR-093 D2). `--root` and `--ticket` belong to other
+   adapter's https rule (`Transports::Https`), and the pair must be one a
+   `[repository]` holds (`Repository::new` of `boneli-replica-toml`, the
+   rule its parse applies): the URL visible ASCII of at most 2,048 bytes,
+   the commit 40 lower-case hexadecimal digits, so a commit of 64 digits
+   is refused here, before anything is paid (review run 2 of PR 3: the
+   adoption had dropped a pair it could not write); a problem names the
+   flag, never the value (ADR-093 D2). `--root` and `--ticket` belong to other
    commands and are refused.
 2. **Two modes.** Without `--replica` the agent builds: the command needs
    `[agent.claude_code]`, its token file, the `environment` playbook
@@ -300,9 +304,11 @@ and D3 (`docs/cli.md`, "The onboarding").
    adoption refuses any configuration that names another and writes the
    pair as the `[repository]` of the configuration it gives, so a
    `Ready` configuration names the repository and commit the build ran
-   on, whatever the agent wrote. A commit of 64 digits, which the
-   format's `[repository]` cannot hold, is not written, and every
-   `[repository]` an agent names then differs from it.
+   on, whatever the agent wrote. The request the agent reads,
+   `/tmp/boneli/request.json`, names the pair (`repository`, `commit`),
+   so an honest agent copies it or leaves `[repository]` out; the
+   refusal tells it the same. `LoadPolicy::for_repository` takes only a
+   pair item 1's rule admits.
 3. **Order.** Pull the `[env_builder.pod]` image (`Operator` origin), seal
    the pinned claude binary on it (`prepare_binary`, which checks the pin
    first), open the API egress phase `environment` with

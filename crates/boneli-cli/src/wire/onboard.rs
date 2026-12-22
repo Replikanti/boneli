@@ -241,6 +241,22 @@ pub fn with(
             return EXIT_CONFIG;
         }
     };
+    // The build's repository and commit: an agent's `[repository]` must
+    // name them, and the adoption writes them (ADR-112, D4). The flags
+    // were held to the same rule (`args`); a caller that built `files`
+    // itself is held to it here, before anything starts.
+    let policy = match inputs
+        .config
+        .load_policy()
+        .for_repository(files.repo.as_str(), files.commit.as_str())
+    {
+        Ok(policy) => policy,
+        Err(problem) => {
+            let fields = [("error", crate::args::pair_refused(problem).into())];
+            log.event(Level::Error, "usage.error", fields);
+            return EXIT_CONFIG;
+        }
+    };
     let runtime = match startup::start_over(&inputs.config, adapters, seams.images_dial.take(), log)
     {
         Ok(runtime) => runtime,
@@ -264,7 +280,7 @@ pub fn with(
         }
     };
     wired(
-        files, &inputs, runtime, &store, ids, seams, platform, out, log,
+        files, &inputs, policy, runtime, &store, ids, seams, platform, out, log,
     )
 }
 
@@ -402,6 +418,7 @@ impl Builders for CliBuilders<'_> {
 fn wired(
     files: &Files<'_>,
     inputs: &Inputs,
+    policy: LoadPolicy,
     runtime: Runtime,
     store: &FsStore,
     ids: RandomIds,
@@ -456,12 +473,7 @@ fn wired(
         shim_path: SHIM_PATH.to_owned(),
         platform: platform.to_owned(),
         user: inputs.config.replica_user,
-        // The build's repository and commit: an agent's `[repository]`
-        // must name them, and the adoption writes them (ADR-112, D4).
-        policy: inputs
-            .config
-            .load_policy()
-            .for_repository(files.repo.as_str(), files.commit.as_str()),
+        policy,
         artifacts: Some(ArtifactFetch {
             dial: Box::new(dial),
             timeouts: ArtifactTimeouts::default(),

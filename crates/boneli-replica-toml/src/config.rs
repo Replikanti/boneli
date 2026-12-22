@@ -341,16 +341,13 @@ impl LoadPolicy {
     /// adoption writes this pair as the `[repository]` of the
     /// configuration it gives, so a configuration a build adopted names
     /// the repository and commit the build ran on. A pair the format
-    /// cannot write (a commit of 64 digits) is not written; a
-    /// configuration then names none, since none it could name is equal.
-    pub fn for_repository(self, url: &str, commit: &str) -> LoadPolicy {
-        LoadPolicy {
-            repository: Some(Repository {
-                url: String::from(url),
-                commit: String::from(commit),
-            }),
+    /// cannot write is refused by [`Repository::new`]'s rule, so a build
+    /// never adopts a configuration without it.
+    pub fn for_repository(self, url: &str, commit: &str) -> Result<LoadPolicy, RepositoryProblem> {
+        Ok(LoadPolicy {
+            repository: Some(Repository::new(url, commit)?),
             ..self
-        }
+        })
     }
 
     /// The repository of [`LoadPolicy::for_repository`], if any.
@@ -387,6 +384,47 @@ pub struct Repository {
     pub url: String,
     /// 40 lowercase hexadecimal digits.
     pub commit: String,
+}
+
+/// Which half of a pair a `[repository]` cannot hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepositoryProblem {
+    /// The URL is not `https://`, visible ASCII, at most 2,048 bytes.
+    Url,
+    /// The commit is not 40 lowercase hexadecimal digits.
+    Commit,
+}
+
+impl std::fmt::Display for RepositoryProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RepositoryProblem::Url => {
+                "a replica's [repository] holds only an https:// URL of visible ASCII, at most \
+                 2,048 bytes"
+            }
+            RepositoryProblem::Commit => {
+                "a replica's [repository] holds only a commit of 40 lowercase hexadecimal digits"
+            }
+        })
+    }
+}
+
+impl Repository {
+    /// The pair as a `[repository]` holds it, by the rules its parse
+    /// applies; the one rule for a build's repository and commit (ADR-112,
+    /// D4). The problem names the half, never a value.
+    pub fn new(url: &str, commit: &str) -> Result<Repository, RepositoryProblem> {
+        if !repository_url(url) {
+            return Err(RepositoryProblem::Url);
+        }
+        if !lower_hex(commit, 40) {
+            return Err(RepositoryProblem::Commit);
+        }
+        Ok(Repository {
+            url: String::from(url),
+            commit: String::from(commit),
+        })
+    }
 }
 
 /// One `[[container]]`.
@@ -2465,18 +2503,14 @@ fn repository_url(url: &str) -> bool {
         && url.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Whether the format can write `repository` as a `[repository]`.
-pub(crate) fn writable(repository: &Repository) -> bool {
-    repository_url(&repository.url) && lower_hex(&repository.commit, 40)
-}
-
 /// `[repository]` of `config` against the policy's (ADR-112, D4): none,
 /// or the same URL and commit. The refusal names neither value.
 pub(crate) fn same_repository(config: &Config, policy: &LoadPolicy) -> Res<()> {
     match (&config.repository, &policy.repository) {
         (Some(named), Some(built)) if named != built => Err(refuse(
             "repository",
-            "names another repository or commit than the one the build runs on (ADR-112, D4)",
+            "names another repository or commit than the one the build runs on, the request's \
+             `repository` and `commit`: name those or leave [repository] out (ADR-112, D4)",
         )),
         _ => Ok(()),
     }

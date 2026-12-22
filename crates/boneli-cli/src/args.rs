@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use boneli_app::RepoUrl;
 use boneli_domain::{CommitSha, RunId};
 use boneli_git_cli::Transports;
+use boneli_replica_toml::{Repository, RepositoryProblem};
 
 use crate::log::escaped;
 use crate::trust::RootName;
@@ -62,7 +63,7 @@ options:
   --dry-run         debug only: no GitHub App and no token; the pull
                     request or the questions stay in memory
   --repository <url> onboard only: the repository, https:// only
-  --commit <sha>    onboard only: the commit, 40 or 64 hex digits
+  --commit <sha>    onboard only: the commit, 40 hex digits
   --root <name>     trust refresh only: sigstore or github
   --help            this text
 
@@ -343,7 +344,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
                 .map_err(|e| refused(format!("--repository is refused: {e}")))?;
             let commit = text(commit.as_ref(), "--commit")?;
             let commit = CommitSha::parse(&commit)
-                .map_err(|_| refused("--commit must be 40 or 64 lower-case hexadecimal digits"))?;
+                .map_err(|_| refused("--commit must be 40 lower-case hexadecimal digits"))?;
+            // The adopted configuration names the pair as its
+            // `[repository]` (ADR-112, D4): one the format cannot hold is
+            // refused here, before anything is paid.
+            Repository::new(&repo, commit.as_str()).map_err(|p| refused(pair_refused(p)))?;
             Ok(Invocation::Onboard {
                 config: path(config, "--config")?,
                 repo: RepoUrl::new(repo),
@@ -369,6 +374,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
                 config: path(config, "--config")?,
                 root,
             })
+        }
+    }
+}
+
+/// Why `--repository` and `--commit` cannot be a build's pair: the flag and
+/// the rule, never a value (ADR-112, D4).
+pub(crate) fn pair_refused(problem: RepositoryProblem) -> String {
+    match problem {
+        RepositoryProblem::Url => format!("--repository is refused: {problem}"),
+        RepositoryProblem::Commit => {
+            format!("--commit must be 40 lower-case hexadecimal digits: {problem}")
         }
     }
 }
@@ -1031,21 +1047,59 @@ mod tests {
                 commit,
             ]);
             assert_eq!(
-                why, "--commit must be 40 or 64 lower-case hexadecimal digits",
+                why, "--commit must be 40 lower-case hexadecimal digits",
                 "{commit:?}"
             );
         }
         let why = why(&["onboard", "--config", "/c", "--repository", url]);
         assert_eq!(why, "--commit is missing");
-        let long = "a".repeat(64);
+    }
+
+    /// A pair the adopted configuration's `[repository]` cannot hold is
+    /// refused at the flags, naming the flag and no value (review run 2 of
+    /// #421): a commit of 64 digits, a URL with a byte outside visible
+    /// ASCII, a URL over 2,048 bytes. A URL of exactly 2,048 bytes is taken.
+    #[test]
+    fn onboard_pair_must_fit_a_repository_table() {
+        let url = "https://example.org/secret-app";
+        let sixty_four = "a".repeat(64);
+        let long = format!("https://example.org/secret-{}", "a".repeat(2_048));
+        for (repo, commit, want) in [
+            (
+                url,
+                sixty_four.as_str(),
+                "--commit must be 40 lower-case hexadecimal digits: ",
+            ),
+            (
+                "https://example.org/secret-\u{17e}lu\u{165}",
+                SHA,
+                "--repository is refused: ",
+            ),
+            (long.as_str(), SHA, "--repository is refused: "),
+        ] {
+            let why = why(&[
+                "onboard",
+                "--config",
+                "/c",
+                "--repository",
+                repo,
+                "--commit",
+                commit,
+            ]);
+            assert!(why.starts_with(want), "{why}");
+            assert!(why.contains("[repository]"), "{why}");
+            assert!(!why.contains("secret") && !why.contains("aaaa"), "{why}");
+        }
+        let exact = format!("https://example.org/{}", "a".repeat(2_048 - 20));
+        assert_eq!(exact.len(), 2_048);
         let args = [
             "onboard",
             "--config",
             "/c",
             "--repository",
-            url,
+            exact.as_str(),
             "--commit",
-            long.as_str(),
+            SHA,
         ];
         assert!(parse_text(&args).is_ok());
     }
