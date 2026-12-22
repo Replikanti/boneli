@@ -3349,12 +3349,12 @@
    "owner": "6a2379c6",
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": true,
+   "session": false,
    "dispatched": true,
-   "parked": null,
+   "parked": true,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-22T16:49:24+00:00",
+   "note": "parked: one large task too many for its holder's profile; opens again when there is a place",
+   "updated_at": "2026-12-22T16:49:31+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [
@@ -4407,14 +4407,6 @@
  "log": [
   {
    "at": "2026-12-22T09:15:42+00:00",
-   "issue": 418,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-22T09:15:42+00:00",
    "issue": 417,
    "from": "blocked",
    "to": "ready",
@@ -4804,6 +4796,14 @@
    "to": "claimed",
    "by": "6a2379c6",
    "note": ""
+  },
+  {
+   "at": "2026-12-22T16:49:31+00:00",
+   "issue": 321,
+   "from": "claimed",
+   "to": "claimed",
+   "by": "dispatch",
+   "note": "parked: one large task too many for its holder's profile; opens again when there is a place"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T16:49:24+00:00",
+ "updated_at": "2026-12-22T16:49:31+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
