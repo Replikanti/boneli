@@ -2481,10 +2481,28 @@ fn preflight_judges_rows_and_samples_by_class() {
     assert_eq!(failures.len(), 3, "{failures:?}");
     assert_eq!(samples.len(), 5);
     assert!(failures.iter().all(|f| !f.contains("acme")), "{failures:?}");
-    // The cap is the workspace's, over files and other entries.
+    // The cap is the workspace's, over the nodes the agent pod's copy-in
+    // counts: entries, implied directories, the generated `.git`'s 12 and
+    // the binary layer's mount point.
     let cap = boneli_workspace::DEFAULT_MAX_NODES;
-    assert!(!super::over_node_cap(cap - 1, 1));
-    assert!(super::over_node_cap(cap, 1));
+    let top = |n: usize| boneli_app::TreeFiles {
+        files: (0..n)
+            .map(|k| boneli_app::RelativePath::parse(&format!("f{k:06}")).expect("a path"))
+            .collect(),
+        ..Default::default()
+    };
+    assert!(!super::over_node_cap(&top(cap - 13)));
+    assert!(super::over_node_cap(&top(cap - 12)));
+    // Half the cap in entries, each in a directory of its own: under the
+    // cap by entries alone, over it as the snapshot counts.
+    let nested = boneli_app::TreeFiles {
+        files: (0..cap / 2)
+            .map(|k| boneli_app::RelativePath::parse(&format!("d{k:06}/f")).expect("a path"))
+            .collect(),
+        ..Default::default()
+    };
+    assert!(nested.files.len() + nested.others.len() <= cap);
+    assert!(super::over_node_cap(&nested));
     // A drawn row git judges `other_database`, and a runner skip git
     // passes: both refused, by row id and by class, naming no owner.
     let row = lines[0].owner.clone();

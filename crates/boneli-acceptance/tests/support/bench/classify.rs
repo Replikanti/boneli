@@ -630,11 +630,18 @@ pub fn row_clock_bound(outcome: Option<&BuildOutcome>, build: &Calls, check: &Ca
 
 /// What a row's class is read from.
 pub struct RowFacts<'a> {
+    /// The host charges the workspace tmpfs more than base pages
+    /// (`super::pod::AgentPod::HugePages`), so nothing was fetched or
+    /// built.
+    pub huge_pages: bool,
     /// For a row with a hand configuration: whether its operator build was
     /// `Ready` and its check run green.
     pub hand: Option<(bool, bool)>,
     /// Whether the commit was fetched before the build.
     pub fetched: bool,
+    /// Whether its snapshot is over the agent pod's maxima
+    /// (`super::pod::AgentPod::TooLarge`), so no build ran.
+    pub too_large: bool,
     /// The agent build; `None` when none ran.
     pub build: Option<Result<&'a BuildOutcome, &'a BuildEnvironmentError>>,
     pub calls: Calls,
@@ -659,6 +666,9 @@ pub struct RowFacts<'a> {
 
 /// The class, by the precedence of ADR-078 D6.
 pub fn classify(f: &RowFacts<'_>) -> Class {
+    if f.huge_pages {
+        return Class::Void(VoidKind::Host);
+    }
     if let Some((ready, green)) = f.hand
         && !(ready && green)
     {
@@ -666,6 +676,9 @@ pub fn classify(f: &RowFacts<'_>) -> Class {
     }
     if !f.fetched {
         return Class::Void(VoidKind::Fetch);
+    }
+    if f.too_large {
+        return Class::TooLarge;
     }
     let outcome = match f.build {
         None => return Class::Void(VoidKind::Port),

@@ -297,6 +297,7 @@ impl Aggregate {
             "agent-job",
             "builder-limit",
             "over-budget",
+            "too-large",
             "void",
             "defect",
         ] {

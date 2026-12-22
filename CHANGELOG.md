@@ -4456,6 +4456,37 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The onboarding benchmark's agent pod (#15, ADR-078 D6 and D7):
+  `bench::row` ran the environment job in the env builder fixture's pod,
+  whose workspace of 64 MiB and 10,000 inodes holds neither public row's
+  snapshot, so the first live Documenso row was `void.port` on the
+  copy-in's `ENOSPC`. A row now sizes its agent's pod from its commit's
+  snapshot (`tests/support/bench/pod.rs`): the fixture's pod plus the
+  snapshot's tmpfs charge (whole pages per file, one per symlink) in
+  workspace bytes and memory and twice its inodes (tmpfs charges a
+  security module's xattrs against `nr_inodes`: about 9 % more under
+  SELinux), under the row policy's pod maxima (6 GiB of workspace,
+  1,000,000 inodes, 12 GiB of memory); a commit over them, or one whose
+  listing makes more nodes than the workspace's cap of 200,000 as the
+  snapshot counts them (entries, implied directories, the generated
+  `.git`), is the new class `too-large`, counted and not void, and no
+  build runs. The node count includes the pod's `.boneli-claude-code`
+  mount point, as the copy-in counts it. The snapshot ceiling is 1 GiB,
+  derived from the row's 16 GiB scope, which must hold a configuration
+  pod at the policy's 12 GiB beside the three copies of the snapshot the
+  runner keeps while it runs, and the six copies of a pod's create; the listing's
+  blob sizes and the commit's pack bound the snapshot before it is
+  taken, so a commit over it is never held, and no pack is written for
+  one whose blobs alone pass it. A host whose workspace tmpfs takes more than base
+  pages (forced tmpfs huge pages) is `void.host`, probed before the
+  fetch. Preflight refuses a drawn commit by the same node count, and
+  the aggregate prints `class.too-large` at 0 too. `fetch_row` sizes the pod before the agent is
+  built, and the scripted row goes through it too. The sandbox target's
+  `agent::env_builder::agent_pod_sizes_public_rows` creates the sized pod
+  on both public rows' snapshots on the real adapter, checks its `df -k`
+  and `df -i` against the sizes and shows the fixture's pod refused
+  (Cal.diy by inodes, Documenso by the copy-in).
+
 - `boneli-shim` unit test `output::tests::output_mirrors_a_closed_reader`
   (#409) no longer fails beside the tests that start `/bin/sh`. It
   expects the program's next write to fail with `BrokenPipe` once the

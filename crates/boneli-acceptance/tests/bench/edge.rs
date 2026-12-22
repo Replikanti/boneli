@@ -42,10 +42,19 @@ use crate::support::bench::record::{
     BANDS, Band, Class, JOB_ENDS, JobEnd, LastRefusal, Record, RowId, VOIDS, Verdict, VoidKind,
     parse_records,
 };
+use boneli_workspace::{DEFAULT_MAX_NODES, Kind};
+
+use crate::support::bench::pod::{
+    AgentPod, COPIES_BESIDE_A_POD, FIXTURE_AGENT_POD, Footprint, INODE_XATTR_ALLOWANCE, Listed,
+    Oversized, POLICY_POD_MEMORY, PROBE_FILES, ROW_SCOPE_BYTES, RUNNER_COPIES, RUNNER_MARGIN,
+    SNAPSHOT_MAX, TMPFS_INODE_UNIT, agent_mount_points, agent_pod_limits, charges_base_pages,
+    copy_in_nodes, inodes_with_xattrs, listed_bounds, listed_bounds_under, listing_workspace,
+    nodes_over_cap, pod_nodes, snapshot_ceiling, snapshot_nodes, store_of,
+};
 use crate::support::bench::row::RowRun;
 use crate::support::bench::{
     AgentSettings, DRAW_COMMITMENTS, HostClass, HostSettings, Salt, SaltError, commitment_of,
-    public_repositories, salted_hash,
+    public_repositories, row_policy, salted_hash,
 };
 use crate::support::{Scratch, hex, sha256};
 
@@ -1228,6 +1237,7 @@ fn every_class() -> Vec<Class> {
         Class::ReadyCheckRed,
         Class::Question,
         Class::BuilderLimit,
+        Class::TooLarge,
         Class::Defect,
     ]);
     for last in LastRefusal::all()
@@ -1254,7 +1264,7 @@ fn every_class() -> Vec<Class> {
 #[test]
 fn record_round_trips() {
     let classes = every_class();
-    assert_eq!(classes.len(), 4 + 4 + 23 * 2 + 5 + 2 + 4);
+    assert_eq!(classes.len(), 4 + 5 + 23 * 2 + 5 + 2 + 4);
     for class in classes {
         assert_eq!(
             Class::parse(&class.token()),
@@ -1360,8 +1370,10 @@ fn over(dimension: BudgetDimension) -> BuildOutcome {
 
 fn facts<'a>(build: Option<Result<&'a BuildOutcome, &'a BuildEnvironmentError>>) -> RowFacts<'a> {
     RowFacts {
+        huge_pages: false,
         hand: None,
         fetched: true,
+        too_large: false,
         build,
         calls: Calls::default(),
         last_job: None,
@@ -2811,6 +2823,25 @@ fn host_change_keeps_unbound_public_rows() {
     );
 }
 
+/// Every class group prints a line, at 0 too: a round with no too-large
+/// row says so, as it does for every other group.
+#[test]
+fn aggregate_prints_every_group() {
+    let list = list_of(18, "acme");
+    let records = records_for(&list, HOST_D, HOST_D);
+    assert!(records.iter().all(|r| r.class != Class::TooLarge));
+    let pooled = aggregate(&list, &records, AGENT_A, settings()).expect("pooled");
+    let lines = pooled.render();
+    assert!(
+        lines.contains(&"class.too-large: 0".to_owned()),
+        "{lines:?}"
+    );
+    for class in every_class() {
+        let group = format!("class.{}: ", class.group());
+        assert!(lines.iter().any(|l| l.starts_with(&group)), "{group}");
+    }
+}
+
 #[test]
 fn aggregate_counts_add_up() {
     let list = list_of(18, "acme");
@@ -3488,4 +3519,637 @@ fn settle_fails_a_defect_and_a_withheld_block() {
             .as_deref()
             .is_some_and(|f| f.contains("withheld"))
     );
+}
+
+// ------------------------------------------------------ the agent's pod
+
+/// Cal.diy at its pin, measured by `agent_pod_sizes_public_rows` on the
+/// dev host and both CI legs (4 KiB pages, 2026-12-21): 7,712 files and 7
+/// symlinks of 205,812,542 bytes plus the generated `.git`, 338,453,770
+/// bytes encoded on CI (the dev host's git: 338,452,864); tmpfs used
+/// 359,563,264 bytes in the pod.
+const CAL_DIY: Footprint = Footprint {
+    charge: 359_591_936,
+    inodes: 10_304,
+};
+
+/// Documenso at its pin, measured the same way: 3,232 files of 99,415,901
+/// bytes plus the generated `.git`, 152,119,430 bytes encoded on CI (the
+/// dev host's git: 152,119,418); tmpfs used 159,956,992 bytes in the pod,
+/// the charge exactly.
+const DOCUMENSO: Footprint = Footprint {
+    charge: 159_956_992,
+    inodes: 3_845,
+};
+
+/// The bug the first live Documenso row met: the env builder fixture's
+/// pod holds neither public row, by bytes or by inodes.
+#[test]
+fn fixture_pod_holds_no_public_row() {
+    for f in [CAL_DIY, DOCUMENSO] {
+        assert!(
+            FIXTURE_AGENT_POD.workspace_bytes < f.charge
+                || FIXTURE_AGENT_POD.workspace_inodes < f.inodes,
+            "{f:?}"
+        );
+    }
+    const { assert!(FIXTURE_AGENT_POD.workspace_bytes < DOCUMENSO.charge) };
+    const { assert!(FIXTURE_AGENT_POD.workspace_inodes < CAL_DIY.inodes) };
+}
+
+/// Both public rows size under their own policy: the fixture's room plus
+/// the snapshot, a pod `PodLimits::check` passes, everything else the
+/// fixture's.
+#[test]
+fn public_rows_size_under_their_policy() {
+    for (id, f, workspace, inodes, memory) in [
+        (RowId::CalDiy, CAL_DIY, 426_700_800, 30_608, 4_654_559_232),
+        (
+            RowId::Documenso,
+            DOCUMENSO,
+            227_065_856,
+            17_690,
+            4_454_924_288,
+        ),
+    ] {
+        let limits = agent_pod_limits(f, &row_policy(id).max_pod())
+            .unwrap_or_else(|e| panic!("{id}: {e:?}"));
+        assert_eq!(limits.workspace_bytes, workspace, "{id}");
+        assert_eq!(limits.workspace_inodes, inodes, "{id}");
+        assert_eq!(limits.memory_bytes, memory, "{id}");
+        assert_eq!(limits.workspace_bytes, (64 << 20) + f.charge, "{id}");
+        assert_eq!(limits.workspace_inodes, 10_000 + 2 * f.inodes, "{id}");
+        assert_eq!(limits.memory_bytes, (4 << 30) + f.charge, "{id}");
+        assert_eq!(
+            PodLimits {
+                workspace_bytes: FIXTURE_AGENT_POD.workspace_bytes,
+                workspace_inodes: FIXTURE_AGENT_POD.workspace_inodes,
+                memory_bytes: FIXTURE_AGENT_POD.memory_bytes,
+                ..limits
+            },
+            FIXTURE_AGENT_POD,
+            "{id}"
+        );
+        limits.check(1).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    // Both policies have one pod maximum, so the ceiling is one number.
+    for id in [RowId::CalDiy, RowId::Documenso, RowId::Drawn(1)] {
+        let max = row_policy(id).max_pod();
+        assert_eq!(max.workspace_bytes, 6_442_450_944, "{id}");
+        assert_eq!(max.workspace_inodes, 1_000_000, "{id}");
+        assert_eq!(max.memory_bytes, 12_884_901_888, "{id}");
+        assert_eq!(max.memory_bytes, POLICY_POD_MEMORY, "{id}");
+    }
+}
+
+/// The ceiling: a snapshot of exactly [`SNAPSHOT_MAX`] sizes, one byte
+/// more is `TooLarge` on `snapshot_bytes`; a policy's workspace bytes,
+/// inodes and memory refuse too, naming their field; saturated sums never
+/// wrap.
+#[test]
+fn agent_pod_ceiling() {
+    // The row's scope holds a builder pod at the policy's maximum beside
+    // the three copies that stay while it runs, and the runner's six
+    // copies of a create, each with the margin; the first binds.
+    assert_eq!(RUNNER_COPIES, 6);
+    assert_eq!(COPIES_BESIDE_A_POD, 3);
+    assert_eq!(SNAPSHOT_MAX, 1_073_741_824);
+    const {
+        assert!(
+            POLICY_POD_MEMORY + COPIES_BESIDE_A_POD * SNAPSHOT_MAX + RUNNER_MARGIN
+                <= ROW_SCOPE_BYTES
+        )
+    };
+    const { assert!(RUNNER_COPIES * SNAPSHOT_MAX + RUNNER_MARGIN <= ROW_SCOPE_BYTES) };
+    assert_eq!(
+        POLICY_POD_MEMORY + COPIES_BESIDE_A_POD * SNAPSHOT_MAX + RUNNER_MARGIN,
+        ROW_SCOPE_BYTES,
+        "the builder pod's bound is the one that binds"
+    );
+    let max = row_policy(RowId::Drawn(1)).max_pod();
+    let at = Footprint {
+        charge: SNAPSHOT_MAX,
+        inodes: 1,
+    };
+    let limits = agent_pod_limits(at, &max).expect("at the ceiling");
+    assert_eq!(
+        limits.workspace_bytes,
+        FIXTURE_AGENT_POD.workspace_bytes + SNAPSHOT_MAX
+    );
+    assert!(limits.workspace_bytes < max.workspace_bytes);
+    assert!(limits.memory_bytes <= max.memory_bytes);
+    limits.check(1).expect("the largest pod fits itself");
+    assert_eq!(
+        agent_pod_limits(
+            Footprint {
+                charge: SNAPSHOT_MAX + 1,
+                ..at
+            },
+            &max
+        ),
+        Err(Oversized::Snapshot {
+            needed: SNAPSHOT_MAX + 1,
+            max: SNAPSHOT_MAX
+        })
+    );
+    // A policy whose workspace is below the fixture's plus the snapshot.
+    let narrow = PodLimits {
+        workspace_bytes: (64 << 20) + 100,
+        ..max
+    };
+    assert_eq!(
+        agent_pod_limits(
+            Footprint {
+                charge: 101,
+                inodes: 1
+            },
+            &narrow
+        ),
+        Err(Oversized::WorkspaceBytes {
+            needed: (64 << 20) + 101,
+            max: (64 << 20) + 100
+        })
+    );
+    let inodes = (max.workspace_inodes - FIXTURE_AGENT_POD.workspace_inodes) / 2;
+    assert!(agent_pod_limits(Footprint { charge: 0, inodes }, &max).is_ok());
+    assert_eq!(
+        agent_pod_limits(
+            Footprint {
+                charge: 0,
+                inodes: inodes + 1
+            },
+            &max
+        ),
+        Err(Oversized::WorkspaceInodes {
+            needed: max.workspace_inodes + 2,
+            max: max.workspace_inodes
+        })
+    );
+    // The node cap binds before the inodes: the largest snapshot under it
+    // sizes by inodes.
+    let capped = DEFAULT_MAX_NODES as u64 + 1;
+    assert!(
+        agent_pod_limits(
+            Footprint {
+                charge: 0,
+                inodes: capped
+            },
+            &max
+        )
+        .is_ok()
+    );
+    // A policy whose memory is below the fixture's plus the snapshot.
+    let tight = PodLimits {
+        memory_bytes: (4 << 30) + 100,
+        ..max
+    };
+    assert_eq!(
+        agent_pod_limits(
+            Footprint {
+                charge: 101,
+                inodes: 1
+            },
+            &tight
+        ),
+        Err(Oversized::Memory {
+            needed: (4 << 30) + 101,
+            max: (4 << 30) + 100
+        })
+    );
+    let huge = Footprint {
+        charge: u64::MAX,
+        inodes: u64::MAX,
+    };
+    assert!(matches!(
+        agent_pod_limits(huge, &max),
+        Err(Oversized::Snapshot {
+            needed: u64::MAX,
+            ..
+        })
+    ));
+    assert_eq!(snapshot_ceiling(SNAPSHOT_MAX), Ok(()));
+    let listed = Listed {
+        encoded: SNAPSHOT_MAX + 1,
+        charge: 1,
+    };
+    assert_eq!(listed.needed(), SNAPSHOT_MAX + 1);
+    assert!(snapshot_ceiling(listed.needed()).is_err());
+    for pod in [
+        AgentPod::of_footprint(huge, &max),
+        AgentPod::of_footprint(at, &max),
+    ] {
+        assert!(!pod.line().is_empty());
+    }
+    assert!(AgentPod::of_footprint(huge, &max).limits().is_none());
+}
+
+/// tmpfs's inode space under SELinux enforcing, as measured on the dev
+/// host (Linux 7.3.6): `nr_inodes` × 1,024 bytes, the root 1,024, each
+/// labelled inode 1,024 + 92. Pinned on both measurements: 916 files at
+/// `nr_inodes=1000` and 119,283 at 130,001, where a pod sized by nodes
+/// alone for 120,000 nodes failed its copy-in.
+fn selinux_holds(nr_inodes: u64) -> u64 {
+    (nr_inodes - 1) * TMPFS_INODE_UNIT / (TMPFS_INODE_UNIT + 92)
+}
+
+/// The sized pod holds its snapshot's inodes on a host that labels every
+/// inode, and leaves the job at least the room the fixture's pod left it
+/// there; up to the node cap, and never over the inode maximum.
+#[test]
+fn inodes_hold_the_snapshot_under_selinux() {
+    assert_eq!(selinux_holds(1000), 916);
+    assert_eq!(selinux_holds(130_001), 119_283);
+    let fixture = selinux_holds(FIXTURE_AGENT_POD.workspace_inodes);
+    let max = row_policy(RowId::Drawn(1)).max_pod();
+    for nodes in [1, 3_844, 10_303, 111_300, 120_000, DEFAULT_MAX_NODES as u64] {
+        let limits = agent_pod_limits(
+            Footprint {
+                charge: 0,
+                inodes: nodes + 1,
+            },
+            &max,
+        )
+        .unwrap_or_else(|e| panic!("{nodes}: {e:?}"));
+        let held = selinux_holds(limits.workspace_inodes);
+        assert!(held >= nodes + fixture, "{nodes}: {held}");
+    }
+    assert_eq!(inodes_with_xattrs(0), 0);
+    assert_eq!(inodes_with_xattrs(1), 2);
+    assert_eq!(inodes_with_xattrs(u64::MAX), u64::MAX);
+    const { assert!(INODE_XATTR_ALLOWANCE >= 10 * 92) };
+}
+
+/// The snapshot's nodes, counted from the listing as the snapshot counts
+/// them, and the cap they are judged by: `TooLarge` with no footprint.
+#[test]
+fn snapshot_nodes_and_the_cap() {
+    use boneli_app::{RelativePath, TreeFiles, TreePath};
+
+    let listed = TreeFiles {
+        files: ["a/b/c.ts", "z.ts"]
+            .map(|p| RelativePath::parse(p).expect("a path"))
+            .to_vec(),
+        others: vec![TreePath::parse(b"a/link").expect("a path")],
+        links: vec![TreePath::parse(b"a/link").expect("a path")],
+    };
+    // 3 entries, `a` and `a/b`, and `.git`'s 7 files under 5 directories;
+    // the pod's copy-in adds the binary layer's mount point.
+    assert_eq!(snapshot_nodes(&listed), Some(3 + 2 + 12));
+    assert_eq!(pod_nodes(&listed), Some(3 + 2 + 12 + 1));
+    assert_eq!(snapshot_nodes(&TreeFiles::default()), Some(12));
+    assert_eq!(nodes_over_cap(&listed), None);
+    let cap = DEFAULT_MAX_NODES as u64;
+    let top = |n: u64| TreeFiles {
+        files: (0..n)
+            .map(|k| RelativePath::parse(&format!("f{k:06}")).expect("a path"))
+            .collect(),
+        ..Default::default()
+    };
+    // Review run 2: a snapshot of exactly the cap passed the count, and the
+    // copy-in refused it for the mount point.
+    assert_eq!(snapshot_nodes(&top(cap - 12)), Some(cap));
+    assert!(nodes_over_cap(&top(cap - 12)).is_some());
+    assert_eq!(nodes_over_cap(&top(cap - 13)), None);
+    let over = nodes_over_cap(&top(cap - 12));
+    assert_eq!(
+        over,
+        Some(Oversized::Nodes {
+            needed: cap + 1,
+            max: cap
+        })
+    );
+    let pod = AgentPod::TooLarge {
+        why: over.expect("over"),
+        footprint: None,
+    };
+    assert!(pod.limits().is_none());
+    assert_eq!(
+        pod.line(),
+        format!("too large: no snapshot; nodes {} over {cap}", cap + 1)
+    );
+}
+
+/// The count is the copy-in's own: `materialize` with the agent pod's
+/// mount points as the adapter calls it admits a listing's workspace at
+/// exactly [`copy_in_nodes`] and refuses it one below, with or without a
+/// tree that already holds the mount point's name.
+#[test]
+fn pod_nodes_are_the_copy_ins() {
+    use boneli_app::{RelativePath, TreeFiles};
+    use boneli_workspace::{MaterializeError, Metadata, materialize};
+
+    let scratch = Scratch::new("bench-copy-in");
+    let mut n = 0;
+    let mut target = || {
+        n += 1;
+        let dir = scratch.path(&format!("t{n}"));
+        fs::create_dir(&dir).expect("mkdir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+        dir
+    };
+    let plain = TreeFiles {
+        files: ["a/b/c.ts", "d/e.ts", "z.ts"]
+            .map(|p| RelativePath::parse(p).expect("a path"))
+            .to_vec(),
+        ..Default::default()
+    };
+    let workspace = listing_workspace(&plain).expect("a workspace");
+    let nodes = copy_in_nodes(&workspace);
+    assert_eq!(Some(nodes), pod_nodes(&plain));
+    assert_eq!(nodes, snapshot_nodes(&plain).expect("nodes") + 1);
+    let mounts = agent_mount_points();
+    let cap = usize::try_from(nodes).expect("small");
+    assert!(
+        materialize(&workspace, &target(), &mounts, cap, Metadata::Carry).is_ok(),
+        "at its count"
+    );
+    assert!(matches!(
+        materialize(&workspace, &target(), &mounts, cap - 1, Metadata::Carry),
+        Err(MaterializeError::TooManyNodes { .. })
+    ));
+}
+
+/// The bounds from the listing hold the snapshot's own sizes from above
+/// and stay within a few pages of them, on a repository with directories,
+/// a symlink, an executable, an empty file and an incompressible blob; the
+/// pod sized through them is the snapshot's, and without them no snapshot
+/// is taken.
+#[test]
+fn listed_bounds_cover_the_snapshot() {
+    use boneli_app::{Git, RepoUrl};
+    use boneli_domain::CommitSha;
+    use boneli_git_cli::{GitCli, GitCliConfig, Transports};
+
+    use crate::support::{fixture_git, host_git};
+
+    let scratch = Scratch::new("bench-listed");
+    let source = scratch.path("repo");
+    fs::create_dir(&source).expect("mkdir repo");
+    fixture_git(&source, &["init", "-q", "-b", "main", "."]);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let noise: Vec<u8> = (0..300_000)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.to_le_bytes()[0]
+        })
+        .collect();
+    for (path, bytes) in [
+        ("a/b/c.ts", vec![b'x'; 5000]),
+        ("big.bin", noise),
+        ("empty", Vec::new()),
+        ("run.sh", b"#!/bin/sh\n".to_vec()),
+        ("z/y/x/w.txt", b"w\n".to_vec()),
+    ] {
+        let at = source.join(path);
+        fs::create_dir_all(at.parent().expect("a parent")).expect("mkdir -p");
+        fs::write(&at, bytes).expect("a file");
+    }
+    fs::set_permissions(source.join("run.sh"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    symlink("b/c.ts", source.join("a/link")).expect("a symlink");
+    fixture_git(&source, &["add", "-A"]);
+    fixture_git(&source, &["commit", "-q", "--no-verify", "-m", "base"]);
+    let sha = fixture_git(&source, &["rev-parse", "HEAD"]);
+    let commit = CommitSha::parse(sha.trim()).expect("sha");
+    let git = GitCli::open(GitCliConfig {
+        git: host_git(),
+        root: scratch.path("git"),
+        transports: Transports::HttpsAndFile,
+        max_workspace_nodes: DEFAULT_MAX_NODES,
+        credentials: None,
+    })
+    .expect("open git");
+    let checkout = git
+        .fetch_base(
+            &RepoUrl::new(format!("file://{}", source.display())),
+            &commit,
+        )
+        .expect("fetch");
+    let store = store_of(&host_git(), git.root(), commit.as_str()).expect("the store");
+    let page = 4096;
+    let listed = listed_bounds(&host_git(), &store, commit.as_str(), page).expect("bounds");
+    let snapshot = git.snapshot(&checkout).expect("snapshot");
+    let footprint = Footprint::of_snapshot(&snapshot, page).expect("a footprint");
+    let encoded = snapshot.len() as u64;
+    assert!(listed.encoded >= encoded, "{listed:?} {encoded}");
+    assert!(
+        listed.charge >= footprint.charge,
+        "{listed:?} {footprint:?}"
+    );
+    assert!(listed.encoded - encoded <= 4096, "{listed:?} {encoded}");
+    assert!(
+        listed.charge - footprint.charge <= 3 * page,
+        "{listed:?} {footprint:?}"
+    );
+    let files = git.files(&checkout).expect("files");
+    let max = row_policy(RowId::Drawn(1)).max_pod();
+    assert_eq!(
+        AgentPod::of_checkout(&git, &checkout, &files, Some(listed), &max, page),
+        AgentPod::of_footprint(footprint, &max)
+    );
+    assert_eq!(
+        AgentPod::of_checkout(&git, &checkout, &files, None, &max, page),
+        AgentPod::Unknown
+    );
+    let over = Listed {
+        encoded: SNAPSHOT_MAX + 1,
+        ..listed
+    };
+    assert_eq!(
+        AgentPod::of_checkout(&git, &checkout, &files, Some(over), &max, page),
+        AgentPod::TooLarge {
+            why: Oversized::Snapshot {
+                needed: SNAPSHOT_MAX + 1,
+                max: SNAPSHOT_MAX
+            },
+            footprint: None
+        }
+    );
+    assert_eq!(
+        store_of(&host_git(), &scratch.path("nowhere"), commit.as_str()),
+        None
+    );
+}
+
+/// A commit whose listed blobs alone pass the ceiling is judged without a
+/// pack: `git pack-objects` never runs for it (review run 3), and runs
+/// for one under the ceiling, through a `git` that logs its subcommands.
+#[test]
+fn listed_bounds_stop_before_the_pack() {
+    use boneli_app::{Git, RepoUrl};
+    use boneli_domain::CommitSha;
+    use boneli_git_cli::{GitCli, GitCliConfig, Transports};
+
+    use crate::support::{fixture_git, host_git};
+
+    let scratch = Scratch::new("bench-no-pack");
+    let source = scratch.path("repo");
+    fs::create_dir(&source).expect("mkdir repo");
+    fixture_git(&source, &["init", "-q", "-b", "main", "."]);
+    fs::write(source.join("a.txt"), vec![b'a'; 20_000]).expect("a file");
+    fs::write(source.join("b.txt"), b"b\n").expect("a file");
+    fixture_git(&source, &["add", "-A"]);
+    fixture_git(&source, &["commit", "-q", "--no-verify", "-m", "base"]);
+    let sha = fixture_git(&source, &["rev-parse", "HEAD"]);
+    let commit = CommitSha::parse(sha.trim()).expect("sha");
+    let git = GitCli::open(GitCliConfig {
+        git: host_git(),
+        root: scratch.path("git"),
+        transports: Transports::HttpsAndFile,
+        max_workspace_nodes: DEFAULT_MAX_NODES,
+        credentials: None,
+    })
+    .expect("open git");
+    git.fetch_base(
+        &RepoUrl::new(format!("file://{}", source.display())),
+        &commit,
+    )
+    .expect("fetch");
+    let store = store_of(&host_git(), git.root(), commit.as_str()).expect("the store");
+    let log = scratch.path("git.log");
+    let logging = scratch.path("logging-git");
+    fs::write(
+        &logging,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            host_git().display()
+        ),
+    )
+    .expect("the logging git");
+    fs::set_permissions(&logging, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let page = 4096;
+    // The listing's sums: two files of 5 and 1 pages.
+    let over = listed_bounds_under(&logging, &store, commit.as_str(), page, 5 * page)
+        .expect("the listing");
+    assert_eq!(over.charge, 6 * page);
+    assert!(over.needed() > 5 * page, "{over:?}");
+    let calls = fs::read_to_string(&log).expect("the log");
+    assert!(calls.contains("ls-tree"), "{calls}");
+    assert!(!calls.contains("pack-objects"), "{calls}");
+    fs::remove_file(&log).expect("rm the log");
+    let under = listed_bounds_under(&logging, &store, commit.as_str(), page, SNAPSHOT_MAX)
+        .expect("the bounds");
+    assert!(under.charge > over.charge, "{under:?} {over:?}");
+    let calls = fs::read_to_string(&log).expect("the log");
+    assert!(calls.contains("pack-objects"), "{calls}");
+}
+
+/// A host that charges a tmpfs file of one byte more than a base page is
+/// the host's: the probe's judgement, at the reviewer's measurement of a
+/// `huge=always` tmpfs (6,656 KiB for ten files), and the class it gives
+/// before anything else.
+#[test]
+fn huge_pages_are_the_hosts() {
+    assert!(charges_base_pages(PROBE_FILES * 4096, 4096));
+    assert!(!charges_base_pages(PROBE_FILES * 4096 + 1, 4096));
+    assert!(!charges_base_pages(6_656 * 1024, 4096));
+    assert!(charges_base_pages(PROBE_FILES * 65_536, 65_536));
+    let pod = AgentPod::HugePages { used: 6_656 * 1024 };
+    assert!(pod.limits().is_none());
+    assert!(pod.line().starts_with("host: "));
+    assert_eq!(
+        classify(&RowFacts {
+            huge_pages: true,
+            fetched: false,
+            ..facts(None)
+        }),
+        Class::Void(VoidKind::Host)
+    );
+    let ok = ready(true, 3);
+    assert_eq!(
+        classify(&RowFacts {
+            huge_pages: true,
+            too_large: true,
+            ..facts(Some(Ok(&ok)))
+        }),
+        Class::Void(VoidKind::Host)
+    );
+}
+
+/// tmpfs's charge: whole pages per non-empty file, none for an empty one
+/// or a directory, one page per symlink, at the page size given.
+#[test]
+fn footprint_rounds_to_pages() {
+    let entries = [
+        (Kind::File, 0),
+        (Kind::File, 1),
+        (Kind::Executable, 4096),
+        (Kind::File, 4097),
+        (Kind::Symlink, 9),
+    ];
+    let f = Footprint::of_entries(entries, 7, 4096);
+    assert_eq!(f.charge, (1 + 1 + 2 + 1) * 4096);
+    assert_eq!(f.inodes, 8);
+    let f = Footprint::of_entries(entries, 7, 65_536);
+    assert_eq!(f.charge, 4 * 65_536);
+    let f = Footprint::of_entries([(Kind::File, u64::MAX), (Kind::File, 1)], 2, 4096);
+    assert_eq!(f.charge, u64::MAX);
+    assert_eq!(Footprint::of_entries([], u64::MAX, 4096).inodes, u64::MAX);
+}
+
+/// A snapshot's footprint counts the directories its paths imply, the
+/// root and the generated `.git`'s files like any other.
+#[test]
+fn footprint_of_a_snapshot() {
+    use boneli_app::TreePath;
+    use boneli_workspace::Workspace;
+
+    let entries = [
+        (".git/HEAD", Kind::File, b"ref: refs/heads/main\n".to_vec()),
+        ("a/b/c.ts", Kind::File, vec![b'x'; 5000]),
+        ("a/link", Kind::Symlink, b"b/c.ts".to_vec()),
+        ("empty", Kind::File, Vec::new()),
+    ]
+    .map(|(p, k, d)| (TreePath::parse(p.as_bytes()).expect("a path"), k, d));
+    let workspace = Workspace::<crate::support::TreeRule>::from_sorted(entries, DEFAULT_MAX_NODES)
+        .expect("the entries");
+    let f = Footprint::of_snapshot(&workspace.encode(), 4096).expect("a snapshot");
+    // `.git`, `a` and `a/b` are implied: 4 entries, 3 directories, root.
+    assert_eq!(f.inodes, 4 + 3 + 1);
+    assert_eq!(f.charge, (1 + 2 + 1) * 4096);
+    assert_eq!(Footprint::of_snapshot(b"not a workspace", 4096), None);
+}
+
+/// A too-large row: its class after an unfetched commit and a public
+/// row's host void, before anything a build could say; one spelling.
+#[test]
+fn too_large_class() {
+    let ok = ready(true, 3);
+    assert_eq!(
+        classify(&RowFacts {
+            too_large: true,
+            ..facts(None)
+        }),
+        Class::TooLarge
+    );
+    // No build ran on a too-large row; a build's outcome never outranks it.
+    assert_eq!(
+        classify(&RowFacts {
+            too_large: true,
+            ..facts(Some(Ok(&ok)))
+        }),
+        Class::TooLarge
+    );
+    assert_eq!(
+        classify(&RowFacts {
+            too_large: true,
+            fetched: false,
+            ..facts(None)
+        }),
+        Class::Void(VoidKind::Fetch)
+    );
+    assert_eq!(
+        classify(&RowFacts {
+            too_large: true,
+            hand: Some((false, false)),
+            ..facts(None)
+        }),
+        Class::Void(VoidKind::Host)
+    );
+    assert_eq!(Class::TooLarge.token(), "too-large");
+    assert_eq!(Class::parse("too-large"), Some(Class::TooLarge));
+    assert_eq!(Class::parse("too-large.bytes"), None);
+    assert!(!Class::TooLarge.is_void());
 }
