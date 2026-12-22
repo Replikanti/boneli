@@ -3,7 +3,7 @@
 //! A build creates two branches per case, so a case must live in a
 //! repository of its own: never in the repository the build runs from
 //! ("this repository" below, named by a checkout of it), nor in one whose
-//! git directories share a write path or a file with it.
+//! git directories share a write path or a file with its git directories.
 //!
 //! [`repository_rule`] judges a case's URL against [`Outside`], the
 //! directories a case must lie outside of; [`working_trees`] gives the
@@ -47,10 +47,12 @@ pub enum RepoRule {
     /// [`RepoRule::SharesFile`].
     ThisRepository,
     /// A file in the case's git directories, or one a link there leads
-    /// to, has the device and inode of a file in this repository's: a
-    /// hard link of it, or a bind mount (ADR-120). Files beneath the
-    /// case's own object store, which a local `git clone` hard-links, do
-    /// not count.
+    /// to, has the device and inode of a file in this repository's git
+    /// directories, or of one a link there leads to: a hard link of it, a
+    /// bind mount, or one file elsewhere that both link to (ADR-120).
+    /// Files beneath the case's own object store, which a local `git
+    /// clone` hard-links, do not count, and files of this repository's
+    /// working trees are not compared.
     SharesFile,
     /// git resolves no git directory at the case path (the push would
     /// fail anyway), so the rule above cannot be judged.

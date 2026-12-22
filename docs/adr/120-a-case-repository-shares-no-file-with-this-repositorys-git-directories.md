@@ -1,4 +1,4 @@
-# ADR-120: A case repository shares no file with this repository
+# ADR-120: A case repository shares no file with this repository's git directories
 
 - Status: proposed
 - Date: 2026-12-22
@@ -13,9 +13,11 @@ repository: a build pushes them into the case's own `file://` repository,
 and the rule refuses one whose git directories share a write path with
 this repository's (ADR-113). It compares directories by device and inode
 and judges where links lead. A plain file it does not look at. So a file
-of the case's git directories that *is* one of this repository's, by a
-hard link or a bind mount of that one file, passes; ADR-113 names this a
-known limit, and #418 closes it.
+of the case's git directories that *is* a file of this repository's git
+directories, by a hard link or a bind mount of that one file, passes;
+ADR-113 names this a known limit, and #418 closes it. "A file of this
+repository" below means a file in its git directories. The files of its
+working trees are not compared; the known limits say what that leaves.
 
 Measured during planning with git 2.56.1, on a repository with loose and
 packed refs, reflogs, a commit-graph, a multi-pack-index and server info,
@@ -51,11 +53,18 @@ Layouts that share files by hard link, counted during planning:
 
 | Layout | Files shared outside the case's `objects/` | Under D1 and D2 |
 |---|---|---|
-| `git clone` of this repository: default, `--bare`, `--mirror`, `--shared`, `--reference` (with and without `--dissociate`), `--no-hardlinks`, `file://`, `--template=<dir>` | 0 | passes |
+| `git clone` of this repository: default, `--bare`, `--mirror`, `--shared`, `--reference` (with and without `--dissociate`), `--no-hardlinks`, `file://`, `--template=<dir>` with a template without links | 0 | passes |
 | the default clone's `objects/` | 9 files beneath it, `objects/info/packs` and the commit-graph files among them | passes |
 | `hardlink` (util-linux 2.41.6), default options | 0 | passes |
 | `hardlink -t` or `-c` over two unrelated repositories | 19 (`hooks/*.sample`, `description`, `info/exclude`, `HEAD`, `config`, `COMMIT_EDITMSG`) | refused |
 | `cp -al` of this repository | 34 | refused |
+
+A template with links is another case. With `init.templateDir` (or
+`--template`) holding `hooks/pre-commit` as a link to one script, git
+copies the link as a link, so this repository, a clone of it and an
+unrelated `git init --bare` all lead to the same file (git 2.56.1, the
+same device and inode in each; found by review run 1 of PR #433). D1 says
+what the rule does with it.
 
 48 local clones on the dev host had no hard-linked file outside
 `objects/`.
@@ -85,6 +94,17 @@ writes in place is the shape ADR-113 had to extend three times (`logs`,
   19 files they share. One `cp -a` of the case repository gives it files
   of its own (checked: 0 shared afterwards), and it fails closed before
   any push.
+- **So is a file outside both repositories that a link on each side leads
+  to**, a hook or an `info/exclude` from a shared template. The rule before
+  this change accepted that (by reading). It stays refused, although a push writes no hook: the same layout
+  with a reflog is a leak, since a push appends through the case's link to
+  the file this repository's reflog is
+  (`case_repository_linked_to_a_file_this_one_links_to_is_refused`
+  measures it), and telling the two apart takes a list of names again.
+  `cp -a` does not help here, because it keeps links. The link in the case
+  is replaced by a copy of its target:
+  `cp --remove-destination "$(readlink -f <link>)" <link>` (checked with
+  GNU coreutils 9.10: a file of its own, the target unchanged).
 
 ### D2. On the case's side the object store is left out, and only that
 
@@ -194,11 +214,14 @@ files (derived), plus the pauses; ADR-117 D3 accepts minutes there.
 
 ## Consequences
 
-- A hard link or a bind mount of a single file of this repository in a
-  case's git directories, a reflog above all, refuses the case; ADR-113's
-  known limit is closed, up to the ones below.
+- A hard link or a bind mount of a single file of this repository's git
+  directories in a case's git directories, a reflog above all, refuses the
+  case. That is the known limit of ADR-113, closed for files of the git
+  directories, up to the limits below; files of the working trees stay
+  open.
 - Clones of this repository pass as before, default (hard-linked)
-  `objects/` included.
+  `objects/` included, unless a template gave both sides a link to the
+  same file.
 - A case repository deduplicated against this checkout with `hardlink -c`
   or `-t` is refused although nothing would leak; `docs/cases.md` gives
   the remedy.
@@ -212,7 +235,24 @@ files (derived), plus the pauses; ADR-117 D3 accepts minutes there.
 
 Known limits:
 
+- **Files of this repository's working trees are not compared.** A case
+  reflog that is a hard link of a file in this checkout passes, and the
+  push appends its line to that file (the push measured by review run 1 of
+  PR #433, that the rule accepts the case by reading). A bind mount of
+  such a file passes in the same way (by reading). So does a symbolic link
+  to one, before this change as after it (by reading): a link's target is
+  judged by whether it lies in the git directories or is a file of theirs.
+  Each needs a link or mount made by hand, and the line lands in a file of
+  the working tree, where `git status` shows a tracked one as changed.
+- A template with links refuses every case made with it when this
+  repository was made with it too (D1), until the links in the case are
+  replaced by copies.
 - A file of this repository renamed while it is read (D3).
+- Reasoned, not observed: this repository is read before the case, so on a
+  file system that gives a freed inode number out again, a file removed
+  here in between (a `.lock`) can lend its number to one the case's own gc
+  makes, and a case that shares nothing is refused. It fails closed, and
+  directories had the same window before.
 - A file made here after this repository was read for the last walk and
   linked into the case during that walk; ADR-117 states the same for a
   link.

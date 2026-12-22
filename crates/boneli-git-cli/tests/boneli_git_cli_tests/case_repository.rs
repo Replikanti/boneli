@@ -1,7 +1,7 @@
 //! The case repository rule (`boneli_git_cli::case_repository`; ADR-100
 //! D11, ADR-113, ADR-117, ADR-120) on real repositories: the case path
 //! itself, what git resolves at it, every path a push writes through, and
-//! single files hard-linked to this repository's. The rule on
+//! single files shared with this repository's git directories. The rule on
 //! bind mounts is `case::files::` of `boneli-acceptance`, which needs a
 //! mount namespace.
 
@@ -1278,6 +1278,43 @@ fn case_repository_sharing_a_single_file_is_refused() {
     fs::remove_file(&described).expect("rm");
     fs::copy(this.git("description"), &described).expect("cp");
     assert!(this.rule("described.git").is_ok(), "a copy");
+}
+
+/// A file outside both repositories that a link on each side leads to is
+/// shared (ADR-120 D1; review run 1 of PR #433, finding 1): a hook, as a
+/// git template with a linked hook gives every repository made with it,
+/// and a reflog. The hook leaks nothing; the reflog does, which is
+/// measured, and the rule tells no names apart. A link of the case's alone
+/// passes, and so does the remedy of `docs/cases.md`, the link replaced by
+/// a copy of its target.
+#[test]
+fn case_repository_linked_to_a_file_this_one_links_to_is_refused() {
+    let this = ThisRepo::new("same-target");
+    let link = |target: &Path, name: PathBuf| {
+        fs::create_dir_all(name.parent().expect("a folder")).expect("mkdir");
+        let _ = fs::remove_file(&name);
+        symlink(target, name).expect("link");
+    };
+    let script = this.path("shared-hook");
+    fs::write(&script, b"#!/bin/sh\nexit 0\n").expect("a hook");
+    let hook = this.bare("hook.git").join("hooks/pre-commit");
+    link(&script, hook.clone());
+    assert!(this.rule("hook.git").is_ok(), "linked by the case alone");
+    link(&script, this.git("hooks/pre-commit"));
+    assert_eq!(this.rule("hook.git"), Err(RepoRule::SharesFile), "a hook");
+    fs::remove_file(&hook).expect("rm");
+    fs::copy(&script, &hook).expect("cp");
+    assert!(this.rule("hook.git").is_ok(), "a copy of the target");
+
+    let log = this.path("shared-log");
+    fs::write(&log, b"").expect("a reflog");
+    link(&log, this.git("logs/refs/heads/kept"));
+    let heads = this.bare("reflog.git").join("logs/refs/heads");
+    link(&log, heads.join(CASE_BRANCH));
+    assert_eq!(this.rule("reflog.git"), Err(RepoRule::SharesFile), "reflog");
+    this.push("reflog.git", CASE_BRANCH);
+    let ours = fs::read(this.git("logs/refs/heads/kept")).expect("read");
+    assert!(!ours.is_empty(), "the push appended to this one's reflog");
 }
 
 /// Clones of this repository pass (#418, ADR-120 D2): default, which
