@@ -4333,7 +4333,7 @@
    "title": "Case repository rule: take a case-side entry that vanished during the walk as gone",
    "epic": null,
    "order": 171,
-   "state": "claimed",
+   "state": "stopped",
    "owner": "6d7e720f",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4341,8 +4341,8 @@
    "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-22T00:54:47+00:00",
+   "note": "Blocked by #407: the rule to change exists only in open PR #411, not on main. Start after it merges.",
+   "updated_at": "2026-12-22T00:56:12+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4354,14 +4354,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-21T00:48:25+00:00",
-   "issue": 16,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #404 open"
-  },
   {
    "at": "2026-12-21T00:51:41+00:00",
    "issue": 339,
@@ -4753,6 +4745,14 @@
    "to": "claimed",
    "by": "6d7e720f",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-22T00:56:12+00:00",
+   "issue": 417,
+   "from": "claimed",
+   "to": "stopped",
+   "by": "6d7e720f",
+   "note": "Blocked by #407: the rule to change exists only in open PR #411, not on main. Start after it merges."
   }
  ],
  "open": [
@@ -4789,7 +4789,7 @@
   418
  ],
  "xopen": [],
- "updated_at": "2026-12-22T00:55:31+00:00",
+ "updated_at": "2026-12-22T00:56:12+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
