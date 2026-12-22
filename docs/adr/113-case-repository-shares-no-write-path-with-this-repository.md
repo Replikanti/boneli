@@ -169,7 +169,8 @@ and #407 keeps the push path out of scope, so this stays a known limit
 that fails closed: a case refused this way right after an earlier case
 pushed into the same repository is built again by the next run, once
 the gc is done. The reviewer measured 13 refusals in 362 rule calls in
-the 20 s after such a push.
+the 20 s after such a push. ADR-117 closes this limit: the case's side is
+walked again from its roots when an entry vanishes under the walk.
 
 On this repository's side, the same holds for every error but one: an
 entry that vanished between its listing and its read (`ENOENT`: a ref
