@@ -3036,16 +3036,16 @@
    "title": "Twenty replica: services, data and an integration baseline",
    "epic": null,
    "order": 119,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "d1d8b99a",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-19T18:36:51+00:00",
+   "note": "",
+   "updated_at": "2026-12-22T16:12:35+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T01:30:55+00:00",
-   "issue": 339,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "006c63bc",
-   "note": "PR 1 #410 merged d8f854b; PR 2 (settings + oci pin mode) next"
-  },
-  {
    "at": "2026-12-22T02:22:12+00:00",
    "issue": 339,
    "from": "implementing",
@@ -4804,6 +4796,14 @@
    "to": "stopped",
    "by": "a7eaba61",
    "note": "scout RESCOPE: no control plane exists yet (boneli-cloud#7 open, no design); operator decides: plan now as split PRs with an in-repo test control plane, or wait for boneli-cloud#7"
+  },
+  {
+   "at": "2026-12-22T16:12:35+00:00",
+   "issue": 292,
+   "from": "ready",
+   "to": "claimed",
+   "by": "d1d8b99a",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T16:12:16+00:00",
+ "updated_at": "2026-12-22T16:12:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
