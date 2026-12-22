@@ -62,11 +62,11 @@
    "title": "boneli-gw: LLM gateway with budget, transcripts and secret redaction",
    "epic": null,
    "order": 31,
-   "state": "ready",
-   "owner": null,
+   "state": "claimed",
+   "owner": "015db632",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-08T10:25:52+00:00",
+   "updated_at": "2026-12-22T16:09:03+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -79,10 +79,10 @@
     "gateway"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T00:58:03+00:00",
-   "issue": 417,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-12-22T00:58:07+00:00",
    "issue": 418,
    "from": "stopped",
@@ -4804,6 +4796,14 @@
    "to": "stopped",
    "by": "95ee4b75",
    "note": "scout RESCOPE: three parts (limit 4, out-of-process proof of rule 2, JEST offer); split or plan as one issue with several PRs is the operator's call"
+  },
+  {
+   "at": "2026-12-22T16:09:03+00:00",
+   "issue": 20,
+   "from": "ready",
+   "to": "claimed",
+   "by": "015db632",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T16:08:54+00:00",
+ "updated_at": "2026-12-22T16:09:03+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
