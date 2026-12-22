@@ -617,6 +617,15 @@ impl Cases for Only<'_> {
     ) -> Result<(), CasesError> {
         self.inner.write_built(id, stamp, built)
     }
+
+    fn write_probe(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        probe: &boneli_domain::Probe,
+    ) -> Result<(), CasesError> {
+        self.inner.write_probe(id, stamp, probe)
+    }
 }
 
 fn round(agent: RoundAgent, calibration: Option<boneli_app::Calibration>) -> Round {

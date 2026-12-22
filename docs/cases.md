@@ -208,6 +208,49 @@ Exactly two `[[fix_gate]]` entries. Test statuses are `passed`,
 `missed` at most `places` and `probed` fewer. Unknown keys, a wrong
 `format` and every other break are refused as `built.<key>`.
 
+## Records the program writes: `probes/`
+
+Next to the author's `[[probe]]` entries, the contamination probe
+(`ProbeCases`, ADR-115) writes one record per model it probed a case
+with, through `write_probe`, as `probes/<name>.toml` in the case
+directory. `<name>` is the SHA-256 of the model's bytes in 64 lowercase
+hex digits, so every model, whatever its characters, has one safe name.
+
+```toml
+# Written by write_probe (ADR-115, D3); never edited by hand.
+format = 1
+model = "<the exact model id>"
+probed_on = "2027-04-01"
+paths = ["lib/sum.js", "lib/cart.js"]
+hit = true
+```
+
+Exactly these keys. `model` is not blank, at most 128 bytes and holds no
+control character; `paths` are the model's guess as it gave it, 1 to 5
+paths of at most 4,095 bytes under the citation path rule; `hit` is
+whether one of them is a truth path. Records are outside the stamp: a
+probe leaves the build record and the case's calibrations as they were,
+and so does removing a record.
+
+A read judges every record again against the current truth: a record
+whose `hit` its paths no longer give (the truth was edited and the case
+built again) makes the read fail, naming `probes.hit`; remove the file
+and probe again. A read also refuses, naming `probes`, a `probes` that is
+a link, a file or a mount, a name that is neither a record's nor starts
+with `.` (a writer's temporary file, which is skipped), more than 64
+records, and a record over 65,536 bytes; a record under another model's
+name is `probes.model`, and every other break `probes.<key>`.
+
+`write_probe` checks, in order: the case exists and reads; it has a build
+record; the stamp given is its current one; it has no written record of
+that model; the record passes the read's judgement. It writes as
+`write_built` does: to `.probe.toml.tmp-` and 32 random hex digits in
+`probes/` (made at mode 0700 where absent), synced, linked to the
+record's name, which fails when it exists, so of two writers of one model
+one writes and the other gets "already has a probe record of this model".
+There is no replace: to probe a case with a model again, remove its
+record.
+
 ## Building a case
 
 `BuildCase` (ADR-100, D6 and D7) builds a case that has no

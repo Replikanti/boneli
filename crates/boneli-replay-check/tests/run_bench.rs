@@ -986,6 +986,73 @@ fn contamination_by_the_rounds_model() {
     );
 }
 
+/// A record the program wrote (`Cases::write_probe`, ADR-115 D3) counts
+/// as the author's do: a hit of the round's model makes a measured
+/// round's case `Contaminated` whatever the author's records say, written
+/// after the oracle round without breaking its calibration; an oracle
+/// round reads no record.
+#[test]
+fn contamination_reads_written_records() {
+    let written = |model: &str, hit: bool| {
+        let paths = if hit { "lib/sum.js" } else { "lib/cart.js" };
+        let day = boneli_domain::Date::parse("2027-04-01").expect("date");
+        let probe =
+            boneli_domain::Probe::new(model, day, vec![String::from(paths)], hit).expect("record");
+        (String::from(REAL), probe)
+    };
+    for (records, contaminated, line) in [
+        (
+            vec![],
+            false,
+            "contamination set A 0 hit of 1 probed of 1 cases\n",
+        ),
+        (
+            vec![written("model-x", true)],
+            true,
+            "contamination set A 1 hit of 1 probed of 1 cases\n",
+        ),
+        (
+            vec![written("other-model", true)],
+            false,
+            "contamination set A 0 hit of 1 probed of 1 cases\n",
+        ),
+        (
+            vec![written("Model-X", true)],
+            false,
+            "contamination set A 0 hit of 1 probed of 1 cases\n",
+        ),
+    ] {
+        let mut s = measured("written-probes");
+        // The author's record of the model says miss.
+        s.cases[0].1.text.probes = vec![probe("model-x", false)];
+        s.written = records.clone();
+        let played = play(&s);
+        let report = only(&played);
+        if contaminated {
+            assert_eq!(
+                excluded(report, REAL),
+                Exclusion::Contaminated,
+                "{records:?}"
+            );
+        } else {
+            assert_eq!(score(report, REAL).fix, Mark::Hit, "{records:?}");
+        }
+        let text = report.aggregate().render();
+        assert!(text.contains(line), "{records:?}: {text}");
+    }
+    // An oracle round runs no model: a written hit is not read.
+    let mut s = scenario("oracle-written-probes");
+    s.rounds = vec![RoundSpec::of(RoundAgent::Oracle)];
+    s.written = vec![written("model-x", true)];
+    let played = play(&s);
+    assert_eq!(score(only(&played), REAL).fix, Mark::Hit);
+    let text = only(&played).aggregate().render();
+    assert!(
+        text.contains("contamination set A not measured\n"),
+        "{text}"
+    );
+}
+
 fn limits(files: u32, lines: u32, bytes: u32) -> PatchLimits {
     let n = |v: u32| std::num::NonZeroU32::new(v).unwrap_or_else(|| panic!("limit {v}"));
     PatchLimits {
@@ -1278,8 +1345,8 @@ fn errors_are_sided_by_variant_and_withhold_hidden_values() {
     all.extend(every_run_bench_error().into_iter().skip(1));
     assert_eq!(
         all.len(),
-        5 + 6,
-        "five case errors and the six other variants"
+        7 + 6,
+        "seven case errors and the six other variants"
     );
     for error in &all {
         let expected = match error {

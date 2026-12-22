@@ -15,10 +15,10 @@ use boneli_app::{
 use boneli_domain::{CitationStatus, CommitSha, FixChecks, Transcript, TriageVerdict};
 use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MemoryAgent, MemoryBuildStore, MemoryCase, MemoryCases,
-    MemoryDataSnapshot, MemoryEgress, MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence,
-    MemoryForge, MemoryGit, MemoryImageStore, MemorySandbox, MemoryTally, MemoryVerifier, Program,
-    Response, ScriptedFailure, SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write,
-    pack_tree, unpack_tree,
+    MemoryContaminationAgent, MemoryDataSnapshot, MemoryEgress, MemoryEnvironmentAgent,
+    MemoryEventStore, MemoryEvidence, MemoryForge, MemoryGit, MemoryImageStore, MemorySandbox,
+    MemoryTally, MemoryVerifier, Program, Response, ScriptedFailure, SequentialIds, StepClock,
+    Tree, VerifierScript, WORKSPACE, Write, pack_tree, unpack_tree,
 };
 
 /// The status the silent-failure fixtures report.
@@ -157,6 +157,16 @@ impl contract::cases::Author<MemoryCases> for CasesAuthor {
             Err(format!("no case stored under {name:?}"))
         }
     }
+
+    fn write_probe_raw(
+        &self,
+        adapter: &MemoryCases,
+        name: &str,
+        probe: &boneli_domain::Probe,
+    ) -> Result<(), String> {
+        adapter.put_probe(name, probe.clone());
+        Ok(())
+    }
 }
 
 #[test]
@@ -199,6 +209,17 @@ fn in_memory_tally_passes_contract() {
             |tally, session, bytes| tally.send(session, bytes),
             |tally, session| tally.hold(session),
         ),
+        Ok(())
+    );
+}
+
+#[test]
+fn in_memory_contamination_agent_passes_contract() {
+    assert_eq!(
+        contract::contamination_agent::run(|| SilentFailure {
+            adapter: MemoryContaminationAgent::new(fails()),
+            status: String::from(STATUS),
+        }),
         Ok(())
     );
 }

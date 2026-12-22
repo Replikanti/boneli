@@ -27,6 +27,7 @@ use boneli_domain::values::is_blank;
 use boneli_domain::{
     Allowance, CaseError, CaseId, CaseKind, CaseSet, Category, CommitSha, CommitText, Date,
     FixChecks, Hidden, LeakClass, PatchLimits, Probe, TestStatus, TicketSource, TruthSpan, Visible,
+    judge_guess,
 };
 
 use crate::git::RepoUrl;
@@ -116,11 +117,17 @@ pub struct Case {
     pub stamp: SourceStamp,
     /// The build record, or `None` for a case not built.
     pub built: Option<Built>,
+    /// The probe records [`Cases::write_probe`] wrote (ADR-115, D3), in
+    /// the adapter's order: not stamped, and each judged again against
+    /// the current truth on every read ([`check_probe_record`]). The
+    /// author's records are in `hidden`.
+    pub probes: Vec<Probe>,
 }
 
 /// Why a call of the port failed. Each case has a fixed side, so none
-/// carries a `FaultOrigin` (ADR-087): `UnknownId`, `Invalid`, `Stale` and
-/// `AlreadyBuilt` are the case author's to correct, `Storage` the host's.
+/// carries a `FaultOrigin` (ADR-087): `UnknownId`, `Invalid`, `Stale`,
+/// `AlreadyBuilt`, `NotBuilt` and `AlreadyProbed` are the case author's
+/// (or the operator's) to correct, `Storage` the host's.
 /// No variant holds a hidden value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CasesError {
@@ -145,6 +152,10 @@ pub enum CasesError {
     Stale(CaseId),
     /// [`Cases::write_built`] on a case that has a build record.
     AlreadyBuilt(CaseId),
+    /// [`Cases::write_probe`] on a case without a build record.
+    NotBuilt(CaseId),
+    /// [`Cases::write_probe`] of a model the case has a written record of.
+    AlreadyProbed(CaseId),
     /// The storage failed. `case` and `key` name where, as in `Invalid`;
     /// `case` is empty for the set itself, which shows as `case set`.
     Storage {
@@ -175,6 +186,12 @@ impl fmt::Display for CasesError {
             CasesError::AlreadyBuilt(id) => {
                 write!(f, "case {}: already has a build record", id.as_str())
             }
+            CasesError::NotBuilt(id) => write!(f, "case {}: has no build record", id.as_str()),
+            CasesError::AlreadyProbed(id) => write!(
+                f,
+                "case {}: already has a probe record of this model",
+                id.as_str()
+            ),
             CasesError::Storage { case, key, detail } if case.is_empty() => {
                 write!(f, "case set: {key}: storage failed: {detail}")
             }
@@ -219,6 +236,26 @@ pub trait Cases {
         id: &CaseId,
         stamp: &SourceStamp,
         built: &Built,
+    ) -> Result<(), CasesError>;
+
+    /// Writes a probe record of the case `id` (ADR-115, D3), created only,
+    /// beside the case and outside its stamp, so the stamp, the build
+    /// record and every calibration at that stamp stay as they were. In
+    /// this order: [`CasesError::UnknownId`] when the set holds no such
+    /// case; any error [`Cases::read`] gives for it;
+    /// [`CasesError::NotBuilt`] when it has no build record;
+    /// [`CasesError::Stale`] when `stamp` is not the stamp of its current
+    /// sources; [`CasesError::AlreadyProbed`] when it has a written record
+    /// whose model equals `probe`'s byte for byte; then
+    /// [`check_probe_record`] against its current truth, a refusal of
+    /// which is [`CasesError::Invalid`] naming the key. Of two writers of
+    /// one model racing on one case at most one succeeds, and a reader
+    /// never takes a partly written record for one.
+    fn write_probe(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        probe: &Probe,
     ) -> Result<(), CasesError>;
 }
 
@@ -500,6 +537,51 @@ fn describe(error: &CaseError) -> &'static str {
         CaseError::EmptyAllowance => "empty",
         CaseError::BlankProbeModel => "blank",
         CaseError::ProbePath { .. } => "fails the citation path rule",
+    }
+}
+
+/// The longest model name of a record the program writes, in bytes
+/// (ADR-115, D3): the Claude Code adapter's bound on the `--model` value
+/// (`MAX_MODEL_BYTES`, 128), so every model a probe job can run under
+/// fits, and the file adapter's cap on a record holds.
+pub const MAX_PROBE_MODEL_BYTES: usize = 128;
+
+/// Why `model` cannot name a record the program writes, or `None`
+/// (ADR-115, D3): blank, longer than [`MAX_PROBE_MODEL_BYTES`] bytes, or
+/// holding a control character, which no `--model` value holds and which
+/// a format would have to escape beyond its size bound.
+pub fn probe_model_problem(model: &str) -> Option<&'static str> {
+    if is_blank(model) {
+        Some("blank")
+    } else if model.len() > MAX_PROBE_MODEL_BYTES {
+        Some("longer than 128 bytes")
+    } else if model.chars().any(char::is_control) {
+        Some("holds a control character")
+    } else {
+        None
+    }
+}
+
+/// The check of a probe record the program wrote, against the case's
+/// current hidden part (ADR-115, D3), shared by every adapter on read and
+/// on write, in this order: the model by [`probe_model_problem`]
+/// (`probes.model`); the paths by
+/// [`judge_guess`](boneli_domain::judge_guess) against the current truth,
+/// a refusal of which names `probes.paths`; then the record's `hit` must
+/// be that judgement (`probes.hit`). A record judged against a truth that
+/// was edited and built again since is refused, never read under the old
+/// judgement: removing or rewriting it is the operator's.
+pub fn check_probe_record(hidden: &Hidden, probe: &Probe) -> Result<(), KeyProblem> {
+    if let Some(detail) = probe_model_problem(probe.model()) {
+        return Err(problem("probes.model", detail));
+    }
+    match judge_guess(probe.paths(), hidden.truth()) {
+        Err(_) => Err(problem("probes.paths", "fails the guess rule")),
+        Ok(hit) if hit != probe.hit() => Err(problem(
+            "probes.hit",
+            "not what the paths give against the current truth",
+        )),
+        Ok(_) => Ok(()),
     }
 }
 

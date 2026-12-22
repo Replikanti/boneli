@@ -26,34 +26,35 @@ use boneli_app::{
     Adoption, Agent, AgentPolicy, BranchName, Broker, BrokerName, BuildLog, BuildStart, BuildStore,
     Built, CODE_CHECK_TAIL_BYTES, Case, CaseFailure, CaseOutcome, Cases, CasesError,
     CatalogueImage, CheckCommand, CheckoutId, Clock, CodeCheck, CodeCheckOutcome, CodeCheckRun,
-    Command as SandboxCommand, CommitInfo, ContainerName, ContainerSpec, DataError, DataSnapshot,
-    DatabaseCopy, Egress, EgressError, EgressRecord, EgressSession, EgressSessionId,
-    EnvironmentAgent, EnvironmentRequest, EventStore, Evidence, EvidenceError, ExcludedFiles,
-    ExecResult, ExitStatus, FailureKind, FixRequest, Forge, ForgeRef, GateInputs, Git, GitError,
-    Ids, ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef,
-    Limits, MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile,
-    ProbedChecks, ProposalReport, PullRequest, Pulled, PulledExemption, Refusal, Refusals,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest,
-    RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError,
-    SandboxId, SandboxSpec, Selection, ServiceRefusals, SkippedKind, SkippedNode, SnapshotId,
-    SnapshotSource, SourceStamp, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord,
-    TallySession, TallySessionId, TestCase, TestReport, TreePath, TriageReport, TriageRequest,
-    Verifier, WorkspaceBytes, WorkspaceChanges, WorkspaceExport, Written, output_names,
+    Command as SandboxCommand, CommitInfo, ContainerName, ContainerSpec, ContaminationAgent,
+    DataError, DataSnapshot, DatabaseCopy, Egress, EgressError, EgressRecord, EgressSession,
+    EgressSessionId, EnvironmentAgent, EnvironmentRequest, EventStore, Evidence, EvidenceError,
+    ExcludedFiles, ExecResult, ExitStatus, FailureKind, FixRequest, Forge, ForgeRef, GateInputs,
+    Git, GitError, GuessReport, GuessRequest, Ids, ImageError, ImageExemption, ImageOrigin,
+    ImageRef, ImageStore, JobFailure, LayerRef, Limits, MAX_TALLY_CONNECTIONS, Phase, PodLimits,
+    PrepareReport, PreparedId, ProbeFile, ProbedChecks, ProposalReport, PullRequest, Pulled,
+    PulledExemption, Refusal, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError,
+    ReplicaPodId, RepoUrl, ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef,
+    RunData, RunLog, RunStart, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
+    ServiceRefusals, SkippedKind, SkippedNode, SnapshotId, SnapshotSource, SourceStamp, StoreError,
+    SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession, TallySessionId, TestCase,
+    TestReport, TreePath, TriageReport, TriageRequest, Verifier, WorkspaceBytes, WorkspaceChanges,
+    WorkspaceExport, Written, check_probe_record, output_names,
 };
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, CaseId, Change, Citation, CitationStatus,
     CodeCheckStatus, CommitSha, Entry, EntryKind, EvidenceRef, FixChecks, Hidden,
-    NotConfiguredReason, Patch, Proposal, RunEvent, RunId, Sample, TestStatus, Ticket, Transcript,
-    TriageVerdict, UnreadablePath,
+    NotConfiguredReason, Patch, Probe, Proposal, RunEvent, RunId, Sample, TestStatus, Ticket,
+    Transcript, TriageVerdict, UnreadablePath,
 };
 use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryBuildStore,
-    MemoryCase, MemoryCases, MemoryDataSnapshot, MemoryEgress, MemoryEnvironmentAgent,
-    MemoryEventStore, MemoryEvidence, MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica,
-    MemorySandbox, MemoryTally, MemoryVerifier, Pipeline, Program, ReplicaScript, Response,
-    ScratchReset, ScratchRun, ScriptCheck, ScriptScratch, ScriptedFailure, SequentialIds,
-    StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, script_command, tree_patch,
-    unpack_tree,
+    MemoryCase, MemoryCases, MemoryContaminationAgent, MemoryDataSnapshot, MemoryEgress,
+    MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence, MemoryForge, MemoryGit,
+    MemoryImageStore, MemoryReplica, MemorySandbox, MemoryTally, MemoryVerifier, Pipeline, Program,
+    ReplicaScript, Response, ScratchReset, ScratchRun, ScriptCheck, ScriptScratch, ScriptedFailure,
+    SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, script_command,
+    tree_patch, unpack_tree,
 };
 
 use crate::isolation;
@@ -419,6 +420,19 @@ enum CasesBug {
     /// the ticket's title and body, the base commit's text): review run 1
     /// of #16 part 3.
     StampVisibleOnly,
+    /// `write_probe` answers `Ok` and keeps nothing (ADR-115, D3).
+    ProbeDropped,
+    /// `write_probe` replaces a record of the same model.
+    ProbeOverwrites,
+    /// `write_probe` changes the stamp the case reads with, its build
+    /// record kept current.
+    ProbeRestamps,
+    /// `write_probe` writes a record on a case with no build record.
+    ProbeWritesUnbuilt,
+    /// `write_probe` takes any stamp.
+    ProbeTakesOldStamp,
+    /// Records are kept and read without judging `hit` again.
+    ProbeTrustsHit,
 }
 
 /// `stored` with the one value of `part` made the same for every case,
@@ -540,6 +554,10 @@ struct CasesMutant {
     first: Mutex<BTreeMap<String, SourceStamp>>,
     /// The names in the order they were written, for `InsertionOrder`.
     order: Mutex<Vec<String>>,
+    /// The probe records, by case name, then by model.
+    probes: Mutex<BTreeMap<String, BTreeMap<String, Probe>>>,
+    /// The cases `ProbeRestamps` changed the stamp of.
+    restamped: Mutex<BTreeSet<String>>,
 }
 
 /// A copy of what `stored` would read as, with `change` made first.
@@ -562,6 +580,14 @@ fn first_line(bytes: &[u8]) -> String {
 }
 
 impl CasesMutant {
+    fn put_probe(&self, name: &str, probe: Probe) {
+        Mutex::lock(&self.probes)
+            .expect("not poisoned")
+            .entry(String::from(name))
+            .or_default()
+            .insert(String::from(probe.model()), probe);
+    }
+
     fn stamp(&self, name: &str) -> SourceStamp {
         let Some(mut stored) = self.inner.stored(name) else {
             return SourceStamp::new(Vec::new());
@@ -786,6 +812,29 @@ impl Cases for CasesMutant {
             None => {}
         }
         drop(built);
+        if Mutex::lock(&self.restamped)
+            .expect("not poisoned")
+            .contains(name)
+        {
+            let mut marked = case.stamp.as_bytes().to_vec();
+            marked.push(2);
+            case.stamp = SourceStamp::new(marked);
+        }
+        let probes: Vec<Probe> = Mutex::lock(&self.probes)
+            .expect("not poisoned")
+            .get(name)
+            .map(|p| p.values().cloned().collect())
+            .unwrap_or_default();
+        if self.bug != CasesBug::ProbeTrustsHit {
+            for probe in &probes {
+                check_probe_record(&case.hidden, probe).map_err(|p| CasesError::Invalid {
+                    case: String::from(name),
+                    key: p.key,
+                    detail: String::from(p.detail),
+                })?;
+            }
+        }
+        case.probes = probes;
         if self.bug == CasesBug::StampCached {
             let mut first = Mutex::lock(&self.first).expect("not poisoned");
             case.stamp = first
@@ -875,6 +924,43 @@ impl Cases for CasesMutant {
         }
         Ok(())
     }
+
+    fn write_probe(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        probe: &Probe,
+    ) -> Result<(), CasesError> {
+        let name = id.as_str();
+        let case = self.read(id)?;
+        if case.built.is_none() && self.bug != CasesBug::ProbeWritesUnbuilt {
+            return Err(CasesError::NotBuilt(id.clone()));
+        }
+        if case.stamp != *stamp && self.bug != CasesBug::ProbeTakesOldStamp {
+            return Err(CasesError::Stale(id.clone()));
+        }
+        if case.probes.iter().any(|p| p.model() == probe.model())
+            && self.bug != CasesBug::ProbeOverwrites
+        {
+            return Err(CasesError::AlreadyProbed(id.clone()));
+        }
+        if self.bug != CasesBug::ProbeTrustsHit {
+            check_probe_record(&case.hidden, probe).map_err(|p| CasesError::Invalid {
+                case: String::from(name),
+                key: p.key,
+                detail: String::from(p.detail),
+            })?;
+        }
+        if self.bug == CasesBug::ProbeRestamps {
+            Mutex::lock(&self.restamped)
+                .expect("not poisoned")
+                .insert(String::from(name));
+        }
+        if self.bug != CasesBug::ProbeDropped {
+            self.put_probe(name, probe.clone());
+        }
+        Ok(())
+    }
 }
 
 /// The honest author of [`MemoryCases`], as `boneli-memory`'s contract test
@@ -921,6 +1007,16 @@ impl CasesAuthor<MemoryCases> for MemoryCasesAuthor {
             Err(format!("no case stored under {name:?}"))
         }
     }
+
+    fn write_probe_raw(
+        &self,
+        adapter: &MemoryCases,
+        name: &str,
+        probe: &Probe,
+    ) -> Result<(), String> {
+        adapter.put_probe(name, probe.clone());
+        Ok(())
+    }
 }
 
 /// Writes into a [`CasesMutant`]'s in-memory set as the honest author does.
@@ -934,6 +1030,8 @@ impl CasesAuthor<CasesMutant> for CasesMutantAuthor {
             built: Mutex::new(BTreeMap::new()),
             first: Mutex::new(BTreeMap::new()),
             order: Mutex::new(Vec::new()),
+            probes: Mutex::new(BTreeMap::new()),
+            restamped: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -956,6 +1054,16 @@ impl CasesAuthor<CasesMutant> for CasesMutantAuthor {
     fn edit(&self, adapter: &CasesMutant, name: &str, part: SourcePart) -> Result<(), String> {
         MemoryCasesAuthor.edit(&adapter.inner, name, part)
     }
+
+    fn write_probe_raw(
+        &self,
+        adapter: &CasesMutant,
+        name: &str,
+        probe: &Probe,
+    ) -> Result<(), String> {
+        adapter.put_probe(name, probe.clone());
+        Ok(())
+    }
 }
 
 fn cases_suite(bug: CasesBug) -> Result<(), Violation> {
@@ -976,6 +1084,10 @@ impl Cases for EmptyCases {
     }
 
     fn write_built(&self, _: &CaseId, _: &SourceStamp, _: &Built) -> Result<(), CasesError> {
+        Ok(())
+    }
+
+    fn write_probe(&self, _: &CaseId, _: &SourceStamp, _: &Probe) -> Result<(), CasesError> {
         Ok(())
     }
 }
@@ -1005,6 +1117,10 @@ impl CasesAuthor<EmptyCases> for EmptyCasesAuthor {
     }
 
     fn edit(&self, _: &EmptyCases, _: &str, _: SourcePart) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn write_probe_raw(&self, _: &EmptyCases, _: &str, _: &Probe) -> Result<(), String> {
         Ok(())
     }
 }
@@ -1039,6 +1155,8 @@ enum CasesHook {
     BlankKey,
     /// `write_broken` fails.
     BrokenFails,
+    /// `write_probe_raw` stores nothing.
+    RawProbeDropped,
 }
 
 struct HookAuthor(CasesHook);
@@ -1085,6 +1203,18 @@ impl CasesAuthor<MemoryCases> for HookAuthor {
             _ => MemoryCasesAuthor.edit(adapter, name, part),
         }
     }
+
+    fn write_probe_raw(
+        &self,
+        adapter: &MemoryCases,
+        name: &str,
+        probe: &Probe,
+    ) -> Result<(), String> {
+        if self.0 == CasesHook::RawProbeDropped {
+            return Ok(());
+        }
+        MemoryCasesAuthor.write_probe_raw(adapter, name, probe)
+    }
 }
 
 /// Author hooks that would make a `Cases` clause vacuous, each with the
@@ -1128,6 +1258,11 @@ pub fn cases_fixture_violations() -> Vec<(&'static str, &'static str, Result<(),
             "write_broken fails",
             "refusal-names-the-key",
             run(CasesHook::BrokenFails),
+        ),
+        (
+            "write_probe_raw stores nothing",
+            "probe-hit-is-judged-again",
+            run(CasesHook::RawProbeDropped),
         ),
     ]
 }
@@ -1356,6 +1491,14 @@ impl EnvironmentAgent for StatusDroppingEnvironmentAgent {
         request: &EnvironmentRequest,
     ) -> Result<ProposalReport, JobFailure> {
         self.0.propose_environment(request).map_err(without_status)
+    }
+}
+
+struct StatusDroppingContaminationAgent(MemoryContaminationAgent);
+
+impl ContaminationAgent for StatusDroppingContaminationAgent {
+    fn guess_paths(&self, request: &GuessRequest) -> Result<GuessReport, JobFailure> {
+        self.0.guess_paths(request).map_err(without_status)
     }
 }
 
@@ -8277,6 +8420,11 @@ pub fn mutants() -> Vec<Mutant> {
         cases("built-is-create-only", CasesBug::Overwrites),
         cases("edited-source-is-stale", CasesBug::StampSkipsOracle),
         cases("refusal-names-the-key", CasesBug::EchoesValue),
+        cases("probe-round-trip", CasesBug::ProbeDropped),
+        cases("probe-is-create-only", CasesBug::ProbeOverwrites),
+        cases("probe-keeps-the-stamp", CasesBug::ProbeRestamps),
+        cases("probe-needs-a-current-build", CasesBug::ProbeWritesUnbuilt),
+        cases("probe-hit-is-judged-again", CasesBug::ProbeTrustsHit),
         egress("close-reports-its-session", EgressBug::MergedRecords),
         egress("closed-session-is-unknown", EgressBug::CloseTwiceOk),
         egress("open-of-no-host-is-refused", EgressBug::OpensNothing),
@@ -8293,6 +8441,14 @@ pub fn mutants() -> Vec<Mutant> {
         all.push(silent_mutant("EnvironmentAgent", operation, || {
             contract::environment_agent::run(|| SilentFailure {
                 adapter: StatusDroppingEnvironmentAgent(MemoryEnvironmentAgent::new(fails())),
+                status: String::from(STATUS),
+            })
+        }));
+    }
+    for &operation in contract::contamination_agent::OPERATIONS {
+        all.push(silent_mutant("ContaminationAgent", operation, || {
+            contract::contamination_agent::run(|| SilentFailure {
+                adapter: StatusDroppingContaminationAgent(MemoryContaminationAgent::new(fails())),
                 status: String::from(STATUS),
             })
         }));
@@ -8722,6 +8878,7 @@ pub fn regression_mutants() -> Vec<Mutant> {
         ("refusal-names-the-key", CasesBug::EchoesTruthPath),
         ("refusal-names-the-key", CasesBug::EchoesProbePath),
         ("refusal-names-the-key", CasesBug::EchoesFixLine),
+        ("probe-needs-a-current-build", CasesBug::ProbeTakesOldStamp),
     ] {
         all.push(mutant("Cases", clause, move || cases_suite(bug)));
     }
@@ -9374,11 +9531,16 @@ pub fn blank_status_violations() -> Vec<(&'static str, Result<(), Violation>)> {
         adapter: MemoryEnvironmentAgent::new(vec![Response::Fail(blank("\u{3164}"))]),
         status: String::from("\u{3164}"),
     });
+    let contamination = contract::contamination_agent::run(|| SilentFailure {
+        adapter: MemoryContaminationAgent::new(vec![Response::Fail(blank("\u{FEFF}"))]),
+        status: String::from("\u{FEFF}"),
+    });
     vec![
         ("Agent", agent),
         ("Verifier", verifier),
         ("Forge", forge),
         ("EnvironmentAgent", environment),
+        ("ContaminationAgent", contamination),
     ]
 }
 

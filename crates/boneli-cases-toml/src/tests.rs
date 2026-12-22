@@ -13,9 +13,10 @@ use boneli_app::contract::cases::{
     Author, BROKEN, Broken, SourcePart, every_built, hidden_values, sample,
 };
 use boneli_app::{Built, Case, CaseText, Cases, CasesError, SourceStamp, contract};
-use boneli_domain::CaseId;
+use boneli_domain::{CaseId, Probe};
 
 use crate::case_file::{self, RESERVED};
+use crate::probe_file;
 use crate::{
     MAX_CASE_TOML, MAX_CHANGE, MAX_ORACLE, MAX_REPLICA, TEMP_TRIES, TomlCases, built_file,
 };
@@ -135,6 +136,14 @@ impl Cases for Fixture {
         built: &Built,
     ) -> Result<(), CasesError> {
         self.cases.write_built(id, stamp, built)
+    }
+    fn write_probe(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        probe: &Probe,
+    ) -> Result<(), CasesError> {
+        self.cases.write_probe(id, stamp, probe)
     }
 }
 
@@ -292,6 +301,18 @@ impl Author<Fixture> for TomlAuthor {
     /// file again.
     fn edit(&self, adapter: &Fixture, name: &str, part: SourcePart) -> Result<(), String> {
         edit_dir(&adapter.dir(name), part).map_err(|e| e.to_string())
+    }
+
+    /// Writes the record as `write_probe` names and renders it, with none of
+    /// its checks, as an operator's copy of a records directory would.
+    fn write_probe_raw(&self, adapter: &Fixture, name: &str, probe: &Probe) -> Result<(), String> {
+        let dir = adapter.dir(name).join(crate::PROBE_DIR);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        fs::write(
+            dir.join(probe_file::file_name(probe.model())),
+            probe_file::render(probe),
+        )
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -1511,8 +1532,8 @@ fn names_in_errors_are_escaped_and_bounded() {
 /// time.
 #[test]
 fn the_temporary_name_holds_16_random_bytes() {
-    let first = crate::temp_name().expect("random bytes");
-    let second = crate::temp_name().expect("random bytes");
+    let first = crate::temp_name(crate::TEMP_PREFIX).expect("random bytes");
+    let second = crate::temp_name(crate::TEMP_PREFIX).expect("random bytes");
     assert_ne!(first, second);
     for name in [first, second] {
         let digits = name.strip_prefix(crate::TEMP_PREFIX).expect("prefix");
@@ -2255,4 +2276,299 @@ fn quoted_strings_read_back() {
             "{text:?}"
         );
     }
+}
+
+// ------------------------------------------------------- probe records
+
+/// `case-1`, real, built: the case a probe record needs.
+fn built_one() -> (Fixture, Case) {
+    let (f, _) = one(true);
+    let stamp = f.read(&id("case-1")).expect("read").stamp;
+    f.write_built(&id("case-1"), &stamp, &built_of(0))
+        .expect("built");
+    let case = f.read(&id("case-1")).expect("read");
+    (f, case)
+}
+
+fn day() -> boneli_domain::Date {
+    boneli_domain::Date::parse("2027-04-01").expect("date")
+}
+
+fn probe(model: &str, paths: &[&str], hit: bool) -> Probe {
+    Probe::new(
+        model,
+        day(),
+        paths.iter().map(|p| String::from(*p)).collect(),
+        hit,
+    )
+    .expect("record")
+}
+
+fn probes_dir(f: &Fixture) -> PathBuf {
+    f.dir("case-1").join(crate::PROBE_DIR)
+}
+
+/// What `write_probe` writes reads back as itself (`render`, then
+/// `decode`, then through the port): a `"` in a path, a path outside
+/// ASCII, and the largest record the rules admit, a model of 128 bytes
+/// and five paths of 4,095 bytes, each of `"`, which TOML escapes, so it
+/// renders twice its bytes and stays under the 65,536-byte cap.
+#[test]
+fn probe_record_round_trip() {
+    let quoted = String::from("lib/\"quoted\".js");
+    let wide = format!("lib/{}", "\"".repeat(4_091));
+    let model = "\"".repeat(128);
+    let records = [
+        probe("model-x", &[&quoted, "lib/caf\u{e9}.js"], false),
+        Probe::new(&model, day(), vec![wide.clone(); 5], false).expect("largest"),
+    ];
+    for record in &records {
+        let text = crate::probe_file::render(record);
+        assert!(text.len() <= crate::MAX_PROBE_TOML, "{}", text.len());
+        assert_eq!(
+            crate::probe_file::decode(text.as_bytes()).as_ref(),
+            Ok(record)
+        );
+    }
+    assert!(crate::probe_file::render(&records[1]).len() > 40_000);
+    let (f, case) = built_one();
+    for record in &records {
+        f.write_probe(&id("case-1"), &case.stamp, record)
+            .expect("write_probe");
+    }
+    let mut got = f.read(&id("case-1")).expect("read").probes;
+    got.sort_by(|a, b| a.model().cmp(b.model()));
+    let mut want = records.to_vec();
+    want.sort_by(|a, b| a.model().cmp(b.model()));
+    assert_eq!(got, want);
+}
+
+/// A record file of exactly 65,536 bytes reads; one byte more is refused
+/// before it is parsed.
+#[test]
+fn probe_record_cap_holds_at_its_edge() {
+    let (f, case) = built_one();
+    let record = probe("model-x", &["lib/other.js"], false);
+    f.write_probe(&id("case-1"), &case.stamp, &record)
+        .expect("write_probe");
+    let path = probes_dir(&f).join(crate::probe_file::file_name("model-x"));
+    let mut bytes = fs::read(&path).expect("record");
+    let current = bytes.len();
+    bytes.extend(comment(crate::MAX_PROBE_TOML - current));
+    fs::write(&path, &bytes).expect("pad");
+    assert_eq!(f.read(&id("case-1")).expect("read").probes, [record]);
+    bytes.push(b' ');
+    fs::write(&path, &bytes).expect("pad");
+    assert_eq!(read_key(&f, "case-1").as_deref(), Some("probes"));
+}
+
+/// The rules of `probes/`: a name that is not the SHA-256 of its record's
+/// model, a name of no record's form, `probes` as a symbolic link or a
+/// file, an unknown key and a wrong `format` are refused, naming the key;
+/// 64 records read and a 65th is refused; a `.`-prefixed leftover of a
+/// write is skipped. (`probes` across a mount needs a mount namespace:
+/// `boneli-acceptance`'s `case::files::a_mount_inside_a_case_set_is_refused`.)
+#[test]
+fn probe_dir_rules() {
+    let (f, case) = built_one();
+    let dir = probes_dir(&f);
+    // A leftover temporary file and no record.
+    fs::create_dir(&dir).expect("probes");
+    fs::write(dir.join(".probe.toml.tmp-0123"), "not toml").expect("leftover");
+    assert_eq!(f.read(&id("case-1")).expect("read").probes, []);
+    // A record under another model's name.
+    let record = probe("model-x", &["lib/other.js"], false);
+    let wrong = dir.join(crate::probe_file::file_name("model-y"));
+    fs::write(&wrong, crate::probe_file::render(&record)).expect("record");
+    assert_eq!(read_key(&f, "case-1").as_deref(), Some("probes.model"));
+    fs::remove_file(&wrong).expect("remove");
+    // A name of no record's form, upper-case hex included.
+    for name in [
+        String::from("notes.txt"),
+        crate::probe_file::file_name("model-x").to_uppercase(),
+        format!("{}.toml.bak", "0".repeat(64)),
+    ] {
+        fs::write(dir.join(&name), "x").expect("foreign");
+        assert_eq!(read_key(&f, "case-1").as_deref(), Some("probes"), "{name}");
+        fs::remove_file(dir.join(&name)).expect("remove");
+    }
+    // An unknown key and a wrong format.
+    let right = dir.join(crate::probe_file::file_name("model-x"));
+    let text = crate::probe_file::render(&record);
+    for (bad, key) in [
+        (format!("{text}extra = 1\n"), "probes.extra"),
+        (text.replace("format = 1", "format = 2"), "probes.format"),
+        (text.replace("hit = false", "hit = \"no\""), "probes.hit"),
+        (
+            text.replace("probed_on = \"2027-04-01\"", "probed_on = \"2027-02-29\""),
+            "probes.probed_on",
+        ),
+    ] {
+        fs::write(&right, bad).expect("record");
+        assert_eq!(read_key(&f, "case-1").as_deref(), Some(key));
+    }
+    fs::remove_file(&right).expect("remove");
+    // 64 records read; a 65th is refused.
+    for k in 0..crate::MAX_PROBE_RECORDS {
+        let model = format!("model-{k}");
+        f.write_probe(
+            &id("case-1"),
+            &case.stamp,
+            &probe(&model, &["lib/other.js"], false),
+        )
+        .expect("write_probe");
+    }
+    assert_eq!(f.read(&id("case-1")).expect("read").probes.len(), 64);
+    let last = probe("model-64", &["lib/other.js"], false);
+    fs::write(
+        dir.join(crate::probe_file::file_name("model-64")),
+        crate::probe_file::render(&last),
+    )
+    .expect("65th");
+    assert_eq!(read_key(&f, "case-1").as_deref(), Some("probes"));
+    // `probes` as a file, then as a link to a directory of good records.
+    let kept = f.dir("kept-probes");
+    fs::rename(&dir, &kept).expect("move");
+    fs::remove_file(kept.join(crate::probe_file::file_name("model-64"))).expect("remove");
+    fs::write(&dir, "").expect("file");
+    assert_eq!(read_key(&f, "case-1").as_deref(), Some("probes"));
+    let got = f.write_probe(&id("case-1"), &case.stamp, &record);
+    assert!(
+        matches!(&got, Err(CasesError::Invalid { key, .. }) if key == "probes"),
+        "{got:?}"
+    );
+    fs::remove_file(&dir).expect("remove");
+    symlink(&kept, &dir).expect("link");
+    assert_eq!(read_key(&f, "case-1").as_deref(), Some("probes"));
+}
+
+/// `write_probe` makes `probes/` at mode 0700, leaves no temporary file,
+/// and keeps the case's sources and `built.toml` byte for byte.
+#[test]
+fn write_probe_leaves_the_case_alone() {
+    let (f, case) = built_one();
+    let before: Vec<(PathBuf, Vec<u8>)> = files_of(&f.dir("case-1"));
+    let record = probe("model-x", &["lib/other.js"], false);
+    f.write_probe(&id("case-1"), &case.stamp, &record)
+        .expect("write_probe");
+    let dir = probes_dir(&f);
+    assert_eq!(
+        fs::metadata(&dir).expect("probes").permissions().mode() & 0o777,
+        0o700
+    );
+    let names: Vec<String> = fs::read_dir(&dir)
+        .expect("list")
+        .map(|e| e.expect("entry").file_name().into_string().expect("name"))
+        .collect();
+    assert_eq!(names, [crate::probe_file::file_name("model-x")]);
+    let after: Vec<(PathBuf, Vec<u8>)> = files_of(&f.dir("case-1"))
+        .into_iter()
+        .filter(|(p, _)| !p.starts_with(&dir))
+        .collect();
+    assert_eq!(before, after);
+    assert_eq!(f.read(&id("case-1")).expect("read").stamp, case.stamp);
+}
+
+/// Every regular file beneath `dir` with its bytes, by path.
+fn files_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(next) = todo.pop() {
+        for entry in fs::read_dir(&next).expect("list") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                todo.push(path);
+            } else {
+                let bytes = fs::read(&path).expect("read");
+                out.push((path, bytes));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Two writers of one model at once: exactly one record, the other
+/// `AlreadyProbed`, whichever links first.
+#[test]
+fn racing_probe_writers_write_one_record() {
+    for _ in 0..20 {
+        let (f, case) = built_one();
+        let f = Arc::new(f);
+        let barrier = Arc::new(Barrier::new(2));
+        let writers: Vec<_> = [true, false]
+            .into_iter()
+            .map(|hit| {
+                let (f, barrier, stamp) =
+                    (Arc::clone(&f), Arc::clone(&barrier), case.stamp.clone());
+                let path = case.hidden.truth()[0].path().to_string();
+                std::thread::spawn(move || {
+                    let paths = if hit {
+                        path
+                    } else {
+                        String::from("lib/other.js")
+                    };
+                    let record = Probe::new("model-x", day(), vec![paths], hit).expect("record");
+                    barrier.wait();
+                    f.write_probe(&id("case-1"), &stamp, &record)
+                })
+            })
+            .collect();
+        let results: Vec<_> = writers
+            .into_iter()
+            .map(|w| w.join().expect("writer"))
+            .collect();
+        assert_eq!(
+            results.iter().filter(|r| r.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        assert!(
+            results
+                .iter()
+                .any(|r| *r == Err(CasesError::AlreadyProbed(id("case-1")))),
+            "{results:?}"
+        );
+        assert_eq!(f.read(&id("case-1")).expect("read").probes.len(), 1);
+        let names = fs::read_dir(probes_dir(&f)).expect("list").count();
+        assert_eq!(names, 1);
+    }
+}
+
+/// A stored hit that the current truth no longer gives: the record was
+/// written against one truth, then the truth was edited and the case
+/// built again; its read refuses the record, naming `probes.hit`.
+#[test]
+fn stale_probe_judgement_refused() {
+    let (f, case) = built_one();
+    let truth = case.hidden.truth()[0].path().to_string();
+    let record = probe("model-x", &[&truth], true);
+    f.write_probe(&id("case-1"), &case.stamp, &record)
+        .expect("write_probe");
+    let dir = f.dir("case-1");
+    fs::remove_file(dir.join("built.toml")).expect("unbuild");
+    let toml = fs::read_to_string(dir.join("case.toml")).expect("case.toml");
+    let moved = format!("{truth}.moved");
+    assert!(
+        toml.contains(&format!("\"{truth}\"")),
+        "the truth path is written once"
+    );
+    fs::write(
+        dir.join("case.toml"),
+        toml.replace(&format!("\"{truth}\""), &format!("\"{moved}\"")),
+    )
+    .expect("edit");
+    let got = f.read(&id("case-1"));
+    assert!(
+        matches!(&got, Err(CasesError::Invalid { key, .. }) if key == "probes.hit"),
+        "{got:?}"
+    );
+    // A record whose paths still give its judgement reads.
+    fs::remove_file(probes_dir(&f).join(crate::probe_file::file_name("model-x"))).expect("rm");
+    fs::write(
+        probes_dir(&f).join(crate::probe_file::file_name("model-x")),
+        crate::probe_file::render(&probe("model-x", &[&truth], false)),
+    )
+    .expect("miss");
+    assert_eq!(f.read(&id("case-1")).expect("read").probes.len(), 1);
 }

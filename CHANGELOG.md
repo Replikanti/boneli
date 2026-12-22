@@ -3836,6 +3836,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for the pair (https URL of visible ASCII up to 2,048 bytes, a commit of
   40 digits), which `boneli onboard` also applies to `--repository` and
   `--commit`, so a 64-digit commit is refused at the flags.
+- The contamination probe, part 1 (#360, ADR-115 proposed), with no
+  model yet: `boneli_domain::judge_guess` judges a guess of at most 5
+  paths of at most 4,095 bytes against a case's truth as a hit, a miss or
+  a refusal (no paths, too many, a path the citation rule or the edge,
+  control and line-suffix rules refuse), and a refusal writes no record;
+  the job port `ContaminationAgent` (`guess_paths`, the ticket alone
+  under the key `CASE-1`) with its contract suite and
+  `MemoryContaminationAgent`; `Cases::write_probe` and `Case::probes`,
+  records the program writes outside the stamp, create-only per model,
+  judged again against the current truth on every read
+  (`check_probe_record`, `probes.hit`), with five contract clauses and a
+  mutant each, `CasesError::NotBuilt` and `AlreadyProbed`;
+  `boneli-cases-toml` keeps them as `probes/<SHA-256 of the model>.toml`
+  (65,536 bytes per record, 64 records per case); the use case
+  `ProbeCases` (built, current cases only, a cap per job and per set,
+  counts-only `ProbeReport::render`); `RunBench` reads the written records
+  beside the author's. `docs/cases.md`, "Records the program writes".
 
 ### Changed
 
