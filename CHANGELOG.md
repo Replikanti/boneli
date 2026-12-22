@@ -4525,6 +4525,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The onboarding benchmark's screen listing (#15, ADR-078 D10):
+  `list_pool` read the query's `total_count` once and held the slices'
+  union against it after every reread, so a pool that moved while it was
+  listed (a repository pushed, or crossing the stars floor, during the
+  minutes the slices take) could never be listed: the slices followed
+  the pool and the run stopped after 3 rereads. Each reread round now
+  reads the whole count again before the slices' counts, and a pool is
+  taken only when the union equals the count of that round; a pool that
+  keeps moving still stops the run after 3 rounds, and a slice that
+  grows over 1,000 still stops it at once.
 - The onboarding benchmark's agent pod (#15, ADR-078 D6 and D7):
   `bench::row` ran the environment job in the env builder fixture's pod,
   whose workspace of 64 MiB and 10,000 inodes holds neither public row's
