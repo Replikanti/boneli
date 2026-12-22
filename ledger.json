@@ -3345,7 +3345,7 @@
    "title": "Gates: links the checkout does not hold (sealed dependency folders, links the open adds) can lead a base link back unseen",
    "epic": null,
    "order": 131,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "6a2379c6",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3354,7 +3354,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-22T22:44:58+00:00",
+   "updated_at": "2026-12-22T23:59:48+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T11:54:16+00:00",
-   "issue": 338,
-   "from": "pr-review",
-   "to": "done",
-   "by": "827ff39a",
-   "note": "4 PRs (#406, #413, #416, #422), ADR-114 accepted after the live run"
-  },
-  {
    "at": "2026-12-22T11:54:20+00:00",
    "issue": 359,
    "from": "blocked",
@@ -4804,6 +4796,14 @@
    "to": "pr-review",
    "by": "3199736c",
    "note": "review run 1 of 3: 3 findings, fix round running; mutants, probe, cost table, QA wait for #15's 'bench done'"
+  },
+  {
+   "at": "2026-12-22T23:59:48+00:00",
+   "issue": 321,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "6a2379c6",
+   "note": null
   }
  ],
  "open": [
@@ -4834,7 +4834,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T23:46:11+00:00",
+ "updated_at": "2026-12-22T23:59:48+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
