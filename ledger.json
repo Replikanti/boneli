@@ -3823,7 +3823,7 @@
    "title": "Contamination probe job for benchmark cases",
    "epic": 25,
    "order": 150,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "90a0b212",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3832,7 +3832,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-21T19:52:39+00:00",
+   "updated_at": "2026-12-22T01:18:04+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4359,14 +4359,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-21T01:16:24+00:00",
-   "issue": 398,
-   "from": "pr-review",
-   "to": "done",
-   "by": "9d5873ef",
-   "note": null
-  },
-  {
    "at": "2026-12-21T02:42:49+00:00",
    "issue": 16,
    "from": "pr-review",
@@ -4757,6 +4749,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-22T01:18:04+00:00",
+   "issue": 360,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "90a0b212",
+   "note": null
   }
  ],
  "open": [
@@ -4793,7 +4793,7 @@
   418
  ],
  "xopen": [],
- "updated_at": "2026-12-22T00:58:07+00:00",
+ "updated_at": "2026-12-22T01:18:04+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
