@@ -4535,6 +4535,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   taken only when the union equals the count of that round; a pool that
   keeps moving still stops the run after 3 rounds, and a slice that
   grows over 1,000 still stops it at once.
+- `boneli-acceptance` unit test
+  `starvation::witness::tests::witness_records_units_and_stops_on_drop`
+  (#326) no longer fails on a loaded host. It asked for 10 whole units in
+  a calibration of 1 s, a guess about the host: with 24 busy loops beside
+  it under a CPU quota of 300 %, 14 of 60 runs got 4 to 9. It now
+  calibrates until the witness has recorded the units it needs, and
+  judges the drop by the thread being gone instead of by 200 ms.
+  `a_rest_ends_at_the_stop_flag` likewise asks that the drop returns
+  before the rest it cuts would have ended, not within 1.2 s. 0 of 60
+  runs failed under the same load, interleaved with the 60 above.
+  Test-only.
 - The onboarding benchmark's agent pod (#15, ADR-078 D6 and D7):
   `bench::row` ran the environment job in the env builder fixture's pod,
   whose workspace of 64 MiB and 10,000 inodes holds neither public row's

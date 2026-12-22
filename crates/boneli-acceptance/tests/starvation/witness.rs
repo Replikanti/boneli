@@ -145,8 +145,13 @@ impl Witness {
     /// [`Self::calibrate`] over `window`; once only, later calls change
     /// nothing.
     pub fn calibrate_for(&self, window: Duration) {
+        self.calibrate_while(|| std::thread::sleep(window));
+    }
+
+    /// Takes w0 from the units wholly inside the time `wait` takes.
+    fn calibrate_while(&self, wait: impl FnOnce()) {
         let from = Instant::now();
-        std::thread::sleep(window);
+        wait();
         let to = Instant::now();
         let units = self.units_now();
         let w0 = reference(&units, from, to);
@@ -164,7 +169,7 @@ impl Witness {
             ),
             None => println!(
                 "data acceptance: at size: the witness is uncalibrated: {n} units in {:.0} s",
-                window.as_secs_f64()
+                (to - from).as_secs_f64()
             ),
         }
     }
@@ -219,13 +224,23 @@ impl Drop for Witness {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{WITNESS_MIN_UNITS, WITNESS_REST, WITNESS_REST_MAX};
     use super::*;
 
-    /// Waits up to 5 s for `done`.
+    /// How long [`until`] waits before it takes the witness for broken:
+    /// 75 s. A unit of up to 1.25 s rests at most [`WITNESS_REST_MAX`], so
+    /// a live witness records the 12 units a test here needs at most
+    /// within it. It only decides how soon a broken witness fails: no
+    /// passing run waits for it.
+    fn hang_guard() -> Duration {
+        (WITNESS_REST_MAX + WITNESS_REST_MAX / WITNESS_REST) * 12
+    }
+
+    /// Waits up to [`hang_guard`] for `done`.
     fn until(done: impl Fn() -> bool) -> bool {
         let started = Instant::now();
         while !done() {
-            if started.elapsed() > Duration::from_secs(5) {
+            if started.elapsed() > hang_guard() {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -235,19 +250,32 @@ mod tests {
 
     #[test]
     fn witness_records_units_and_stops_on_drop() {
-        let witness = Witness::start(|| {
-            std::thread::sleep(Duration::from_millis(2));
-            Ok(())
+        // The thread's closure holds the second reference while it runs.
+        let alive = Arc::new(());
+        let witness = Witness::start({
+            let alive = Arc::clone(&alive);
+            move || {
+                let _alive = &alive;
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(())
+            }
         });
+        // The calibration ends with the units it needs, not after a time:
+        // a starved host only makes it longer (#326). One unit more than
+        // the minimum, for the first may have started before the window.
+        let need = usize::try_from(WITNESS_MIN_UNITS).expect("a small count") + 1;
         let from = Instant::now();
-        witness.calibrate_for(Duration::from_secs(1));
+        witness.calibrate_while(|| {
+            let first = witness.units();
+            assert!(
+                until(|| witness.units() >= first + need),
+                "{} of {need} units in {:?}",
+                witness.units() - first,
+                hang_guard()
+            );
+        });
         let to = Instant::now();
         let units = witness.units_now();
-        let whole: Vec<&Unit> = units
-            .iter()
-            .filter(|u| u.start >= from && u.end <= to)
-            .collect();
-        assert!(whole.len() >= 10, "{} units in 1 s", whole.len());
         let w0 = witness.reference().expect("calibrated");
         assert!(w0 >= Duration::from_millis(2), "{w0:?}");
         // Each rest is at least 4 units.
@@ -265,26 +293,54 @@ mod tests {
         // A second calibration changes nothing.
         witness.calibrate_for(Duration::ZERO);
         assert_eq!(witness.reference(), Some(w0));
-        let started = Instant::now();
+        // The drop joins the thread, so its closure is gone.
+        assert_eq!(Arc::strong_count(&alive), 2);
         drop(witness);
-        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(Arc::strong_count(&alive), 1, "the thread outlived the drop");
+    }
+
+    #[test]
+    fn calibrate_for_measures_during_its_window() {
+        // A window that is slept but not measured never holds a unit. The
+        // window doubles, each on a fresh witness, so a starved host only
+        // takes more rounds.
+        let started = Instant::now();
+        let mut window = Duration::from_millis(200);
+        loop {
+            let witness = Witness::start(|| {
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(())
+            });
+            witness.calibrate_for(window);
+            if witness.reference().is_some() {
+                break;
+            }
+            assert!(
+                started.elapsed() < hang_guard(),
+                "no reference from a window of {window:?}"
+            );
+            window *= 2;
+        }
     }
 
     #[test]
     fn a_rest_ends_at_the_stop_flag() {
         // A unit of 600 ms rests 2.4 s; dropped during it, the witness
-        // looks at the stop flag every 100 ms.
+        // looks at the stop flag every 100 ms, so the drop returns before
+        // the rest would have ended. One that slept it out cannot.
         let witness = Witness::start(|| {
             std::thread::sleep(Duration::from_millis(600));
             Ok(())
         });
-        assert!(until(|| witness.units() == 1));
-        let started = Instant::now();
+        assert!(until(|| witness.units() >= 1));
+        let last = *witness.units_now().last().expect("a unit");
+        let rest_over = last.end + rest(last.end - last.start);
         drop(witness);
+        let now = Instant::now();
         assert!(
-            started.elapsed() < Duration::from_millis(1_200),
-            "{:?}",
-            started.elapsed()
+            now < rest_over,
+            "the drop returned {:?} after the rest's end",
+            now - rest_over
         );
     }
 
@@ -322,7 +378,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(300));
             Ok(())
         });
+        let started = Instant::now();
         witness.calibrate_for(Duration::from_millis(200));
+        assert!(started.elapsed() >= Duration::from_millis(200));
         assert_eq!(witness.reference(), None);
         assert!(until(|| witness.units() >= 1));
         let now = Instant::now();
