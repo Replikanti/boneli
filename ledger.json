@@ -4133,16 +4133,16 @@
    "title": "fix(gates): a reproduction failing through an execa child on a missing file must not read as an assertion",
    "epic": null,
    "order": 163,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "93d752c5",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-22T14:33:50+00:00",
+   "pr": 428,
+   "note": "PR #428 open",
+   "updated_at": "2026-12-22T15:20:39+00:00",
    "priority": "P2",
    "size": "?",
    "deps": [
@@ -4405,14 +4405,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T00:54:47+00:00",
-   "issue": 417,
-   "from": "ready",
-   "to": "claimed",
-   "by": "6d7e720f",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-22T00:56:12+00:00",
    "issue": 417,
@@ -4804,6 +4796,14 @@
    "to": "implementing",
    "by": "43009c1c",
    "note": null
+  },
+  {
+   "at": "2026-12-22T15:20:39+00:00",
+   "issue": 396,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #428 open"
   }
  ],
  "open": [
@@ -4837,7 +4837,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T15:03:54+00:00",
+ "updated_at": "2026-12-22T15:20:39+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
