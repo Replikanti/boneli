@@ -300,6 +300,30 @@ mod tests {
     }
 
     #[test]
+    fn calibrate_for_measures_during_its_window() {
+        // A window that is slept but not measured never holds a unit. The
+        // window doubles, each on a fresh witness, so a starved host only
+        // takes more rounds.
+        let started = Instant::now();
+        let mut window = Duration::from_millis(200);
+        loop {
+            let witness = Witness::start(|| {
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(())
+            });
+            witness.calibrate_for(window);
+            if witness.reference().is_some() {
+                break;
+            }
+            assert!(
+                started.elapsed() < hang_guard(),
+                "no reference from a window of {window:?}"
+            );
+            window *= 2;
+        }
+    }
+
+    #[test]
     fn a_rest_ends_at_the_stop_flag() {
         // A unit of 600 ms rests 2.4 s; dropped during it, the witness
         // looks at the stop flag every 100 ms, so the drop returns before
