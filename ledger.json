@@ -3345,7 +3345,7 @@
    "title": "Gates: links the checkout does not hold (sealed dependency folders, links the open adds) can lead a base link back unseen",
    "epic": null,
    "order": 131,
-   "state": "claimed",
+   "state": "stopped",
    "owner": "6a2379c6",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3353,8 +3353,8 @@
    "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-22T16:14:11+00:00",
+   "note": "scout RESCOPE: LARGE, two sub-cases (links in sealed dependency layers; links the open adds); operator decides: one issue with the planner choosing the PR split, or two issues",
+   "updated_at": "2026-12-22T16:15:31+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T02:56:58+00:00",
-   "issue": 360,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "90a0b212",
-   "note": null
-  },
-  {
    "at": "2026-12-22T03:41:53+00:00",
    "issue": 339,
    "from": "pr-review",
@@ -4804,6 +4796,14 @@
    "to": "claimed",
    "by": "6a2379c6",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-22T16:15:31+00:00",
+   "issue": 321,
+   "from": "claimed",
+   "to": "stopped",
+   "by": "6a2379c6",
+   "note": "scout RESCOPE: LARGE, two sub-cases (links in sealed dependency layers; links the open adds); operator decides: one issue with the planner choosing the PR split, or two issues"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T16:14:38+00:00",
+ "updated_at": "2026-12-22T16:15:31+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
