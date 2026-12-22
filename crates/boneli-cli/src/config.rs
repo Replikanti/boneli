@@ -28,6 +28,7 @@ use boneli_forge_github::{ClientId, GitHubRepository, MAX_CLIENT_ID, base_branch
 use boneli_http::Target;
 use boneli_oci::CACHE_BUDGET_BYTES;
 use boneli_private_dir::check_ancestor_dirs;
+use boneli_replica_toml::LoadPolicy;
 use boneli_sandbox_linux::{
     DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides,
 };
@@ -38,8 +39,11 @@ use crate::log::escaped;
 use crate::places::{Mounts, Place};
 use crate::trust::{ROOTS, RootName};
 
+mod agent_policy;
 mod image_policy;
 
+pub(crate) use agent_policy::agent_pins;
+pub use agent_policy::{BuilderJob, BuilderPod, EnvBuilderKeys};
 pub use image_policy::{Asked, ImagePolicy, Rule, TrustKeys};
 
 /// The largest configuration file, 1 MiB: 1,000 image policy rules of about
@@ -82,6 +86,12 @@ pub struct Config {
     pub claude_code: Option<ClaudeCode>,
     /// `[replica] user`: the uid of every replica pod (ADR-058, D9).
     pub replica_user: u32,
+    /// `[replica.agent]`: what a configuration an agent wrote may name,
+    /// absent when the file has no such table (ADR-112, D2).
+    pub replica_agent: Option<LoadPolicy>,
+    /// `[env_builder]`, absent when the file has no such table (ADR-112,
+    /// D2).
+    pub env_builder: Option<EnvBuilderKeys>,
     /// `[debug]`, absent when the file has no such table (ADR-114, D1).
     pub debug: Option<DebugKeys>,
     /// `[forge.github]`, absent when the file has no such table (ADR-114,
@@ -448,7 +458,16 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
     egress.done();
 
     let claude_code = claude_code(&mut top);
-    let replica_user = replica_user(&mut top);
+    let (replica_user, replica_agent) = replica(&mut top);
+    // The store's pins of the agent's images, from the same list: a
+    // problem here needs nothing but the file (ADR-112, D2).
+    if let (Some(policy), Some(Some(agent))) = (&policy, &replica_agent)
+        && let Err(problems) = agent_pins(policy, agent.images())
+    {
+        top.problems.borrow_mut().extend(problems);
+    }
+    let env_builder =
+        agent_policy::env_builder(&mut top, replica_agent.as_ref().map(Option::as_ref));
     let debug = debug(&mut top);
     let forge = forge(&mut top);
     let (trust, trust_base) = trust(&mut top);
@@ -503,6 +522,8 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
         trust: trust?,
         claude_code: claude_code?,
         replica_user: replica_user?,
+        replica_agent: replica_agent?,
+        env_builder: env_builder?,
         debug: debug?,
         forge: forge?,
     })
@@ -777,8 +798,9 @@ fn claude_code(top: &mut Keys<'_>) -> Option<Option<ClaudeCode>> {
     }))
 }
 
-/// `[replica]`: `user`, [`DEFAULT_REPLICA_USER`] when absent.
-fn replica_user(top: &mut Keys<'_>) -> Option<u32> {
+/// `[replica]`: `user`, [`DEFAULT_REPLICA_USER`] when absent, and the
+/// table `agent` ([`agent_policy::replica_agent`]).
+fn replica(top: &mut Keys<'_>) -> (Option<u32>, Option<Option<LoadPolicy>>) {
     let mut keys = top.section("replica");
     let user = match keys.integer("user") {
         None => Some(DEFAULT_REPLICA_USER),
@@ -795,8 +817,9 @@ fn replica_user(top: &mut Keys<'_>) -> Option<u32> {
             }
         },
     };
+    let agent = agent_policy::replica_agent(&mut keys);
     keys.done();
-    user
+    (user, agent)
 }
 
 /// `[trust]`: `None` inside when a key of it has a problem, and `Some(None)`
@@ -1015,6 +1038,13 @@ fn directories(
 }
 
 impl Config {
+    /// The loader's policy for a configuration an agent wrote:
+    /// `[replica.agent]`, or `LoadPolicy::default()`, which refuses every
+    /// one, when the file has none (ADR-112, D2).
+    pub fn load_policy(&self) -> LoadPolicy {
+        self.replica_agent.clone().unwrap_or_default()
+    }
+
     /// The check of [`apart`] again, on the directories as they are now,
     /// each problem as loading the file gives it, joined by `"; "`: the
     /// refresh runs it before each root, since a bind mount made after the

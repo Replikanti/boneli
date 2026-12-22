@@ -17,16 +17,18 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use boneli_app::{CatalogueImage, ImageOrigin};
 use boneli_https::{MAX_PUBLIC_KEY_PEM_LEN, PublicKey};
 use boneli_oci::{
-    AgentExemption, PolicyRule, Registry, RepoScope, Repository, Requirement, SignaturePolicy,
+    AgentExemption, Decision, PolicyRule, Registry, RepoScope, Repository, Requirement,
+    SignaturePolicy,
 };
 use boneli_sigstore::{
     COSIGN_SIGN_PREDICATE, CertificateClaims, ClaimMatch, Claims, ConfigError as TrustError,
     Identity, MAX_TRUSTED_ROOT_BYTES, Material, SanRule, Trust as ImageTrust, TrustedRoot,
 };
 
-use super::{Keys, Trust, read_operator_file};
+use super::{Keys, Trust, agent_pins, read_operator_file};
 use crate::trust::{ROOTS, RootName, check_apart};
 
 /// Docker Hub's name in an image reference.
@@ -118,7 +120,18 @@ impl ImagePolicy {
     /// `<trust.base>/<root>/trusted_root.json`, its trusted root, and
     /// builds it through the libraries. Every problem is told, each with
     /// its key; a file that is missing is one.
-    pub fn build(&self, trust: Option<&Trust>) -> Result<SignaturePolicy, String> {
+    ///
+    /// With `agent`, the images of `[replica.agent]`, the policy pins each
+    /// one ([`agent_pins`]) and pulls only pinned agent images (ADR-112,
+    /// D3). An image the policy would refuse to an agent all the same (no
+    /// `Required` rule and no agent exemption covers it) is a problem
+    /// here, at the start, and not at the first pull of every build that
+    /// names it.
+    pub fn build(
+        &self,
+        trust: Option<&Trust>,
+        agent: Option<&[CatalogueImage]>,
+    ) -> Result<SignaturePolicy, String> {
         let mut problems = Vec::new();
         let roots = self.trusted_roots(trust, &mut problems);
         let trusts: Vec<Option<Arc<ImageTrust>>> = self
@@ -153,9 +166,50 @@ impl ImagePolicy {
                 })
             })
             .collect::<Result<_, String>>()?;
-        SignaturePolicy::new(requirement(self.default)?, rules)
+        let policy = SignaturePolicy::new(requirement(self.default)?, rules)
             .and_then(|policy| policy.with_agent_exemptions(self.agent_exemptions.clone()))
-            .map_err(|e| format!("images.signatures: {e}"))
+            .map_err(|e| format!("images.signatures: {e}"))?;
+        let Some(images) = agent else {
+            return Ok(policy);
+        };
+        let pins = agent_pins(self, images).map_err(|problems| problems.join("; "))?;
+        let refused: Vec<String> = pins
+            .iter()
+            .enumerate()
+            .filter(|(_, pin)| {
+                Repository::parse(&pin.repository).is_ok_and(|repository| {
+                    matches!(
+                        policy.decide(&pin.registry, &repository, ImageOrigin::Agent),
+                        Decision::Refused
+                    )
+                })
+            })
+            .map(|(n, pin)| {
+                format!(
+                    "replica.agent.images[{n}] ({}/{}) is covered by no required rule of \
+                     images.signatures and no agent exemption, so every agent pull of it would \
+                     be refused",
+                    pin.registry, pin.repository
+                )
+            })
+            .collect();
+        if !refused.is_empty() {
+            return Err(refused.join("; "));
+        }
+        policy
+            .with_agent_pins(pins)
+            .map(SignaturePolicy::with_pinned_agent_images_only)
+            .map_err(|e| format!("replica.agent.images: {e}"))
+    }
+
+    /// The image store's pins of `images` (`[replica.agent]`), as the
+    /// `images.policy` log line names them: `registry/repository@digest`.
+    pub fn agent_pin_names(&self, images: &[CatalogueImage]) -> Vec<String> {
+        agent_pins(self, images)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| format!("{}/{}@{}", p.registry, p.repository, p.digest))
+            .collect()
     }
 
     /// Each trusted root a trust names, read once. Before the first is

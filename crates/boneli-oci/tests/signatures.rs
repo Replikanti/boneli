@@ -4029,6 +4029,195 @@ fn pinned_pull_refetches_a_corrupted_document() {
 }
 
 // ---------------------------------------------------------------------
+// Pinned agent images only (ADR-112, D3)
+// ---------------------------------------------------------------------
+
+/// `policy` in the mode that pulls only pinned agent images.
+fn pinned_only(policy: SignaturePolicy) -> SignaturePolicy {
+    policy.with_pinned_agent_images_only()
+}
+
+/// The detail of an agent reference the mode refuses.
+fn pinned_only_refusal(registry: &str, repository: &str) -> String {
+    format!(
+        "signature policy: {registry}/{repository} at this digest was chosen by the agent and is \
+         not one of the operator's agent pins, and only pinned agent images are pulled"
+    )
+}
+
+/// `library/app` and `library/python`, both under an index.
+fn app_and_python_hub() -> (Hub, Pushed, Pushed) {
+    let (mut hub, app) = app_hub();
+    let python = push(
+        &mut hub,
+        "library/python",
+        &[Layer::file("etc/python", b"python\n")],
+        "",
+    );
+    (hub, app, python)
+}
+
+/// Under the mode an agent's reference is pulled only when exactly its
+/// registry, repository and digest are pinned. The pinned one passes as
+/// under D15; an unpinned digest of the pinned repository, another
+/// repository the Docker Official Images exemption covers, and the pinned
+/// repository and digest on another registry that has an exemption of
+/// its own are refused before any request, cold and again after the
+/// operator pulled each. Without the mode the same exemption lets the
+/// unlisted image through: the mode is what refuses it.
+#[test]
+fn pinned_only_refuses_an_unpinned_agent_pull() {
+    let ghcr = || {
+        Registry::new(
+            "ghcr.io",
+            "ghcr.io",
+            &["ghcr.io"],
+            &[".githubusercontent.com"],
+        )
+        .expect("registry")
+    };
+    let policy = |mode: bool, pinned: &str| {
+        let policy = pinning(
+            exempting(
+                SignaturePolicy::off(),
+                vec![
+                    AgentExemption::docker_official_images(),
+                    exemption("ghcr.io", "library/"),
+                ],
+            ),
+            vec![pin("docker.io", REPO, pinned)],
+        );
+        if mode { pinned_only(policy) } else { policy }
+    };
+    let (hub, app, python) = app_and_python_hub();
+    let fake = hub_fake(hub);
+    let tmp = TempDir::new("pinned-only");
+    let mut config = config_with(&fake, policy(true, &app.index));
+    config.registries.push(ghcr());
+    let store = OciImageStore::open(&tmp.path().join("store"), config).expect("open");
+    let pinned = store
+        .pull(&agent_ref(REPO, &app.index))
+        .expect("the pinned image");
+    assert_eq!(pinned.rootfs.as_str(), app.manifest);
+    assert_eq!(pinned.exemption, recorded("docker.io", "library/"));
+    let ghcr_name = format!("ghcr.io/{REPO}");
+    let unpinned = [
+        (REPO, app.manifest.as_str(), "docker.io", REPO),
+        (
+            "library/python",
+            python.index.as_str(),
+            "docker.io",
+            "library/python",
+        ),
+        (ghcr_name.as_str(), app.index.as_str(), "ghcr.io", REPO),
+    ];
+    for warm in [false, true] {
+        for (name, digest, registry, repository) in unpinned {
+            let (seen, dials) = (fake.seen().len(), fake.dials().len());
+            assert_eq!(
+                store.pull(&agent_ref(name, digest)).map(|_| ()),
+                Err(ImageError::Failed {
+                    detail: pinned_only_refusal(registry, repository)
+                }),
+                "{name}@{digest} warm={warm}"
+            );
+            nothing_new(&fake, seen, dials, name);
+        }
+        if !warm {
+            store
+                .pull(&image_ref(REPO, &app.manifest))
+                .expect("the operator's manifest");
+            store
+                .pull(&image_ref("library/python", &python.index))
+                .expect("the operator's python");
+        }
+    }
+    // The control: without the mode the exemption admits the unlisted
+    // image, from the registry.
+    let (hub, app, python) = app_and_python_hub();
+    let fake = hub_fake(hub);
+    let tmp = TempDir::new("pinned-only-off");
+    let mut config = config_with(&fake, policy(false, &app.index));
+    config.registries.push(ghcr());
+    let store = OciImageStore::open(&tmp.path().join("store"), config).expect("open");
+    let got = store
+        .pull(&agent_ref("library/python", &python.index))
+        .expect("exempted without the mode");
+    assert_eq!(got.exemption, recorded("docker.io", "library/"));
+    assert!(!fake.seen().is_empty());
+}
+
+/// The mode reads the agent's references only: the operator's pulls,
+/// pinned or not, send exactly the requests of #7, byte for byte, with no
+/// pin at all and with pins of other images.
+#[test]
+fn pinned_only_ignores_operator_pulls() {
+    let other = format!("sha256:{}", "ab".repeat(32));
+    for pins in [Vec::new(), vec![pin("docker.io", "library/node", &other)]] {
+        let log =
+            logged_pulls(|fake| config_with(fake, pinned_only(pinning(official(), pins.clone()))));
+        assert_eq!(log, POLICY_OFF_REQUESTS, "{pins:?}");
+    }
+}
+
+/// With the mode and no pin, every agent reference is refused before any
+/// request: one the Docker Official Images exemption covers, and a signed
+/// one a `Required` rule would check.
+#[test]
+fn pinned_only_without_pins_refuses_every_agent_pull() {
+    for (signed, policy) in [(false, official()), (true, trusted())] {
+        let (mut hub, pushed) = app_hub();
+        if signed {
+            sign(&mut hub, "legacy", &signer(), &pushed.index, &pushed.index);
+        }
+        let fake = hub_fake(hub);
+        let tmp = TempDir::new("pinned-only-no-pins");
+        let store = open_with(&tmp.path().join("store"), &fake, pinned_only(policy));
+        let got = store.pull(&agent_ref(REPO, &pushed.index));
+        refused_unseen(&fake, got, &pinned_only_refusal("docker.io", REPO));
+        store_empty(&tmp);
+    }
+}
+
+/// A pin admits nothing under the mode either: with no exemption and no
+/// `Required` rule the pinned agent reference is refused before any
+/// request, as without the mode, and a pinned signed image under a
+/// `Required` rule is still checked: a signature of another key refuses
+/// it before any layer, the trusted one lets it through.
+#[test]
+fn pinned_only_keeps_the_admission_of_pinned_images() {
+    let (hub, pushed) = app_hub();
+    let fake = hub_fake(hub);
+    let tmp = TempDir::new("pinned-only-admission");
+    let policy = pinned_only(pinning(
+        SignaturePolicy::off(),
+        vec![pin("docker.io", REPO, &pushed.index)],
+    ));
+    let store = open_with(&tmp.path().join("store"), &fake, policy);
+    let got = store.pull(&agent_ref(REPO, &pushed.index));
+    refused_unseen(&fake, got, &agent_refusal("docker.io", REPO));
+    for (by, passes) in [(other(), false), (signer(), true)] {
+        let (mut hub, pushed) = app_hub();
+        sign(&mut hub, "legacy", &by, &pushed.index, &pushed.index);
+        let fake = hub_fake(hub);
+        let tmp = TempDir::new("pinned-only-required");
+        let policy = pinned_only(pinning(
+            trusted(),
+            vec![pin("docker.io", REPO, &pushed.index)],
+        ));
+        let store = open_with(&tmp.path().join("store"), &fake, policy);
+        let got = store
+            .pull(&agent_ref(REPO, &pushed.index))
+            .map(|r| r.rootfs.as_str().to_owned());
+        if passes {
+            passed(got, &pushed);
+        } else {
+            refused_before_layers(&fake, &pushed, &tmp, got);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // SLSA provenance v0.2 in cosign `.att` (ADR-036)
 // ---------------------------------------------------------------------
 

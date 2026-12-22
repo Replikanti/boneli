@@ -179,6 +179,92 @@ The crate is on the always-review list: it reads pod-written bytes in
 the runner, and its `complete` mark is what refuses a configuration that
 runs tests again; a missed mark is a false `Ready` (#339 STOP 1).
 
+### D2. The operator's settings: `[replica.agent]` and `[env_builder]`
+
+Two tables of the configuration file (`docs/cli.md`, "The onboarding
+policy") hold what ADR-072 left to the operator: what a replica
+configuration an agent wrote may name (D2 there, `LoadPolicy`) and what
+one build may spend (D7 there, `BuildBudget`, and the environment job's
+limits and pod).
+
+1. **No defaults.** Every key of both tables is required and every
+   problem is told at once, each by its key, as for `[debug]`
+   (ADR-114 D1). The values decide what an agent may pull and reach and
+   what a build may cost; a default would be a choice the operator did
+   not make. Without `[replica.agent]` the loader's policy is
+   `LoadPolicy::default()`, which refuses every configuration an agent
+   wrote, as before. `[env_builder]` without `[replica.agent]` is
+   refused: its pod must run a listed image (item 5).
+2. **One list, two readers.** `[[replica.agent.images]]` (`image`,
+   `digest`) is both the loader's catalogue and the image store's agent
+   pins (`SignaturePolicy::with_agent_pins`, ADR-072 D15). The pins are
+   made from the entries by the store's own reading of a reference
+   (`Reference::parse`, then `select` over `images.registries`), so a pin
+   matches exactly the pulls the loader lets that entry through: the
+   loader compares `image` byte for byte, and the store resolves that same
+   string to one registry, repository and digest. An entry whose
+   registry `images.registries` does not list is refused at load, and so
+   are two entries that are one pin written two ways (`library/node` and
+   `docker.io/library/node` at one digest), which would let the loader
+   admit two strings for one pin; the same pair twice is refused too.
+   One repository at two digests is two pins. The list must not be
+   empty: an empty one refuses every configuration and is a mistake.
+3. **Each entry by the format's own rules.** `image` and `digest` are
+   checked by `LoadPolicy::new` itself, one entry at a time, so a pair
+   the format refuses (a tag, upper-case hexadecimal, 63 digits, another
+   algorithm) is refused here with its key, never at the first build.
+4. **Egress.** Each `egress` entry is held to the CLI's allowlist rule
+   (`host:port`, a name and no address, not GitHub or beneath it, the
+   egress proxy's own list, ADR-093 D8) and then to the format's (port
+   443, ADR-058 D3), and kept in canonical lower case; an entry twice,
+   also in another case, is refused. A problem names the entry's index
+   and never echoes its value. An empty list is allowed: such an agent's
+   prepare reaches no host.
+5. **Bounds.** The nine maxima (`[replica.agent.max_pod]`, the seven
+   `PodLimits` fields, and `[replica.agent.max_command]`, `wall_ms` and
+   `output_bytes`) are from 1 up: a maximum of 0 admits no
+   configuration. `[env_builder]`: `attempts` 1 to 32
+   (`MAX_BUILD_ATTEMPTS`), `cost_micro_usd` and `duration_ms` from 1;
+   `[env_builder.job]`: `model` by the adapter's rule (`valid_model`),
+   `max_turns`, `wall_ms` and `output_bytes` from 1, and one job must fit
+   the build: `max_job_cost_micro_usd` at most `cost_micro_usd` and
+   `wall_ms` at most `duration_ms`, inclusive, or one job alone could
+   overrun the build. `[env_builder.pod]`: `image` and `digest` must be
+   an entry of `[[replica.agent.images]]` as written, `user` any uid but
+   4294967295 (`(uid_t) -1`), and its seven limits from 1 and held to
+   `PodLimits::check` for a pod of one container, so a pod the sandbox
+   would refuse is refused at load.
+6. **Seen before a build.** `boneli check` logs both tables as read
+   (events `replica.agent` and `env_builder`), and the start's
+   `images.policy` line names the pins and the mode of D3.
+
+### D3. Only pinned agent images are pulled
+
+ADR-072 D15 made a pin a way to serve an admitted reference from kept
+documents; it admits nothing. An agent's reference that no pin names
+still went to the registry and passed under any `Required` rule or
+exemption that covered it: under the default Docker Official Images
+exemption (`docker.io` + `library/`, ADR-032) an agent could pull any
+official image at any digest, whatever the operator listed.
+
+`SignaturePolicy::with_pinned_agent_images_only()` adds a mode to D15:
+in it, an `Agent` reference that is not exactly a pinned registry,
+repository and digest is refused by `OciImageStore::pull` before any
+request and before the policy's decision, cold or warm, whatever rule
+or exemption covers it. A pinned reference is admitted as before, by a
+`Required` rule or an exemption (a pin under `Off` is still refused as
+the agent's), and an `Operator` reference is not touched. Without the
+mode nothing changes. The CLI turns it on whenever the file has
+`[replica.agent]`, so the loader and the store refuse the same images
+(#339 AC4: `onboard_policy_refuses_an_unlisted_image` builds both from
+one file and pulls an unlisted `library/python` with no registry
+connection).
+
+A pin the policy would refuse to an agent all the same (no `Required`
+rule and no exemption covers it, so every build naming it fails at the
+first pull) is refused when the policy is built, at the start, naming
+its entry.
+
 ## Consequences
 
 - A build costs one runner thread per open tally session, and `close`
@@ -192,6 +278,14 @@ runs tests again; a missed mark is a false `Ready` (#339 STOP 1).
   with the kernel named. No descriptor of a pod's reaches the runner
   through the tally. `open_sessions` counts the sessions not yet closed,
   not threads left behind by a stalled runner.
+- An operator who writes `[replica.agent]` decides every image an agent
+  can run: the Docker Official Images exemption no longer reaches past
+  the list for the agent, and a new image takes an edit of the file
+  and a new start. The operator's own references are pulled as before.
+- A file with `[replica.agent]` makes every listed image a pin, so after
+  each image's first pull a build asks the registry nothing (ADR-072
+  D15) and a takedown or a wrong digest goes unnoticed while the image
+  is in the store, as D15 says.
 - The socket path rule ties the session number to the directory's
   length: a runner whose process directory is longer than 97 bytes has
   fewer than 1,000 sessions per adapter, and one at 102 bytes or more none
@@ -225,6 +319,19 @@ runs tests again; a missed mark is a false `Ready` (#339 STOP 1).
 - **A cap at the largest complete record (1,052,672 bytes).** Exactly at
   the edge, a complete record that reached it would be cut by any byte of
   framing a later change adds; the factor 16 costs nothing a pod can use.
+
+- **Defaults for the settings** (for instance the live acceptance's
+  values of `docs/env-builder.md`). They fit the first stack and no other
+  repository; a build under limits nobody chose would spend what nobody
+  agreed to.
+- **Two lists, the loader's catalogue and the pins.** Nothing would keep
+  them equal: a catalogue pair without a pin only costs requests, but an
+  image pinned and not listed, or the other way round, is a silent
+  difference between what the loader and the store admit.
+- **Pins without the mode.** The loader refuses an unlisted image in an
+  agent's configuration, but an agent's pull reaches the store through
+  other paths too (a later port, a bug in the loader); the store's
+  refusal is the second wall, and it costs nothing a listed image uses.
 
 ## Accept when
 

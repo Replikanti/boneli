@@ -437,3 +437,135 @@ fn a_policy_that_cannot_be_built_ends_the_start() {
         }
     }
 }
+
+/// The replica configuration of `boneli-acceptance`'s node fixture.
+fn fixture_replica() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../boneli-acceptance/fixtures/replica-node/replica.toml");
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The `image` and `digest` of the fixture's container `name`.
+fn fixture_image(replica: &str, name: &str) -> (String, String) {
+    let block = replica
+        .split("[[container]]")
+        .find(|b| b.contains(&format!("name = \"{name}\"")))
+        .expect("the container");
+    let value = |key: &str| {
+        let line = block
+            .lines()
+            .find(|l| l.starts_with(&format!("{key} = ")))
+            .expect("the key");
+        line.split('"').nth(1).expect("a string").to_owned()
+    };
+    (value("image"), value("digest"))
+}
+
+/// Acceptance criterion 4 of #339 (ADR-112, D2 and D3): one file's
+/// `[replica.agent]` builds both the loader's policy and the image store's
+/// pins, and an image outside its list is refused by both. The agent's
+/// configuration that names `library/python` is refused by the loader
+/// where the same configuration on the listed node loads; the agent's
+/// pull of `library/python`, which the Docker Official Images exemption
+/// covers, is refused by the store the start opens with no registry
+/// request, where the listed image is pulled. Without `[replica.agent]`
+/// the same pull goes to the registry and passes: the list is what
+/// refuses it.
+#[test]
+fn onboard_policy_refuses_an_unlisted_image() {
+    let replica = fixture_replica();
+    let (node, node_digest) = fixture_image(&replica, "app");
+    let (postgres, postgres_digest) = fixture_image(&replica, "db");
+    let registry = FakeRegistry::default();
+    let listed = registry.unsigned(HUB, "library/node", "linux/amd64");
+    // The fake's images are byte for byte one image, so python has the
+    // listed node's digest: only the repository tells them apart.
+    let python = registry.unsigned(HUB, "library/python", "linux/amd64");
+    assert_eq!(python.digest, listed.digest);
+    let agent = format!(
+        "[replica.agent]\negress = [\"registry.npmjs.org:443\"]\n\
+         [[replica.agent.images]]\nimage = \"{node}\"\ndigest = \"{node_digest}\"\n\
+         [[replica.agent.images]]\nimage = \"{postgres}\"\ndigest = \"{postgres_digest}\"\n\
+         [[replica.agent.images]]\nimage = \"library/node\"\ndigest = \"{}\"\n\
+         [replica.agent.max_pod]\nmemory_bytes = 2147483648\nprocesses = 256\n\
+         cpu_millis = 2000\nworkspace_bytes = 67108864\nworkspace_inodes = 10000\n\
+         tmp_bytes = 805306368\nshm_bytes = 67108864\n\
+         [replica.agent.max_command]\nwall_ms = 600000\noutput_bytes = 1048576\n",
+        listed.digest
+    );
+    let scratch = Scratch::new();
+    let config = config(&scratch, &agent);
+
+    // The loader, under the file's policy.
+    let as_agent = |text: &str| boneli_app::ReplicaConfig {
+        bytes: text.as_bytes().to_vec(),
+        origin: ImageOrigin::Agent,
+    };
+    let policy = config.load_policy();
+    boneli_replica_toml::load(&as_agent(&replica), &policy).expect("the listed images load");
+    let unlisted = replica.replacen(
+        &format!("image = \"{node}\""),
+        "image = \"library/python\"",
+        1,
+    );
+    match boneli_replica_toml::load(&as_agent(&unlisted), &policy) {
+        Err(boneli_app::ReplicaError::Config { detail }) => {
+            assert!(detail.starts_with("container[0]"), "{detail}");
+            assert!(
+                detail.contains("not in the operator's catalogue"),
+                "{detail}"
+            );
+        }
+        other => panic!("the loader took library/python: {other:?}"),
+    }
+
+    // The image store of the same file's start.
+    let (log, lines) = Lines::log();
+    let runtime =
+        start_over(&config, &[("linux", memory)], Some(registry.dial()), &log).expect("a start");
+    let logged = format!("{:?}", lines.objects()[1]);
+    for said in [
+        "\"agent_pins\"",
+        &format!("docker.io/library/node@{}", listed.digest),
+        "\"pinned_agent_images_only\"",
+    ] {
+        assert!(logged.contains(said), "{said}: {logged}");
+    }
+    let agent_ref = |name: &str, digest: &str| ImageRef {
+        origin: ImageOrigin::Agent,
+        ..reference(name, digest)
+    };
+    let pulled = runtime
+        .images
+        .pull(&agent_ref("library/node", &listed.digest))
+        .expect("the listed image");
+    assert!(pulled.exemption.is_some());
+    let before = registry.seen();
+    for name in ["library/python", "docker.io/library/python"] {
+        let why = failed(&runtime, &agent_ref(name, &python.digest));
+        assert!(
+            why.contains("is not one of the operator's agent pins"),
+            "{name}: {why}"
+        );
+    }
+    // A listed repository at another digest is not listed either.
+    let why = failed(&runtime, &agent_ref("library/node", &postgres_digest));
+    assert!(why.contains("agent pins"), "{why}");
+    assert_eq!(registry.seen(), before, "a refused pull asked the registry");
+    drop(runtime);
+
+    // The control: the same pull without `[replica.agent]`.
+    let scratch = Scratch::new();
+    let runtime = started(&scratch, "", &registry);
+    runtime
+        .images
+        .pull(&agent_ref("library/python", &python.digest))
+        .expect("exempted without the list");
+    let asked = registry.seen();
+    assert!(
+        asked[before.len()..]
+            .iter()
+            .any(|(_, target)| target.starts_with("/v2/library/python/")),
+        "{asked:?}"
+    );
+}

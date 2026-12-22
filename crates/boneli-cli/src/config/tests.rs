@@ -6,6 +6,10 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 
 use crate::work::tests::Scratch;
 
+use boneli_agent_claude_code::MAX_MODEL_BYTES;
+use boneli_app::{CatalogueImage, PodLimits};
+use boneli_domain::BuildBudget;
+
 /// The least a file holds.
 const LEAST: &str = "\
 work = \"/w\"
@@ -78,6 +82,8 @@ fn least_config_has_the_defaults() {
             trust: None,
             claude_code: None,
             replica_user: DEFAULT_REPLICA_USER,
+            replica_agent: None,
+            env_builder: None,
             debug: None,
             forge: None,
         }
@@ -717,6 +723,25 @@ fn every_key_is_documented() {
         "forge.github.commit_name",
         "forge.github.commit_email",
         "forge.github.base_branch",
+        "replica.agent.egress",
+        "replica.agent.images",
+        "replica.agent.images[].image",
+        "replica.agent.images[].digest",
+        "replica.agent.max_pod.<limit>",
+        "replica.agent.max_command.wall_ms",
+        "replica.agent.max_command.output_bytes",
+        "env_builder.attempts",
+        "env_builder.cost_micro_usd",
+        "env_builder.duration_ms",
+        "env_builder.job.model",
+        "env_builder.job.max_turns",
+        "env_builder.job.max_job_cost_micro_usd",
+        "env_builder.job.wall_ms",
+        "env_builder.job.output_bytes",
+        "env_builder.pod.image",
+        "env_builder.pod.digest",
+        "env_builder.pod.user",
+        "env_builder.pod.<limit>",
     ] {
         assert!(docs.contains(&format!("| `{key}` |")), "{key}");
     }
@@ -743,6 +768,37 @@ fn documented_example_loads() {
     let config = load_text(example);
     let trust = config.trust.expect("the example has [trust]");
     assert!(ROOTS.iter().all(|r| trust.root(*r).is_some()));
+}
+
+/// The example of `docs/cli.md`'s "The onboarding policy" loads, and is
+/// the live acceptance's policy.
+#[test]
+fn documented_onboarding_example_loads() {
+    let docs = docs();
+    let section = docs
+        .split("## The onboarding policy")
+        .nth(1)
+        .and_then(|t| t.split("\n## ").next())
+        .expect("the section");
+    let example = section
+        .split("```toml\n")
+        .nth(1)
+        .and_then(|t| t.split("```").next())
+        .expect("an example");
+    let config = load_text(&format!("{LEAST}{example}"));
+    let policy = config.load_policy();
+    assert_eq!(policy.images().len(), 2);
+    assert_eq!(policy.agent_egress().len(), 3);
+    assert_eq!(policy.max_pod().memory_bytes, 12 << 30);
+    let builder = config.env_builder.expect("[env_builder]");
+    assert_eq!(builder.budget.attempts, 16);
+    assert_eq!(builder.job.model, "sonnet");
+    let built = config
+        .images
+        .policy
+        .build(None, Some(policy.images()))
+        .expect("pinned under the default exemption");
+    assert!(built.pinned_agent_images_only());
 }
 
 /// A pin of the right form.
@@ -1605,5 +1661,638 @@ fn unknown_debug_and_forge_keys() {
         ),
     ] {
         assert_eq!(problems(&text), [want], "{text}");
+    }
+}
+
+// ---------------------------------------------------------------------
+// `[replica.agent]` and `[env_builder]` (ADR-112, D2)
+// ---------------------------------------------------------------------
+
+/// A digest of 64 times `c`.
+fn digest(c: char) -> String {
+    format!("sha256:{}", c.to_string().repeat(64))
+}
+
+/// `[replica.agent]` with node and postgres, two egress hosts and the
+/// acceptance's largest limits.
+fn agent_table() -> String {
+    format!(
+        "[replica.agent]\negress = [\"registry.npmjs.org:443\", \"registry.yarnpkg.com:443\"]\n\
+         [[replica.agent.images]]\nimage = \"library/node\"\ndigest = \"{}\"\n\
+         [[replica.agent.images]]\nimage = \"library/postgres\"\ndigest = \"{}\"\n\
+         [replica.agent.max_pod]\nmemory_bytes = 12884901888\nprocesses = 1024\n\
+         cpu_millis = 4000\nworkspace_bytes = 6442450944\nworkspace_inodes = 1000000\n\
+         tmp_bytes = 5368709120\nshm_bytes = 67108864\n\
+         [replica.agent.max_command]\nwall_ms = 2400000\noutput_bytes = 33554432\n",
+        digest('a'),
+        digest('b')
+    )
+}
+
+/// `[env_builder]` with the live acceptance's budget and a pod on node.
+fn env_table() -> String {
+    format!(
+        "[env_builder]\nattempts = 16\ncost_micro_usd = 32000000\nduration_ms = 30000000\n\
+         [env_builder.job]\nmodel = \"sonnet\"\nmax_turns = 40\n\
+         max_job_cost_micro_usd = 2000000\nwall_ms = 1800000\noutput_bytes = 16777216\n\
+         [env_builder.pod]\nimage = \"library/node\"\ndigest = \"{}\"\nuser = 1000\n\
+         memory_bytes = 4294967296\nprocesses = 256\ncpu_millis = 2000\n\
+         workspace_bytes = 67108864\nworkspace_inodes = 10000\ntmp_bytes = 268435456\n\
+         shm_bytes = 67108864\n",
+        digest('a')
+    )
+}
+
+/// [`LEAST`] with both tables.
+fn onboarding() -> String {
+    format!("{LEAST}{}{}", agent_table(), env_table())
+}
+
+/// [`onboarding`] with `from` replaced by `to`, once.
+fn onboarding_with(from: &str, to: &str) -> String {
+    let text = onboarding();
+    assert!(text.contains(from), "{from}");
+    text.replacen(from, to, 1)
+}
+
+/// The one problem of `text`.
+#[track_caller]
+fn one_problem(text: &str) -> String {
+    let got = problems(text);
+    assert_eq!(got.len(), 1, "{got:?}");
+    got.into_iter().next().expect("one")
+}
+
+/// `[replica.agent]` sets the loader's policy and `[env_builder]` its
+/// own keys; without them the policy is the default, which refuses every
+/// configuration an agent wrote, and there is no builder.
+#[test]
+fn agent_and_env_builder_keys_are_read() {
+    let config = load_text(&onboarding());
+    let images = vec![
+        CatalogueImage {
+            image: "library/node".into(),
+            digest: digest('a'),
+        },
+        CatalogueImage {
+            image: "library/postgres".into(),
+            digest: digest('b'),
+        },
+    ];
+    let max_pod = PodLimits {
+        memory_bytes: 12_884_901_888,
+        processes: 1024,
+        cpu_millis: 4000,
+        workspace_bytes: 6_442_450_944,
+        workspace_inodes: 1_000_000,
+        tmp_bytes: 5_368_709_120,
+        shm_bytes: 67_108_864,
+    };
+    let max_command = Limits {
+        wall_ms: 2_400_000,
+        output_bytes: 33_554_432,
+    };
+    let want = LoadPolicy::new(
+        &["registry.npmjs.org:443", "registry.yarnpkg.com:443"],
+        &images,
+        max_pod,
+        max_command,
+    )
+    .expect("a policy");
+    assert_eq!(config.replica_agent.as_ref(), Some(&want));
+    assert_eq!(config.load_policy(), want);
+    assert_eq!(
+        config.env_builder,
+        Some(EnvBuilderKeys {
+            budget: BuildBudget {
+                attempts: 16,
+                budget: Budget {
+                    cost_micro_usd: 32_000_000,
+                    duration_ms: 30_000_000,
+                },
+            },
+            job: BuilderJob {
+                model: "sonnet".into(),
+                max_turns: 40,
+                max_job_cost_micro_usd: 2_000_000,
+                limits: Limits {
+                    wall_ms: 1_800_000,
+                    output_bytes: 16_777_216,
+                },
+            },
+            pod: BuilderPod {
+                image: images[0].clone(),
+                user: 1000,
+                limits: PodLimits {
+                    memory_bytes: 4_294_967_296,
+                    processes: 256,
+                    cpu_millis: 2000,
+                    workspace_bytes: 67_108_864,
+                    workspace_inodes: 10_000,
+                    tmp_bytes: 268_435_456,
+                    shm_bytes: 67_108_864,
+                },
+            },
+        })
+    );
+    // `[replica]` with only `user` configures no agent policy.
+    let plain = load_text(&format!("{LEAST}[replica]\nuser = 999\n"));
+    assert_eq!(plain.replica_agent, None);
+    assert_eq!(plain.load_policy(), LoadPolicy::default());
+    assert_eq!(plain.env_builder, None);
+    // `[replica.agent]` without `[env_builder]` is enough for the policy.
+    let alone = load_text(&format!("{LEAST}{}", agent_table()));
+    assert_eq!(alone.replica_agent, Some(want));
+    assert_eq!(alone.env_builder, None);
+}
+
+/// Every key of both tables is required: each one left out is named,
+/// and nothing else is.
+#[test]
+fn onboarding_keys_have_no_defaults() {
+    let text = onboarding();
+    let mut keys = Vec::new();
+    let mut table = String::new();
+    let mut entries = 0;
+    for (index, line) in text.lines().enumerate() {
+        if let Some(name) = line.strip_prefix("[[").and_then(|l| l.strip_suffix("]]")) {
+            table = format!("{name}[{entries}]");
+            entries += 1;
+        } else if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            table = name.to_owned();
+        } else if let Some((key, _)) = line.split_once(" = ")
+            && (table.starts_with("replica.agent") || table.starts_with("env_builder"))
+        {
+            keys.push((table.clone(), key.to_owned(), index));
+        }
+    }
+    assert_eq!(keys.len(), 1 + 4 + 7 + 2 + 3 + 5 + 10, "{keys:?}");
+    for (table, key, index) in keys {
+        let without: String = text
+            .lines()
+            .enumerate()
+            .filter(|(n, _)| *n != index)
+            .map(|(_, l)| format!("{l}\n"))
+            .collect();
+        let line = text.lines().nth(index).expect("the line");
+        let got = problems(&without);
+        let want = format!("{table}.{key} is missing");
+        let missing: Vec<_> = got.iter().filter(|p| p.ends_with("is missing")).collect();
+        assert_eq!(missing, [&want], "{line}: {got:?}");
+    }
+}
+
+/// The plan's edge case: `[replica.agent]` with no image refuses every
+/// configuration an agent writes, so it is refused.
+#[test]
+fn agent_images_must_not_be_empty() {
+    let text = format!("{LEAST}{}", agent_table());
+    let start = text.find("[[replica.agent.images]]").expect("images");
+    let end = text.find("[replica.agent.max_pod]").expect("max_pod");
+    let empty = format!(
+        "{}{}",
+        text[..start].replace("egress = [", "images = []\negress = ["),
+        &text[end..]
+    );
+    assert_eq!(
+        one_problem(&empty),
+        "replica.agent.images must name at least one image: with none every configuration an \
+         agent writes is refused"
+    );
+}
+
+/// The plan's edge case: two spellings of one pin are refused, and so is
+/// the same pair twice; one repository at two digests is two pins.
+#[test]
+fn two_spellings_of_one_pin_are_refused() {
+    let more = |image: &str, digest: &str| {
+        onboarding_with(
+            "[replica.agent.max_pod]",
+            &format!(
+                "[[replica.agent.images]]\nimage = \"{image}\"\ndigest = \"{digest}\"\n\
+                 [replica.agent.max_pod]"
+            ),
+        )
+    };
+    for spelling in [
+        "docker.io/library/node",
+        "registry-1.docker.io/library/node",
+    ] {
+        assert_eq!(
+            one_problem(&more(spelling, &digest('a'))),
+            "replica.agent.images[2] is replica.agent.images[0] written another way: both are \
+             the image store's pin of docker.io/library/node",
+            "{spelling}"
+        );
+    }
+    assert_eq!(
+        one_problem(&more("library/node", &digest('a'))),
+        "replica.agent.images[2] is replica.agent.images[0] again"
+    );
+    let config = load_text(&more("library/node", &digest('c')));
+    assert_eq!(config.load_policy().images().len(), 3);
+    let images = config.load_policy().images().to_vec();
+    let pins = agent_pins(&config.images.policy, &images).expect("pins");
+    assert_eq!(pins.len(), 3);
+    assert!(pins.iter().all(|p| p.registry == "docker.io"));
+    // `node` is a repository of its own (ADR-009 D9), so another pin.
+    load_text(&more("node", &digest('a')));
+}
+
+/// The plan's edge case: an image the store's policy would refuse to an
+/// agent (outside the Docker Official Images exemption and every
+/// required rule) is refused when the policy is built, at the start; one
+/// the exemption or a required rule covers is pinned.
+#[test]
+fn agent_image_the_policy_refuses_is_refused() {
+    let with = |image: &str, signatures: &str| {
+        let text = onboarding_with(
+            "image = \"library/postgres\"",
+            &format!("image = \"{image}\""),
+        );
+        format!("{text}{signatures}")
+    };
+    let build = |text: &str| {
+        let config = load_text(text);
+        let images = config.load_policy().images().to_vec();
+        config.images.policy.build(None, Some(&images))
+    };
+    let why = build(&with("node", "")).expect_err("refused");
+    assert_eq!(
+        why,
+        "replica.agent.images[1] (docker.io/node) is covered by no required rule of \
+         images.signatures and no agent exemption, so every agent pull of it would be refused"
+    );
+    let built = build(&with("library/python", "")).expect("pinned");
+    assert!(built.pinned_agent_images_only());
+    let none = "[images.signatures]\ndefault = \"off\"\nagent_exemptions = []\n";
+    let why = build(&with("library/python", none)).expect_err("no exemption");
+    assert!(
+        why.starts_with("replica.agent.images[0] (docker.io/library/node)"),
+        "{why}"
+    );
+    assert!(
+        why.contains("; replica.agent.images[1] (docker.io/library/python)"),
+        "{why}"
+    );
+    // Without `[replica.agent]` the mode is off and nothing is pinned.
+    let plain = load_text(LEAST);
+    let built = plain.images.policy.build(None, None).expect("a policy");
+    assert!(!built.pinned_agent_images_only());
+}
+
+/// The plan's edge case: an image of a registry the file does not list
+/// is refused at load; listed, it is pinned on it.
+#[test]
+fn agent_image_of_an_unlisted_registry_is_refused() {
+    let text = onboarding_with("image = \"library/postgres\"", "image = \"ghcr.io/o/x\"");
+    assert_eq!(
+        one_problem(&text),
+        "replica.agent.images[1] names a registry that is not in images.registries"
+    );
+    let listed = format!(
+        "{text}[[images.registries]]\nname = \"docker.io\"\n[[images.registries]]\n\
+         name = \"ghcr.io\"\ntoken_hosts = [\"ghcr.io\"]\n"
+    );
+    let config = load_text(&listed);
+    let images = config.load_policy().images().to_vec();
+    let pins = agent_pins(&config.images.policy, &images).expect("pins");
+    assert_eq!(pins[1].registry, "ghcr.io");
+    assert_eq!(pins[1].repository, "o/x");
+}
+
+/// The plan's edge case: an entry is held to the rules of a
+/// `[[container]]`'s `image` and `digest`, as the loader compares them.
+#[test]
+fn agent_image_entry_rules() {
+    let a = digest('a');
+    for bad in [
+        format!("sha256:{}", "A".repeat(64)),
+        format!("sha256:{}", "a".repeat(63)),
+        format!("sha512:{}", "a".repeat(64)),
+        format!("{a} "),
+        a.to_uppercase(),
+    ] {
+        let text = onboarding_with(
+            &format!("digest = \"{}\"", digest('b')),
+            &format!("digest = \"{bad}\""),
+        );
+        assert_eq!(
+            one_problem(&text),
+            "replica.agent.images[1].digest must be sha256: and 64 lower-case hexadecimal digits",
+            "{bad}"
+        );
+    }
+    for bad in [
+        "library/postgres:17",
+        "Library/postgres",
+        "library//postgres",
+        "",
+    ] {
+        let text = onboarding_with(
+            "image = \"library/postgres\"",
+            &format!("image = \"{bad}\""),
+        );
+        assert_eq!(
+            one_problem(&text),
+            "replica.agent.images[1].image must be a repository name as a [[container]] writes \
+             it: 1 to 255 bytes of a-z, 0-9, '.', '_', '-', '/' and a registry port, without a \
+             tag",
+            "{bad}"
+        );
+    }
+}
+
+/// The plan's edge cases: GitHub and the names beneath it, an empty
+/// label, a look-alike, addresses and another port are refused, each with
+/// its reason and never echoed.
+#[test]
+fn agent_egress_refuses_github_and_lookalikes() {
+    let refused = |entry: &str| {
+        let text = onboarding_with(
+            "egress = [\"registry.npmjs.org:443\", ",
+            &format!("egress = [\"{entry}\", \"registry.npmjs.org:443\", "),
+        );
+        let got = one_problem(&text);
+        assert!(
+            got.starts_with("replica.agent.egress[0] "),
+            "{entry}: {got}"
+        );
+        assert!(!got.contains(entry), "{entry}: {got}");
+        got
+    };
+    for github in [
+        "github.com:443",
+        "GITHUB.COM:443",
+        "api.github.com:443",
+        "x.githubusercontent.com:443",
+        "ghcr.io:443",
+    ] {
+        assert!(refused(github).contains("GitHub"), "{github}");
+    }
+    for grammar in [
+        "github.com.:443",
+        "g\u{456}thub.com:443",
+        "registry.npmjs.org",
+    ] {
+        assert!(refused(grammar).ends_with("is no host:port"), "{grammar}");
+    }
+    for address in ["1.2.3.4:443", "[::1]:443"] {
+        assert!(
+            refused(address).ends_with("is an address, not a name"),
+            "{address}"
+        );
+    }
+    assert!(refused("registry.npmjs.org:80").contains("on port 443"));
+    // An empty list names no host: a configuration's prepare reaches none.
+    let none = onboarding_with(
+        "egress = [\"registry.npmjs.org:443\", \"registry.yarnpkg.com:443\"]",
+        "egress = []",
+    );
+    assert!(load_text(&none).load_policy().agent_egress().is_empty());
+}
+
+/// The plan's edge case: an entry twice, also in another case, is
+/// refused; the kept entries are canonical.
+#[test]
+fn agent_egress_duplicates_refused() {
+    for second in ["registry.npmjs.org:443", "Registry.NPMJS.org:443"] {
+        let text = onboarding_with(
+            "\"registry.yarnpkg.com:443\"]",
+            &format!("\"registry.yarnpkg.com:443\", \"{second}\"]"),
+        );
+        assert_eq!(
+            one_problem(&text),
+            "replica.agent.egress[2] is in the list twice, perhaps in another case",
+            "{second}"
+        );
+    }
+    let upper = onboarding_with(
+        "\"registry.yarnpkg.com:443\"",
+        "\"Registry.Yarnpkg.COM:443\"",
+    );
+    assert_eq!(
+        load_text(&upper).load_policy().agent_egress(),
+        ["registry.npmjs.org:443", "registry.yarnpkg.com:443"]
+    );
+}
+
+/// The plan's edge case: each of the nine maxima at 0 is refused and at
+/// 1 passes.
+#[test]
+fn agent_maxima_zero_refused() {
+    let text = format!("{LEAST}{}", agent_table());
+    let maxima: Vec<(String, String)> = text
+        .lines()
+        .skip_while(|l| *l != "[replica.agent.max_pod]")
+        .filter(|l| !l.starts_with('['))
+        .map(|l| {
+            let (key, value) = l.split_once(" = ").expect("a key");
+            (key.to_owned(), value.to_owned())
+        })
+        .collect();
+    assert_eq!(maxima.len(), 9);
+    for (n, (key, value)) in maxima.iter().enumerate() {
+        let table = if n < 7 { "max_pod" } else { "max_command" };
+        let line = format!("\n{key} = {value}\n");
+        let at = |v: u32| text.replacen(&line, &format!("\n{key} = {v}\n"), 1);
+        let max = if matches!(key.as_str(), "processes" | "cpu_millis") {
+            "4294967295"
+        } else {
+            "9223372036854775807"
+        };
+        assert_eq!(
+            one_problem(&at(0)),
+            format!("replica.agent.{table}.{key} must be an integer from 1 to {max}")
+        );
+        load_text(&at(1));
+    }
+}
+
+/// The plan's edge cases: `attempts` from 1 to 32 (ADR-072 D7), a cost
+/// and a duration above 0.
+#[test]
+fn env_builder_budget_bounds() {
+    let at = |key: &str, value: &str| {
+        let from = match key {
+            "attempts" => "attempts = 16",
+            "cost_micro_usd" => "cost_micro_usd = 32000000",
+            _ => "duration_ms = 30000000",
+        };
+        onboarding_with(from, &format!("{key} = {value}"))
+    };
+    for ok in ["1", "32"] {
+        let config = load_text(&at("attempts", ok));
+        let attempts = config.env_builder.expect("[env_builder]").budget.attempts;
+        assert_eq!(attempts.to_string(), ok);
+    }
+    for bad in ["0", "33", "-1"] {
+        assert_eq!(
+            one_problem(&at("attempts", bad)),
+            "env_builder.attempts must be an integer from 1 to 32",
+            "{bad}"
+        );
+    }
+    for key in ["cost_micro_usd", "duration_ms"] {
+        let got = problems(&at(key, "0"));
+        assert!(
+            got.contains(&format!(
+                "env_builder.{key} must be an integer from 1 to 9223372036854775807"
+            )),
+            "{key}: {got:?}"
+        );
+        assert_eq!(got.len(), 1, "{key}: {got:?}");
+    }
+}
+
+/// The plan's edge cases: one job's cost and wall time fit the build's,
+/// inclusive; `max_turns` and `output_bytes` above 0; the model by the
+/// adapter's rule.
+#[test]
+fn env_builder_job_within_the_build() {
+    let job = |from: &str, to: &str| onboarding_with(from, to);
+    let cost = "max_job_cost_micro_usd = 2000000";
+    let wall = "\nwall_ms = 1800000\n";
+    load_text(&job(cost, "max_job_cost_micro_usd = 32000000"));
+    assert_eq!(
+        one_problem(&job(cost, "max_job_cost_micro_usd = 32000001")),
+        "env_builder.job.max_job_cost_micro_usd must be at most env_builder.cost_micro_usd, or \
+         one job alone could overrun the build's cost"
+    );
+    load_text(&job(wall, "\nwall_ms = 30000000\n"));
+    assert_eq!(
+        one_problem(&job(wall, "\nwall_ms = 30000001\n")),
+        "env_builder.job.wall_ms must be at most env_builder.duration_ms, or one job alone could \
+         overrun the build's duration"
+    );
+    assert_eq!(
+        one_problem(&job("max_turns = 40", "max_turns = 0")),
+        "env_builder.job.max_turns must be an integer from 1 to 4294967295"
+    );
+    assert_eq!(
+        one_problem(&job("output_bytes = 16777216", "output_bytes = 0")),
+        "env_builder.job.output_bytes must be an integer from 1 to 9223372036854775807"
+    );
+    let long = "m".repeat(MAX_MODEL_BYTES + 1);
+    for model in ["-x", "", " ", "son net", long.as_str()] {
+        assert_eq!(
+            one_problem(&job("model = \"sonnet\"", &format!("model = \"{model}\""))),
+            "env_builder.job.model must be 1 to 128 bytes of printable ASCII without space, not \
+             starting with '-'",
+            "{model}"
+        );
+    }
+    load_text(&job(
+        "model = \"sonnet\"",
+        &format!("model = \"{}\"", &long[1..]),
+    ));
+}
+
+/// The plan's edge case: the builder's pod runs an image of
+/// `[replica.agent.images]`, as written; its user and limits hold for a
+/// pod of one container.
+#[test]
+fn builder_pod_image_must_be_listed() {
+    let pod_digest = format!(
+        "image = \"library/node\"\ndigest = \"{}\"\nuser",
+        digest('a')
+    );
+    let listed = "env_builder.pod.image and digest must be one of replica.agent.images, as written";
+    for (image, digest) in [
+        ("library/node", digest('b')),
+        ("library/python", digest('a')),
+        ("docker.io/library/node", digest('a')),
+    ] {
+        let text = onboarding_with(
+            &pod_digest,
+            &format!("image = \"{image}\"\ndigest = \"{digest}\"\nuser"),
+        );
+        assert_eq!(one_problem(&text), listed, "{image}@{digest}");
+    }
+    let postgres = onboarding_with(
+        &pod_digest,
+        &format!(
+            "image = \"library/postgres\"\ndigest = \"{}\"\nuser",
+            digest('b')
+        ),
+    );
+    load_text(&postgres);
+    assert_eq!(
+        one_problem(&format!("{LEAST}{}", env_table())),
+        "env_builder.pod.image and digest must be one of replica.agent.images, and the file has \
+         no [replica.agent]"
+    );
+    // A problem in `[replica.agent]` is told once, not again here.
+    let broken = onboarding_with("wall_ms = 2400000", "wall_ms = 0");
+    assert_eq!(
+        one_problem(&broken),
+        "replica.agent.max_command.wall_ms must be an integer from 1 to 9223372036854775807"
+    );
+    for (user, ok) in [
+        ("0", true),
+        ("4294967294", true),
+        ("4294967295", false),
+        ("-1", false),
+    ] {
+        let text = onboarding_with("user = 1000", &format!("user = {user}"));
+        if ok {
+            assert_eq!(
+                load_text(&text)
+                    .env_builder
+                    .expect("table")
+                    .pod
+                    .user
+                    .to_string(),
+                user
+            );
+        } else {
+            assert_eq!(
+                one_problem(&text),
+                "env_builder.pod.user must be a uid from 0 to 4294967294",
+                "{user}"
+            );
+        }
+    }
+    let small = onboarding_with("memory_bytes = 4294967296", "memory_bytes = 1");
+    let got = one_problem(&small);
+    assert!(
+        got.starts_with(
+            "env_builder.pod.memory_bytes and the other limits: the memory file systems"
+        ),
+        "{got}"
+    );
+    let floor = onboarding_with("processes = 256", "processes = 2");
+    assert!(one_problem(&floor).contains("processes is 2, the pod needs at least 3"));
+}
+
+/// Unknown keys in both tables are named.
+#[test]
+fn unknown_onboarding_keys() {
+    for (from, to, want) in [
+        (
+            "[replica.agent]\n",
+            "[replica.agent]\nhosts = []\n",
+            "replica.agent.hosts",
+        ),
+        (
+            "[env_builder.job]\n",
+            "[env_builder.job]\nturns = 1\n",
+            "env_builder.job.turns",
+        ),
+        (
+            "[env_builder.pod]\n",
+            "[env_builder.pod]\nservices = []\n",
+            "env_builder.pod.services",
+        ),
+        (
+            "[replica.agent.max_pod]\n",
+            "[replica.agent.max_pod]\ngpu = 1\n",
+            "replica.agent.max_pod.gpu",
+        ),
+    ] {
+        assert_eq!(
+            one_problem(&onboarding_with(from, to)),
+            format!("{want} is no key this program knows")
+        );
     }
 }
