@@ -4378,11 +4378,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   snapshot counts them (entries, implied directories, the generated
   `.git`), is the new class `too-large`, counted and not void, and no
   build runs. The node count includes the pod's `.boneli-claude-code`
-  mount point, as the copy-in counts it. The snapshot ceiling is 5 GiB,
-  derived from the row's 16 GiB scope, which holds three copies of the
-  snapshot during the job's copy-in; the listing's blob sizes and the
-  commit's pack bound the snapshot before it is taken, so a commit over
-  it is never held. A host whose workspace tmpfs takes more than base
+  mount point, as the copy-in counts it. The snapshot ceiling is 3 GiB,
+  derived from the row's 16 GiB scope, in which the runner holds up to
+  five copies of the snapshot at a trial's Prepare create; the listing's
+  blob sizes and the commit's pack bound the snapshot before it is
+  taken, so a commit over it is never held, and no pack is written for
+  one whose blobs alone pass it. A host whose workspace tmpfs takes more than base
   pages (forced tmpfs huge pages) is `void.host`, probed before the
   fetch. Preflight refuses a drawn commit by the same node count, and
   the aggregate prints `class.too-large` at 0 too. `fetch_row` sizes the pod before the agent is

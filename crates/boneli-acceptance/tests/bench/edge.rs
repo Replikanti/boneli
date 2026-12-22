@@ -46,9 +46,10 @@ use boneli_workspace::{DEFAULT_MAX_NODES, Kind};
 
 use crate::support::bench::pod::{
     AgentPod, FIXTURE_AGENT_POD, Footprint, INODE_XATTR_ALLOWANCE, Listed, Oversized, PROBE_FILES,
-    ROW_SCOPE_BYTES, RUNNER_MARGIN, SNAPSHOT_MAX, TMPFS_INODE_UNIT, agent_mount_points,
-    agent_pod_limits, charges_base_pages, copy_in_nodes, inodes_with_xattrs, listed_bounds,
-    listing_workspace, nodes_over_cap, pod_nodes, snapshot_ceiling, snapshot_nodes, store_of,
+    ROW_SCOPE_BYTES, RUNNER_COPIES, RUNNER_MARGIN, SNAPSHOT_MAX, TMPFS_INODE_UNIT,
+    agent_mount_points, agent_pod_limits, charges_base_pages, copy_in_nodes, inodes_with_xattrs,
+    listed_bounds, listed_bounds_under, listing_workspace, nodes_over_cap, pod_nodes,
+    snapshot_ceiling, snapshot_nodes, store_of,
 };
 use crate::support::bench::row::RowRun;
 use crate::support::bench::{
@@ -3606,9 +3607,10 @@ fn public_rows_size_under_their_policy() {
 /// wrap.
 #[test]
 fn agent_pod_ceiling() {
-    // The row's scope holds the copy-in's three copies and the margin.
-    assert_eq!(SNAPSHOT_MAX, 5 << 30);
-    const { assert!(3 * SNAPSHOT_MAX + RUNNER_MARGIN <= ROW_SCOPE_BYTES) };
+    // The row's scope holds the runner's five copies and the margin.
+    assert_eq!(RUNNER_COPIES, 5);
+    assert_eq!(SNAPSHOT_MAX, 3 << 30);
+    const { assert!(RUNNER_COPIES * SNAPSHOT_MAX + RUNNER_MARGIN <= ROW_SCOPE_BYTES) };
     let max = row_policy(RowId::Drawn(1)).max_pod();
     let at = Footprint {
         charge: SNAPSHOT_MAX,
@@ -3953,6 +3955,70 @@ fn listed_bounds_cover_the_snapshot() {
         store_of(&host_git(), &scratch.path("nowhere"), commit.as_str()),
         None
     );
+}
+
+/// A commit whose listed blobs alone pass the ceiling is judged without a
+/// pack: `git pack-objects` never runs for it (review run 3), and runs
+/// for one under the ceiling, through a `git` that logs its subcommands.
+#[test]
+fn listed_bounds_stop_before_the_pack() {
+    use boneli_app::{Git, RepoUrl};
+    use boneli_domain::CommitSha;
+    use boneli_git_cli::{GitCli, GitCliConfig, Transports};
+
+    use crate::support::{fixture_git, host_git};
+
+    let scratch = Scratch::new("bench-no-pack");
+    let source = scratch.path("repo");
+    fs::create_dir(&source).expect("mkdir repo");
+    fixture_git(&source, &["init", "-q", "-b", "main", "."]);
+    fs::write(source.join("a.txt"), vec![b'a'; 20_000]).expect("a file");
+    fs::write(source.join("b.txt"), b"b\n").expect("a file");
+    fixture_git(&source, &["add", "-A"]);
+    fixture_git(&source, &["commit", "-q", "--no-verify", "-m", "base"]);
+    let sha = fixture_git(&source, &["rev-parse", "HEAD"]);
+    let commit = CommitSha::parse(sha.trim()).expect("sha");
+    let git = GitCli::open(GitCliConfig {
+        git: host_git(),
+        root: scratch.path("git"),
+        transports: Transports::HttpsAndFile,
+        max_workspace_nodes: DEFAULT_MAX_NODES,
+        credentials: None,
+    })
+    .expect("open git");
+    git.fetch_base(
+        &RepoUrl::new(format!("file://{}", source.display())),
+        &commit,
+    )
+    .expect("fetch");
+    let store = store_of(&host_git(), git.root(), commit.as_str()).expect("the store");
+    let log = scratch.path("git.log");
+    let logging = scratch.path("logging-git");
+    fs::write(
+        &logging,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            host_git().display()
+        ),
+    )
+    .expect("the logging git");
+    fs::set_permissions(&logging, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let page = 4096;
+    // The listing's sums: two files of 5 and 1 pages.
+    let over = listed_bounds_under(&logging, &store, commit.as_str(), page, 5 * page)
+        .expect("the listing");
+    assert_eq!(over.charge, 6 * page);
+    assert!(over.needed() > 5 * page, "{over:?}");
+    let calls = fs::read_to_string(&log).expect("the log");
+    assert!(calls.contains("ls-tree"), "{calls}");
+    assert!(!calls.contains("pack-objects"), "{calls}");
+    fs::remove_file(&log).expect("rm the log");
+    let under = listed_bounds_under(&logging, &store, commit.as_str(), page, SNAPSHOT_MAX)
+        .expect("the bounds");
+    assert!(under.charge > over.charge, "{under:?} {over:?}");
+    let calls = fs::read_to_string(&log).expect("the log");
+    assert!(calls.contains("pack-objects"), "{calls}");
 }
 
 /// A host that charges a tmpfs file of one byte more than a base page is

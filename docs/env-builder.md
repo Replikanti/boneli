@@ -641,8 +641,10 @@ inodes, 12 GiB). A commit whose listing makes more nodes than the
 workspace's cap of 200,000 (entries, implied directories, the generated
 `.git` and the pod's `.boneli-claude-code` mount point), or whose
 snapshot, bounded from the listing's blob sizes and its pack before it
-is taken, passes 5 GiB, is `too-large`: the row's 16 GiB scope must hold
-three copies of the snapshot during the job's copy-in. First of all the
+is taken, passes 3 GiB, is `too-large`: the row's 16 GiB scope must hold
+five copies of the snapshot at a trial's Prepare create (ADR-078 D6),
+and a commit whose blobs alone pass it is judged before any pack is
+written. First of all the
 row probes the host's workspace tmpfs with 16 files of one byte; a host
 that charges them more than base pages (forced tmpfs huge pages) is
 `void.host` before any fetch or build. The block's
@@ -652,7 +654,7 @@ that charges them more than base pages (forced tmpfs huge pages) is
 **Classes** (ADR-078 D7, with their precedence), one per row: `void.host` (the host's workspace
 tmpfs takes more than base pages, or a public row's hand build or check
 is not green: no agent build runs), `void.fetch`,
-`too-large` (the commit's snapshot passes 5 GiB, does not fit the
+`too-large` (the commit's snapshot passes 3 GiB, does not fit the
 agent's pod under those maxima or passes the node cap: no build runs;
 counted, not void),
 `void.port` (a build error; an adapter's or the host's error anywhere

@@ -43,6 +43,28 @@ pub const FIXTURE_AGENT_POD: PodLimits = PodLimits {
 /// x86_64's, and that of the arm64 runners of CI.
 pub const DEFAULT_PAGE: u64 = 4096;
 
+/// The runner's own memory so far, for [`RUNNER_MARGIN`]: this process's
+/// peak resident set (`VmHWM`) and its cgroup's `memory.peak`, which also
+/// counts its children (the egress proxy) and the page cache it wrote.
+pub fn runner_memory() -> String {
+    let hwm = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmHWM:").map(|v| v.trim().to_owned()))
+        })
+        .unwrap_or_else(|| "unread".to_owned());
+    let peak = fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("0::").map(str::to_owned))
+        })
+        .and_then(|cg| fs::read_to_string(format!("/sys/fs/cgroup{cg}/memory.peak")).ok())
+        .map_or_else(|| "unread".to_owned(), |p| format!("{} bytes", p.trim()));
+    format!("VmHWM {hwm}, cgroup memory.peak {peak}")
+}
+
 /// The memory of the scope a row runs in: `bench::row` runs under
 /// `systemd-run --scope -p MemoryMax=16G` (docs/env-builder.md), and the
 /// pods it creates are cgroups inside that scope.
@@ -50,17 +72,24 @@ pub const ROW_SCOPE_BYTES: u64 = 16 << 30;
 
 /// What the runner may hold beside the snapshot's copies: the test
 /// process itself, the egress proxy, the decoded workspace's per-entry
-/// bookkeeping. A margin, not a measurement.
+/// bookkeeping.
 pub const RUNNER_MARGIN: u64 = 1 << 30;
 
-/// The largest snapshot a row takes, in encoded bytes and in tmpfs
-/// pages: 5 GiB. The environment job's copy-in holds the encoded snapshot,
-/// its decoded copy and the pages it writes into the pod's tmpfs at once
-/// (`Git::snapshot`, then `Sandbox::create`), so a row's peak in its scope
-/// is three times the snapshot, which must leave the runner its margin.
-/// Sizing alone peaks at twice the snapshot (`Git::snapshot` and the
-/// decode of [`Footprint::of_snapshot`], measured at 2.0 times).
-pub const SNAPSHOT_MAX: u64 = (ROW_SCOPE_BYTES - RUNNER_MARGIN) / 3;
+/// The most copies of the snapshot the runner holds at once in a row's
+/// scope: at a trial's Prepare create, the build's cached base
+/// (`build_environment`'s `Session::base`, kept for the whole build), the
+/// trial's workspace (the base or its extended copy), the Prepare spec's
+/// clone (`boneli-replica-toml`'s `prepare`, alive through the create),
+/// `Sandbox::create`'s decoded copy and the pages `copy_in` writes into
+/// the pod's tmpfs from the runner, which the runner's cgroup is charged
+/// for. A replica pod's `open` holds the same; an agent job beside the
+/// cached base holds four; sizing alone two.
+pub const RUNNER_COPIES: u64 = 5;
+
+/// The largest snapshot a row takes, in encoded bytes and in tmpfs pages:
+/// (16 GiB − 1 GiB) / 5 = 3 GiB, so [`RUNNER_COPIES`] copies and the
+/// margin fit the row's scope.
+pub const SNAPSHOT_MAX: u64 = (ROW_SCOPE_BYTES - RUNNER_MARGIN) / RUNNER_COPIES;
 
 /// What tmpfs charges per inode against `nr_inodes`: `nr_inodes` is
 /// turned into `nr_inodes` × 1,024 bytes of inode space (the kernel's
@@ -399,8 +428,21 @@ fn host_git(git: &Path, store: &Path) -> Command {
 /// entry count and the path bytes. The `.git`'s other four files are a
 /// page each. Each bound is at least the snapshot's own value, and the
 /// pack is the adapter's call; the index bounds are loose by at most
-/// about 100 bytes per entry.
+/// about 100 bytes per entry. When the listing's own sums already pass
+/// [`SNAPSHOT_MAX`], no pack is written: the sums so far are returned,
+/// which [`snapshot_ceiling`] refuses all the same.
 pub fn listed_bounds(git: &Path, store: &Path, commit: &str, page: u64) -> Result<Listed, String> {
+    listed_bounds_under(git, store, commit, page, SNAPSHOT_MAX)
+}
+
+/// [`listed_bounds`] with the listing's sums judged against `ceiling`.
+pub fn listed_bounds_under(
+    git: &Path,
+    store: &Path,
+    commit: &str,
+    page: u64,
+    ceiling: u64,
+) -> Result<Listed, String> {
     let page = page.max(1);
     let pages = |len: u64| len.div_ceil(page).saturating_mul(page);
     let out = host_git(git, store)
@@ -457,6 +499,11 @@ pub fn listed_bounds(git: &Path, store: &Path, commit: &str, page: u64) -> Resul
             .count();
         dirs += path[shared..].iter().filter(|b| **b == b'/').count() as u64;
         previous = path.to_vec();
+    }
+    // The blobs alone pass the ceiling: the class is decided, and a pack of
+    // them would cost a delta search over every blob for nothing.
+    if encoded.max(charge) > ceiling {
+        return Ok(Listed { encoded, charge });
     }
     // The pack, as `generated_git` writes it, counted as it streams.
     let mut child = host_git(git, store)

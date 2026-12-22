@@ -380,6 +380,12 @@ fn bench_row_scripted() {
     if !out_scratch.path("p01-1.txt").is_file() {
         failures.push("no block file p01-1.txt".to_owned());
     }
+    // The runner's own memory beside a row's snapshot copies, which are a
+    // few KiB here (ADR-078 D6's margin).
+    println!(
+        "bench row scripted: runner {}",
+        crate::support::bench::pod::runner_memory()
+    );
     assert!(failures.is_empty(), "the scripted row: {failures:#?}");
 }
 
