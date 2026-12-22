@@ -1923,16 +1923,16 @@ fn agent_image_the_policy_refuses_is_refused() {
         "replica.agent.images[1] (docker.io/node) is covered by no required rule of \
          images.signatures and no agent exemption, so every agent pull of it would be refused"
     );
-    let built = build(&with("library/python", "")).expect("pinned");
+    let built = build(&with("library/ruby", "")).expect("pinned");
     assert!(built.pinned_agent_images_only());
     let none = "[images.signatures]\ndefault = \"off\"\nagent_exemptions = []\n";
-    let why = build(&with("library/python", none)).expect_err("no exemption");
+    let why = build(&with("library/ruby", none)).expect_err("no exemption");
     assert!(
         why.starts_with("replica.agent.images[0] (docker.io/library/node)"),
         "{why}"
     );
     assert!(
-        why.contains("; replica.agent.images[1] (docker.io/library/python)"),
+        why.contains("; replica.agent.images[1] (docker.io/library/ruby)"),
         "{why}"
     );
     // Without `[replica.agent]` the mode is off and nothing is pinned.
@@ -2200,7 +2200,7 @@ fn builder_pod_image_must_be_listed() {
     let listed = "env_builder.pod.image and digest must be one of replica.agent.images, as written";
     for (image, digest) in [
         ("library/node", digest('b')),
-        ("library/python", digest('a')),
+        ("library/ruby", digest('a')),
         ("docker.io/library/node", digest('a')),
     ] {
         let text = onboarding_with(

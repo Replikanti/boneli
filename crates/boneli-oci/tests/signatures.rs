@@ -4045,16 +4045,16 @@ fn pinned_only_refusal(registry: &str, repository: &str) -> String {
     )
 }
 
-/// `library/app` and `library/python`, both under an index.
-fn app_and_python_hub() -> (Hub, Pushed, Pushed) {
+/// `library/app` and `library/ruby`, both under an index.
+fn app_and_ruby_hub() -> (Hub, Pushed, Pushed) {
     let (mut hub, app) = app_hub();
-    let python = push(
+    let ruby = push(
         &mut hub,
-        "library/python",
-        &[Layer::file("etc/python", b"python\n")],
+        "library/ruby",
+        &[Layer::file("etc/ruby", b"ruby\n")],
         "",
     );
-    (hub, app, python)
+    (hub, app, ruby)
 }
 
 /// Under the mode an agent's reference is pulled only when exactly its
@@ -4089,7 +4089,7 @@ fn pinned_only_refuses_an_unpinned_agent_pull() {
         );
         if mode { pinned_only(policy) } else { policy }
     };
-    let (hub, app, python) = app_and_python_hub();
+    let (hub, app, ruby) = app_and_ruby_hub();
     let fake = hub_fake(hub);
     let tmp = TempDir::new("pinned-only");
     let mut config = config_with(&fake, policy(true, &app.index));
@@ -4104,10 +4104,10 @@ fn pinned_only_refuses_an_unpinned_agent_pull() {
     let unpinned = [
         (REPO, app.manifest.as_str(), "docker.io", REPO),
         (
-            "library/python",
-            python.index.as_str(),
+            "library/ruby",
+            ruby.index.as_str(),
             "docker.io",
-            "library/python",
+            "library/ruby",
         ),
         (ghcr_name.as_str(), app.index.as_str(), "ghcr.io", REPO),
     ];
@@ -4128,20 +4128,20 @@ fn pinned_only_refuses_an_unpinned_agent_pull() {
                 .pull(&image_ref(REPO, &app.manifest))
                 .expect("the operator's manifest");
             store
-                .pull(&image_ref("library/python", &python.index))
-                .expect("the operator's python");
+                .pull(&image_ref("library/ruby", &ruby.index))
+                .expect("the operator's ruby");
         }
     }
     // The control: without the mode the exemption admits the unlisted
     // image, from the registry.
-    let (hub, app, python) = app_and_python_hub();
+    let (hub, app, ruby) = app_and_ruby_hub();
     let fake = hub_fake(hub);
     let tmp = TempDir::new("pinned-only-off");
     let mut config = config_with(&fake, policy(false, &app.index));
     config.registries.push(ghcr());
     let store = OciImageStore::open(&tmp.path().join("store"), config).expect("open");
     let got = store
-        .pull(&agent_ref("library/python", &python.index))
+        .pull(&agent_ref("library/ruby", &ruby.index))
         .expect("exempted without the mode");
     assert_eq!(got.exemption, recorded("docker.io", "library/"));
     assert!(!fake.seen().is_empty());

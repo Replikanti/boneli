@@ -257,8 +257,11 @@ pub(super) fn replica_agent(replica: &mut Keys<'_>) -> Option<Option<LoadPolicy>
 
 /// Each image of `images` as the image store's agent pin, read as the
 /// store reads the reference of a pull (`Reference::parse` and `select`
-/// over `policy`'s registries), so a pin matches every pull of that exact
-/// `image` string and no other. A problem names its entry of
+/// over `policy`'s registries), so a pin matches every pull of that
+/// `image` string at that digest, and of every other spelling of the same
+/// registry, repository and digest (`docker.io/library/node`,
+/// `registry-1.docker.io/library/node`): the same image. Only the loader
+/// compares the string byte for byte. A problem names its entry of
 /// `replica.agent.images`: a reference the store does not read, a
 /// registry not in `images.registries`, and two entries that are one pin
 /// written two ways (`library/node` and `docker.io/library/node`).

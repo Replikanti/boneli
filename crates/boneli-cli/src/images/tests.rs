@@ -464,9 +464,9 @@ fn fixture_image(replica: &str, name: &str) -> (String, String) {
 /// Acceptance criterion 4 of #339 (ADR-112, D2 and D3): one file's
 /// `[replica.agent]` builds both the loader's policy and the image store's
 /// pins, and an image outside its list is refused by both. The agent's
-/// configuration that names `library/python` is refused by the loader
+/// configuration that names `library/ruby` is refused by the loader
 /// where the same configuration on the listed node loads; the agent's
-/// pull of `library/python`, which the Docker Official Images exemption
+/// pull of `library/ruby`, which the Docker Official Images exemption
 /// covers, is refused by the store the start opens with no registry
 /// request, where the listed image is pulled. Without `[replica.agent]`
 /// the same pull goes to the registry and passes: the list is what
@@ -478,10 +478,10 @@ fn onboard_policy_refuses_an_unlisted_image() {
     let (postgres, postgres_digest) = fixture_image(&replica, "db");
     let registry = FakeRegistry::default();
     let listed = registry.unsigned(HUB, "library/node", "linux/amd64");
-    // The fake's images are byte for byte one image, so python has the
+    // The fake's images are byte for byte one image, so ruby has the
     // listed node's digest: only the repository tells them apart.
-    let python = registry.unsigned(HUB, "library/python", "linux/amd64");
-    assert_eq!(python.digest, listed.digest);
+    let ruby = registry.unsigned(HUB, "library/ruby", "linux/amd64");
+    assert_eq!(ruby.digest, listed.digest);
     let agent = format!(
         "[replica.agent]\negress = [\"registry.npmjs.org:443\"]\n\
          [[replica.agent.images]]\nimage = \"{node}\"\ndigest = \"{node_digest}\"\n\
@@ -505,7 +505,7 @@ fn onboard_policy_refuses_an_unlisted_image() {
     boneli_replica_toml::load(&as_agent(&replica), &policy).expect("the listed images load");
     let unlisted = replica.replacen(
         &format!("image = \"{node}\""),
-        "image = \"library/python\"",
+        "image = \"library/ruby\"",
         1,
     );
     match boneli_replica_toml::load(&as_agent(&unlisted), &policy) {
@@ -516,7 +516,7 @@ fn onboard_policy_refuses_an_unlisted_image() {
                 "{detail}"
             );
         }
-        other => panic!("the loader took library/python: {other:?}"),
+        other => panic!("the loader took library/ruby: {other:?}"),
     }
 
     // The image store of the same file's start.
@@ -541,8 +541,8 @@ fn onboard_policy_refuses_an_unlisted_image() {
         .expect("the listed image");
     assert!(pulled.exemption.is_some());
     let before = registry.seen();
-    for name in ["library/python", "docker.io/library/python"] {
-        let why = failed(&runtime, &agent_ref(name, &python.digest));
+    for name in ["library/ruby", "docker.io/library/ruby"] {
+        let why = failed(&runtime, &agent_ref(name, &ruby.digest));
         assert!(
             why.contains("is not one of the operator's agent pins"),
             "{name}: {why}"
@@ -559,13 +559,13 @@ fn onboard_policy_refuses_an_unlisted_image() {
     let runtime = started(&scratch, "", &registry);
     runtime
         .images
-        .pull(&agent_ref("library/python", &python.digest))
+        .pull(&agent_ref("library/ruby", &ruby.digest))
         .expect("exempted without the list");
     let asked = registry.seen();
     assert!(
         asked[before.len()..]
             .iter()
-            .any(|(_, target)| target.starts_with("/v2/library/python/")),
+            .any(|(_, target)| target.starts_with("/v2/library/ruby/")),
         "{asked:?}"
     );
 }

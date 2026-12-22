@@ -257,7 +257,7 @@ the agent's), and an `Operator` reference is not touched. Without the
 mode nothing changes. The CLI turns it on whenever the file has
 `[replica.agent]`, so the loader and the store refuse the same images
 (#339 AC4: `onboard_policy_refuses_an_unlisted_image` builds both from
-one file and pulls an unlisted `library/python` with no registry
+one file and pulls an unlisted `library/ruby` with no registry
 connection).
 
 A pin the policy would refuse to an agent all the same (no `Required`
