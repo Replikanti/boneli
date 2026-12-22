@@ -3349,7 +3349,7 @@
    "owner": "6a2379c6",
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": false,
+   "session": true,
    "dispatched": true,
    "parked": null,
    "pr": null,
@@ -4834,7 +4834,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T22:30:33+00:00",
+ "updated_at": "2026-12-22T22:30:41+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
