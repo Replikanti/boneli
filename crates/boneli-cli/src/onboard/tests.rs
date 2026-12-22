@@ -677,8 +677,22 @@ fn plan(operator: bool) -> Plan {
 /// One play of `plan` on `rig`, failing the call `fail_at` (1 the first)
 /// of the ports; the report, every call made and the log.
 fn play(rig: &Rig, plan: &Plan, fail_at: Option<usize>) -> (Report, Vec<String>, Lines) {
+    rig.host.faults.fail_at.set(fail_at);
+    let ((report, reached), lines) = with_ports(rig, |ports, builders| {
+        let report = onboard(ports, plan);
+        (report, builders.socket.borrow().is_some())
+    });
+    if plan.operator.is_none() && report.problems.is_empty() {
+        // The agent reached the API session's broker, never another.
+        assert!(reached);
+    }
+    let calls = rig.host.faults.calls.borrow().clone();
+    (report, calls, lines)
+}
+
+/// Runs `f` on the rig's ports, each behind its faults.
+fn with_ports<R>(rig: &Rig, f: impl FnOnce(&Ports<'_>, &FakeBuilders<'_>) -> R) -> (R, Lines) {
     let faults = &rig.host.faults;
-    faults.fail_at.set(fail_at);
     let git = F::<dyn Git> {
         inner: &rig.git as &dyn Git,
         faults,
@@ -727,13 +741,7 @@ fn play(rig: &Rig, plan: &Plan, fail_at: Option<usize>) -> (Report, Vec<String>,
         builders: &builders,
         log: &log,
     };
-    let report = onboard(&ports, plan);
-    if plan.operator.is_none() && report.problems.is_empty() {
-        // The agent reached the API session's broker, never another.
-        assert!(builders.socket.borrow().is_some());
-    }
-    let calls = faults.calls.borrow().clone();
-    (report, calls, lines)
+    (f(&ports, &builders), lines)
 }
 
 /// Nothing a play opened is left open.
@@ -962,6 +970,57 @@ fn what_the_sweep_cannot_end_fails_the_command() {
     };
     assert!(whole.held());
     assert_eq!(whole.exit_code(), crate::EXIT_OK);
+}
+
+/// The record is stored after the binary's layer is released and the git
+/// directory removed, so what stays after its second try is in the
+/// record's `left` as in the report's (review run 1 of #421: the record
+/// was stored first and said nothing was left).
+#[test]
+fn what_the_host_keeps_is_in_the_record() {
+    for (fault, named) in [
+        ("host.end", "removing the git directory"),
+        ("host.release_binary", "releasing the binary's layer"),
+    ] {
+        let rig = rig(vec![proposal()]);
+        rig.host.faults.always.borrow_mut().push(fault);
+        let (report, _, lines) = play(&rig, &plan(false), None);
+        assert_eq!(report.outcome, Some("ready"), "{fault}: {report:?}");
+        assert!(report.problems.is_empty(), "{fault}: {report:?}");
+        assert_eq!(report.left.len(), 1, "{fault}: {report:?}");
+        assert!(report.left[0].starts_with(named), "{fault}: {report:?}");
+        assert_eq!(report.exit_code(), crate::EXIT_FAILED, "{fault}");
+        assert_eq!(events(&lines, "onboard.cleanup_failed"), 1, "{fault}");
+        assert_eq!(events(&lines, "onboard.retried"), 1, "{fault}");
+        let record = stored(&rig, &report);
+        assert_eq!(record.left, report.left, "{fault}");
+        assert!(record.left_open.is_empty(), "{fault}");
+    }
+}
+
+/// The record names what the builder left open as the report does.
+#[test]
+fn the_record_names_what_was_left_open() {
+    let rig = rig(vec![proposal()]);
+    let mut report = Report {
+        left_open: vec![s("pod pod-7")],
+        left: vec![s("ending the pod pod-7: busy")],
+        ..Report::default()
+    };
+    let onboarded = Onboarded {
+        build: BuildId::new(s("run-9")).expect("an id"),
+        outcome: BuildOutcome::Question { text: s("which?") },
+        config: None,
+        passed: Vec::new(),
+        checks: Vec::new(),
+        cleanup: Vec::new(),
+    };
+    with_ports(&rig, |ports, _| {
+        store(ports, &plan(false), onboarded, None, &mut report);
+    });
+    let record = stored(&rig, &report);
+    assert_eq!(record.left_open, report.left_open);
+    assert_eq!(record.left, report.left);
 }
 
 #[test]

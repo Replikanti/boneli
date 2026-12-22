@@ -3814,10 +3814,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Egress` and `Tally` ports end every pod, prepared layer and session
   the build still holds after it returns (`onboard.left_open`,
   `onboard.swept`, `onboard.cleanup_failed`), and the binary's layer and
-  the git directory are tried twice. A strict, bounded JSON record
-  (`format` 1) of every build with an outcome goes into the evidence
-  store; standard output and the log carry ids, kinds and references
-  only, never agent text. Exit 0 only for `Ready` with the record stored
+  the git directory are tried twice. The loader's policy carries the
+  flags' repository and commit: an agent's `[repository]` naming another
+  is refused at the check, and the adopted configuration names the
+  build's. A strict, bounded JSON record (`format` 1) of every build with
+  an outcome goes into the evidence store after the cleanup, naming what
+  stayed (`left_open`, `left`); standard output and the log carry ids,
+  kinds and references only, never agent text. Exit 0 only for `Ready` with the record stored
   and nothing left. The fault matrix `every_fault_leaves_nothing_open`
   (164 plays) runs in every `cargo test`, and
   `onboard::onboard_end_to_end_on_the_fake_api` in `oci-acceptance`'s
@@ -3826,9 +3829,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (ADR-112 D4): the replica configuration of a build, from its replayed
   build log only, for a `Ready` build alone, with origin `Agent` only
   for the agent's; `outcome_kind`.
+- `boneli-replica-toml`: `LoadPolicy::for_repository(url, commit)`
+  (ADR-112 D4): an `Agent`-origin configuration whose `[repository]`
+  names another is refused at load, any at adoption, and the adoption
+  writes the pair as `[repository]` when the format can hold it.
 
 ### Changed
 
+- `boneli` log lines write DEL, the C1 controls (U+0080 to U+009F), the
+  line and paragraph separators and the bidirectional marks, embeddings,
+  overrides and isolates as JSON escapes, which JSON leaves as they are,
+  so a port error carrying a workload's or an agent's bytes shows nothing
+  a terminal acts on (#339 part 3 review). `docs/cli.md`, "The log".
 - `boneli-acceptance` (#339 part 1): the env builder's rig counts on
   `UnixTally` of `boneli-tally-socket`; the test adapter `SocketTally` is
   removed, and `support/tally.rs` keeps only the rig's socket directory.

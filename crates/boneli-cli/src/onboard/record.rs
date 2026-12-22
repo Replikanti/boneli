@@ -63,7 +63,11 @@ pub struct Record {
     pub checks: Vec<AgentCheck>,
     /// What the build reported it could not clean up (`Onboarded::cleanup`).
     pub cleanup: Vec<String>,
-    /// What the sweep after the build could not end.
+    /// What the sweep found the builder had never tried to end (each was
+    /// ended then, or is in `left`).
+    pub left_open: Vec<String>,
+    /// What stays after its second try: a handle the sweep could not end,
+    /// the binary's layer, the git directory.
     pub left: Vec<String>,
     /// The environment job's egress log; `None` for an operator's build
     /// and when the log could not be kept.
@@ -247,6 +251,10 @@ impl Record {
             ),
         );
         out.insert("cleanup", texts(self.cleanup.iter().map(String::as_str)));
+        out.insert(
+            "left_open",
+            texts(self.left_open.iter().map(String::as_str)),
+        );
         out.insert("left", texts(self.left.iter().map(String::as_str)));
         out.insert(
             "environment_egress",
@@ -299,6 +307,7 @@ impl Record {
             .map(parse_check)
             .collect::<Result<Vec<_>, _>>()?;
         let cleanup = text_array(top.take("cleanup")?, "cleanup")?;
+        let left_open = text_array(top.take("left_open")?, "left_open")?;
         let left = text_array(top.take("left")?, "left")?;
         let environment_egress = match top.take("environment_egress")? {
             Value::Null => None,
@@ -324,6 +333,7 @@ impl Record {
             passed,
             checks,
             cleanup,
+            left_open,
             left,
             environment_egress,
             budget,
@@ -587,7 +597,8 @@ mod tests {
                 }),
             ],
             cleanup: vec!["pod p-1 did not close".into()],
-            left: vec![],
+            left_open: vec!["pod p-2".into()],
+            left: vec!["ending the pod p-2: busy".into()],
             environment_egress: Some(reference("sha256:bb")),
             budget: budget(),
             outcome,

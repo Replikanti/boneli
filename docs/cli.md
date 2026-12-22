@@ -503,7 +503,13 @@ Standard error gets one JSON object per line; a command's result goes to
 standard output. Every line has `t` (Unix time in milliseconds), `level`
 (`info`, `warn`, `error`) and `event`, in this order, then the event's own
 members. A path that is no UTF-8 is written with `\xHH` for each byte that
-is not, and a backslash in a path as two.
+is not, and a backslash in a path as two. A line holds no character a
+terminal acts on: besides the C0 controls JSON escapes, DEL, the C1
+controls (U+0080 to U+009F), the line and paragraph separators and the
+bidirectional marks, embeddings, overrides and isolates (U+061C,
+U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069) are written as
+`\uXXXX`, so a member that holds a workload's or an agent's text reads
+back the same and shows nothing a terminal would act on.
 
 | Event | Members | When |
 |---|---|---|
@@ -534,7 +540,7 @@ is not, and a backslash in a path as two.
 | `debug.outcome` | `outcome` | `DebugTicket` ended the run |
 | `debug.failed` | `stage`, `origin`, `error` | A stage of `debug` failed |
 | `debug.summary` | `run`, `held`, `outcome`, `summary`, `store` | The summary's reference, or `null` when it was not stored |
-| `onboard.stage` | `stage` (`seal`, `build`, `sweep`, `record`, `release`) | A stage of `onboard` starts |
+| `onboard.stage` | `stage` (`seal`, `build`, `sweep`, `release`, `record`) | A stage of `onboard` starts |
 | `onboard.failed` | `stage` (`seal`, `egress`, `agent`, `build`), `error` | `onboard` ended without an outcome; the error is the runner's port error |
 | `onboard.record` | `build`, `outcome` (`ready`, `question`, `exhausted`, `failed`, `over_budget`), `record` | The build's outcome and its record's reference, `null` when it could not be stored |
 | `onboard.record_lost` | `error` | The record could not be stored |
@@ -793,8 +799,12 @@ whose `environment` playbook ([`playbooks.md`](playbooks.md)) is the
 job's instructions, `[replica.agent]` and `[env_builder]`. With
 `--replica <file>` the operator's own configuration is judged as the
 env builder judges an operator's (no agent, no API session); a
-`[repository]` in it must name the same repository and commit. Every
-missing key or file is named at once and ends the command with 2 before
+`[repository]` in it must name the same repository and commit. In both
+modes a configuration the build adopts names `--repository` and
+`--commit` as its `[repository]`, and an agent's proposal whose
+`[repository]` names another is refused at the check, so no trial runs
+on it (a commit of 64 digits, which `[repository]` cannot hold, is not
+written). Every missing key or file is named at once and ends the command with 2 before
 any port opens. It needs Linux 6.16 in both modes
 ([`sandbox-linux.md`](sandbox-linux.md) for the rest of the host).
 
@@ -803,8 +813,9 @@ Claude Code binary sealed on it (agent only); an egress session that
 allows `api.anthropic.com:443` alone opens for the environment job; the
 build runs to its outcome (`Ready`, `Question`, `Exhausted`, `Failed`,
 `OverBudget`); every pod, prepared layer and egress or tally session the
-build still holds is ended; the record is stored; the binary's layer is
-released and the git directory `git-<build>` removed.
+build still holds is ended; the binary's layer is released and the git
+directory `git-<build>` removed, each tried twice; the record is stored
+last, so that it names whatever stayed.
 
 Standard output gets one line: `ok` or `failed`, `build <id>`, the
 outcome's kind and `record <reference>` (`record not stored` when it
@@ -825,13 +836,18 @@ record, which is JSON in the evidence store,
 | `passed` | per suite the lowest and highest passes of the build's runs |
 | `checks` | each code check the agent declared, its command and its verdict |
 | `cleanup` | what the build could not end, in its own words |
-| `left` | what the command could not end after it, also after a second try |
+| `left_open` | what the build held at its end without having tried to end it (a builder bug); the command then ended it or named it in `left` |
+| `left` | what stayed after a second try: a pod, layer or session the build held, the binary's layer, the git directory |
 | `environment_egress` | the reference of the API session's egress log, `null` for an operator's build |
 | `budget` | the `[env_builder]` budget the build ran under |
 
 A question or a detail is the agent's text: read it as data, not in a
-terminal that interprets escape sequences (`jq -r .outcome.text` prints
-them raw; `jq .outcome.text` keeps them escaped). The record is the
+terminal that interprets escape sequences. `jq -r .outcome.text` prints it
+raw; `jq .outcome.text` escapes the C0 controls (U+0000 to U+001F) but
+prints the C1 controls (such as U+009B, a terminal's escape introducer)
+and the bidirectional overrides (such as U+202E) as they are; only
+`jq -a .outcome.text` writes every character outside ASCII as `\uXXXX`.
+The record is the
 operator's report and decides nothing: a later command that takes a
 replica from a build replays the build's own log
 (`builds/<SHA-256 of the build id>.log`) and takes the configuration only

@@ -186,3 +186,56 @@ fn onboard_agent_needs_its_settings() {
         "{events:?}"
     );
 }
+
+/// Every missing setting is named at once, each with its file: missing
+/// tables do not hide each other, nor a playbook or token problem
+/// (review run 1 of #421: the first one stopped the check).
+#[test]
+fn onboard_names_every_missing_setting() {
+    let scratch = Scratch::new();
+    let config = config_file(&scratch, "");
+    let (code, events) = onboard_with(&config, None);
+    assert_eq!(code, crate::EXIT_CONFIG, "{events:?}");
+    for want in ["env_builder", "replica.agent", "agent.claude_code"] {
+        assert!(
+            events.iter().any(|(e, error)| e == "config.error"
+                && error.starts_with(want)
+                && error.contains("is missing")),
+            "{want}: {events:?}"
+        );
+    }
+    assert_eq!(events.len(), 3, "{events:?}");
+
+    // The agent's table is there, its playbooks lack the environment one
+    // and its token file is missing: all four problems at once.
+    let books = playbooks();
+    let claude = format!(
+        "[agent.claude_code]\n{}",
+        AGENT_KEYS.replace(
+            "playbooks = \"/p\"",
+            &format!("playbooks = \"{}\"", books.path().display())
+        )
+    );
+    let config = config_file(&scratch, &claude);
+    let (code, events) = onboard_with(&config, None);
+    assert_eq!(code, crate::EXIT_CONFIG, "{events:?}");
+    let has = |event: &str, want: &str| {
+        events
+            .iter()
+            .any(|(e, error)| e == event && error.contains(want))
+    };
+    assert!(has("config.error", "env_builder is missing"), "{events:?}");
+    assert!(has("config.error", "replica.agent"), "{events:?}");
+    assert!(
+        has("playbooks.error", "no environment playbook"),
+        "{events:?}"
+    );
+    assert!(
+        has("config.error", "agent.claude_code.token_file"),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|(e, _)| e == "start.failed"),
+        "{events:?}"
+    );
+}

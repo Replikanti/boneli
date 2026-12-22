@@ -7,10 +7,10 @@
 //! The order: seal the Claude Code binary's layer (an agent's build only),
 //! open the API egress session (`egress::phase`, `api.anthropic.com:443`
 //! alone), build the agent, run `OnboardRepo`, sweep, end the session,
-//! store the record, release the binary's layer and end the host's part
-//! (the git root). An operator's build (`--replica`) runs no agent: no
-//! layer, no session, and an [`EnvironmentAgent`] that fails if the
-//! builder ever asks it.
+//! release the binary's layer, end the host's part (the git root) and
+//! store the record last, so that it names everything left behind. An
+//! operator's build (`--replica`) runs no agent: no layer, no session,
+//! and an [`EnvironmentAgent`] that fails if the builder ever asks it.
 //!
 //! **The sweep.** The builder ends what it opens on every path, and says
 //! what it could not end (`BuildReport::cleanup`). The sweep does not take
@@ -137,11 +137,11 @@ pub struct Report {
     pub record: Option<EvidenceRef>,
     /// What the sweep found the builder had never tried to end.
     pub left_open: Vec<String>,
-    /// What the sweep could not end.
+    /// What stays after its second try: a handle the sweep could not end,
+    /// the binary's layer, the git root.
     pub left: Vec<String>,
-    /// Every other problem: the first failure of a stage, a failed release
-    /// of the binary's layer or end of the host, a cut egress log, a
-    /// record that could not be stored.
+    /// Every other problem: the first failure of a stage, a cut egress
+    /// log, a record that could not be stored.
     pub problems: Vec<String>,
 }
 
@@ -608,11 +608,12 @@ pub fn onboard(ports: &Ports<'_>, plan: &Plan) -> Report {
             }
         }
     };
+    let mut onboarded = None;
     if let Some((result, swept)) = built {
         report.left_open = swept.left_open;
         report.left = swept.left;
         match result {
-            Ok(onboarded) => store(ports, plan, onboarded, environment_egress, &mut report),
+            Ok(done) => onboarded = Some(done),
             Err(e) => failed(ports.log, &mut report, "build", e.to_string()),
         }
     }
@@ -631,7 +632,16 @@ pub fn onboard(ports: &Ports<'_>, plan: &Plan) -> Report {
         );
     }
     if let Err(e) = twice(ports.log, "host", || ports.host.end()) {
-        cleanup_failed(ports.log, &mut report, e);
+        cleanup_failed(
+            ports.log,
+            &mut report,
+            format!("removing the git directory: {e}"),
+        );
+    }
+    // Last, so the record names everything that was left, the binary's
+    // layer and the git directory included.
+    if let Some(onboarded) = onboarded {
+        store(ports, plan, onboarded, environment_egress, &mut report);
     }
     report
 }
@@ -645,10 +655,12 @@ fn twice(log: &Log, what: &str, end: impl Fn() -> Result<(), String>) -> Result<
     })
 }
 
+/// Something that stays after its second try: named in `left`, so the
+/// record, stored after it, names it too.
 fn cleanup_failed(log: &Log, report: &mut Report, problem: String) {
     let fields = [("error", problem.as_str().into())];
     log.event(Level::Error, "onboard.cleanup_failed", fields);
-    report.problems.push(problem);
+    report.left.push(problem);
 }
 
 /// Stores the record of `onboarded` and notes it in `report`.
@@ -679,6 +691,7 @@ fn store(
         passed: onboarded.passed,
         checks: onboarded.checks,
         cleanup: onboarded.cleanup,
+        left_open: report.left_open.clone(),
         left: report.left.clone(),
         environment_egress,
         budget: plan.budget,

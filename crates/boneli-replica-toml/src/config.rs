@@ -263,13 +263,15 @@ impl Arch {
 /// ADR-072 D2): the egress entries, the images and the most each limit
 /// may be. The default is empty and zero, so it refuses every
 /// configuration an agent wrote (fail closed). An `Operator`
-/// configuration is not held to it.
+/// configuration is not held to it, except to the repository of
+/// [`LoadPolicy::for_repository`] at adoption.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadPolicy {
     agent_egress: Vec<String>,
     images: Vec<CatalogueImage>,
     max_pod: PodLimits,
     max_command: Limits,
+    repository: Option<Repository>,
 }
 
 impl Default for LoadPolicy {
@@ -290,6 +292,7 @@ impl Default for LoadPolicy {
                 wall_ms: 0,
                 output_bytes: 0,
             },
+            repository: None,
         }
     }
 }
@@ -327,7 +330,32 @@ impl LoadPolicy {
             images: catalogue,
             max_pod,
             max_command,
+            repository: None,
         })
+    }
+
+    /// This policy for a build of the repository `url` at `commit`
+    /// (ADR-112, D4): an `Agent`-origin configuration whose
+    /// `[repository]` names another URL or commit is refused at load, any
+    /// configuration whose `[repository]` does at adoption, and the
+    /// adoption writes this pair as the `[repository]` of the
+    /// configuration it gives, so a configuration a build adopted names
+    /// the repository and commit the build ran on. A pair the format
+    /// cannot write (a commit of 64 digits) is not written; a
+    /// configuration then names none, since none it could name is equal.
+    pub fn for_repository(self, url: &str, commit: &str) -> LoadPolicy {
+        LoadPolicy {
+            repository: Some(Repository {
+                url: String::from(url),
+                commit: String::from(commit),
+            }),
+            ..self
+        }
+    }
+
+    /// The repository of [`LoadPolicy::for_repository`], if any.
+    pub fn repository(&self) -> Option<&Repository> {
+        self.repository.as_ref()
     }
 
     /// The entries an `Agent`-origin configuration may name.
@@ -2411,12 +2439,7 @@ fn repository(value: &Value) -> Res<Repository> {
         &["url", "commit"],
     )?;
     let url = k.string("url")?;
-    let ok = url.len() <= MAX_URL_BYTES
-        && url
-            .strip_prefix("https://")
-            .is_some_and(|rest| !rest.is_empty())
-        && url.bytes().all(|b| b.is_ascii_graphic());
-    if !ok {
+    if !repository_url(url) {
         return Err(refuse(
             &k.path("url"),
             "an https:// URL of visible ASCII, at most 2,048 bytes",
@@ -2430,6 +2453,33 @@ fn repository(value: &Value) -> Res<Repository> {
         url: String::from(url),
         commit: String::from(commit),
     })
+}
+
+/// Whether `url` is a `[repository]` URL: `https://`, visible ASCII, at
+/// most [`MAX_URL_BYTES`].
+fn repository_url(url: &str) -> bool {
+    url.len() <= MAX_URL_BYTES
+        && url
+            .strip_prefix("https://")
+            .is_some_and(|rest| !rest.is_empty())
+        && url.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Whether the format can write `repository` as a `[repository]`.
+pub(crate) fn writable(repository: &Repository) -> bool {
+    repository_url(&repository.url) && lower_hex(&repository.commit, 40)
+}
+
+/// `[repository]` of `config` against the policy's (ADR-112, D4): none,
+/// or the same URL and commit. The refusal names neither value.
+pub(crate) fn same_repository(config: &Config, policy: &LoadPolicy) -> Res<()> {
+    match (&config.repository, &policy.repository) {
+        (Some(named), Some(built)) if named != built => Err(refuse(
+            "repository",
+            "names another repository or commit than the one the build runs on (ADR-112, D4)",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Every place a placeholder that needs `[data]` stands, as a path.
@@ -2692,11 +2742,13 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
 /// command's wall time or health wait above `max_command.wall_ms`, a
 /// code check's included (ADR-080, D7: `[checks]` loads, and the build's
 /// probe decides which checks the adoption keeps); no output or report
-/// bound above `max_command.output_bytes`. The prepare
+/// bound above `max_command.output_bytes`; no `[repository]` other than
+/// the policy's, when it has one (ADR-112, D4). The prepare
 /// egress and the artifacts are checked where they are read (ADR-058 D3,
 /// ADR-070 D2).
 fn agent_rules(config: &Config, policy: &LoadPolicy) -> Res<()> {
     let why = "for configurations an agent wrote (ADR-072, D2)";
+    same_repository(config, policy)?;
     for (n, c) in config.containers.iter().enumerate() {
         let named = CatalogueImage {
             image: c.image.clone(),

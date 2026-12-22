@@ -427,8 +427,9 @@ in its own process): the fixture project without its `replica.toml` and
 Messages API proposing the fixture's hand configuration, the counted pods
 on `boneli-tally-socket` (so it needs Linux 6.16); it checks `Ready` with
 origin `Agent`, the stored record and `ready_config` on the store, one API
-session, one claude exec and nothing left in `work` (about 60 s on the dev
-host).
+session, one claude exec and nothing left in `work`, then a build of one
+attempt whose proposal names another commit and ends `exhausted` at the
+check (60 to 95 s together on the dev host).
 `boneli-egress-process` has one ignored test, the `Egress` contract suite on
 the real proxy. They need the host and the `BONELI_SYS_TEST_CGROUP` of
 boneli-sys's, and fail, naming the variable, when a binary is not named.
@@ -449,8 +450,14 @@ systemd-run --user --scope -q -p Delegate=yes \
   BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
   BONELI_CLAUDE_CODE_BINARY=<the pinned linux-x64 claude> \
   cargo test -p boneli-cli -p boneli-egress-process -- --ignored --nocapture \
-  --skip trust::trust_refresh_live
+  --skip trust::trust_refresh_live --skip onboard::onboard_live_on_the_fixture
 ```
+
+`onboard::onboard_live_on_the_fixture` is `boneli onboard` on the real
+Messages API with the operator's token (`BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE`)
+and environment playbook (`BONELI_LIVE_ENV_PLAYBOOK_DIR`), run by hand and
+in no workflow, at most 6 USD a run (ADR-112); its command is in
+`onboards_the_fixture_live`.
 
 ### Host tests (boneli-oci)
 

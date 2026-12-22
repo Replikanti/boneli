@@ -92,60 +92,80 @@ pub struct Inputs {
 
 /// Reads and checks every file before anything is made: the
 /// configuration, and `--replica` or the agent's settings, playbook and
-/// token.
-pub fn inputs(files: &Files<'_>) -> Result<Inputs, Refused> {
+/// token. Every problem is told, each with its file: a missing table does
+/// not hide another one, nor a playbook or token problem (ADR-112, D4).
+pub fn inputs(files: &Files<'_>) -> Result<Inputs, Vec<Refused>> {
     let config = config::load(files.config)
-        .map_err(|e| refused("config.error", files.config, e.problems))?;
-    let missing = |what: &str| {
-        refused(
+        .map_err(|e| vec![refused("config.error", files.config, e.problems)])?;
+    let mut missing = Vec::new();
+    let mut other = Vec::new();
+    if config.env_builder.is_none() {
+        missing.push("env_builder");
+    }
+    let mut operator = None;
+    let mut agent = None;
+    if let Some(path) = files.replica {
+        match operator_replica(path, files.repo, files.commit) {
+            Ok(replica) => operator = Some(replica),
+            Err(e) => other.push(e),
+        }
+    } else {
+        if config.replica_agent.is_none() {
+            missing.push("replica.agent (an agent's build)");
+        }
+        match &config.claude_code {
+            None => missing.push("agent.claude_code (an agent's build)"),
+            Some(claude) => {
+                let playbook = match playbooks::load(&claude.playbooks) {
+                    Err(e) => {
+                        other.push(refused("playbooks.error", &claude.playbooks, e.problems));
+                        None
+                    }
+                    Ok(loaded) => {
+                        if loaded.environment.is_none() {
+                            other.push(refused(
+                                "playbooks.error",
+                                &claude.playbooks,
+                                vec![String::from(
+                                    "it has no environment playbook: an agent's build needs one",
+                                )],
+                            ));
+                        }
+                        loaded.environment
+                    }
+                };
+                let access = super::access(claude).map_err(|e| other.push(e)).ok();
+                if let (Some(playbook), Some(access)) = (playbook, access) {
+                    agent = Some(AgentInputs {
+                        claude: claude.clone(),
+                        playbook,
+                        access,
+                    });
+                }
+            }
+        }
+    }
+    let mut problems = Vec::new();
+    if !missing.is_empty() {
+        problems.push(refused(
             "config.error",
             files.config,
-            vec![format!("{what} is missing: onboard needs it")],
-        )
-    };
-    let builder = config
-        .env_builder
-        .clone()
-        .ok_or_else(|| missing("env_builder"))?;
-    if let Some(path) = files.replica {
-        let operator = operator_replica(path, files.repo, files.commit)?;
-        return Ok(Inputs {
+            missing
+                .into_iter()
+                .map(|what| format!("{what} is missing: onboard needs it"))
+                .collect(),
+        ));
+    }
+    problems.extend(other);
+    match (problems.is_empty(), config.env_builder.clone()) {
+        (true, Some(builder)) => Ok(Inputs {
             config,
             builder,
-            operator: Some(operator),
-            agent: None,
-        });
-    }
-    if config.replica_agent.is_none() {
-        return Err(missing("replica.agent (an agent's build)"));
-    }
-    let claude = config
-        .claude_code
-        .clone()
-        .ok_or_else(|| missing("agent.claude_code (an agent's build)"))?;
-    let playbook = playbooks::load(&claude.playbooks)
-        .map_err(|e| refused("playbooks.error", &claude.playbooks, e.problems))?
-        .environment
-        .ok_or_else(|| {
-            refused(
-                "playbooks.error",
-                &claude.playbooks,
-                vec![String::from(
-                    "it has no environment playbook: an agent's build needs one",
-                )],
-            )
-        })?;
-    let access = super::access(&claude)?;
-    Ok(Inputs {
-        config,
-        builder,
-        operator: None,
-        agent: Some(AgentInputs {
-            claude,
-            playbook,
-            access,
+            operator,
+            agent,
         }),
-    })
+        _ => Err(problems),
+    }
 }
 
 /// The operator's configuration at `path`, run unjudged. A
@@ -211,10 +231,12 @@ pub fn with(
     };
     let inputs = match inputs(files) {
         Ok(inputs) => inputs,
-        Err(e) => {
-            for problem in e.problems {
-                let fields = [("file", log::path(&e.file)), ("error", problem.into())];
-                log.event(Level::Error, e.event, fields);
+        Err(refusals) => {
+            for e in refusals {
+                for problem in e.problems {
+                    let fields = [("file", log::path(&e.file)), ("error", problem.into())];
+                    log.event(Level::Error, e.event, fields);
+                }
             }
             return EXIT_CONFIG;
         }
@@ -434,7 +456,12 @@ fn wired(
         shim_path: SHIM_PATH.to_owned(),
         platform: platform.to_owned(),
         user: inputs.config.replica_user,
-        policy: inputs.config.load_policy(),
+        // The build's repository and commit: an agent's `[repository]`
+        // must name them, and the adoption writes them (ADR-112, D4).
+        policy: inputs
+            .config
+            .load_policy()
+            .for_repository(files.repo.as_str(), files.commit.as_str()),
         artifacts: Some(ArtifactFetch {
             dial: Box::new(dial),
             timeouts: ArtifactTimeouts::default(),

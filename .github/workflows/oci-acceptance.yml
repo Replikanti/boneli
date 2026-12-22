@@ -393,7 +393,10 @@ jobs:
       # ADR-112 D4: `boneli onboard` end to end on the fixture project with the
       # pinned claude proposing the fixture's hand configuration on the fake
       # API (`onboard::onboard_end_to_end_on_the_fake_api`), counted pods on
-      # the production tally, about 60 s on the dev host.
+      # the production tally, then a proposal naming another commit refused
+      # at the check, 60 to 95 s on the dev host. The live
+      # onboarding on the real API (`onboard::onboard_live_on_the_fixture`)
+      # is run by hand only, so it is skipped here.
       - name: Run the CLI and its egress adapter
         if: ${{ !cancelled() }}
         run: |
@@ -402,7 +405,7 @@ jobs:
             BONELI_EGRESS_BINARY=target/release/boneli-egress \
             BONELI_CLAUDE_CODE_BINARY="$BONELI_CLAUDE_CODE_BINARY" \
             cargo test -p boneli-cli -p boneli-egress-process -- --ignored --nocapture \
-              --skip trust::trust_refresh_live
+              --skip trust::trust_refresh_live --skip onboard::onboard_live_on_the_fixture
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times
       # and the targets' SHA-256 are printed. They need no host preparation.

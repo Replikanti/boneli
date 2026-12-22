@@ -95,10 +95,45 @@ fn render<'a>(
         object.insert(key, value);
     }
     // Only a value nested deeper than 512 fails; no event has one.
-    let mut line = to_string(&Value::Object(object))
+    let line = to_string(&Value::Object(object))
         .unwrap_or_else(|_| format!(r#"{{"t":{t},"level":"error","event":"log.unrenderable"}}"#));
+    let mut line = inert(&line);
     line.push('\n');
     line
+}
+
+/// Whether a terminal may act on `c` although JSON leaves it as it is:
+/// DEL, the C1 controls (U+0080 to U+009F, which a terminal reading UTF-8
+/// may take as escape sequences), the line and paragraph separators, and
+/// the bidirectional marks, embeddings, overrides and isolates, which
+/// reorder what a reader sees. A field can hold text a workload or an
+/// agent wrote (a port error with a command's output).
+fn acts_on_a_terminal(c: char) -> bool {
+    matches!(
+        c,
+        '\u{7f}'..='\u{9f}'
+            | '\u{61c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// A rendered line with every character [`acts_on_a_terminal`] written
+/// as a JSON `\\uXXXX` escape. Such characters stand only inside JSON
+/// strings, so the line reads back as the same object.
+fn inert(line: &str) -> String {
+    use fmt::Write as _;
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        if acts_on_a_terminal(c) {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Bytes that need not be UTF-8, as text no two byte strings share: a
@@ -216,6 +251,33 @@ pub(crate) mod tests {
         assert_eq!(escaped("/\u{17e}".as_bytes()), "/\u{17e}");
         assert_eq!(escaped(b"\xe2\x82"), "\\xe2\\x82");
         assert_eq!(escaped(b""), "");
+    }
+
+    /// Characters a terminal may act on although JSON leaves them alone
+    /// (C1 controls, separators, bidirectional overrides) are written as
+    /// escapes, and the line reads back as the same object (review run 1
+    /// of #421).
+    #[test]
+    fn terminal_controls_are_escaped() {
+        let hostile = "a\u{7f}\u{80}\u{9b}2J\u{9f}\u{61c}\u{200e}\u{200f}\u{2028}\u{2029}\u{202a}\u{202e}\u{2066}\u{2069}z \u{a0}\u{17e}\u{200b}\u{202f}";
+        let line = render(1, Level::Info, "a.b", [("text", Value::from(hostile))]);
+        // Each end of every range, by a list of its own.
+        let acted_on = [
+            0x7f, 0x80, 0x9b, 0x9f, 0x61c, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202e, 0x2066,
+            0x2069,
+        ];
+        for code in acted_on {
+            let c = char::from_u32(code).expect("a character");
+            assert!(hostile.contains(c), "{code:04x} is not in the input");
+            assert!(!line.contains(c), "{code:04x} raw in {line:?}");
+            assert!(
+                line.contains(&format!("\\u{code:04x}")),
+                "{code:04x}: {line}"
+            );
+        }
+        // What a terminal does not act on stays as it was.
+        assert!(line.contains("z \u{a0}\u{17e}\u{200b}\u{202f}"), "{line}");
+        assert_eq!(text(&object(line.trim_end()), "text"), hostile);
     }
 
     #[test]

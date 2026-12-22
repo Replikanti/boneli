@@ -32,7 +32,7 @@ use boneli_app::{
 
 use crate::config::{
     Arch, Argv, Artifact, Config, Environment, LoadPolicy, MAX_CONFIG_BYTES, PostgresServer,
-    ServerAuth, ServiceRun, Source, Step, load,
+    ServerAuth, ServiceRun, Source, Step, load, same_repository, writable,
 };
 use crate::template::{Piece, Template};
 
@@ -344,8 +344,10 @@ thread_local! {
 /// `Replica::adopt` of the format (ADR-072, D5; ADR-080, D6): loads
 /// `config` under `policy`, checks the adoption with [`adopted_values`],
 /// replaces every suite's `min_passed` and the prepare egress, drops every
-/// `[checks.*]` table the adoption does not keep, and renders the result,
-/// which keeps the input's origin. A result over
+/// `[checks.*]` table the adoption does not keep, writes the repository of
+/// [`LoadPolicy::for_repository`] as `[repository]` (a configuration that
+/// names another is `Config`), and renders the result, which keeps the
+/// input's origin. A result over
 /// [`MAX_ADOPTED_CONFIG_BYTES`] is `Config`. The result is loaded again
 /// under the same policy and must equal the replaced configuration; if it
 /// does not load or differs, the writer is at fault and the adoption is
@@ -356,6 +358,15 @@ pub fn adopt(
     policy: &LoadPolicy,
 ) -> Result<ReplicaConfig, ReplicaError> {
     let mut replaced = load(config, policy)?;
+    // The build's repository (ADR-112, D4): an `Agent` configuration that
+    // names another was refused by `load`, an `Operator` one is here, and
+    // the configuration the adoption gives names the build's.
+    same_repository(&replaced, policy)?;
+    if let Some(built) = policy.repository()
+        && writable(built)
+    {
+        replaced.repository = Some(built.clone());
+    }
     let declared: Vec<CodeCheck> = replaced.checks.declared().map(|(c, _)| c).collect();
     let adopted = adopted_values(
         &suite_infos(&replaced),

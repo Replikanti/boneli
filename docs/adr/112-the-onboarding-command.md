@@ -291,18 +291,31 @@ and D3 (`docs/cli.md`, "The onboarding").
    ADR-072 D3 has it); a `[repository]` in it that names another
    repository or commit than the flags is refused, and the agent's
    environment job is wired as a port that fails if the builder ever
-   asks it, so no layer is sealed and no API session opened.
+   asks it, so no layer is sealed and no API session opened. In both
+   modes the loader's policy carries the flags' repository and commit
+   (`LoadPolicy::for_repository`): an agent's proposal whose
+   `[repository]` names another URL or commit is refused at the check
+   (`repository: names another repository or commit than the one the
+   build runs on`, naming neither value), so no trial runs on it; the
+   adoption refuses any configuration that names another and writes the
+   pair as the `[repository]` of the configuration it gives, so a
+   `Ready` configuration names the repository and commit the build ran
+   on, whatever the agent wrote. A commit of 64 digits, which the
+   format's `[repository]` cannot hold, is not written, and every
+   `[repository]` an agent names then differs from it.
 3. **Order.** Pull the `[env_builder.pod]` image (`Operator` origin), seal
    the pinned claude binary on it (`prepare_binary`, which checks the pin
    first), open the API egress phase `environment` with
    `api.anthropic.com:443` alone, build the agent, run `OnboardRepo`,
-   sweep (item 4), end the API session, store the record (item 5),
-   release the binary's layer and remove the git root (`git-<build>`,
-   named by the build id, which is drawn first). The binary's release and
-   the git root's removal are tried a second time when the first fails
-   (`onboard.retried`), as the sweep tries a second end of what the
-   builder failed to end; only a second failure is left and fails the
-   command (the fault test fails each first try once).
+   sweep (item 4), end the API session, release the binary's layer,
+   remove the git root (`git-<build>`, named by the build id, which is
+   drawn first) and store the record (item 5) last, so that it names
+   what stayed. The binary's release and the git root's removal are
+   tried a second time when the first fails (`onboard.retried`), as the
+   sweep tries a second end of what the builder failed to end; only a
+   second failure is left, named in `left` and failing the command (the
+   fault test fails each first try once;
+   `what_the_host_keeps_is_in_the_record` fails both tries).
 4. **The sweep.** The builder ends what it opens on every path and says
    what it could not end (`BuildReport::cleanup`). The command does not
    take its word: decorators on the `Replica`, `Egress` and `Tally` ports
@@ -323,16 +336,24 @@ and D3 (`docs/cli.md`, "The onboarding").
    returned an outcome: the build id, the outcome with every field
    (`OverBudget` with its dimension, spent and budget), the adopted
    configuration's reference and origin, passes per suite, the adopted
-   checks, the builder's cleanup list, what the sweep left, the API
-   session's egress log and the budget. Its parser is strict (unknown,
-   missing or repeated keys, another `format`, trailing bytes refused)
-   and bounded (16 MiB: the largest field, a failure detail of 1 MiB,
-   escaped at up to 6 bytes per byte, plus the rest). Standard output
+   checks, the builder's cleanup list, what the sweep found the builder
+   had left open (`left_open`), what stayed after its second try
+   (`left`: a handle the sweep could not end, the binary's layer, the git
+   root), the API session's egress log and the budget. Its parser is
+   strict (unknown, missing or repeated keys, another `format`, trailing
+   bytes refused) and bounded (16 MiB: the largest field, a failure
+   detail of 1 MiB, escaped at up to 6 bytes per byte, plus the rest).
+   Standard output
    gets one line (`ok` or `failed`, the build, the outcome's kind and the
    record's reference) and the log names stages, kinds, ids and port
    errors; neither ever holds agent text (a question, a failure detail, a
-   declared command), which only the record holds. A build that ended in
-   an error without an outcome stores no record; its build log stays.
+   declared command), which only the record holds. A log line writes
+   every character a terminal acts on as a JSON escape, DEL, the C1
+   controls and the bidirectional and separator characters included,
+   which JSON itself leaves as they are, so a port error that carries a
+   workload's or an agent's bytes shows nothing a terminal would act
+   on. A build that ended in an error without an outcome stores no
+   record; its build log stays.
    Exit 0 only for `Ready` with the record stored and nothing left.
 6. **`ready_config` decides, not the record.** The evidence store also
    holds blobs an agent wrote (transcripts, proposals, egress logs),
@@ -345,7 +366,11 @@ and D3 (`docs/cli.md`, "The onboarding").
    `Done`, an unknown id, a log that does not replay, another outcome and
    a missing or corrupted configuration are each their own `ReadyError`,
    and a forged record claiming `Ready` next to a failed build changes
-   nothing (`ready_config_reads_only_the_log`).
+   nothing (`ready_config_reads_only_the_log`). The log alone decides, so
+   `ready_config` also gives the configuration of a `Ready` build whose
+   command exited 1 for something left open or left behind, or whose
+   record was lost: the configuration passed, and the operator reads the
+   failure from the exit code, the log and the record when there is one.
 7. **Tests.** The stages, the sweep, the record and the exit codes run on
    `boneli-memory` in every `cargo test` (`onboard::tests`,
    `onboard::record::tests`, `wire::onboard::tests`); the command end to
@@ -354,8 +379,17 @@ and D3 (`docs/cli.md`, "The onboarding").
    without its `replica.toml` and `hidden/` in a scratch `file://`
    repository, the pinned claude in a real pod proposing the fixture's
    hand configuration, the counted pods on `UnixTally`, then `Ready` with
-   origin `Agent`, the record and `ready_config` from the store, one API
-   session and nothing left in `work` (about 60 s on the dev host).
+   origin `Agent`, the record and `ready_config` from the store with the
+   build's `[repository]` in it, one API session and nothing left in
+   `work`, and then a build of one attempt whose proposal names another
+   commit, which ends `exhausted` with one refusal at the check and no
+   configuration (60 to 95 s together on the dev host).
+   `onboard::onboard_live_on_the_fixture` runs the same build on the
+   real Messages API with the operator's token file and environment
+   playbook (`sonnet`, 40 turns, 3 attempts, a job at most 2 USD and the
+   build at most 6 USD, the caps of `[env_builder]`): by hand only, in
+   no workflow (the CLI step skips it), and it holds on `Ready` with
+   origin `Agent` and the build's `[repository]`.
 
 ## Consequences
 
@@ -454,3 +488,10 @@ and D3 (`docs/cli.md`, "The onboarding").
   API session to `api.anthropic.com:443`, one claude exec and nothing
   left in `work`. The same test runs in `oci-acceptance`'s CLI step on
   both architectures.
+- 2026-12-22, after review run 1 of PR 3: the same test with the
+  build's `[repository]` checked in the adopted configuration ended
+  `Ready` in 90.6 s (59.6 s on the first run), and the second build,
+  whose proposal named another commit, ended `exhausted` in 3.7 s with one
+  refusal at the check, one claude exec and no configuration.
+  `onboard::onboard_live_on_the_fixture`, on the real API, is the
+  by-hand run of #339's acceptance criterion 5.
