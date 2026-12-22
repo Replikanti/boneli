@@ -636,11 +636,11 @@
    "title": "boneli-runner: long-running runner that takes jobs over an outbound connection",
    "epic": null,
    "order": 34,
-   "state": "ready",
-   "owner": null,
+   "state": "claimed",
+   "owner": "a7eaba61",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-20T23:47:12+00:00",
+   "updated_at": "2026-12-22T16:10:46+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -653,10 +653,10 @@
     "runner"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T00:58:07+00:00",
-   "issue": 418,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-12-22T01:18:04+00:00",
    "issue": 360,
    "from": "plan-review",
@@ -4804,6 +4796,14 @@
    "to": "stopped",
    "by": "015db632",
    "note": "scout: RESCOPE. Nothing shipped yet, deps closed; ARCHITECTURE and the issue say needed from the first customer on; if started, split into sub-issues first"
+  },
+  {
+   "at": "2026-12-22T16:10:46+00:00",
+   "issue": 33,
+   "from": "ready",
+   "to": "claimed",
+   "by": "a7eaba61",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T16:10:30+00:00",
+ "updated_at": "2026-12-22T16:10:46+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
