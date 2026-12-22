@@ -22,6 +22,9 @@
 //!   repository rule on a bind mount of this repository's git directory,
 //!   whose path names nothing the rule knows: only its device and inode
 //!   tell it (finding 3 of part 6's review run 1).
+//! - [`a_bind_mounted_refs_or_packed_refs_is_refused`]: the rule's write
+//!   paths (#407, ADR-113) on a bind mount of this repository's `refs`
+//!   and of its `packed-refs` file over a case's.
 
 use std::fs;
 use std::io::Write as _;
@@ -363,4 +366,49 @@ fn a_bind_mount_of_the_git_directory_is_refused() {
     assert_eq!(rule("/alias.git"), Err(RepoRule::ThisRepository));
     assert_eq!(rule("/repo.git"), Err(RepoRule::ThisRepository));
     assert!(rule("/other.git").is_ok());
+}
+
+/// A bind mount of this repository's `refs` over a case's `refs`, and of
+/// its `packed-refs` file over the case's, is refused as this
+/// repository's (#407, ADR-113 D1 and D3): no path names this
+/// repository's git directory, only the device and inode tell it. With
+/// both taken off again the case passes, so the refusal is the mount's.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_bind_mounted_refs_or_packed_refs_is_refused() {
+    if !in_own_root("case::files::a_bind_mounted_refs_or_packed_refs_is_refused") {
+        return;
+    }
+    let bare = |dir: &Path| {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .expect("a git directory");
+        fs::create_dir(dir.join("objects")).expect("objects/");
+        fs::create_dir_all(dir.join("refs/heads")).expect("refs/");
+        fs::write(dir.join("HEAD"), b"ref: refs/heads/main\n").expect("HEAD");
+        fs::write(dir.join("packed-refs"), b"# pack-refs with: peeled\n").expect("packed-refs");
+    };
+    bare(Path::new("/repo.git"));
+    bare(Path::new("/case.git"));
+    let outside = Outside {
+        uid: Some(fs::metadata("/repo.git").expect("stat").uid()),
+        git_dirs: vec![Path::new("/repo.git").to_path_buf()],
+        target: Path::new("/target").to_path_buf(),
+        trees: vec![Path::new("/checkout").to_path_buf()],
+        cases: Path::new("/cases").to_path_buf(),
+        work: Path::new("/work").to_path_buf(),
+    };
+    let rule = || repository_rule(&RepoUrl::new(String::from("file:///case.git")), &outside);
+    assert!(rule().is_ok(), "the case alone");
+    run("mount", &["--bind", "/repo.git/refs", "/case.git/refs"]);
+    assert_eq!(rule(), Err(RepoRule::ThisRepository), "refs bound");
+    run("umount", &["/case.git/refs"]);
+    run(
+        "mount",
+        &["--bind", "/repo.git/packed-refs", "/case.git/packed-refs"],
+    );
+    assert_eq!(rule(), Err(RepoRule::ThisRepository), "packed-refs bound");
+    run("umount", &["/case.git/packed-refs"]);
+    assert!(rule().is_ok(), "both taken off");
 }

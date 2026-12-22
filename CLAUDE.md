@@ -1264,7 +1264,8 @@ host on 2026-12-21), and `case::files::` run the case set's file
 adapter in a root of their own under `unshare -Urm` (a mount swapped
 over the root between its checks, mounts inside a set, a record written
 on a full tmpfs) and the case repository rule on a bind mount of the
-git directory; `oci-acceptance` runs both. Variables, case
+git directory and of its `refs` and `packed-refs` (ADR-113);
+`oci-acceptance` runs both. Variables, case
 repositories, repeat runs and the command: `docs/cases.md`, "Building a
 case set by hand".
 

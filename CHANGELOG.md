@@ -5145,3 +5145,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a staged layer stop at a directory on another mount, so a directory
   bound below such a tree keeps its files. The host test
   `host::the_sweep_crosses_no_mount` lost them before.
+- The case repository rule of the by-hand case build (ADR-113, amends
+  ADR-100 D11, #407): a case whose git directories share a write path
+  with this repository's is refused. Every directory of the case's git
+  directories is walked through links (at most 100,000 per side) and
+  compared by device and inode with every directory of this
+  repository's git directories, a
+  file linked beneath them or as `packed-refs` must not lie in one, and
+  a bind mount of this repository's `packed-refs` is refused by its
+  identity; git's `contrib/workdir/git-new-workdir` layout, linked or
+  bound `refs`, `objects`, `logs`, `reftable` or `info`, links one level down,
+  chains and a linked reflog file passed the rule before. A case whose
+  `extensions.refStorage` names a path is refused as `RefStoreNamed`.
+  What the walk cannot read on the case's side is refused as
+  `GitDirUnreadable`, a folder the case's own background gc removes
+  during the walk included (known limit, ADR-113 D4); in this repository's git directory, read whole, a
+  ref folder removed while it is read is taken as gone.
+  `info/alternates` stays allowed: a push through it changes nothing in
+  this repository (pinned by a test).

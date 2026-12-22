@@ -1679,7 +1679,8 @@ test with private inputs named by variables, run by no workflow.
   `contrib/workdir/git-new-workdir` builds them or in a bare-looking
   directory, pass, and a push there writes into this repository; an
   operator has to build such a directory), resolved outside the target directory,
-  every working tree, the case set and the work directory. The build
+  every working tree, the case set and the work directory. The known
+  limit in the parenthesis is closed by ADR-113. The build
   reads each case once (`check_case`): the repository rule judges the
   case `BuildCase` then builds, so a case rewritten between two reads is
   not built from a repository no rule saw. The repository holds the case's `[base] commit`

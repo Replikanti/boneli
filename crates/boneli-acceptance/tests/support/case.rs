@@ -23,6 +23,7 @@
 //!   `GitCli` root per case, its terminal lines ([`BuildLine`], enums and
 //!   numbers only) and its private report `build-<n>.txt`.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -303,11 +304,22 @@ pub enum RepoRule {
     /// This repository's git directory: the case path, a directory above
     /// it, or the git or common directory git resolves at the case path
     /// is one of this repository's git directories or beneath one, by
-    /// identity (device and inode).
+    /// identity (device and inode); or a push to the case writes through a
+    /// link or a bind mount in its git directories, or
+    /// through its `packed-refs`, into this repository's (ADR-113).
     ThisRepository,
     /// git resolves no git directory at the case path (the push would
     /// fail anyway), so the rule above cannot be judged.
     GitDirUnresolved,
+    /// A path a push writes through in the case's git directories, or the
+    /// same paths of this repository's, cannot be read: a link that
+    /// resolves to nothing or loops, a directory that cannot be listed,
+    /// more directories than the walk reads (ADR-113, D4 and D5).
+    GitDirUnreadable,
+    /// The case's configuration names where git keeps its refs
+    /// (`extensions.refStorage` with a path): a push would write them
+    /// there, wherever that is (ADR-113, D6).
+    RefStoreNamed,
     /// Inside the target directory.
     InsideTarget,
     /// Inside a working tree of this repository.
@@ -328,6 +340,8 @@ impl RepoRule {
             RepoRule::OtherOwner => "owned by another user",
             RepoRule::ThisRepository => "this repository's git directory",
             RepoRule::GitDirUnresolved => "git resolves no git directory there",
+            RepoRule::GitDirUnreadable => "a path git writes in a git directory cannot be read",
+            RepoRule::RefStoreNamed => "its configuration names where git keeps its refs",
             RepoRule::InsideTarget => "inside the target directory",
             RepoRule::InsideWorkingTree => "inside a working tree of this repository",
             RepoRule::InsideCaseSet => "inside the case set",
@@ -419,25 +433,13 @@ pub fn git_dirs(checkout: &Path, env: &[(&str, &OsStr)]) -> Result<Vec<PathBuf>,
 /// at `dir` alone and never at a repository above it. Resolved; `None`
 /// when git resolves none or its answer is not two existing paths.
 pub fn case_git_dirs(dir: &Path) -> Option<Vec<PathBuf>> {
-    let parent = dir.parent().unwrap_or(dir);
-    let out = Command::new(super::host_git())
-        .arg("-C")
-        .arg(dir)
+    let out = case_git(dir)
         .args([
             "rev-parse",
             "--path-format=absolute",
             "--git-dir",
             "--git-common-dir",
         ])
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CEILING_DIRECTORIES", parent)
-        .env("LC_ALL", "C")
-        // Inherited, not `/dev/null`, which a root of its own may lack;
-        // rev-parse reads no input.
-        .stdin(std::process::Stdio::inherit())
         .output()
         .ok()?;
     if !out.status.success() {
@@ -457,6 +459,48 @@ pub fn case_git_dirs(dir: &Path) -> Option<Vec<PathBuf>> {
         .collect()
 }
 
+/// git at the case path `dir` in a plain environment (no inherited
+/// `GIT_*`, no user or system configuration), with `dir`'s parent as the
+/// ceiling, so git looks at `dir` alone.
+fn case_git(dir: &Path) -> Command {
+    let mut git = Command::new(super::host_git());
+    git.arg("-C")
+        .arg(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir))
+        .env("LC_ALL", "C")
+        // Inherited, not `/dev/null`, which a root of its own may lack;
+        // the commands run here read no input.
+        .stdin(std::process::Stdio::inherit());
+    git
+}
+
+/// Whether the case's configuration names where git keeps its refs:
+/// `extensions.refStorage` with a payload (`files://<path>`,
+/// `reftable://<path>`) moves the whole ref store, with no link anywhere
+/// (ADR-113, D6). Read by git itself at the case path, includes and a
+/// worktree's `config.worktree` followed, every value: anything but none,
+/// `files` or `reftable` is a moved store. A read git fails is
+/// [`Unreadable`].
+fn ref_storage_moved(dir: &Path) -> Result<bool, Unreadable> {
+    let out = case_git(dir)
+        .args(["config", "--get-all", "extensions.refStorage"])
+        .output()
+        .map_err(|_| Unreadable)?;
+    match out.status.code() {
+        Some(0) => Ok(out
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .any(|value| value != b"files" && value != b"reftable")),
+        Some(1) => Ok(false),
+        _ => Err(Unreadable),
+    }
+}
+
 /// Whether `path` is one of `dirs` or beneath one, by identity: `path` or
 /// a directory above it has the device and inode of one of them, so a
 /// bind mount or another name of a git directory counts too.
@@ -469,6 +513,232 @@ fn within_by_identity(path: &Path, dirs: &[PathBuf]) -> bool {
         .any(|dir| fs::metadata(dir).is_ok_and(|m| ids.contains(&(m.dev(), m.ino()))))
 }
 
+/// The most directories the write-path walk reads on one side: the whole
+/// of the case's git directories, or of this repository's (ADR-113, D5). A repository needs at
+/// most 258 under `objects` (256 fan-out directories, `info`, `pack`)
+/// and one per distinct loose ref folder under `refs` and `logs`; this
+/// repository's whole git directory had 285 when it was set. One
+/// directory costs one listing, so the bound is a hang bound, not a size.
+pub const MAX_WALKED_DIRS: usize = 100_000;
+
+/// The folders a push writes its refs and objects into, which the case's
+/// common directory must have (ADR-113, D4). The walk itself covers the
+/// whole of each git directory (D1): besides these, a push or the `gc`
+/// it may start writes `logs`, `reftable`, `info/refs` and
+/// `objects/info/packs`. `packed-refs` is a file and is judged apart
+/// ([`packed_refs`]); `info/alternates` is read only (D2).
+const REQUIRED_DIRS: [&str; 2] = ["refs", "objects"];
+
+/// A path git writes through cannot be read: a link that resolves to
+/// nothing or loops, a directory that cannot be listed, or more
+/// directories than [`MAX_WALKED_DIRS`] (ADR-113, D4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unreadable;
+
+/// What the write-path walk found beneath one side's git directories.
+#[derive(Debug, Default)]
+pub struct WritePaths {
+    /// Device and inode of every directory walked, each once.
+    dirs: BTreeSet<(u64, u64)>,
+    /// Where each link to something other than a directory resolves: git
+    /// appends to a reflog through its link (ADR-113, D3).
+    linked: Vec<PathBuf>,
+    /// Where each walk root and each directory reached through a link
+    /// resolves, judged by its path's ancestors too (ADR-113, D4).
+    resolved: Vec<PathBuf>,
+}
+
+/// What a step of the walk read: the value, or `None` when the entry
+/// vanished and the walk is `tolerant` of that (this repository's side,
+/// ADR-113 D4). Any other error is [`Unreadable`].
+fn read<T>(result: std::io::Result<T>, tolerant: bool) -> Result<Option<T>, Unreadable> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if tolerant && e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Unreadable),
+    }
+}
+
+fn identity(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+/// Records the device and inode of `root` and of every directory beneath
+/// it in `seen`, through links to directories too, each identity once,
+/// so a loop ends; a link to anything else is recorded where it resolves
+/// (`seen.linked`), a plain file is skipped. A link that resolves to
+/// nothing or loops, a directory that cannot be listed, and the
+/// `budget`'s directory past its last are [`Unreadable`]: nothing is
+/// skipped that a push could write through.
+pub fn directory_ids(
+    root: &Path,
+    seen: &mut WritePaths,
+    budget: &mut usize,
+) -> Result<(), Unreadable> {
+    walk(root, seen, budget, false)
+}
+
+/// [`directory_ids`], where a `tolerant` walk takes an entry that
+/// vanished between its listing and its read as gone (ADR-113, D4).
+fn walk(
+    root: &Path,
+    seen: &mut WritePaths,
+    budget: &mut usize,
+    tolerant: bool,
+) -> Result<(), Unreadable> {
+    let Some(meta) = read(fs::metadata(root), tolerant)? else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        return Err(Unreadable);
+    }
+    seen.resolved
+        .push(root.canonicalize().map_err(|_| Unreadable)?);
+    let mut stack = Vec::new();
+    enter(root, &meta, seen, budget, &mut stack)?;
+    while let Some(dir) = stack.pop() {
+        let Some(entries) = read(fs::read_dir(&dir), tolerant)? else {
+            continue;
+        };
+        for entry in entries {
+            let Some(entry) = read(entry, tolerant)? else {
+                continue;
+            };
+            let Some(kind) = read(entry.file_type(), tolerant)? else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if let Some(meta) = read(fs::symlink_metadata(&path), tolerant)? {
+                    enter(&path, &meta, seen, budget, &mut stack)?;
+                }
+            } else if kind.is_symlink() {
+                let Some(meta) = read(fs::metadata(&path), tolerant)? else {
+                    continue;
+                };
+                let Some(target) = read(path.canonicalize(), tolerant)? else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    seen.resolved.push(target);
+                    enter(&path, &meta, seen, budget, &mut stack)?;
+                } else {
+                    seen.linked.push(target);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Records the directory `path` and queues it for listing, unless its
+/// identity was seen; one more directory than `budget` is [`Unreadable`].
+fn enter(
+    path: &Path,
+    meta: &fs::Metadata,
+    seen: &mut WritePaths,
+    budget: &mut usize,
+    stack: &mut Vec<PathBuf>,
+) -> Result<(), Unreadable> {
+    if seen.dirs.insert(identity(meta)) {
+        *budget = budget.checked_sub(1).ok_or(Unreadable)?;
+        stack.push(path.to_path_buf());
+    }
+    Ok(())
+}
+
+/// The case's write paths, one budget for all of its git directories:
+/// the whole of each, through links, strictly (ADR-113, D1): a push and
+/// the `gc` it may start write beneath more names than `refs` and
+/// `objects` (`info/refs` among them, review run 2 of PR #411). `common`,
+/// the directory a push writes its refs and objects into, must have
+/// [`REQUIRED_DIRS`].
+fn case_write_paths(git_dirs: &[PathBuf], common: Option<&Path>) -> Result<WritePaths, Unreadable> {
+    let mut seen = WritePaths::default();
+    let mut budget = MAX_WALKED_DIRS;
+    if let Some(common) = common {
+        for name in REQUIRED_DIRS {
+            fs::symlink_metadata(common.join(name)).map_err(|_| Unreadable)?;
+        }
+    }
+    for dir in git_dirs {
+        directory_ids(dir, &mut seen, &mut budget)?;
+    }
+    Ok(seen)
+}
+
+/// Every directory of this repository's git directories, the whole of
+/// each, through links, one budget for all: a write anywhere in them is
+/// a write into this repository, wherever git was sent (a `reftable` or a
+/// ref store moved into `info/`, ADR-113 D1). Tolerant: other git
+/// processes on this repository remove ref folders while it is read
+/// (ADR-113, D4).
+fn this_write_paths(git_dirs: &[PathBuf]) -> Result<WritePaths, Unreadable> {
+    let mut seen = WritePaths::default();
+    let mut budget = MAX_WALKED_DIRS;
+    for dir in git_dirs {
+        walk(dir, &mut seen, &mut budget, true)?;
+    }
+    Ok(seen)
+}
+
+/// Where the `packed-refs` of the git directory `dir` resolves: `None`
+/// when there is none; [`Unreadable`] when it is a link that resolves to
+/// nothing (git would create the file at the link's target, ADR-113 D3).
+fn packed_refs(dir: &Path) -> Result<Option<PathBuf>, Unreadable> {
+    let file = dir.join("packed-refs");
+    match fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Unreadable),
+        Ok(_) => file.canonicalize().map(Some).map_err(|_| Unreadable),
+    }
+}
+
+/// Whether a push to the case's git directories `case_git` could write
+/// into this repository's (ADR-113): a directory of the case's git
+/// directories that is a directory of this
+/// repository's git directories, by device and inode, or resolves beneath
+/// one of them by its path; or a file the case links to beneath them, or
+/// its `packed-refs`, that lies in one of this repository's directories or beneath
+/// one of this repository's git directories, or is this repository's
+/// `packed-refs` by device and inode (a bind mount of the file).
+fn shares_write_path(case_git: &[PathBuf], outside: &Outside) -> Result<bool, Unreadable> {
+    let this = this_write_paths(&outside.git_dirs)?;
+    let mut this_files = Vec::new();
+    for dir in &outside.git_dirs {
+        if let Ok(meta) = fs::metadata(dir.join("packed-refs")) {
+            this_files.push(identity(&meta));
+        }
+    }
+    let mut case = case_write_paths(case_git, case_git.get(1).map(PathBuf::as_path))?;
+    for dir in case_git {
+        if let Some(file) = packed_refs(dir)? {
+            case.linked.push(file);
+        }
+    }
+    if case.dirs.intersection(&this.dirs).next().is_some()
+        || case
+            .resolved
+            .iter()
+            .any(|dir| within_by_identity(dir, &outside.git_dirs))
+    {
+        return Ok(true);
+    }
+    for file in &case.linked {
+        let meta = fs::metadata(file).map_err(|_| Unreadable)?;
+        if this_files.contains(&identity(&meta))
+            || within_by_identity(file, &outside.git_dirs)
+            || file
+                .ancestors()
+                .skip(1)
+                .any(|dir| fs::metadata(dir).is_ok_and(|m| this.dirs.contains(&identity(&m))))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The case repository's rules: `file:///<absolute path>`, a git
 /// repository there (a working tree with `.git`, or a bare repository
 /// with `HEAD` and `objects/`) owned by the user; neither the case path,
@@ -478,12 +748,15 @@ fn within_by_identity(path: &Path, dirs: &[PathBuf]) -> bool {
 /// resolved outside the target directory, every working tree, the case
 /// set and the work directory. So no case touches a forge, and no case's
 /// git or common directory is one of those `git rev-parse` gives from
-/// this checkout or beneath one. Known limit: what lies inside the case's
-/// own git directory is not followed, so a case repository whose `refs`
-/// or `objects` are links into this repository's git directory (git's
-/// `contrib/workdir/git-new-workdir` layout, or a bare-looking directory
-/// with such links) passes, and a push there writes into this
-/// repository; an operator has to build such a directory.
+/// this checkout or beneath one. Nor does a push to the case write
+/// through a link or a bind mount into this repository's: no directory
+/// of the case's git directories is one of this repository's git
+/// directories' or resolves beneath one, no file linked in them or as
+/// `packed-refs` lies in one
+/// ([`shares_write_path`], ADR-113), and its configuration names no ref
+/// store elsewhere ([`ref_storage_moved`], D6); what cannot be read
+/// there is refused. `info/alternates` is not compared: a push only
+/// reads through it (ADR-113, D2).
 pub fn repository_rule(url: &RepoUrl, outside: &Outside) -> Result<PathBuf, RepoRule> {
     let path = url
         .as_str()
@@ -510,6 +783,16 @@ pub fn repository_rule(url: &RepoUrl, outside: &Outside) -> Result<PathBuf, Repo
             .any(|d| within_by_identity(d, &outside.git_dirs))
     {
         return Err(RepoRule::ThisRepository);
+    }
+    match ref_storage_moved(&resolved) {
+        Ok(false) => {}
+        Ok(true) => return Err(RepoRule::RefStoreNamed),
+        Err(Unreadable) => return Err(RepoRule::GitDirUnreadable),
+    }
+    match shares_write_path(&case_git, outside) {
+        Ok(false) => {}
+        Ok(true) => return Err(RepoRule::ThisRepository),
+        Err(Unreadable) => return Err(RepoRule::GitDirUnreadable),
     }
     if inside(&outside.target) {
         return Err(RepoRule::InsideTarget);
