@@ -4181,7 +4181,7 @@
    "title": "feat(env-builder): prove jest rule (2) from outside the test process before offering JEST",
    "epic": null,
    "order": 165,
-   "state": "stopped",
+   "state": "claimed",
    "owner": "95ee4b75",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4189,8 +4189,8 @@
    "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "scout RESCOPE: three parts (limit 4, out-of-process proof of rule 2, JEST offer); split or plan as one issue with several PRs is the operator's call",
-   "updated_at": "2026-12-22T16:08:54+00:00",
+   "note": "operator 2026-12-22: one issue, several PRs; planning",
+   "updated_at": "2026-12-22T16:48:58+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -4405,14 +4405,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T06:36:14+00:00",
-   "issue": 403,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "a3ffa65f",
-   "note": null
-  },
   {
    "at": "2026-12-22T09:15:32+00:00",
    "issue": 407,
@@ -4804,6 +4796,14 @@
    "to": "stopped",
    "by": "015db632",
    "note": "operator 12-22: deferred until the first customer (ARCHITECTURE, LLM access and egress); when started, split into sub-issues first"
+  },
+  {
+   "at": "2026-12-22T16:48:58+00:00",
+   "issue": 397,
+   "from": "stopped",
+   "to": "claimed",
+   "by": "95ee4b75",
+   "note": "operator 2026-12-22: one issue, several PRs; planning"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T16:48:53+00:00",
+ "updated_at": "2026-12-22T16:48:58+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
