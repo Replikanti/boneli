@@ -3850,7 +3850,7 @@
    "title": "`boneli case build` and `boneli bench`: benchmark rounds in the CLI",
    "epic": 25,
    "order": 151,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "43009c1c",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3858,8 +3858,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 431,
-   "note": "",
-   "updated_at": "2026-12-22T20:31:24+00:00",
+   "note": "PR 1 of 3 merged (#431); PR 2 case build in work",
+   "updated_at": "2026-12-22T22:15:40+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T09:57:13+00:00",
-   "issue": 418,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-12-22T09:58:27+00:00",
    "issue": 417,
    "from": "plan-review",
@@ -4804,6 +4796,14 @@
    "to": "pr-review",
    "by": "43009c1c",
    "note": null
+  },
+  {
+   "at": "2026-12-22T22:15:40+00:00",
+   "issue": 359,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "43009c1c",
+   "note": "PR 1 of 3 merged (#431); PR 2 case build in work"
   }
  ],
  "open": [
@@ -4834,7 +4834,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T20:31:24+00:00",
+ "updated_at": "2026-12-22T22:15:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
