@@ -3596,16 +3596,16 @@
    "title": "boneli onboard: run the env builder from the CLI and keep its result",
    "epic": 24,
    "order": 141,
-   "state": "pr-review",
-   "owner": "006c63bc",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 421,
    "note": "PR 2 #419 merged 49f07bb; PR 3 (boneli onboard, closes) next",
-   "updated_at": "2026-12-22T04:45:36+00:00",
+   "updated_at": "2026-12-22T16:06:51+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T00:56:12+00:00",
-   "issue": 417,
-   "from": "claimed",
-   "to": "stopped",
-   "by": "6d7e720f",
-   "note": "Blocked by #407: the rule to change exists only in open PR #411, not on main. Start after it merges."
-  },
-  {
    "at": "2026-12-22T00:56:16+00:00",
    "issue": 418,
    "from": "claimed",
@@ -4804,6 +4796,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #428 open"
+  },
+  {
+   "at": "2026-12-22T16:06:51+00:00",
+   "issue": 339,
+   "from": "pr-review",
+   "to": "done",
+   "by": "006c63bc",
+   "note": null
   }
  ],
  "open": [
@@ -4822,7 +4822,6 @@
   321,
   325,
   326,
-  339,
   359,
   360,
   381,
@@ -4837,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T15:20:39+00:00",
+ "updated_at": "2026-12-22T16:06:56+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
