@@ -40,11 +40,11 @@ use boneli_agent_claude_code::BinaryLayer;
 use boneli_app::{
     Adoption, Broker, BuildEnvironment, BuildEnvironmentError, BuildStore, CheckCommand, Clock,
     CodeCheck, CodeCheckRun, Egress, EgressError, EgressRecord, EgressSession, EnvironmentAgent,
-    EnvironmentRequest, Evidence, ExcludedFiles, Git, Ids, JobFailure, OnboardRepo, OnboardRequest,
-    Onboarded, Phase, PrepareReport, PreparedId, ProbeFile, ProbedChecks, ProposalReport,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData,
-    RunnerPlants, SandboxId, Selection, SuiteInfo, Tally, TallyError, TallyRecord, TallySession,
-    TestReport, WorkspaceBytes, WorkspaceExport,
+    EnvironmentRequest, Evidence, ExcludedFiles, GateInputs, Git, Ids, JobFailure, OnboardRepo,
+    OnboardRequest, Onboarded, Phase, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
+    ProposalReport, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
+    RunData, RunnerPlants, SandboxId, Selection, SuiteInfo, Tally, TallyError, TallyRecord,
+    TallySession, TestReport, WorkspaceBytes, WorkspaceExport,
 };
 use boneli_app::{AgentPolicy, ImageOrigin};
 use boneli_domain::{BuildBudget, BuildId, BuildOutcome, CommitSha, EvidenceRef, RunId};
@@ -313,6 +313,9 @@ impl Replica for TrackedReplica<'_> {
     }
     fn egress(&self, config: &ReplicaConfig) -> Result<Vec<String>, ReplicaError> {
         self.inner.egress(config)
+    }
+    fn gate_inputs(&self, config: &ReplicaConfig) -> Result<GateInputs, ReplicaError> {
+        self.inner.gate_inputs(config)
     }
     fn prepare(
         &self,

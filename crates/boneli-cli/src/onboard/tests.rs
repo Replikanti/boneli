@@ -324,6 +324,9 @@ impl<'a> Replica for F<'a, dyn Replica + 'a> {
     fn egress(&self, config: &ReplicaConfig) -> Result<Vec<String>, ReplicaError> {
         replica_call!(self, "replica.egress", self.inner.egress(config))
     }
+    fn gate_inputs(&self, config: &ReplicaConfig) -> Result<GateInputs, ReplicaError> {
+        replica_call!(self, "replica.gate_inputs", self.inner.gate_inputs(config))
+    }
     fn prepare(
         &self,
         config: &ReplicaConfig,
