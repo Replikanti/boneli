@@ -625,6 +625,11 @@ fn opens_a_pull_request_on_the_test_repository() {
     let branch = get_str(&pull_json, &["head", "ref"]).to_owned();
     cleanup.branch = Some(branch.clone());
     assert!(branch.starts_with("boneli/live-acceptance-"), "{branch}");
+    // ADR-114 D3: GitHub's comparison says the base is on the default
+    // branch and the pushed fix is not.
+    assert_eq!(forge.contains_base(&base), Ok(true), "the base");
+    let head = CommitSha::parse(get_str(&pull_json, &["head", "sha"])).expect("the head sha");
+    assert_eq!(forge.contains_base(&head), Ok(false), "the fix's commit");
     assert_eq!(get_str(&pull_json, &["base", "ref"]), default_branch);
     assert_eq!(
         pull_json.get("draft").and_then(|v| v.as_bool()),

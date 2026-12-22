@@ -1942,6 +1942,8 @@ fn verifier_fixtures(
 enum ForgeBug {
     /// Every call returns the same reference.
     SameReference,
+    /// Says the target branch contains every commit.
+    ContainsEverything,
     /// Drops the status from the failures of this operation only.
     DropsFailureStatusOn(&'static str),
 }
@@ -1959,7 +1961,7 @@ impl ForgeMutant {
                 result.map(|_| ForgeRef::parse("pull-1").expect("not blank"))
             }
             ForgeBug::DropsFailureStatusOn(op) if op == operation => result.map_err(without_status),
-            ForgeBug::DropsFailureStatusOn(_) => result,
+            ForgeBug::DropsFailureStatusOn(_) | ForgeBug::ContainsEverything => result,
         }
     }
 }
@@ -1975,12 +1977,31 @@ impl Forge for ForgeMutant {
     fn open_pull_request(&self, request: &PullRequest) -> Result<ForgeRef, JobFailure> {
         self.answer("open_pull_request", self.1.open_pull_request(request))
     }
+    fn contains_base(&self, base: &CommitSha) -> Result<bool, JobFailure> {
+        let result = self.1.contains_base(base);
+        match self.0 {
+            ForgeBug::ContainsEverything => result.map(|_| true),
+            ForgeBug::DropsFailureStatusOn("contains_base") => result.map_err(without_status),
+            _ => result,
+        }
+    }
+}
+
+/// The forge of the suite's working fixtures: its target branch lacks the
+/// suite's commit off it.
+fn working_forge() -> MemoryForge {
+    MemoryForge::scripted(ForgeScript {
+        outside: vec![contract::forge::sample_bases().outside],
+        ..ForgeScript::default()
+    })
 }
 
 fn silent_forge() -> MemoryForge {
     MemoryForge::scripted(ForgeScript {
         post_questions: vec![Response::Fail(silent())],
         open_pull_request: vec![Response::Fail(silent())],
+        contains_base: vec![Response::Fail(silent())],
+        outside: Vec::new(),
     })
 }
 
@@ -7701,12 +7722,24 @@ pub fn mutants() -> Vec<Mutant> {
         }),
         mutant("Forge", "distinct-references", || {
             contract::forge::run(
-                || ForgeMutant(ForgeBug::SameReference, MemoryForge::new()),
+                || ForgeMutant(ForgeBug::SameReference, working_forge()),
                 || SilentFailure {
                     adapter: ForgeMutant(ForgeBug::SameReference, silent_forge()),
                     status: String::from(STATUS),
                 },
                 &contract::sample_ticket(),
+                &contract::forge::sample_bases(),
+            )
+        }),
+        mutant("Forge", "base-containment", || {
+            contract::forge::run(
+                || ForgeMutant(ForgeBug::ContainsEverything, working_forge()),
+                || SilentFailure {
+                    adapter: ForgeMutant(ForgeBug::ContainsEverything, silent_forge()),
+                    status: String::from(STATUS),
+                },
+                &contract::sample_ticket(),
+                &contract::forge::sample_bases(),
             )
         }),
     ];
@@ -8218,12 +8251,13 @@ pub fn mutants() -> Vec<Mutant> {
         all.push(silent_mutant("Forge", operation, move || {
             let bug = ForgeBug::DropsFailureStatusOn(operation);
             contract::forge::run(
-                move || ForgeMutant(bug, MemoryForge::new()),
+                move || ForgeMutant(bug, working_forge()),
                 move || SilentFailure {
                     adapter: ForgeMutant(bug, silent_forge()),
                     status: String::from(STATUS),
                 },
                 &contract::sample_ticket(),
+                &contract::forge::sample_bases(),
             )
         }));
     }
@@ -9245,15 +9279,18 @@ pub fn blank_status_violations() -> Vec<(&'static str, Result<(), Violation>)> {
         },
     );
     let forge = contract::forge::run(
-        MemoryForge::new,
+        working_forge,
         || SilentFailure {
             adapter: MemoryForge::scripted(ForgeScript {
                 post_questions: vec![Response::Fail(blank(" "))],
                 open_pull_request: vec![Response::Fail(blank(" "))],
+                contains_base: vec![Response::Fail(blank(" "))],
+                outside: Vec::new(),
             }),
             status: String::from(" "),
         },
         &contract::sample_ticket(),
+        &contract::forge::sample_bases(),
     );
     let environment = contract::environment_agent::run(|| SilentFailure {
         adapter: MemoryEnvironmentAgent::new(vec![Response::Fail(blank("\u{3164}"))]),

@@ -12,6 +12,7 @@ use boneli_app::{
     Phase as PodPhase, PodLimits, Refusals, RelativePath, ReplicaError, SandboxError, SandboxId,
     SandboxSpec, ServiceRefusals, SuiteRun, TestCase, TreePath, WorkspaceExport,
 };
+use boneli_app::{PreparedId, WorkspaceBytes};
 use boneli_domain::{TicketSource, Transcript};
 use boneli_egress_process::{Finished, SessionEnd};
 use boneli_json::Limits as JsonLimits;
@@ -1194,7 +1195,8 @@ fn missing_curl_fails_the_probe() {
     ran.assert_clean("no curl");
 }
 
-/// A failed job is the agent's; every log and the summary are stored.
+/// A failed job without an origin is the host's (ADR-114, D2); every log
+/// and the summary are stored.
 #[test]
 fn agent_failure_still_stores_every_log() {
     let ran = go(Knobs {
@@ -1202,7 +1204,10 @@ fn agent_failure_still_stores_every_log() {
         ..Knobs::default()
     });
     let failure = ran.failure();
-    assert_eq!((failure.stage, failure.origin), ("job", Origin::Agent));
+    assert_eq!(
+        (failure.stage, failure.origin),
+        ("job", Origin::Fault(FaultOrigin::Host))
+    );
     let logs = &ran.summary.logs;
     for (name, log, want) in [
         ("prepare", &logs.prepare, PREPARE_LOG),
@@ -1251,7 +1256,9 @@ fn cleanup_runs_on_every_failure_path() {
         ("probe", "probe", Origin::Fault(FaultOrigin::Host), |k| {
             k.probe_exec = false;
         }),
-        ("job", "job", Origin::Agent, |k| k.job = Some("failed")),
+        ("job", "job", Origin::Fault(FaultOrigin::Host), |k| {
+            k.job = Some("failed")
+        }),
         (
             "job pod left",
             "job",
@@ -1408,12 +1415,13 @@ fn failures_name_their_origin() {
             },
             "workload",
         ),
+        // A job that ended without an origin fails closed to the host's.
         (
             Knobs {
                 job: Some("failed"),
                 ..Knobs::default()
             },
-            "agent",
+            "host",
         ),
     ] {
         let ran = go(knobs);

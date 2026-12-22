@@ -7,10 +7,10 @@
 //! every recent token and JWT before it leaves the adapter.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use boneli_app::{BranchName, CommitInfo, Forge, ForgeRef, Git, GitError, JobFailure, PullRequest};
-use boneli_domain::{RunId, Ticket, TicketSource};
+use boneli_domain::{CommitSha, RunId, Ticket, TicketSource};
 use boneli_https::fill_random;
 use boneli_json::{Object, Value};
 
@@ -64,7 +64,7 @@ pub struct ForgeConfig {
     /// Its email: `<bot user id>+<app-slug>[bot]@users.noreply.github.com`.
     pub commit_email: String,
     /// The branch pull requests target; `None` for the repository's
-    /// default branch, read from GitHub on every pull request.
+    /// default branch, read from GitHub once per forge (ADR-114, D3).
     pub base_branch: Option<String>,
 }
 
@@ -95,6 +95,9 @@ pub struct GitHubForge {
     tokens: Arc<InstallationTokens>,
     git: Arc<dyn Git + Send + Sync>,
     config: ForgeConfig,
+    /// The default branch as GitHub first named it: the comparison and
+    /// every pull request of this forge use that one branch.
+    default_branch: OnceLock<String>,
 }
 
 impl GitHubForge {
@@ -114,6 +117,7 @@ impl GitHubForge {
             tokens,
             git,
             config,
+            default_branch: OnceLock::new(),
         })
     }
 
@@ -152,9 +156,15 @@ impl GitHubForge {
         )
     }
 
-    /// The configured base branch, or the repository's `default_branch`.
+    /// The configured base branch, or the repository's `default_branch`,
+    /// read once: a default branch switched during a run does not move the
+    /// pull request to a branch its base was never compared with
+    /// (ADR-114, D3).
     fn base_branch(&self) -> Result<String, Failure> {
         if let Some(branch) = &self.config.base_branch {
+            return Ok(branch.clone());
+        }
+        if let Some(branch) = self.default_branch.get() {
             return Ok(branch.clone());
         }
         let endpoint = Endpoint::Repository;
@@ -182,7 +192,55 @@ impl GitHubForge {
                 "the default branch is refused: {problem}"
             )));
         }
-        Ok(branch.to_owned())
+        // The first answer stays, also against a concurrent read.
+        Ok(self
+            .default_branch
+            .get_or_init(|| branch.to_owned())
+            .clone())
+    }
+
+    /// Whether the pull requests' branch contains `base`, by GitHub's
+    /// comparison of the branch with `base`: `ahead_by` counts the commits
+    /// `base` has that the branch lacks, so 0 is contained. The `status`
+    /// must agree (`identical` or `behind` with 0, `ahead` or `diverged`
+    /// with more); any other answer is unusable, never a guess. A commit
+    /// or a branch GitHub does not know is its 404, a failure.
+    fn compare(&self, base: &CommitSha) -> Result<bool, Failure> {
+        self.compare_on(self.base_branch()?, base)
+    }
+
+    fn compare_on(&self, branch: String, base: &CommitSha) -> Result<bool, Failure> {
+        let endpoint = Endpoint::Compare {
+            branch,
+            head: base.clone(),
+        };
+        let reply = self.call(&endpoint, None)?;
+        if reply.status != endpoint.expected_status() {
+            return Err(self.failure(&reply, &endpoint));
+        }
+        let unusable = |reason: String| {
+            Failure::new(
+                format!(
+                    "{}: GitHub's answer {} is unusable",
+                    endpoint.what(),
+                    reply.status
+                ),
+                reason,
+            )
+        };
+        let value = reply.json(&self.tokens.http().limits).map_err(unusable)?;
+        let status = value.get("status").and_then(Value::as_str);
+        let ahead = value
+            .get("ahead_by")
+            .and_then(Value::as_number)
+            .and_then(|n| n.as_u64());
+        match (status, ahead) {
+            (Some("identical" | "behind"), Some(0)) => Ok(true),
+            (Some("ahead" | "diverged"), Some(1..)) => Ok(false),
+            _ => Err(unusable(format!(
+                "status {status:?} with ahead_by {ahead:?}"
+            ))),
+        }
     }
 
     fn open(&self, request: &PullRequest) -> Result<ForgeRef, Failure> {
@@ -225,6 +283,18 @@ impl GitHubForge {
         self.git
             .push(&applied, &branch, &commit)
             .map_err(|e| git("push", e))?;
+        // The comparison again, at the last moment before the pull request
+        // exists (ADR-114, D3): a branch force-pushed during a run so that
+        // it no longer holds the base would otherwise get every commit
+        // between the two. Anything but contained creates nothing; the
+        // pushed `boneli/` branch is left for a human to delete.
+        if !self.compare_on(base_branch.clone(), &request.base)? {
+            return Err(Failure::new(
+                what,
+                "the branch the pull request would go into no longer contains the base \
+                 (ADR-114, D3); no pull request was created",
+            ));
+        }
         self.create(&title, &body.text, &branch, &base_branch)
     }
 
@@ -403,6 +473,12 @@ impl Forge for GitHubForge {
     /// ready for review; the reference is `pull/<number>`.
     fn open_pull_request(&self, request: &PullRequest) -> Result<ForgeRef, JobFailure> {
         self.open(request).map_err(|f| self.port_failure(f))
+    }
+
+    /// Compares the pull requests' branch (the configured one, or the
+    /// repository's default branch read now) with `base` (ADR-114, D3).
+    fn contains_base(&self, base: &CommitSha) -> Result<bool, JobFailure> {
+        self.compare(base).map_err(|f| self.port_failure(f))
     }
 }
 

@@ -105,6 +105,7 @@ dependencies = [
  "boneli-sys",
  "boneli-toml",
  "boneli-tuf",
+ "boneli-verifier-replica",
  "boneli-workspace",
 ]
 

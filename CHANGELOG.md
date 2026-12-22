@@ -3746,6 +3746,32 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   D3): an agent's reference that is not exactly a pin is refused before
   any request, cold or warm, whatever rule or exemption covers it; the
   CLI turns it on with `[replica.agent]`.
+- `boneli debug` (#338 part 3, ADR-114 D2 to D4 and D7 to D10, still
+  proposed): `--base <sha>`, `--previous <run>` and the switch
+  `--dry-run`; seal, fetch and prepare at `--base` on the stages now
+  shared with `boneli run` (`stages.rs`), the base check before any paid
+  job (a red base ends the run at stage `base` with no run log), then
+  `DebugTicket` with each agent job in an egress session and job pods of
+  its own; the replica's repository must be the forge's git URL byte for
+  byte, git gets the installation token for that URL only, a dry run
+  uses the memory forge and mints no token; the run's id is drawn before
+  the git root and handed to the run (`FirstThen`), jobs are timed on a
+  monotonic clock; a JSON summary of `kind` `debug`, one line on
+  standard output, exit 0 for a delivery or triage questions, 1 for
+  every other end, 2 for a refusal or a failed start before any stage
+  (no summary). A fault at every port call of a memory run leaves no
+  pod, layer, session or git root behind. Review fixes: the forge's
+  references are kept and printed on every path, so a pull request whose
+  run-log append failed is still named; `Forge::contains_base` (contract
+  clause `base-containment`, `GitHubForge` through GitHub's compare
+  endpoint) refuses a `--base` the target branch does not contain before
+  any stage; a job failure without an origin is `host` in `debug` and
+  `run` alike (the `agent` origin is gone); the repository rule and a
+  refused App key log no repository name or key path; a dry run's id is
+  `dry-…` and a live run refuses it as `--previous`; the adapters'
+  refusals at start exit 2. `GitHubForge` reads the default branch once,
+  compares `refs/heads/<branch>` and compares again after the push,
+  before the create, opening nothing on a branch that lost the base.
 
 ### Changed
 

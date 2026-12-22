@@ -1,13 +1,17 @@
 //! The command line (ADR-093, D2), in the style of the egress proxy's
-//! (ADR-006, D1): only the form `--flag value`, each flag once, and a value
-//! is taken as it is, whatever bytes it has, also when it looks like a
-//! flag. An error names the flag and never the value, which an operator may
-//! have pasted from anywhere.
+//! (ADR-006, D1): the form `--flag value`, each flag once, and a value is
+//! taken as it is, whatever bytes it has, also when it looks like a flag.
+//! The one switch, `--dry-run` of `debug`, takes no value: given twice or
+//! with `=` it is refused (ADR-114, D8, which amends ADR-093 D2). An error
+//! names the flag and never the value, which an operator may have pasted
+//! from anywhere.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+
+use boneli_domain::{CommitSha, RunId};
 
 use crate::log::escaped;
 use crate::trust::RootName;
@@ -18,6 +22,8 @@ boneli: reproduce a bug in a replica and find its root cause
 
 usage: boneli check --config <file>
        boneli run --config <file> --replica <file> --ticket <file>
+       boneli debug --config <file> --replica <file> --ticket <file>
+                    --base <sha> [--previous <run>] [--dry-run]
        boneli trust refresh --config <file> [--root sigstore|github]
        boneli --help
 
@@ -29,20 +35,30 @@ commands:
   run             the replica's repository at its commit, the replica
                   prepared, a green baseline, the probe of the agent pod's
                   network, the triage job, and a summary in the run store
+  debug           the ticket end to end on the replica at --base: the base
+                  checked first, then triage, reproduction, root cause, the
+                  fix and its gates, and a pull request or triage questions
+                  on the forge; a summary in the run store
   trust refresh   refresh trusted_root.json of every configured TUF root
                   through TUF, sigstore first, or of the one --root names;
                   a root that fails does not stop the other
 
 options:
   --config <file>   the configuration file (docs/cli.md lists its keys)
-  --replica <file>  run only: the replica's configuration
-  --ticket <file>   run only: the ticket
+  --replica <file>  run and debug: the replica's configuration
+  --ticket <file>   run and debug: the ticket
+  --base <sha>      debug only: the full commit SHA to debug at
+  --previous <run>  debug only: the run whose triage questions the ticket
+                    now answers
+  --dry-run         debug only: no GitHub App and no token; the pull
+                    request or the questions stay in memory
   --root <name>     trust refresh only: sigstore or github
   --help            this text
 
 exit codes:
-  0   done
-  1   a check or a run did not hold (a root that did not refresh)
+  0   done (debug: delivered, or triage asked questions)
+  1   a check or a run did not hold (a root that did not refresh, a debug
+      run that ended in any other way)
   2   the command line, the configuration or the host was refused
 
 The log goes to standard error, one JSON object per line.
@@ -66,6 +82,21 @@ pub enum Invocation {
         replica: PathBuf,
         /// `--ticket`.
         ticket: PathBuf,
+    },
+    /// `debug`: one ticket end to end (ADR-114).
+    Debug {
+        /// `--config`.
+        config: PathBuf,
+        /// `--replica`.
+        replica: PathBuf,
+        /// `--ticket`.
+        ticket: PathBuf,
+        /// `--base`.
+        base: CommitSha,
+        /// `--previous`.
+        previous: Option<RunId>,
+        /// `--dry-run`.
+        dry_run: bool,
     },
     /// `trust refresh`: refresh the configured TUF roots (ADR-095).
     TrustRefresh {
@@ -93,20 +124,44 @@ fn refused(message: impl Into<String>) -> UsageError {
 }
 
 /// The commands, as the words that name them.
-const COMMANDS: [&[&[u8]]; 3] = [&[b"check"], &[b"run"], &[b"trust", b"refresh"]];
+const COMMANDS: [&[&[u8]]; 4] = [&[b"check"], &[b"run"], &[b"debug"], &[b"trust", b"refresh"]];
 
 /// The flags that take a value.
-const FLAGS: [&str; 4] = ["--config", "--replica", "--ticket", "--root"];
+const FLAGS: [&str; 6] = [
+    "--config",
+    "--replica",
+    "--ticket",
+    "--root",
+    "--base",
+    "--previous",
+];
+
+/// The one switch: a flag that takes no value.
+const DRY_RUN: &str = "--dry-run";
 
 /// Reads the arguments, without the program's name. `--help` wins over
 /// whatever follows it.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, UsageError> {
     let mut args = args.into_iter().enumerate();
     let mut words: Vec<&[u8]> = Vec::new();
-    let mut values: [Option<OsString>; 4] = Default::default();
+    let mut values: [Option<OsString>; 6] = Default::default();
+    let mut dry_run = false;
     while let Some((at, arg)) = args.next() {
         match arg.as_bytes() {
             b"--help" => return Ok(Invocation::Help),
+            flag if flag == DRY_RUN.as_bytes() => {
+                if dry_run {
+                    return Err(refused(format!("{DRY_RUN} is given twice")));
+                }
+                dry_run = true;
+            }
+            flag if flag.starts_with(DRY_RUN.as_bytes())
+                && flag.get(DRY_RUN.len()) == Some(&b'=') =>
+            {
+                return Err(refused(format!(
+                    "{DRY_RUN} is given with '=': it is a switch and takes no value"
+                )));
+            }
             flag if FLAGS.iter().any(|f| f.as_bytes() == flag) => {
                 let Some(slot) = FLAGS.iter().position(|f| f.as_bytes() == flag) else {
                     continue;
@@ -150,7 +205,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             }
         }
     }
-    let [config, replica, ticket, root] = values;
+    let [config, replica, ticket, root, base, previous] = values;
     let path = |value: Option<OsString>, name: &str| {
         value
             .map(PathBuf::from)
@@ -164,8 +219,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
         }
     };
     let run_flags = |command: &str| {
-        foreign(replica.is_some(), "--replica", "run")
-            .and_then(|()| foreign(ticket.is_some(), "--ticket", "run"))
+        foreign(replica.is_some(), "--replica", "run and debug")
+            .and_then(|()| foreign(ticket.is_some(), "--ticket", "run and debug"))
+            .map_err(|e| refused(format!("{e}, not to {command}")))
+    };
+    let debug_flags = |command: &str| {
+        foreign(base.is_some(), "--base", "debug")
+            .and_then(|()| foreign(previous.is_some(), "--previous", "debug"))
+            .and_then(|()| foreign(dry_run, DRY_RUN, "debug"))
             .map_err(|e| refused(format!("{e}, not to {command}")))
     };
     match words[..] {
@@ -173,16 +234,45 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
         [b"check"] => {
             foreign(root.is_some(), "--root", "trust refresh")?;
             run_flags("check")?;
+            debug_flags("check")?;
             Ok(Invocation::Check {
                 config: path(config, "--config")?,
             })
         }
         [b"run"] => {
             foreign(root.is_some(), "--root", "trust refresh")?;
+            debug_flags("run")?;
             Ok(Invocation::Run {
                 config: path(config, "--config")?,
                 replica: path(replica.clone(), "--replica")?,
                 ticket: path(ticket.clone(), "--ticket")?,
+            })
+        }
+        [b"debug"] => {
+            foreign(root.is_some(), "--root", "trust refresh")?;
+            let config = path(config, "--config")?;
+            let replica = path(replica.clone(), "--replica")?;
+            let ticket = path(ticket.clone(), "--ticket")?;
+            let base = base.ok_or_else(|| refused("--base is missing"))?;
+            let base = base
+                .to_str()
+                .and_then(|text| CommitSha::parse(text).ok())
+                .ok_or_else(|| refused("--base must be a full lower-case commit SHA"))?;
+            let previous = match previous {
+                None => None,
+                Some(value) => Some(RunId::new(
+                    value
+                        .into_string()
+                        .map_err(|_| refused("--previous must be UTF-8 text"))?,
+                )),
+            };
+            Ok(Invocation::Debug {
+                config,
+                replica,
+                ticket,
+                base,
+                previous,
+                dry_run,
             })
         }
         [b"trust"] => Err(refused(
@@ -190,6 +280,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
         )),
         _ => {
             run_flags("trust refresh")?;
+            debug_flags("trust refresh")?;
             let root = match root.as_ref().map(|r| r.as_bytes()) {
                 None => None,
                 Some(name) => Some(
@@ -437,11 +528,11 @@ mod tests {
             ),
             (
                 &["check", "--config", "/c", "--replica", "/r"],
-                "--replica belongs to run, not to check",
+                "--replica belongs to run and debug, not to check",
             ),
             (
                 &["trust", "refresh", "--config", "/c", "--ticket", "/t"],
-                "--ticket belongs to run, not to trust refresh",
+                "--ticket belongs to run and debug, not to trust refresh",
             ),
             (
                 &["run", "check", "--config", "/c"],
@@ -452,5 +543,230 @@ mod tests {
             let why = why(args);
             assert!(why.starts_with(want), "{args:?}: {why}");
         }
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn debug(base: &str, previous: Option<&str>, dry_run: bool) -> Invocation {
+        Invocation::Debug {
+            config: PathBuf::from("/c"),
+            replica: PathBuf::from("/r"),
+            ticket: PathBuf::from("/t"),
+            base: CommitSha::parse(base).expect("a sha"),
+            previous: previous.map(|p| RunId::new(String::from(p))),
+            dry_run,
+        }
+    }
+
+    /// The plan's edge case: `debug` with every flag, in any order.
+    #[test]
+    fn debug_takes_its_flags() {
+        let all = [
+            "debug",
+            "--config",
+            "/c",
+            "--replica",
+            "/r",
+            "--ticket",
+            "/t",
+            "--base",
+            SHA,
+            "--previous",
+            "run-1",
+            "--dry-run",
+        ];
+        assert_eq!(parse_text(&all), Ok(debug(SHA, Some("run-1"), true)));
+        let mut reversed: Vec<&str> = Vec::new();
+        for pair in all[1..11].chunks(2).rev() {
+            reversed.extend_from_slice(pair);
+        }
+        reversed.insert(0, "--dry-run");
+        reversed.push("debug");
+        assert_eq!(parse_text(&reversed), Ok(debug(SHA, Some("run-1"), true)));
+        let bare = [
+            "debug",
+            "--config",
+            "/c",
+            "--replica",
+            "/r",
+            "--ticket",
+            "/t",
+            "--base",
+            SHA,
+        ];
+        assert_eq!(parse_text(&bare), Ok(debug(SHA, None, false)));
+        for (missing, want) in [
+            ("--config", "--config is missing"),
+            ("--replica", "--replica is missing"),
+            ("--ticket", "--ticket is missing"),
+            ("--base", "--base is missing"),
+        ] {
+            let at = bare.iter().position(|a| *a == missing).expect("the flag");
+            let mut args = bare.to_vec();
+            args.drain(at..at + 2);
+            assert_eq!(why(&args), want, "{missing}");
+        }
+        assert!(
+            why(&[&bare[..], &["--root", "github"]].concat())
+                .starts_with("--root belongs to trust refresh")
+        );
+    }
+
+    /// The plan's edge case: `--dry-run` is a switch: twice, with `=` or
+    /// with a value after it, it is refused.
+    #[test]
+    fn dry_run_is_a_switch() {
+        let bare = [
+            "debug",
+            "--config",
+            "/c",
+            "--replica",
+            "/r",
+            "--ticket",
+            "/t",
+            "--base",
+            SHA,
+        ];
+        let with = |extra: &[&'static str]| -> Vec<&'static str> { [&bare[..], extra].concat() };
+        assert_eq!(
+            why(&with(&["--dry-run", "--dry-run"])),
+            "--dry-run is given twice"
+        );
+        for value in ["--dry-run=1", "--dry-run=", "--dry-run=yes"] {
+            let said = why(&with(&[value]));
+            assert!(
+                said.starts_with("--dry-run is given with '='"),
+                "{value}: {said}"
+            );
+            assert!(!said.contains("yes"), "{said}");
+        }
+        let said = why(&with(&["--dry-run", "yes"]));
+        assert!(said.starts_with("argument 11 is no command"), "{said}");
+        // A look-alike is an unknown flag, not the switch.
+        let said = why(&with(&["--dry-runs"]));
+        assert!(said.starts_with("unknown flag --dry-runs"), "{said}");
+    }
+
+    /// The plan's edge case: `--base`, `--previous` and `--dry-run` belong
+    /// to `debug`, and `--replica` and `--ticket` to `run` and `debug`.
+    #[test]
+    fn debug_flags_belong_to_debug() {
+        for (command, words) in [
+            ("check", &["check"][..]),
+            ("run", &["run", "--replica", "/r", "--ticket", "/t"]),
+            ("trust refresh", &["trust", "refresh"]),
+        ] {
+            for (flag, extra) in [
+                ("--base", &["--base", SHA][..]),
+                ("--previous", &["--previous", "run-1"]),
+                ("--dry-run", &["--dry-run"]),
+            ] {
+                let args = [words, &["--config", "/c"], extra].concat();
+                assert_eq!(
+                    why(&args),
+                    format!("{flag} belongs to debug, not to {command}"),
+                    "{args:?}"
+                );
+            }
+        }
+        assert_eq!(
+            why(&["check", "--config", "/c", "--ticket", "/t"]),
+            "--ticket belongs to run and debug, not to check"
+        );
+    }
+
+    /// The plan's edge case: 40 and 64 lower-case hex digits pass; every
+    /// other form is refused with one message and no echo of the value.
+    #[test]
+    fn base_flag_forms() {
+        let args = |base: &str| {
+            parse(
+                [
+                    "debug",
+                    "--config",
+                    "/c",
+                    "--replica",
+                    "/r",
+                    "--ticket",
+                    "/t",
+                    "--base",
+                    base,
+                ]
+                .into_iter()
+                .map(OsString::from),
+            )
+        };
+        let long = "0123456789abcdef".repeat(4);
+        for good in [SHA, long.as_str()] {
+            assert_eq!(args(good), Ok(debug(good, None, false)), "{good}");
+        }
+        let forms = [
+            SHA[..39].to_owned(),
+            format!("{SHA}0"),
+            SHA.to_uppercase(),
+            String::from("HEAD"),
+            String::from("main"),
+            format!(" {}", &SHA[1..]),
+            format!("{} ", &SHA[..39]),
+            format!("\u{430}{}", &SHA[1..]),
+            format!("\u{FF10}{}", &SHA[1..]),
+            format!("{}\u{200B}", &SHA[..39]),
+        ];
+        for bad in &forms {
+            let got = args(bad);
+            assert_eq!(
+                got,
+                Err(refused("--base must be a full lower-case commit SHA")),
+                "{bad:?}"
+            );
+        }
+        let not_utf8 = parse([
+            OsString::from("debug"),
+            OsString::from("--config"),
+            OsString::from("/c"),
+            OsString::from("--replica"),
+            OsString::from("/r"),
+            OsString::from("--ticket"),
+            OsString::from("/t"),
+            OsString::from("--base"),
+            OsString::from_vec(b"0123456789abcdef0123456789abcdef0123456\xff".to_vec()),
+        ]);
+        assert_eq!(
+            not_utf8,
+            Err(refused("--base must be a full lower-case commit SHA"))
+        );
+    }
+
+    /// The plan's edge case: `--previous` is UTF-8 text into a `RunId`; an
+    /// empty one parses (the run then finds it unknown), bytes that are
+    /// not UTF-8 are a usage error.
+    #[test]
+    fn previous_flag_forms() {
+        let with = |previous: OsString| {
+            parse(
+                [
+                    "debug",
+                    "--config",
+                    "/c",
+                    "--replica",
+                    "/r",
+                    "--ticket",
+                    "/t",
+                    "--base",
+                    SHA,
+                    "--previous",
+                ]
+                .into_iter()
+                .map(OsString::from)
+                .chain([previous]),
+            )
+        };
+        assert_eq!(with(OsString::from("")), Ok(debug(SHA, Some(""), false)));
+        assert_eq!(
+            with(OsString::from("../run-x")),
+            Ok(debug(SHA, Some("../run-x"), false))
+        );
+        let got = with(OsString::from_vec(b"run-\xff".to_vec()));
+        assert_eq!(got, Err(refused("--previous must be UTF-8 text")));
     }
 }

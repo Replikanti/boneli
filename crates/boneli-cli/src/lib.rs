@@ -24,7 +24,12 @@
 //! - [`run`]: the stages of `boneli run` over the ports (ADR-106), and
 //!   [`wire`]: the adapters it runs on. [`pods`] gives the agent's jobs
 //!   their replica pods, [`ticket`] reads the ticket file, [`ids`] makes
-//!   ids nobody in a pod can predict.
+//!   ids nobody in a pod can predict. [`stages`] holds the stages `run`
+//!   and `debug` share.
+//! - [`debug`]: the stages of `boneli debug` (ADR-114), its agent jobs
+//!   and its summary, and `debug::wire`: the adapters it runs on;
+//!   [`forge`] opens the GitHub App and gives git its token for the
+//!   forge's repository only, [`clock`] measures the jobs.
 //!
 //! `docs/cli.md` is the operator's side of it.
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -32,8 +37,11 @@
 pub mod args;
 pub mod cgroup;
 pub mod check;
+pub mod clock;
 pub mod config;
+pub mod debug;
 pub mod egress;
+pub mod forge;
 pub mod ids;
 pub mod images;
 pub mod log;
@@ -42,6 +50,7 @@ pub mod playbooks;
 pub mod pods;
 pub mod run;
 pub mod sandbox;
+pub mod stages;
 pub mod startup;
 pub mod ticket;
 pub mod tls;
@@ -96,6 +105,26 @@ pub fn run(args: impl IntoIterator<Item = OsString>, out: &mut dyn Write, log: &
                 ticket: &ticket,
             };
             wire::command(&files, out, log)
+        }
+        Invocation::Debug {
+            config,
+            replica,
+            ticket,
+            base,
+            previous,
+            dry_run,
+        } => {
+            let files = wire::Files {
+                config: &config,
+                replica: &replica,
+                ticket: &ticket,
+            };
+            let args = debug::wire::DebugArgs {
+                base,
+                previous,
+                dry_run,
+            };
+            debug::wire::command(&files, &args, out, log)
         }
         Invocation::TrustRefresh { config, root } => trust::command(&config, root, out, log),
     }

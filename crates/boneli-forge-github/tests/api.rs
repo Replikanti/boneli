@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use boneli_app::{BranchName, Forge, ForgeRef, JobFailure};
-use boneli_domain::{RunId, TicketSource};
+use boneli_domain::{CommitSha, RunId, TicketSource};
 use boneli_forge_github::render::{self, MAX_BODY};
 use boneli_forge_github::{
     ConfigError, Endpoint, ForgeConfig, GitHubForge, Limits, branch_name, run_slug,
@@ -61,6 +61,10 @@ fn pull_request_request_is_exact() {
         [
             ("POST", "/app/installations/4242/access_tokens"),
             ("GET", "/repos/octo-org/demo.repo"),
+            (
+                "GET",
+                "/repos/octo-org/demo.repo/compare/refs/heads/main...0123456789abcdef0123456789abcdef01234567?per_page=1"
+            ),
             ("POST", "/repos/octo-org/demo.repo/pulls"),
         ]
         .map(|(m, t)| (m.to_owned(), t.to_owned()))
@@ -83,7 +87,7 @@ fn pull_request_request_is_exact() {
         "boneli: fix for GitHub ticket octo-org/demo.repo\u{ff03}7\n\nRun run-1\n"
     );
     assert_eq!(commit.name(), "boneli-test[bot]");
-    let create = &calls[2];
+    let create = &calls[3];
     let body = render::pull_request_body(&request(), &repository()).text;
     let mut expected = boneli_json::Object::new();
     for (k, v) in [
@@ -528,6 +532,10 @@ fn every_endpoint() -> Vec<Endpoint> {
         Endpoint::CreatePull,
         Endpoint::PullsByHead { branch },
         Endpoint::IssueComment { issue: 7 },
+        Endpoint::Compare {
+            branch: "release/2026.11#1".to_owned(),
+            head: CommitSha::parse(BASE).expect("sha"),
+        },
     ];
     for endpoint in &all {
         match endpoint {
@@ -535,7 +543,8 @@ fn every_endpoint() -> Vec<Endpoint> {
             | Endpoint::Repository
             | Endpoint::CreatePull
             | Endpoint::PullsByHead { .. }
-            | Endpoint::IssueComment { .. } => {}
+            | Endpoint::IssueComment { .. }
+            | Endpoint::Compare { .. } => {}
         }
     }
     all
@@ -559,6 +568,10 @@ fn endpoints_are_a_closed_set() {
                 "/repos/octo-org/demo.repo/pulls?head=octo-org:boneli/run-1-0123abcd&state=all&per_page=2"
             ),
             ("POST", "/repos/octo-org/demo.repo/issues/7/comments"),
+            (
+                "GET",
+                "/repos/octo-org/demo.repo/compare/refs/heads/release/2026.11%231...0123456789abcdef0123456789abcdef01234567?per_page=1"
+            ),
         ]
         .map(|(m, t)| (m, t.to_owned()))
     );
@@ -859,4 +872,210 @@ fn rendered_body_fits_the_cap() {
     let body = render::pull_request_body(&big, &repository());
     assert!(body.text.len() <= MAX_BODY);
     assert_eq!(body.cut, [1, 2]);
+}
+
+fn is_compare(seen: &Seen) -> bool {
+    seen.method == "GET"
+        && seen
+            .target
+            .starts_with("/repos/octo-org/demo.repo/compare/")
+}
+
+/// ADR-114 D3: the base is compared with the default branch, read first,
+/// in one GET whose target names the branch and the commit; the hub's
+/// `behind` with `ahead_by` 0 is contained, its `diverged` is not.
+#[test]
+fn contains_base_compares_with_the_default_branch() {
+    let clock = FakeClock::at(T0);
+    let hub = Hub::new(clock.clone());
+    let fake = hub.fake(|_| None);
+    let github = forge(tokens(&fake, &clock), Arc::new(FakeGit::default()));
+    let base = CommitSha::parse(BASE).expect("sha");
+    assert_eq!(github.contains_base(&base), Ok(true));
+    let seen = fake.seen();
+    assert!(seen.iter().any(is_repository));
+    let compares: Vec<&Seen> = seen.iter().filter(|s| is_compare(s)).collect();
+    assert_eq!(compares.len(), 1);
+    assert_eq!(
+        compares[0].target,
+        format!("/repos/octo-org/demo.repo/compare/refs/heads/main...{BASE}?per_page=1")
+    );
+    assert_eq!(
+        compares[0].header("content-type"),
+        None,
+        "a GET has no body"
+    );
+    let outside = CommitSha::parse(OUTSIDE).expect("sha");
+    assert_eq!(github.contains_base(&outside), Ok(false));
+}
+
+/// A configured base branch is compared as configured, percent-encoded
+/// but for its `/`, and the repository is not read.
+#[test]
+fn contains_base_uses_the_configured_branch() {
+    let clock = FakeClock::at(T0);
+    let hub = Hub::new(clock.clone());
+    let fake = hub.fake(|_| None);
+    let config = ForgeConfig {
+        base_branch: Some("release/2026.11#ü".to_owned()),
+        ..config()
+    };
+    let github = GitHubForge::new(tokens(&fake, &clock), Arc::new(FakeGit::default()), config)
+        .expect("valid");
+    let base = CommitSha::parse(BASE).expect("sha");
+    assert_eq!(github.contains_base(&base), Ok(true));
+    assert!(!fake.seen().iter().any(is_repository));
+    let compare = fake.seen().into_iter().find(is_compare).expect("compared");
+    assert_eq!(
+        compare.target,
+        format!(
+            "/repos/octo-org/demo.repo/compare/refs/heads/release/2026.11%23%C3%BC...{BASE}?per_page=1"
+        )
+    );
+}
+
+/// Only an answer whose status and `ahead_by` agree is used; anything
+/// else, and any status but 200, is a failure, never a guess.
+#[test]
+fn contains_base_answers() {
+    let base = CommitSha::parse(BASE).expect("sha");
+    for (status, body, want) in [
+        (200, r#"{"status":"identical","ahead_by":0}"#, Some(true)),
+        (
+            200,
+            r#"{"status":"behind","ahead_by":0,"behind_by":3}"#,
+            Some(true),
+        ),
+        (200, r#"{"status":"ahead","ahead_by":1}"#, Some(false)),
+        (
+            200,
+            r#"{"status":"diverged","ahead_by":4,"behind_by":2}"#,
+            Some(false),
+        ),
+        (200, r#"{"status":"behind","ahead_by":1}"#, None),
+        (200, r#"{"status":"ahead","ahead_by":0}"#, None),
+        (200, r#"{"status":"identical"}"#, None),
+        (200, r#"{"status":"unknown","ahead_by":0}"#, None),
+        (200, r#"{"ahead_by":0}"#, None),
+        (200, r#"{"status":"behind","ahead_by":-1}"#, None),
+        (200, r#"{"status":"behind","ahead_by":"0"}"#, None),
+        (404, r#"{"message":"Not Found"}"#, None),
+        (500, r#"{}"#, None),
+    ] {
+        let clock = FakeClock::at(T0);
+        let hub = Hub::new(clock.clone());
+        let fake = hub.fake(move |seen| is_compare(seen).then(|| Reply::json(status, body)));
+        let github = forge(tokens(&fake, &clock), Arc::new(FakeGit::default()));
+        let got = github.contains_base(&base);
+        match want {
+            Some(want) => assert_eq!(got, Ok(want), "{status} {body}"),
+            None => {
+                let failure = got.expect_err(body);
+                assert!(
+                    failure.detail().contains("comparison"),
+                    "{status} {body}: {failure:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Review run 2: the default branch is read once per forge. Switched on
+/// GitHub after the comparison, it does not move the pull request: the
+/// pull request goes into the branch the base was compared with, and the
+/// comparison is made again on that branch right before the create.
+#[test]
+fn default_branch_is_read_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let clock = FakeClock::at(T0);
+    let hub = Hub::new(clock.clone());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let fake = hub.fake(move |seen| {
+        if !is_repository(seen) {
+            return None;
+        }
+        let branch = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            "main"
+        } else {
+            "release"
+        };
+        Some(Reply::json(
+            200,
+            &format!(r#"{{"id":1,"full_name":"octo-org/demo.repo","default_branch":"{branch}"}}"#),
+        ))
+    });
+    let github = forge(tokens(&fake, &clock), Arc::new(FakeGit::default()));
+    let base = CommitSha::parse(BASE).expect("sha");
+    assert_eq!(github.contains_base(&base), Ok(true));
+    github.open_pull_request(&request()).expect("opened");
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1,
+        "one read of the default branch"
+    );
+    let seen = fake.seen();
+    let compares: Vec<&str> = seen
+        .iter()
+        .filter(|s| is_compare(s))
+        .map(|s| s.target.as_str())
+        .collect();
+    let on_main = format!("/repos/octo-org/demo.repo/compare/refs/heads/main...{BASE}?per_page=1");
+    assert_eq!(compares, [on_main.as_str(), on_main.as_str()]);
+    let create = seen.into_iter().find(is_create).expect("created");
+    assert_eq!(
+        create.body_json().get("base").and_then(|v| v.as_str()),
+        Some("main")
+    );
+}
+
+/// Review run 2: the branch stops containing the base between the start's
+/// comparison and the pull request (a force-push during the run). The
+/// comparison inside `open`, after the push and before the create, sees
+/// it: no pull request is created and the failure says why.
+#[test]
+fn open_compares_again_before_creating() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let clock = FakeClock::at(T0);
+    let hub = Hub::new(clock.clone());
+    let compares = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&compares);
+    let fake = hub.fake(move |seen| {
+        if !is_compare(seen) {
+            return None;
+        }
+        Some(if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            Reply::json(200, r#"{"status":"behind","ahead_by":0,"behind_by":1}"#)
+        } else {
+            Reply::json(200, r#"{"status":"diverged","ahead_by":3,"behind_by":1}"#)
+        })
+    });
+    let git = Arc::new(FakeGit::default());
+    let github = forge(tokens(&fake, &clock), git.clone());
+    let base = CommitSha::parse(BASE).expect("sha");
+    assert_eq!(github.contains_base(&base), Ok(true));
+    let failure = github
+        .open_pull_request(&request())
+        .expect_err("no pull request on a branch that lost the base");
+    assert!(
+        failure.detail().contains("no longer contains the base"),
+        "{failure:?}"
+    );
+    assert_eq!(compares.load(Ordering::SeqCst), 2);
+    assert!(
+        !fake.seen().iter().any(is_create),
+        "a pull request was created"
+    );
+    assert!(!fake.seen().iter().any(is_lookup));
+    // The comparison came after the push.
+    assert_eq!(git.branches().len(), 1);
+    // A comparison that fails inside `open` creates nothing either.
+    let clock = FakeClock::at(T0);
+    let hub = Hub::new(clock.clone());
+    let fake = hub.fake(|seen| is_compare(seen).then(|| Reply::status(503)));
+    let github = forge(tokens(&fake, &clock), Arc::new(FakeGit::default()));
+    github
+        .open_pull_request(&request())
+        .expect_err("a failed comparison");
+    assert!(!fake.seen().iter().any(is_create));
 }

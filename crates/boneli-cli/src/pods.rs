@@ -220,3 +220,30 @@ impl JobPods for ReplicaJobPods {
         Ok(())
     }
 }
+
+/// The replica adapter behind an `Arc`, as `boneli debug` shares one with
+/// its verifier (ADR-114, D4).
+impl<T: AgentPods + ?Sized> AgentPods for std::sync::Arc<T> {
+    fn replica(&self) -> &dyn Replica {
+        (**self).replica()
+    }
+
+    fn open_agent(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+        brokers: Vec<Broker>,
+        layers: Vec<LayerRef>,
+        extra: AgentExtra,
+    ) -> Result<ReplicaPodId, ReplicaError> {
+        (**self).open_agent(prepared, workspace, brokers, layers, extra)
+    }
+
+    fn agent_environment(
+        &self,
+        pod: &ReplicaPodId,
+        run: &boneli_domain::RunId,
+    ) -> Result<Vec<(String, String)>, ReplicaError> {
+        (**self).agent_environment(pod, run)
+    }
+}
