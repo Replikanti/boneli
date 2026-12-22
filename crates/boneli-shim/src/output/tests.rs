@@ -7,7 +7,11 @@
 use super::*;
 use crate::relay::Relay;
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::panic;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -16,6 +20,31 @@ const HANG: Duration = Duration::from_secs(60);
 
 /// One poll's wait in the loops below.
 const TICK: Duration = Duration::from_millis(20);
+
+/// Keeps this binary's forks out of a test that needs its descriptors to
+/// be the last copies: a child between `fork` and `exec` holds a copy of
+/// every descriptor of the process, the other tests' included (#409).
+static FORKS: Mutex<()> = Mutex::new(());
+
+/// Holds [`FORKS`]; a test that panicked while holding it does not fail
+/// the others.
+fn quiet() -> MutexGuard<'static, ()> {
+    FORKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Starts `/bin/sh -c script` with `stdout` as its standard output, under
+/// [`FORKS`]: `spawn` returns only after the child's `exec`, which closes
+/// its copies of the process's descriptors (all close-on-exec). The one
+/// `Command` of these tests (`unit_tests_fork_only_through_spawn_sh`).
+fn spawn_sh(script: &str, stdout: OwnedFd) -> Child {
+    let _quiet = quiet();
+    Command::new("/bin/sh")
+        .args(["-c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .spawn()
+        .expect("spawn sh")
+}
 
 /// Reads `pipe` to its end on a thread of its own.
 fn reader(mut pipe: io::PipeReader) -> JoinHandle<Vec<u8>> {
@@ -148,12 +177,7 @@ fn output_refuses_a_foreign_writer() {
         .expect("write");
     // A child that inherited the program's stdout: its bytes name its pid.
     let child_end = out.try_clone().expect("a copy for the child");
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", "printf FORGED"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(OwnedFd::from(child_end)))
-        .spawn()
-        .expect("spawn sh");
+    let mut child = spawn_sh("printf FORGED", OwnedFd::from(child_end));
     let child_pid = i32::try_from(child.id()).expect("a pid");
     assert!(child.wait().expect("wait").success());
     let foreign = until_foreign(&mut rig.relay);
@@ -190,6 +214,17 @@ fn output_refuses_a_foreign_writer() {
 
 #[test]
 fn output_mirrors_a_closed_reader() {
+    closed_reader_body();
+}
+
+/// The runner closes the program's stdout pipe: the program's next write
+/// must fail at once.
+fn closed_reader_body() {
+    // A child of another test, between its fork and its exec, holds a
+    // copy of the pipe's read end and of the shim's end of the program's
+    // socket: the late write below would then succeed. No fork while this
+    // runs (#409).
+    let _quiet = quiet();
     let (out_r, out_w) = io::pipe().expect("a pipe");
     let (err_r, err_w) = io::pipe().expect("a pipe");
     let (mut relay, mut out, mut err) = relay_into(out_w.into(), err_w.into());
@@ -198,9 +233,9 @@ fn output_mirrors_a_closed_reader() {
     // shim closes its end, so the program's next write fails as on the
     // pipe.
     drop(out_r);
-    // A sibling test's fork can hold a copy of the read end until its
-    // exec, so the program writes on until the relay has met the closed
-    // pipe.
+    // A fork from outside this binary's tests could still hold a copy of
+    // the read end, so the program writes on until the relay has met the
+    // closed pipe.
     until(&mut relay, "stdout closed", |r| {
         let open = output(r).open(Which::Stdout);
         if open {
@@ -216,6 +251,99 @@ fn output_mirrors_a_closed_reader() {
     until(&mut relay, "stderr relayed", |r| output(r).done());
     drop(relay);
     assert_eq!(got_err.join().expect("stderr"), b"still here\n");
+}
+
+/// Sets the flag when dropped, also when the test panics.
+struct Stop(Arc<AtomicBool>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The cause of #409, forced: four threads fork and exec in a loop while
+/// the closed-reader test runs 300 times. Without [`FORKS`] a fork lands
+/// inside a round and holds the shim's end, and the late write succeeds.
+#[test]
+fn closed_reader_survives_sibling_forks() {
+    // A test that panicked while holding the lock leaves it poisoned; the
+    // rounds below still take it.
+    let failed = panic::catch_unwind(|| {
+        let _quiet = quiet();
+        panic!("a test fails while it holds the lock");
+    });
+    assert!(failed.is_err());
+    assert!(FORKS.is_poisoned(), "the lock is poisoned");
+    let stop = Stop(Arc::new(AtomicBool::new(false)));
+    let forks: Vec<JoinHandle<()>> = (0..4)
+        .map(|_| {
+            let stop = Arc::clone(&stop.0);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let null = File::options()
+                        .write(true)
+                        .open("/dev/null")
+                        .expect("open /dev/null");
+                    let mut child = spawn_sh("true", OwnedFd::from(null));
+                    assert!(child.wait().expect("wait").success());
+                }
+            })
+        })
+        .collect();
+    for _ in 0..300 {
+        closed_reader_body();
+    }
+    drop(stop);
+    for fork in forks {
+        fork.join().expect("a forking thread");
+    }
+}
+
+/// Every `Command` of the crate's unit tests goes through [`spawn_sh`], so
+/// no fork escapes [`FORKS`]. Counts the constructor call (the needle
+/// below) in every `.rs` file under `src/`.
+#[test]
+fn unit_tests_fork_only_through_spawn_sh() {
+    fn walk(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read a source folder") {
+            let path = entry.expect("a folder entry").path();
+            if path.is_dir() {
+                walk(&path, files);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    // Built from two pieces, so this test's own text holds no needle.
+    let needle = ["Command", "::new("].concat();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    let mut found = Vec::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file).expect("read a source file");
+        for (at, _) in text.match_indices(&needle) {
+            found.push((file.clone(), at, text.clone()));
+        }
+    }
+    assert_eq!(
+        found.len(),
+        1,
+        "`{needle}` outside spawn_sh: {:?}",
+        found.iter().map(|(f, at, _)| (f, at)).collect::<Vec<_>>()
+    );
+    let (file, at, text) = &found[0];
+    assert!(
+        file.ends_with("output/tests.rs"),
+        "the one `{needle}` is in {file:?}"
+    );
+    let start = text.find("\nfn spawn_sh(").expect("spawn_sh");
+    let end = start + 1 + text[start + 1..].find("\n}\n").expect("spawn_sh's end");
+    assert!(
+        (start..end).contains(at),
+        "the one `{needle}` is outside spawn_sh"
+    );
 }
 
 #[test]
@@ -299,12 +427,7 @@ fn output_drain_judges_the_writer() {
     let mut rig = rig();
     let out = rig.out.take().expect("stdout");
     let child_end = out.try_clone().expect("a copy for the child");
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", "printf X"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(OwnedFd::from(child_end)))
-        .spawn()
-        .expect("spawn sh");
+    let mut child = spawn_sh("printf X", OwnedFd::from(child_end));
     let child_pid = i32::try_from(child.id()).expect("a pid");
     assert!(child.wait().expect("wait").success());
     let counted = output(&mut rig.relay).queued().expect("queued");
