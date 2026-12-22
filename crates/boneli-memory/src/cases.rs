@@ -162,7 +162,8 @@ impl MemoryCases {
             .flat_map(|p| p.values().cloned())
             .collect();
         for probe in &probes {
-            check_probe_record(&parts.hidden, probe).map_err(|p| invalid(p.key, p.detail))?;
+            check_probe_record(&parts.hidden, parts.upstream.as_deref(), probe)
+                .map_err(|p| invalid(p.key, p.detail))?;
         }
         Ok(Case {
             visible: parts.visible,
@@ -268,13 +269,20 @@ impl Cases for MemoryCases {
         if case.stamp != *stamp {
             return Err(CasesError::Stale(id.clone()));
         }
-        if case.probes.iter().any(|p| p.model() == probe.model()) {
+        // A hit replaces a miss of its model; anything else is refused.
+        if case
+            .probes
+            .iter()
+            .any(|p| p.model() == probe.model() && (p.hit() || !probe.hit()))
+        {
             return Err(CasesError::AlreadyProbed(id.clone()));
         }
-        check_probe_record(&case.hidden, probe).map_err(|p| CasesError::Invalid {
-            case: String::from(id.as_str()),
-            key: p.key,
-            detail: String::from(p.detail),
+        check_probe_record(&case.hidden, case.source.upstream.as_deref(), probe).map_err(|p| {
+            CasesError::Invalid {
+                case: String::from(id.as_str()),
+                key: p.key,
+                detail: String::from(p.detail),
+            }
         })?;
         state
             .probes

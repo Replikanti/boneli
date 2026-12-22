@@ -3838,20 +3838,28 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--commit`, so a 64-digit commit is refused at the flags.
 - The contamination probe, part 1 (#360, ADR-115 proposed), with no
   model yet: `boneli_domain::judge_guess` judges a guess of at most 5
-  paths of at most 4,095 bytes against a case's truth as a hit, a miss or
-  a refusal (no paths, too many, a path the citation rule or the edge,
-  control and line-suffix rules refuse), and a refusal writes no record;
+  paths of at most 4,095 bytes against a case's truth and upstream as a
+  hit, a miss or a refusal (no paths, too many, a path the citation rule
+  or the edge and control rules refuse, a truth path in a form the rule
+  does not read), reading common written forms of a path (quoted, a
+  trailing `.` or `,`, a line reference, a diff side, a forge URL, the
+  repository's name in front) as the path, and a refusal writes no
+  record;
   the job port `ContaminationAgent` (`guess_paths`, the ticket alone
   under the key `CASE-1`) with its contract suite and
   `MemoryContaminationAgent`; `Cases::write_probe` and `Case::probes`,
-  records the program writes outside the stamp, create-only per model,
-  judged again against the current truth on every read
-  (`check_probe_record`, `probes.hit`), with five contract clauses and a
-  mutant each, `CasesError::NotBuilt` and `AlreadyProbed`;
+  records the program writes outside the stamp, one per model, a miss
+  created only and a hit replacing a miss, judged again against the
+  current truth on every read (`check_probe_record`, `probes.hit`), with
+  six contract clauses and a mutant each, `CasesError::NotBuilt` and
+  `AlreadyProbed`; an author's `[[probe]]` is judged by the same rule on
+  every read (`probe[i].hit`, `probe[i].paths`), and `probes` is a
+  reserved name of a case directory;
   `boneli-cases-toml` keeps them as `probes/<SHA-256 of the model>.toml`
   (65,536 bytes per record, 64 records per case); the use case
-  `ProbeCases` (built, current cases only, a cap per job and per set,
-  counts-only `ProbeReport::render`); `RunBench` reads the written records
+  `ProbeCases` (built, current cases only, a cap per job and per set, a
+  judgement whose write was refused kept as `Unwritten`, counts-only
+  `ProbeReport::render`); `RunBench` reads the written records
   beside the author's. `docs/cases.md`, "Records the program writes".
 
 ### Changed

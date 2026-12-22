@@ -327,11 +327,10 @@ fn run_values_are_refused_first() {
     assert!(result.is_ok(), "{result:?}");
 }
 
-/// Two writers of one model: the other writes its record while this
-/// job runs, so this write is `AlreadyProbed` and the case keeps one
-/// record; both jobs are charged.
-#[test]
-fn racing_writers_one_record() {
+/// Another writer of the run's model writes `other` (a path and `hit`) while
+/// this run's job runs, which answers `ours`; the outcome and the records
+/// kept.
+fn race(other: (&'static str, bool), ours: &str) -> (Vec<ProbeOutcome>, String, Vec<Probe>) {
     let cases = built_set(1);
     let watched = Watched::new(&cases);
     let day = boneli_domain::Date::parse("2027-04-01").expect("date");
@@ -340,30 +339,51 @@ fn racing_writers_one_record() {
         .set(Some(Box::new(move |inner: &MemoryCases| {
             let id = case_id("case-0001");
             let stamp = inner.read(&id).expect("reads").stamp;
-            let other =
-                Probe::new(MODEL, day, vec![String::from("lib/cart.js")], false).expect("record");
+            let record =
+                Probe::new(MODEL, day, vec![String::from(other.0)], other.1).expect("record");
             inner
-                .write_probe(&id, &stamp, &other)
+                .write_probe(&id, &stamp, &record)
                 .expect("the other writer");
         })));
-    let (result, _) = run(
-        &watched,
-        vec![guess(&["lib/sum.js"], 40)],
-        &run_of(1_000, 10_000),
-    );
+    let (result, _) = run(&watched, vec![guess(&[ours], 40)], &run_of(1_000, 10_000));
     let report = result.expect("runs");
-    assert_eq!(
-        outcomes(&report),
-        [("case-0001", ProbeOutcome::Skipped(ProbeSkip::AlreadyProbed))]
-    );
     assert_eq!(report.charged_micro_usd(), 40);
-    let kept = records(&cases, "case-0001");
+    let got = report.entries().iter().map(|e| e.outcome).collect();
+    (got, report.render(), records(&cases, "case-0001"))
+}
+
+/// Two writers of one model, the other first (review run 1 of #360 part
+/// 1): a miss there loses to this run's hit, which is written over it, so
+/// the case never counts on the miss; a hit there is kept, and this run's
+/// judgement is reported as unwritten, a hit included.
+#[test]
+fn racing_writers_keep_a_hit() {
+    let (got, _, kept) = race(("lib/cart.js", false), "lib/sum.js");
+    assert_eq!(got, [ProbeOutcome::Probed { hit: true }]);
     assert_eq!(kept.len(), 1);
-    assert!(!kept[0].hit(), "the other writer's record is kept");
+    assert!(kept[0].hit(), "the hit replaced the racing miss");
+    assert_eq!(kept[0].paths(), ["lib/sum.js"]);
+
+    let (got, text, kept) = race(("lib/sum.js", true), "lib/cart.js");
+    let why = ProbeSkip::AlreadyProbed;
+    assert_eq!(got, [ProbeOutcome::Unwritten { hit: false, why }]);
+    assert!(text.contains(" unwritten-miss 1 "), "{text}");
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].hit(), "a miss never replaces a hit");
+
+    let (got, text, kept) = race(("lib/sum.js", true), "`lib/sum.js`");
+    assert_eq!(got, [ProbeOutcome::Unwritten { hit: true, why }]);
+    assert!(text.contains(" unwritten-hit 1 "), "{text}");
+    assert_eq!(
+        kept[0].paths(),
+        ["lib/sum.js"],
+        "a hit does not replace a hit"
+    );
 }
 
 /// An edit of the case between its read and the record's write: the
-/// write is `Stale` and nothing is recorded.
+/// write is `Stale`, nothing is recorded, and the hit the run saw is
+/// reported as an unwritten hit, never as a plain skip.
 #[test]
 fn edit_during_the_probe_writes_nothing() {
     let cases = built_set(1);
@@ -381,13 +401,96 @@ fn edit_during_the_probe_writes_nothing() {
     let report = result.expect("runs");
     assert_eq!(
         outcomes(&report),
-        [("case-0001", ProbeOutcome::Skipped(ProbeSkip::Stale))]
+        [(
+            "case-0001",
+            ProbeOutcome::Unwritten {
+                hit: true,
+                why: ProbeSkip::Stale
+            }
+        )]
+    );
+    assert_eq!(
+        report.render(),
+        "probe cases 1 hit 0 miss 0 unwritten-hit 1 unwritten-miss 0 failed-job 0 \
+         refused 0 not-built 0 stale 0 already-probed 0 over-budget 0 \
+         charged-micro-usd 40\n"
     );
     assert_eq!(report.charged_micro_usd(), 40);
     assert!(matches!(
         cases.read(&case_id("case-0001")),
         Err(CasesError::Stale(_))
     ));
+}
+
+/// The author's own record of the run's model is judged against the
+/// current truth on the read (review run 1 of #360 part 1): a miss whose
+/// paths name a truth path, as written or in a written form, ends the run
+/// naming it, so it neither skips the probe nor lets the case count.
+#[test]
+fn author_miss_naming_the_truth_is_refused() {
+    for path in ["lib/sum.js", "`lib/sum.js:4`", "widgets/lib/sum.js"] {
+        let cases = MemoryCases::new();
+        let mut case = real_case();
+        case.text.id = String::from("case-0001");
+        case.text.probes.push(boneli_app::ProbeText {
+            model: String::from(MODEL),
+            probed_on: String::from("2027-01-01"),
+            paths: vec![String::from(path)],
+            hit: false,
+        });
+        cases.put("case-0001", case);
+        let (result, agent) = run(
+            &cases,
+            vec![guess(&["lib/sum.js"], 100)],
+            &run_of(1_000, 10_000),
+        );
+        match result {
+            Err(ProbeCasesError::Cases(CasesError::Invalid { case, key, .. })) => {
+                assert_eq!((case.as_str(), key.as_str()), ("case-0001", "probe[0].hit"));
+            }
+            other => panic!("{path:?}: {other:?}"),
+        }
+        assert_eq!(agent.requests().len(), 0, "{path:?}");
+    }
+}
+
+/// A written form of the truth path is a hit through the run, and the
+/// record reads back: the read judges it again with the case's upstream
+/// name, so the repository's name in front is a hit there too.
+#[test]
+fn written_forms_are_hits_and_read_back() {
+    let cases = built_set(3);
+    let (result, _) = run(
+        &cases,
+        vec![
+            guess(&["widgets/lib/sum.js"], 10),
+            guess(
+                &["https://github.com/acme/widgets/blob/main/lib/sum.js#L4-L5"],
+                10,
+            ),
+            guess(&["**lib/sum.js**"], 10),
+        ],
+        &run_of(1_000, 10_000),
+    );
+    let report = result.expect("runs");
+    let hit = ProbeOutcome::Probed { hit: true };
+    assert_eq!(
+        outcomes(&report),
+        [
+            ("case-0001", hit),
+            ("case-0002", hit),
+            (
+                "case-0003",
+                ProbeOutcome::Failed(ProbeFailure::Refused(GuessRefusal::Unclear { index: 0 }))
+            ),
+        ]
+    );
+    for name in ["case-0001", "case-0002"] {
+        let kept = records(&cases, name);
+        assert_eq!(kept.len(), 1, "{name}");
+        assert!(kept[0].hit(), "{name}");
+    }
+    assert_eq!(records(&cases, "case-0003"), []);
 }
 
 /// The request comes from the ticket alone, under the key `CASE-1`: two
@@ -447,4 +550,78 @@ fn a_refused_guess_keeps_its_refusal_and_paths() {
     for hidden in ["case-0001", "lib/sum.js", MODEL] {
         assert!(!text.contains(hidden), "{hidden} in {text}");
     }
+}
+
+/// QA: a stored record is judged again by the whole guess rule on read,
+/// not only for `hit`: too many paths, a truth path in a form the rule
+/// does not read recorded as a miss, and a model with a control
+/// character.
+#[test]
+fn stored_record_failing_the_guess_rule_is_refused_on_read() {
+    let day = boneli_domain::Date::parse("2027-04-01").expect("date");
+    let key_of = |model: &str, paths: &[&str], hit: bool| {
+        let cases = built_set(1);
+        let record = Probe::new(
+            model,
+            day,
+            paths.iter().map(|p| String::from(*p)).collect(),
+            hit,
+        )
+        .expect("record");
+        cases.put_probe("case-0001", record);
+        match cases.read(&case_id("case-0001")) {
+            Err(CasesError::Invalid { key, .. }) => key,
+            other => format!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        key_of(
+            MODEL,
+            &["a.js", "b.js", "c.js", "d.js", "e.js", "f.js"],
+            false
+        ),
+        "probes.paths"
+    );
+    assert_eq!(key_of(MODEL, &["**lib/sum.js**"], false), "probes.paths");
+    assert_eq!(key_of(MODEL, &["lib/sum.js:12"], false), "probes.hit");
+    assert_eq!(key_of("m\u{1}x", &["lib/sum.js"], true), "probes.model");
+}
+
+/// QA: a model with a control character is refused before any read.
+#[test]
+fn model_with_a_control_character_is_refused() {
+    let cases = five_built();
+    let mut bad = run_of(1_000, 10_000);
+    bad.model = String::from("m\u{7}x");
+    let (result, agent) = run(&cases, vec![guess(&["lib/sum.js"], 1)], &bad);
+    assert_eq!(
+        result,
+        Err(ProbeCasesError::Model("holds a control character"))
+    );
+    assert_eq!(agent.requests().len(), 0);
+}
+
+/// QA: the rendered counts follow the outcomes: two hits, a miss, a refused
+/// guess, a failed job, then two cases over budget.
+#[test]
+fn render_counts_follow_the_outcomes() {
+    let cases = built_set(7);
+    let (result, _) = run(
+        &cases,
+        vec![
+            guess(&["lib/sum.js"], 100),
+            guess(&["lib/sum.js"], 100),
+            guess(&["lib/other.js"], 200),
+            guess(&[], 300),
+            failed(400),
+        ],
+        &run_of(1_000, 2_099),
+    );
+    let text = result.expect("runs").render();
+    assert_eq!(
+        text,
+        "probe cases 7 hit 2 miss 1 unwritten-hit 0 unwritten-miss 0 failed-job 1 \
+         refused 1 not-built 0 stale 0 already-probed 0 over-budget 2 \
+         charged-micro-usd 1100\n"
+    );
 }

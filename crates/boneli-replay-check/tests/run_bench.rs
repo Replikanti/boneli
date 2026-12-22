@@ -927,11 +927,14 @@ fn dates_and_cutoff_ties() {
     assert_eq!(score(only(&played), REAL).fix, Mark::Hit);
 }
 
+/// An author's record of `model`: a hit names the truth path, a miss
+/// another file, so the read's judgement agrees (ADR-115, D3).
 fn probe(model: &str, hit: bool) -> boneli_app::ProbeText {
+    let path = if hit { "lib/sum.js" } else { "lib/cart.js" };
     boneli_app::ProbeText {
         model: String::from(model),
         probed_on: String::from("2026-02-01"),
-        paths: vec![String::from("lib/sum.js")],
+        paths: vec![String::from(path)],
         hit,
     }
 }

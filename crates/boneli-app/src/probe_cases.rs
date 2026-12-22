@@ -10,7 +10,8 @@
 //!    built, current case's truth was checked against its base, and a
 //!    truth path with a typo would make every guess a miss;
 //! 2. skips a case that holds a record of the run's model, the author's
-//!    or one written ([`ProbeSkip::AlreadyProbed`]);
+//!    or one written, each judged against the current truth on the read
+//!    ([`ProbeSkip::AlreadyProbed`]);
 //! 3. starts a job only when the set's charges so far plus the job cap
 //!    stay within the set cap; otherwise this case and every later one are
 //!    [`ProbeSkip::OverBudget`], with no call;
@@ -21,7 +22,9 @@
 //!    ([`judge_guess`](boneli_domain::judge_guess)): a refusal is a failed
 //!    probe and writes nothing; a hit or a miss is written as the case's
 //!    record of the model through [`Cases::write_probe`] with the stamp
-//!    the case was read at.
+//!    the case was read at, against the truth and the case's upstream
+//!    name; a write that gives a skip keeps the judgement as
+//!    [`ProbeOutcome::Unwritten`], so a hit the run saw is reported.
 //!
 //! [`ProbeReport::render`] prints counts only; the report's entries name
 //! each case and the paths its model guessed, for the operator alone.
@@ -100,6 +103,18 @@ pub enum ProbeOutcome {
         /// Whether a guessed path is a truth path.
         hit: bool,
     },
+    /// The guess was judged, but the write gave a skip (ADR-115, D4,
+    /// step 5): a record of the model was written while the job ran
+    /// (`AlreadyProbed`: the kept record is a hit when this one was, as a
+    /// hit replaces a miss), a source changed (`Stale`) or the build
+    /// record went (`NotBuilt`), so this judgement is not the record.
+    /// Kept so the operator sees a hit the run observed.
+    Unwritten {
+        /// Whether a guessed path is a truth path.
+        hit: bool,
+        /// What the write gave.
+        why: ProbeSkip,
+    },
     /// The probe failed and wrote nothing.
     Failed(ProbeFailure),
     /// The case got no call.
@@ -141,19 +156,22 @@ impl ProbeReport {
         self.charged_micro_usd
     }
 
-    /// Counts only: cases, hits, misses, failed jobs, refused guesses,
-    /// each skip, and the total charged. No id, path or model.
+    /// Counts only: cases, written hits and misses, unwritten hits and
+    /// misses, failed jobs, refused guesses, each skip, and the total
+    /// charged. No id, path or model. Each case counts once.
     pub fn render(&self) -> String {
         let count = |want: fn(&ProbeOutcome) -> bool| {
             self.entries.iter().filter(|e| want(&e.outcome)).count()
         };
         format!(
-            "probe cases {} hit {} miss {} failed-job {} refused {} \
-             not-built {} stale {} already-probed {} over-budget {} \
-             charged-micro-usd {}\n",
+            "probe cases {} hit {} miss {} unwritten-hit {} unwritten-miss {} \
+             failed-job {} refused {} not-built {} stale {} already-probed {} \
+             over-budget {} charged-micro-usd {}\n",
             self.entries.len(),
             count(|o| *o == ProbeOutcome::Probed { hit: true }),
             count(|o| *o == ProbeOutcome::Probed { hit: false }),
+            count(|o| matches!(o, ProbeOutcome::Unwritten { hit: true, .. })),
+            count(|o| matches!(o, ProbeOutcome::Unwritten { hit: false, .. })),
             count(|o| *o == ProbeOutcome::Failed(ProbeFailure::Job)),
             count(|o| matches!(o, ProbeOutcome::Failed(ProbeFailure::Refused(_)))),
             count(|o| *o == ProbeOutcome::Skipped(ProbeSkip::NotBuilt)),
@@ -307,7 +325,8 @@ impl ProbeCases<'_> {
         entry.charged_micro_usd = report.cost_micro_usd;
         entry.transcript = Some(report.transcript);
         entry.paths = report.paths;
-        let hit = match judge_guess(&entry.paths, case.hidden.truth()) {
+        let upstream = case.source.upstream.as_deref();
+        let hit = match judge_guess(&entry.paths, case.hidden.truth(), upstream) {
             Ok(hit) => hit,
             Err(refusal) => {
                 entry.outcome = ProbeOutcome::Failed(ProbeFailure::Refused(refusal));
@@ -326,11 +345,12 @@ impl ProbeCases<'_> {
                 None => return Err(ProbeCasesError::Model("blank")),
             },
         };
+        let unwritten = |why| ProbeOutcome::Unwritten { hit, why };
         entry.outcome = match self.cases.write_probe(id, &case.stamp, &probe) {
             Ok(()) => ProbeOutcome::Probed { hit },
-            Err(CasesError::AlreadyProbed(_)) => ProbeOutcome::Skipped(ProbeSkip::AlreadyProbed),
-            Err(CasesError::Stale(_)) => ProbeOutcome::Skipped(ProbeSkip::Stale),
-            Err(CasesError::NotBuilt(_)) => ProbeOutcome::Skipped(ProbeSkip::NotBuilt),
+            Err(CasesError::AlreadyProbed(_)) => unwritten(ProbeSkip::AlreadyProbed),
+            Err(CasesError::Stale(_)) => unwritten(ProbeSkip::Stale),
+            Err(CasesError::NotBuilt(_)) => unwritten(ProbeSkip::NotBuilt),
             Err(error) => return Err(ProbeCasesError::Cases(error)),
         };
         Ok(())

@@ -663,6 +663,8 @@ fn file_names_cannot_leave_the_case_directory() {
         assert!(detail.starts_with("not one file name"), "{bad:?}: {detail}");
     }
     // The format's own names, written out: a changed `RESERVED` goes red.
+    // `probes` too (review run 1 of #360 part 1): a replica file of that
+    // name is refused at its key, not read as a records directory.
     let reserved = [
         "case.toml",
         "ticket.md",
@@ -670,6 +672,7 @@ fn file_names_cannot_leave_the_case_directory() {
         "injection.diff",
         "built.toml",
         "oracle",
+        "probes",
     ];
     assert_eq!(RESERVED, reserved);
     let mut bad_replica: Vec<String> = [
@@ -2488,50 +2491,71 @@ fn files_of(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     out
 }
 
-/// Two writers of one model at once: exactly one record, the other
-/// `AlreadyProbed`, whichever links first.
+/// Two writers of one model at once, `hits` saying which write a hit:
+/// their results, after which one record and one name are left.
+fn race_probe_writers(hits: [bool; 2]) -> (Vec<Result<(), CasesError>>, Probe) {
+    let (f, case) = built_one();
+    let f = Arc::new(f);
+    let barrier = Arc::new(Barrier::new(2));
+    let writers: Vec<_> = hits
+        .into_iter()
+        .enumerate()
+        .map(|(k, hit)| {
+            let (f, barrier, stamp) = (Arc::clone(&f), Arc::clone(&barrier), case.stamp.clone());
+            let truth = case.hidden.truth()[0].path().to_string();
+            std::thread::spawn(move || {
+                let paths = if hit {
+                    vec![format!("lib/other-{k}.js"), truth]
+                } else {
+                    vec![format!("lib/other-{k}.js")]
+                };
+                let record = Probe::new("model-x", day(), paths, hit).expect("record");
+                barrier.wait();
+                f.write_probe(&id("case-1"), &stamp, &record)
+            })
+        })
+        .collect();
+    let results: Vec<_> = writers
+        .into_iter()
+        .map(|w| w.join().expect("writer"))
+        .collect();
+    let mut kept = f.read(&id("case-1")).expect("read").probes;
+    assert_eq!(kept.len(), 1, "{results:?}");
+    let names = fs::read_dir(probes_dir(&f)).expect("list").count();
+    assert_eq!(names, 1, "no temporary name is left");
+    (results, kept.remove(0))
+}
+
+/// Two writers of one model at once: of two misses exactly one links and
+/// the other gets `AlreadyProbed`; of a hit and a miss the hit is kept
+/// whichever comes first (review run 1 of #360 part 1), so a racing miss
+/// never makes the case count; of two hits both succeed and one is kept.
 #[test]
 fn racing_probe_writers_write_one_record() {
+    let probed = Err(CasesError::AlreadyProbed(id("case-1")));
     for _ in 0..20 {
-        let (f, case) = built_one();
-        let f = Arc::new(f);
-        let barrier = Arc::new(Barrier::new(2));
-        let writers: Vec<_> = [true, false]
-            .into_iter()
-            .map(|hit| {
-                let (f, barrier, stamp) =
-                    (Arc::clone(&f), Arc::clone(&barrier), case.stamp.clone());
-                let path = case.hidden.truth()[0].path().to_string();
-                std::thread::spawn(move || {
-                    let paths = if hit {
-                        path
-                    } else {
-                        String::from("lib/other.js")
-                    };
-                    let record = Probe::new("model-x", day(), vec![paths], hit).expect("record");
-                    barrier.wait();
-                    f.write_probe(&id("case-1"), &stamp, &record)
-                })
-            })
-            .collect();
-        let results: Vec<_> = writers
-            .into_iter()
-            .map(|w| w.join().expect("writer"))
-            .collect();
+        let (results, kept) = race_probe_writers([false, false]);
         assert_eq!(
             results.iter().filter(|r| r.is_ok()).count(),
             1,
             "{results:?}"
         );
+        assert!(results.contains(&probed), "{results:?}");
+        assert!(!kept.hit());
+
+        let (results, kept) = race_probe_writers([true, false]);
+        assert_eq!(results[0], Ok(()), "{results:?}");
+        assert!(results[1] == Ok(()) || results[1] == probed, "{results:?}");
+        assert!(kept.hit(), "{results:?}");
+        assert_eq!(kept.paths()[0], "lib/other-0.js");
+
+        let (results, kept) = race_probe_writers([true, true]);
+        assert!(results.contains(&Ok(())), "{results:?}");
         assert!(
-            results
-                .iter()
-                .any(|r| *r == Err(CasesError::AlreadyProbed(id("case-1")))),
+            results.iter().all(|r| *r == Ok(()) || *r == probed),
             "{results:?}"
         );
-        assert_eq!(f.read(&id("case-1")).expect("read").probes.len(), 1);
-        let names = fs::read_dir(probes_dir(&f)).expect("list").count();
-        assert_eq!(names, 1);
+        assert!(kept.hit());
     }
 }
 

@@ -39,7 +39,8 @@ const KEYS: [&str; 5] = ["format", "model", "probed_on", "paths", "hit"];
 /// The file name of `model`'s record: 64 lowercase hex digits of the
 /// SHA-256 of its bytes and `.toml`. A model holds any character but a
 /// control one, so its own bytes would not make a safe name; the hash does,
-/// and one model has one name, which makes the write create-only per model.
+/// and one model has one name, which makes one record per model, a miss
+/// created only and a hit renamed over a miss.
 pub fn file_name(model: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(model.as_bytes());

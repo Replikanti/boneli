@@ -422,8 +422,12 @@ enum CasesBug {
     StampVisibleOnly,
     /// `write_probe` answers `Ok` and keeps nothing (ADR-115, D3).
     ProbeDropped,
-    /// `write_probe` replaces a record of the same model.
+    /// `write_probe` replaces a record of the same model, a miss included.
     ProbeOverwrites,
+    /// `write_probe` refuses a hit over a miss of the same model as
+    /// `AlreadyProbed`: a miss a racing writer made first keeps a hit out
+    /// (review run 1 of #360 part 1).
+    ProbeHitKeptOut,
     /// `write_probe` changes the stamp the case reads with, its build
     /// record kept current.
     ProbeRestamps,
@@ -499,10 +503,8 @@ fn erase_field(stored: &mut MemoryCase, list: ListName, field: EntryField) {
         (ListName::Probes, EntryField::ProbeModel) => {
             t.probes.iter_mut().for_each(|p| p.model.clear());
         }
-        (ListName::Probes, EntryField::ProbedOn) => {
-            t.probes.iter_mut().for_each(|p| p.probed_on.clear());
-        }
-        (ListName::Probes, _) => t.probes.iter_mut().for_each(|p| p.hit = false),
+        // `ProbedOn`; `fields` gives a record no other.
+        (ListName::Probes, _) => t.probes.iter_mut().for_each(|p| p.probed_on.clear()),
     }
 }
 
@@ -827,10 +829,13 @@ impl Cases for CasesMutant {
             .unwrap_or_default();
         if self.bug != CasesBug::ProbeTrustsHit {
             for probe in &probes {
-                check_probe_record(&case.hidden, probe).map_err(|p| CasesError::Invalid {
-                    case: String::from(name),
-                    key: p.key,
-                    detail: String::from(p.detail),
+                let upstream = case.source.upstream.as_deref();
+                check_probe_record(&case.hidden, upstream, probe).map_err(|p| {
+                    CasesError::Invalid {
+                        case: String::from(name),
+                        key: p.key,
+                        detail: String::from(p.detail),
+                    }
                 })?;
             }
         }
@@ -939,13 +944,20 @@ impl Cases for CasesMutant {
         if case.stamp != *stamp && self.bug != CasesBug::ProbeTakesOldStamp {
             return Err(CasesError::Stale(id.clone()));
         }
-        if case.probes.iter().any(|p| p.model() == probe.model())
+        // A hit replaces a miss of its model; `ProbeHitKeptOut` refuses
+        // it as create-only, `ProbeOverwrites` lets anything replace.
+        let kept = |p: &Probe| p.hit() || !probe.hit() || self.bug == CasesBug::ProbeHitKeptOut;
+        if case
+            .probes
+            .iter()
+            .any(|p| p.model() == probe.model() && kept(p))
             && self.bug != CasesBug::ProbeOverwrites
         {
             return Err(CasesError::AlreadyProbed(id.clone()));
         }
         if self.bug != CasesBug::ProbeTrustsHit {
-            check_probe_record(&case.hidden, probe).map_err(|p| CasesError::Invalid {
+            let upstream = case.source.upstream.as_deref();
+            check_probe_record(&case.hidden, upstream, probe).map_err(|p| CasesError::Invalid {
                 case: String::from(name),
                 key: p.key,
                 detail: String::from(p.detail),
@@ -8422,6 +8434,7 @@ pub fn mutants() -> Vec<Mutant> {
         cases("refusal-names-the-key", CasesBug::EchoesValue),
         cases("probe-round-trip", CasesBug::ProbeDropped),
         cases("probe-is-create-only", CasesBug::ProbeOverwrites),
+        cases("probe-hit-replaces-a-miss", CasesBug::ProbeHitKeptOut),
         cases("probe-keeps-the-stamp", CasesBug::ProbeRestamps),
         cases("probe-needs-a-current-build", CasesBug::ProbeWritesUnbuilt),
         cases("probe-hit-is-judged-again", CasesBug::ProbeTrustsHit),

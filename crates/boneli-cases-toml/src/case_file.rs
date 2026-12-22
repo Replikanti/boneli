@@ -21,14 +21,17 @@ pub const MAX_CASE_TOML: usize = 131_072;
 const MAX_DEPTH: usize = 4;
 
 /// The file names a case directory reserves; `[replica] file` names none
-/// of them.
-pub const RESERVED: [&str; 6] = [
+/// of them. `probes` is the directory of the records the program writes
+/// (ADR-115, D3): a replica file of that name would make every read of
+/// the case fail at `probes`, so it is refused at `replica.file`.
+pub const RESERVED: [&str; 7] = [
     "case.toml",
     "ticket.md",
     "fix.diff",
     "injection.diff",
     "built.toml",
     "oracle",
+    "probes",
 ];
 
 /// What `case.toml` holds: the description, without the body, and the two

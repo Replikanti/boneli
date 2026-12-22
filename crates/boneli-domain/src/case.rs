@@ -18,6 +18,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::case_text::{Allowance, LeakClass, VisibleText};
+use crate::contamination::without_scheme;
 use crate::gate::{CitationProblem, path_problem};
 use crate::values::{CommitSha, Ticket, TicketSource, is_blank};
 
@@ -422,8 +423,9 @@ pub struct Probe {
 
 impl Probe {
     /// The record, or the first rule it fails: the model is not blank (see
-    /// [`is_blank`]), then every path passes [`path_problem`], the first
-    /// path that fails being reported. The paths may be empty: a model that
+    /// [`is_blank`]), then every path passes [`path_problem`] once a
+    /// leading `https://` or `http://` is left out (a forge URL the guess
+    /// rule reads, ADR-115 D2), the first path that fails being reported. The paths may be empty: a model that
     /// guessed nothing.
     pub fn new(
         model: &str,
@@ -437,7 +439,7 @@ impl Probe {
         let bad = paths
             .iter()
             .enumerate()
-            .find_map(|(index, p)| path_problem(p).map(|problem| (index, problem)));
+            .find_map(|(index, p)| path_problem(without_scheme(p)).map(|problem| (index, problem)));
         if let Some((index, problem)) = bad {
             return Err(CaseError::ProbePath { index, problem });
         }

@@ -41,36 +41,78 @@ key to `CASE-1` (`neutral_key(0)`, the key a measured round's first
 request has), so no case id, commit or hidden value reaches it, and two
 cases with equal tickets give equal requests. The report holds the paths
 as the model gave them, the job's cost in micro-USD and its transcript
-(ADR-069). A failed job is a `JobFailure` with its cost. Its contract
+(ADR-069). Part 2's answer schema and playbook ask for bare paths
+relative to the repository's root, one per entry, with no line numbers,
+quotes or URLs; D2 reads the common forms a model writes anyway. A
+failed job is a `JobFailure` with its cost. Its contract
 suite (`contract::contamination_agent`) has the one clause every job
 port has, `silent-failure-detail`; `MemoryContaminationAgent` in
 `boneli-memory` answers from a script and records every request.
 
 ### D2. The rule: `judge_guess`
 
-`boneli_domain::judge_guess(paths, truth)` gives a hit, a miss, or a
-`GuessRefusal`, in this order:
+`boneli_domain::judge_guess(paths, truth, upstream)` gives a hit, a
+miss, or a `GuessRefusal`, in this order:
 
 1. no paths: `NoPaths`;
 2. more than `MAX_GUESSED_PATHS` (5): `TooMany { count }`;
 3. each path in order, the first that is no path refused as
    `Path { index, problem }`: the citation path rule (`path_problem`:
    blank, absolute, a backslash, a NUL, an empty, `.` or `..`
-   component), then more than `MAX_GUESSED_PATH_BYTES` (4,095) bytes,
-   then a first or last character that is white space or a Unicode
+   component) of the path without a leading `https://` or `http://`,
+   then more than `MAX_GUESSED_PATH_BYTES` (4,095) bytes, then a first
+   or last character that is white space or a Unicode
    `Default_Ignorable_Code_Point` (`EdgeBlank`), then a control character
    anywhere (`Control`);
-4. a hit when any path equals a truth span's path byte for byte;
-5. otherwise, a path that is a truth path with a line suffix (`:12`,
-   `:12:3`, `#L12`, `#L12-L14`) is `LineSuffix { index }`;
+4. a hit when any path names a truth span's path: equal to it byte for
+   byte, or in one of the written forms below;
+5. otherwise, a path that holds a truth path with no path character
+   next to it on either side (a path character is a letter or digit of
+   any script or one of `/ . _ - + @ ~`) is `Unclear { index }`:
+   `**lib/sum.js**`, `lib/sum.js (sum)`, `lib/sum.js#12`;
 6. otherwise a miss.
 
-A refusal is a failed probe and writes no record: a miss lets a case
-count, so an answer the rule cannot judge byte for byte fails closed
-rather than reading as one. A refused path fails the whole guess even
-when another path of it would hit. A line suffix of a truth path names
-the file, so a miss would under-report it; it is refused for the same
-reason. Paths are kept as given and duplicates count toward the cap.
+**Written forms.** A model that remembers the fix may name its file the
+way people write a path in text, and byte equality would read each of
+these as a miss, which lets a contaminated case count. So a guessed path
+also names a truth path when, with these parts left out, it equals one
+(review run 1 of #360 part 1):
+
+1. a trailing `.`, `,`, `;` or `:`, as often as it has one (a path that
+   ends a sentence or a list item);
+2. one pair of equal backticks, quotes or apostrophes around it, as often
+   as it has one, also around a path with a line reference;
+3. one line reference at its end: `:<n>`, `:<n>:<n>`, `:<n>-<n>`,
+   `#L<n>`, `#L<n>-L<n>`, `#L<n>-<n>`, ` (line <n>)` or
+   ` (lines <n>-<n>)`, `<n>` one or more ASCII digits (an editor's
+   position, a compiler's, GitHub's line anchors, prose);
+4. a diff side `a/` or `b/` in front (a remembered diff header);
+5. a forge URL in front, with or without its scheme:
+   `<host>/<owner>/<name>/<view>/<ref>/`, `<view>` one of `blob`,
+   `tree`, `raw` and `blame`, also after GitLab's `-/`, and
+   `raw.githubusercontent.com/<owner>/<name>/<ref>/`, `<host>` holding a
+   `.`;
+6. the case's upstream (`base.upstream`, `owner/name`) or its `name`
+   alone in front, compared in ASCII case only, as forges compare
+   repository names.
+
+Every candidate keeps the original too, so a truth path that itself
+looks like a written form (`lib/v1.`, `a/x.js`, `lib/sum.js:12`) is
+still found by equality. A false hit costs the round a case (it is
+excluded), a false miss lets a case the model remembers count, so the
+forms lean to hits: a remembered diff header `a/x.js` over a real file
+`a/x.js` is a hit on `x.js`. Each form is one people write and one a
+model that remembers the fix plausibly gives; nothing else is folded.
+A different file stays a miss: a longer path that ends in a truth path
+(`src/lib/sum.js` for `lib/sum.js`), one with more after it
+(`lib/sum.js.bak`, `lib/sum.jsx`), a prefix that is no diff side, no
+forge URL and not the case's repository (`other/lib/sum.js`), and a URL
+with a view the list lacks.
+
+A refusal is a failed probe and writes no record: an answer the rule
+cannot judge fails closed rather than reading as a miss. A refused path
+fails the whole guess even when another path of it would hit. Paths are
+kept as given and duplicates count toward the cap.
 
 The numbers. **5 paths**: one truth path among the guesses is a hit, so
 every path past what a model that remembers the fix needs adds chance
@@ -88,7 +130,12 @@ Known limits:
 1. A look-alike of a truth path (Cyrillic or fullwidth letters) and a
    path in another ASCII case are misses. Folding them would need a rule
    for which look-alikes a file system tells apart, which differs by file
-   system; a model that remembers the fix names its path as written.
+   system; a model that remembers the fix names its path as written. So
+   is a written form outside the list whose truth path has a path
+   character next to it (a URL whose ref holds `/`, a fork's
+   repository name in front without a URL): telling those from a
+   different file needs the repository's tree, which the rule does not
+   have.
 2. The probe cannot tell memory from information the ticket gives. A
    ticket that names the buggy file makes the case a hit and excludes it,
    which is what ADR-100 D3 and D8 intend for a leaky ticket; the counts
@@ -100,7 +147,23 @@ Known limits:
 `probes`, the records it wrote, beside `hidden.probes()`, the author's.
 `RunBench` (ADR-100 D8) reads both: a hit of the round's model in either
 makes a measured round's case `Contaminated`, and a control round reads
-neither. This amends ADR-100 D5 (a read also reads the written records,
+neither.
+
+**The author's records are judged too.** An author's `[[probe]]` decides
+a round and skips the program's probe of its model in the same way, so
+`CaseText::assemble`, which every adapter's read runs, judges each one
+against the current truth and upstream with the same rule: a record
+with no paths (a model that guessed nothing) must be a miss
+(`probe[i].hit`), any other must pass `judge_guess` (`probe[i].paths`)
+and say what it gives (`probe[i].hit`). The author no longer judges
+`hit` by eye (ADR-100 D8 said they did): an author's miss whose paths
+name a truth path, as written or after the truth was edited, otherwise
+lets the case count and keeps the probe from running (review run 1 of
+#360 part 1). So `hit` is no value of its own any more: the `Cases`
+suite's `edited-source-is-stale` no longer edits it alone (a read
+refuses that case), and ADR-100's 96 list edits of its real case become
+93 and the injected case's 22 become 21; the paths and the truth keep their edits, and the stamp still covers
+`hit`. This amends ADR-100 D5 (a read also reads the written records,
 outside the stamp) and D8 (the follow-up job is `ProbeCases`, D4);
 ADR-100 itself is not edited.
 
@@ -124,10 +187,19 @@ before it writes.
 checked against its base, and a truth path with a typo would make every
 guess a miss); `Stale` when the stamp given is not the current one (an
 edit between the probe's read and its write); `AlreadyProbed` when a
-written record of the same model, byte for byte, exists; then
-`check_probe_record`. Create-only per model: of two writers of one model
-at most one succeeds. Replacing or expiring a record is the operator's:
-they remove the file. `NotBuilt` and `AlreadyProbed` carry no
+written record of the same model, byte for byte, exists, unless that
+record is a miss and the new one a hit; then `check_probe_record`.
+
+**A hit replaces a miss.** A record is created only for a miss: a miss
+never replaces a record. A hit replaces a miss of its model, so of two
+runs of one model that overlap (a full run and an `only` run, or two
+operators) whose answers differ, the record kept is a hit whenever one
+of them saw one; first writer wins would keep the miss and let the case
+count in every later round of that model (review run 1 of #360 part 1).
+A hit over a hit is `AlreadyProbed` when the check sees it, and under a
+race the later of two hits replaces the earlier, which says the same.
+Replacing a hit or expiring a record is the operator's: they remove the
+file. `NotBuilt` and `AlreadyProbed` carry no
 `FaultOrigin`, as `AlreadyBuilt` carries none (ADR-087).
 
 **The model.** At most `MAX_PROBE_MODEL_BYTES` (128) bytes, not blank,
@@ -145,8 +217,10 @@ system. A record has exactly the keys `format = 1`, `model`,
 `probed_on`, `paths` and `hit`. The write mirrors `write_built`: after
 the checks, `probes/` is made at mode 0700 where it is absent, the
 record goes to `.probe.toml.tmp-` and 32 random hex digits in it
-(`O_EXCL`, 0600), is synced, linked to its name (`EEXIST` is
-`AlreadyProbed`), the temporary name removed, `probes/` synced, and the
+(`O_EXCL`, 0600), is synced, then a miss is linked to its name
+(`EEXIST` is `AlreadyProbed`) and a hit renamed over it (`rename`
+replaces the name atomically, so a miss a racing writer linked after the
+check is replaced), the temporary name removed, `probes/` synced, and the
 case directory too when the call made `probes/`. A read opens `probes/`
 beneath the case directory under the same `openat2` rules as every case
 file: absent means no records; a link, a file or a mount there is
@@ -175,10 +249,13 @@ plant a stale judgement.
 
 Contract clauses of `Cases`, each with a mutant: `probe-round-trip` (a
 `"`, a path outside ASCII and five paths of 4,095 bytes read back),
-`probe-is-create-only`, `probe-keeps-the-stamp`,
-`probe-needs-a-current-build` (unknown, unbuilt, another stamp, an edit
-since the build) and `probe-hit-is-judged-again` (through the port and
-stored raw by the author).
+`probe-is-create-only` (a miss over a miss, a miss over a hit and a hit
+over a hit are `AlreadyProbed`), `probe-hit-replaces-a-miss`,
+`probe-keeps-the-stamp`, `probe-needs-a-current-build` (unknown,
+unbuilt, another stamp, an edit since the build) and
+`probe-hit-is-judged-again` (through the port, stored raw by the
+author, and the author's own records: a miss naming a truth path and a
+hit with no paths).
 
 Known limit 3: a record is not authenticated. Whoever can write the case
 set can write a record that says miss, as they can write a case; the case
@@ -198,19 +275,26 @@ each id ascending:
    as `AlreadyProbed`;
 3. a job starts only when the charges so far plus the job cap stay
    within the set cap, an equal sum included and a sum past `u64::MAX`
-   not; otherwise this case and every later one are `OverBudget` with no
-   read and no call;
+   not; otherwise this case, which steps 1 and 2 have read, and every
+   later one, which is not read, are `OverBudget` with no call;
 4. the agent gets `guess_request(&case.visible)`; what the job reports is
    charged, a failed job's cost included, saturating;
-5. `judge_guess` decides: a refusal is a failed probe with no record; a
-   hit or a miss is written through `write_probe` with the stamp of the
-   read in step 1. `AlreadyProbed`, `Stale` and `NotBuilt` from the write
-   are skips; any other error ends the run.
+5. `judge_guess` decides, against the truth and the upstream of the
+   read in step 1: a refusal is a failed probe with no record; a hit or a
+   miss is written through `write_probe` with that read's stamp.
+   `AlreadyProbed`, `Stale` and `NotBuilt` from the write make the case
+   `Unwritten { hit, why }`: the judgement is kept, so a hit the run saw
+   is reported and never hidden behind a skip (review run 1 of #360
+   part 1). After `AlreadyProbed` the kept record is a hit whenever this
+   one was (D3); after `Stale` or `NotBuilt` the case has no record of
+   the model, so the next run probes it again. Any other error ends the
+   run.
 
 The report keeps, per case, the outcome, the charge, the paths and the
 transcript, for the operator only; `ProbeReport::render`, the one text
-that may be published, prints counts: cases, hits, misses, failed jobs,
-refused guesses, each skip and the total charged.
+that may be published, prints counts: cases, written hits and misses,
+unwritten hits and misses, failed jobs, refused guesses, each skip and
+the total charged; each case counts once.
 
 Known limit 4: the set cap counts actual charges, and a job may cost
 more than its cap (claude checks `--max-budget-usd` between turns, so a
@@ -226,6 +310,17 @@ model a later round runs. The run's model is therefore the exact model
 id, and part 2's job fails unless the model's usage report names that id
 (operator at #360's STOP 1). Part 1 takes the run's model as given.
 
+The same holds for a measured round's model (`Round::model`), which D8
+compares with the records' byte for byte: a round labelled with an
+alias matches no record and counts every contaminated case, with only
+`not measured` per set to show it. Part 1 cannot refuse it: no syntax
+tells an exact id from an alias (the API's own ids include undated ones,
+and an alias such as `claude-sonnet-4-5` has the form of an id), and
+only the job's usage report names the model a job ran under. Part 2
+applies the rule to the round too: a measured round's model must be the
+key the round's agent reports in its usage, as the probe job's must
+(review run 1 of #360 part 1).
+
 ## Consequences
 
 - A case can be probed without a rebuild and without losing its
@@ -236,6 +331,9 @@ id, and part 2's job fails unless the model's usage report names that id
   judgement.
 - `Case` has a new field, `Cases` a new call and `CasesError` two
   variants; every adapter and wrapper in the workspace implements them.
+- An author's `[[probe]]` whose `hit` its paths do not give now refuses
+  the case's read (D3); `probes` is a reserved file name of a case
+  directory, so `[replica] file = "probes"` is refused at its key.
 - The two-process replay gains the `ProbeCases` corpus
   (`boneli-replay-check/src/probe_app.rs`) and the build matrix two
   error kinds (197 → 207 scenarios).
@@ -257,6 +355,14 @@ id, and part 2's job fails unless the model's usage report names that id
   get right. The hash is fixed-length and safe. Rejected.
 - **Let a refusal read as a miss.** It fails open: a model that answers
   `lib/sum.js:12` remembers the file. Rejected.
+- **Refuse every written form** (review run 1 of #360 part 1 suggested
+  it as one fix). A refusal writes no record, so the case stays
+  unprobed and counts in every round until a later answer is clean; the
+  forms above are what a model that remembers the fix writes, so they
+  are hits. Only what holds a truth path in a form the rule does not
+  read is refused (`Unclear`).
+- **First writer wins for every record.** A racing miss would keep a
+  hit out, and the case would count. Rejected for D3's hit-replaces-miss.
 
 ## Accept when
 

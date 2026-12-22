@@ -238,19 +238,22 @@ pub trait Cases {
         built: &Built,
     ) -> Result<(), CasesError>;
 
-    /// Writes a probe record of the case `id` (ADR-115, D3), created only,
-    /// beside the case and outside its stamp, so the stamp, the build
-    /// record and every calibration at that stamp stay as they were. In
-    /// this order: [`CasesError::UnknownId`] when the set holds no such
-    /// case; any error [`Cases::read`] gives for it;
-    /// [`CasesError::NotBuilt`] when it has no build record;
-    /// [`CasesError::Stale`] when `stamp` is not the stamp of its current
-    /// sources; [`CasesError::AlreadyProbed`] when it has a written record
-    /// whose model equals `probe`'s byte for byte; then
-    /// [`check_probe_record`] against its current truth, a refusal of
-    /// which is [`CasesError::Invalid`] naming the key. Of two writers of
-    /// one model racing on one case at most one succeeds, and a reader
-    /// never takes a partly written record for one.
+    /// Writes a probe record of the case `id` (ADR-115, D3) beside the
+    /// case and outside its stamp, so the stamp, the build record and
+    /// every calibration at that stamp stay as they were. In this order:
+    /// [`CasesError::UnknownId`] when the set holds no such case; any
+    /// error [`Cases::read`] gives for it; [`CasesError::NotBuilt`] when
+    /// it has no build record; [`CasesError::Stale`] when `stamp` is not
+    /// the stamp of its current sources; [`CasesError::AlreadyProbed`]
+    /// when it has a written record whose model equals `probe`'s byte for
+    /// byte, unless that record is a miss and `probe` a hit, which then
+    /// replaces it; then [`check_probe_record`] against its current truth,
+    /// a refusal of which is [`CasesError::Invalid`] naming the key.
+    /// Created only for a miss: of writers of one model racing on one
+    /// case, a miss never replaces a record and a hit replaces whatever
+    /// record is there, so the record kept is a hit whenever one of them
+    /// wrote a hit, and a reader never takes a partly written record for
+    /// one.
     fn write_probe(
         &self,
         id: &CaseId,
@@ -563,26 +566,62 @@ pub fn probe_model_problem(model: &str) -> Option<&'static str> {
 }
 
 /// The check of a probe record the program wrote, against the case's
-/// current hidden part (ADR-115, D3), shared by every adapter on read and
-/// on write, in this order: the model by [`probe_model_problem`]
-/// (`probes.model`); the paths by
+/// current hidden part and its `base.upstream` (ADR-115, D3), shared by
+/// every adapter on read and on write, in this order: the model by
+/// [`probe_model_problem`] (`probes.model`); the paths by
 /// [`judge_guess`](boneli_domain::judge_guess) against the current truth,
 /// a refusal of which names `probes.paths`; then the record's `hit` must
 /// be that judgement (`probes.hit`). A record judged against a truth that
 /// was edited and built again since is refused, never read under the old
 /// judgement: removing or rewriting it is the operator's.
-pub fn check_probe_record(hidden: &Hidden, probe: &Probe) -> Result<(), KeyProblem> {
+pub fn check_probe_record(
+    hidden: &Hidden,
+    upstream: Option<&str>,
+    probe: &Probe,
+) -> Result<(), KeyProblem> {
     if let Some(detail) = probe_model_problem(probe.model()) {
         return Err(problem("probes.model", detail));
     }
-    match judge_guess(probe.paths(), hidden.truth()) {
-        Err(_) => Err(problem("probes.paths", "fails the guess rule")),
-        Ok(hit) if hit != probe.hit() => Err(problem(
-            "probes.hit",
-            "not what the paths give against the current truth",
-        )),
-        Ok(_) => Ok(()),
+    match judgement_problem(hidden.truth(), upstream, probe) {
+        Some((field, detail)) => Err(problem(format!("probes.{field}"), detail)),
+        None => Ok(()),
     }
+}
+
+/// Why `probe`'s `hit` is not what [`judge_guess`] gives for its paths
+/// against `truth`, as the field to name and a detail, or `None`: the
+/// paths fail the guess rule (`paths`), or the judgement differs (`hit`).
+fn judgement_problem(
+    truth: &[TruthSpan],
+    upstream: Option<&str>,
+    probe: &Probe,
+) -> Option<(&'static str, &'static str)> {
+    match judge_guess(probe.paths(), truth, upstream) {
+        Err(_) => Some(("paths", "fails the guess rule")),
+        Ok(hit) if hit != probe.hit() => {
+            Some(("hit", "not what the paths give against the current truth"))
+        }
+        Ok(_) => None,
+    }
+}
+
+/// Why an author's probe record (`[[probe]]`) disagrees with the guess
+/// rule against the case's current truth (ADR-115, D3), or `None`: a
+/// record with no paths (a model that guessed nothing) must be a miss;
+/// any other is judged as a written record is ([`check_probe_record`]),
+/// so an author's miss whose paths name a truth path, after the truth was
+/// edited or as written, is refused instead of letting the case count.
+fn author_probe_problem(
+    truth: &[TruthSpan],
+    upstream: Option<&str>,
+    probe: &Probe,
+) -> Option<(&'static str, &'static str)> {
+    if probe.paths().is_empty() {
+        return probe
+            .hit()
+            .then_some(("hit", "a record with no paths is a miss"));
+    }
+    judgement_problem(truth, upstream, probe)
 }
 
 impl CaseText {
@@ -823,6 +862,11 @@ impl CaseText {
                 };
                 problem(key, describe(&e))
             })?;
+            if let Some((field, detail)) =
+                author_probe_problem(&truth, self.upstream.as_deref(), &probe)
+            {
+                return Err(problem(format!("probe[{i}].{field}"), detail));
+            }
             probes.push(probe);
         }
         let listed = self.canaries.len();
@@ -930,7 +974,7 @@ mod tests {
                 ProbeText {
                     model: "model-a".to_string(),
                     probed_on: "2027-03-01".to_string(),
-                    paths: vec!["lib/a.js".to_string(), "lib/b.js".to_string()],
+                    paths: vec!["lib/a.js".to_string(), "lib/sum.js".to_string()],
                     hit: true,
                 },
                 ProbeText {
@@ -1017,7 +1061,9 @@ mod tests {
                 |t| t.probes[0].paths[1] = "/x".to_string(),
                 "probe[0].paths[1]",
             ),
+            (|t| t.probes[0].hit = false, "probe[0].hit"),
             (|t| t.probes[1].model = String::new(), "probe[1].model"),
+            (|t| t.probes[1].hit = true, "probe[1].hit"),
             (|t| t.fix_commits = Some(vec![]), "fix_commits"),
             (|t| t.oracle_path = "/x.js".to_string(), "oracle.path"),
             (|t| t.canaries[1] = "  ".to_string(), "leakage.canaries[1]"),
@@ -1383,6 +1429,8 @@ mod tests {
                 ..t.truth[0].clone()
             })
             .collect();
+        // The author's hit names `lib/sum.js`, which these truths lack.
+        t.probes.clear();
         assert!(t.assemble().is_ok());
         // Spans past 25 that repeat a path do not count again.
         t.truth.push(t.truth[0].clone());
@@ -1459,7 +1507,7 @@ mod tests {
 
     #[test]
     fn domain_rules_map_to_their_keys() {
-        let cases: [(Mutation, &str, &str); 9] = [
+        let cases: [(Mutation, &str, &str); 12] = [
             (
                 |t| t.title = "t".repeat(257),
                 "ticket.title",
@@ -1499,6 +1547,21 @@ mod tests {
                 |t| t.probes[1].paths = vec!["ok.js".to_string(), "a//b".to_string()],
                 "probe[1].paths[1]",
                 "fails the citation path rule",
+            ),
+            (
+                |t| t.probes[0].hit = false,
+                "probe[0].hit",
+                "not what the paths give against the current truth",
+            ),
+            (
+                |t| t.probes[0].paths = vec!["**lib/sum.js**".to_string()],
+                "probe[0].paths",
+                "fails the guess rule",
+            ),
+            (
+                |t| t.probes[1].hit = true,
+                "probe[1].hit",
+                "a record with no paths is a miss",
             ),
             (
                 |t| t.fixed_on = Some("2027-13-01".to_string()),

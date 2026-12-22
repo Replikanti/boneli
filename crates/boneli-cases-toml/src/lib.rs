@@ -297,7 +297,7 @@ impl TomlCases {
                 Some(record.built)
             }
         };
-        let probes = read_probes(dir, name, &parts.hidden)?;
+        let probes = read_probes(dir, name, &parts.hidden, parts.upstream.as_deref())?;
         let (fix, injection) = if fix_there {
             (Some(change), None)
         } else {
@@ -333,9 +333,14 @@ impl TomlCases {
 /// record's, or more than [`MAX_PROBE_RECORDS`] records. Each record is
 /// read as every case file is ([`read_file`]), decoded
 /// ([`probe_file::decode`]), its name must be the SHA-256 of its model
-/// (`probes.model`), and it is judged again against `hidden`
-/// ([`check_probe_record`]).
-fn read_probes(dir: BorrowedFd<'_>, case: &str, hidden: &Hidden) -> Result<Vec<Probe>, CasesError> {
+/// (`probes.model`), and it is judged again against `hidden` and the
+/// case's `upstream` ([`check_probe_record`]).
+fn read_probes(
+    dir: BorrowedFd<'_>,
+    case: &str,
+    hidden: &Hidden,
+    upstream: Option<&str>,
+) -> Result<Vec<Probe>, CasesError> {
     let probes = match open_beneath(dir, PROBE_DIR.as_bytes(), Open::Directory) {
         Ok(fd) => fd,
         Err(e) => match Met::of(&e) {
@@ -387,7 +392,8 @@ fn read_probes(dir: BorrowedFd<'_>, case: &str, hidden: &Hidden) -> Result<Vec<P
                 "not the model whose SHA-256 names the file",
             ));
         }
-        check_probe_record(hidden, &probe).map_err(|p| invalid(case, &p.key, p.detail))?;
+        check_probe_record(hidden, upstream, &probe)
+            .map_err(|p| invalid(case, &p.key, p.detail))?;
         records.push(probe);
     }
     Ok(records)
@@ -625,16 +631,18 @@ impl Cases for TomlCases {
             .map_err(|e| storage(name, "built.toml", io_detail(&e)))
     }
 
-    /// Writes `probes/<SHA-256 of the model>.toml` create-only, as
-    /// `write_built` writes `built.toml`: after the port's checks in their
-    /// order, `probes/` is made at mode 0700 where it is absent (never
-    /// through a link: an existing name is opened beneath the case's
-    /// directory, which refuses a link and a mount), the record goes to a
-    /// temporary name starting with `.` in it (which no read opens), is
-    /// synced, then linked to the record's name, which fails when that name
-    /// exists, so of two writers of one model exactly one links. The
-    /// temporary name is removed on every path. A call whose link and
-    /// removal succeeded syncs `probes/`, and the case's directory when it
+    /// Writes `probes/<SHA-256 of the model>.toml`, as `write_built`
+    /// writes `built.toml`: after the port's checks in their order,
+    /// `probes/` is made at mode 0700 where it is absent (never through a
+    /// link: an existing name is opened beneath the case's directory,
+    /// which refuses a link and a mount), the record goes to a temporary
+    /// name starting with `.` in it (which no read opens) and is synced.
+    /// A miss is then linked to the record's name, which fails when that
+    /// name exists, so a miss never replaces a record; a hit is renamed
+    /// over the name, so it replaces a miss a racing writer linked after
+    /// the check, and the record kept is a hit whenever a writer wrote
+    /// one. The temporary name is removed on every path. A call that
+    /// wrote the record syncs `probes/`, and the case's directory when it
     /// made `probes/`. Nothing of the case's sources or `built.toml` is
     /// touched, so the stamp stays (ADR-115, D3).
     fn write_probe(
@@ -652,10 +660,16 @@ impl Cases for TomlCases {
         if case.stamp != *stamp {
             return Err(CasesError::Stale(id.clone()));
         }
-        if case.probes.iter().any(|p| p.model() == probe.model()) {
+        // A hit replaces a miss of its model; anything else is refused.
+        if case
+            .probes
+            .iter()
+            .any(|p| p.model() == probe.model() && (p.hit() || !probe.hit()))
+        {
             return Err(CasesError::AlreadyProbed(id.clone()));
         }
-        check_probe_record(&case.hidden, probe).map_err(|p| invalid(name, &p.key, p.detail))?;
+        check_probe_record(&case.hidden, case.source.upstream.as_deref(), probe)
+            .map_err(|p| invalid(name, &p.key, p.detail))?;
         let made = match std::fs::DirBuilder::new()
             .mode(0o700)
             .create(in_dir(dir.as_fd(), PROBE_DIR))
@@ -687,16 +701,26 @@ impl Cases for TomlCases {
             return Err(storage(name, PROBE_DIR, io_detail(&e)));
         }
         let target = in_dir(probes.as_fd(), &probe_file::file_name(probe.model()));
-        let linked = std::fs::hard_link(&temp, target);
-        let removed = std::fs::remove_file(&temp);
-        match linked {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                return Err(CasesError::AlreadyProbed(id.clone()));
+        if probe.hit() {
+            // A hit replaces whatever record a racing writer of the model
+            // made since the check above: a miss loses to it, and a hit
+            // it replaces says the same.
+            if let Err(e) = std::fs::rename(&temp, target) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(storage(name, PROBE_DIR, io_detail(&e)));
             }
-            Err(e) => return Err(storage(name, PROBE_DIR, io_detail(&e))),
+        } else {
+            let linked = std::fs::hard_link(&temp, target);
+            let removed = std::fs::remove_file(&temp);
+            match linked {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    return Err(CasesError::AlreadyProbed(id.clone()));
+                }
+                Err(e) => return Err(storage(name, PROBE_DIR, io_detail(&e))),
+            }
+            removed.map_err(|e| storage(name, PROBE_DIR, io_detail(&e)))?;
         }
-        removed.map_err(|e| storage(name, PROBE_DIR, io_detail(&e)))?;
         File::from(probes)
             .sync_all()
             .map_err(|e| storage(name, PROBE_DIR, io_detail(&e)))?;

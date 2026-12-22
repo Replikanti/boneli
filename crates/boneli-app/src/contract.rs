@@ -11613,6 +11613,7 @@ pub mod cases {
         "refusal-names-the-key",
         "probe-round-trip",
         "probe-is-create-only",
+        "probe-hit-replaces-a-miss",
         "probe-keeps-the-stamp",
         "probe-needs-a-current-build",
         "probe-hit-is-judged-again",
@@ -11722,10 +11723,11 @@ pub mod cases {
         AllowanceText,
         /// A probe record's model.
         ProbeModel,
-        /// A probe record's day.
+        /// A probe record's day. A record's `hit` is no field of its own:
+        /// every read judges it from the paths and the truth (ADR-115,
+        /// D3), so an edit of `hit` alone is no case a read gives, and an
+        /// edit of the paths or the truth is one of theirs.
         ProbedOn,
-        /// A probe record's hit (its paths are a list of their own).
-        ProbeHit,
     }
 
     /// One edit of a list.
@@ -11752,11 +11754,7 @@ pub mod cases {
                 EntryField::TruthLabel,
             ],
             ListName::Allowances => &[EntryField::AllowanceClass, EntryField::AllowanceText],
-            ListName::Probes => &[
-                EntryField::ProbeModel,
-                EntryField::ProbedOn,
-                EntryField::ProbeHit,
-            ],
+            ListName::Probes => &[EntryField::ProbeModel, EntryField::ProbedOn],
         }
     }
 
@@ -12142,11 +12140,8 @@ pub mod cases {
                     };
                     on_list(&mut t.probes, op, new, |probe, field| match field {
                         EntryField::ProbeModel => probe.model.push_str("-edited"),
-                        EntryField::ProbedOn => {
-                            other_day(&mut probe.probed_on, "2026-01-01", "2026-01-02");
-                        }
-                        // `ProbeHit`; `fields` gives a record no other.
-                        _ => probe.hit = !probe.hit,
+                        // `ProbedOn`; `fields` gives a record no other.
+                        _ => other_day(&mut probe.probed_on, "2026-01-01", "2026-01-02"),
                     });
                 }
                 ListName::ProbePaths(record) => {
@@ -12216,6 +12211,7 @@ pub mod cases {
             "refusal-names-the-key" => refusal_names_the_key(author, &adapter),
             "probe-round-trip" => probe_round_trip(author, &adapter),
             "probe-is-create-only" => probe_is_create_only(author, &adapter),
+            "probe-hit-replaces-a-miss" => probe_hit_replaces_a_miss(author, &adapter),
             "probe-keeps-the-stamp" => probe_keeps_the_stamp(author, &adapter),
             "probe-needs-a-current-build" => probe_needs_a_current_build(author, &adapter),
             "probe-hit-is-judged-again" => probe_hit_is_judged_again(author, &adapter),
@@ -12425,19 +12421,19 @@ pub mod cases {
         let mut probe_records = Vec::new();
         for i in 0..probes {
             // Record i guesses i + 1 paths, the first none.
-            let paths = if i == 0 {
-                Vec::new()
-            } else {
-                (0..=i).map(|j| probe_path(k, j)).collect()
+            // Record 1 is a hit: its paths name the truth, so the guess
+            // rule gives what it says (ADR-115, D3), and with two spans
+            // they name both, so an edit of one span keeps it a hit.
+            let hit = i == 1 && spans > 0;
+            let paths: Vec<String> = match (i, spans) {
+                (0, _) => Vec::new(),
+                (1, 1) => alloc::vec![probe_path(k, 0), truth_path(k, 0)],
+                (1, 2..) => alloc::vec![truth_path(k, 0), truth_path(k, 1)],
+                _ => (0..=i).map(|j| probe_path(k, j)).collect(),
             };
             probe_records.push(
-                Probe::new(
-                    &format!("model-{k}-{i}"),
-                    date("2027-03-01")?,
-                    paths,
-                    i == 1,
-                )
-                .map_err(|e| rejected("probe", e))?,
+                Probe::new(&format!("model-{k}-{i}"), date("2027-03-01")?, paths, hit)
+                    .map_err(|e| rejected("probe", e))?,
             );
         }
         let hidden = Hidden::new(
@@ -13322,21 +13318,51 @@ pub mod cases {
         let clause = "probe-is-create-only";
         let case = built_case(clause, author, adapter, "probed-once", 0)?;
         let id = case.visible.id();
+        let refused = |probe: &Probe, what: &str| -> Result<(), Violation> {
+            let stamp = read(clause, adapter, id)?.stamp;
+            let again = adapter.write_probe(id, &stamp, probe);
+            ensure(
+                again == Err(CasesError::AlreadyProbed(id.clone())),
+                PORT,
+                clause,
+                || format!("{what} gave {again:?}, expected AlreadyProbed"),
+            )
+        };
+        // A miss never replaces a record: not a miss, not a hit.
         let first = record(clause, "model-x", vec![String::from("lib/other.js")], false)?;
         write_probe(clause, adapter, id, &first)?;
-        let second = record(clause, "model-x", vec![truth_path(0, 0)], true)?;
-        let stamp = read(clause, adapter, id)?.stamp;
-        let again = adapter.write_probe(id, &stamp, &second);
-        ensure(
-            again == Err(CasesError::AlreadyProbed(id.clone())),
-            PORT,
-            clause,
-            || format!("a second record of one model gave {again:?}, expected AlreadyProbed"),
-        )?;
+        let second = record(clause, "model-x", vec![String::from("lib/else.js")], false)?;
+        refused(&second, "a second miss of one model")?;
         expect_probes(clause, adapter, id, core::slice::from_ref(&first))?;
-        let other = record(clause, "model-y", vec![truth_path(0, 0)], true)?;
-        write_probe(clause, adapter, id, &other)?;
-        expect_probes(clause, adapter, id, &[first, other])
+        let hit = record(clause, "model-y", vec![truth_path(0, 0)], true)?;
+        write_probe(clause, adapter, id, &hit)?;
+        let miss = record(clause, "model-y", vec![String::from("lib/other.js")], false)?;
+        refused(&miss, "a miss over a hit of one model")?;
+        // Nor does a hit replace a hit.
+        let again = record(
+            clause,
+            "model-y",
+            vec![String::from("lib/other.js"), truth_path(0, 1)],
+            true,
+        )?;
+        refused(&again, "a second hit of one model")?;
+        expect_probes(clause, adapter, id, &[first, hit])
+    }
+
+    fn probe_hit_replaces_a_miss<C: Cases, A: Author<C>>(
+        author: &A,
+        adapter: &C,
+    ) -> Result<(), Violation> {
+        let clause = "probe-hit-replaces-a-miss";
+        let case = built_case(clause, author, adapter, "probed-twice", 0)?;
+        let id = case.visible.id();
+        // A miss a racing writer made first, then the hit this run saw:
+        // the hit is kept, so the case never counts on the miss.
+        let miss = record(clause, "model-x", vec![String::from("lib/other.js")], false)?;
+        write_probe(clause, adapter, id, &miss)?;
+        let hit = record(clause, "model-x", vec![truth_path(0, 0)], true)?;
+        write_probe(clause, adapter, id, &hit)?;
+        expect_probes(clause, adapter, id, core::slice::from_ref(&hit))
     }
 
     fn probe_keeps_the_stamp<C: Cases, A: Author<C>>(
@@ -13475,7 +13501,47 @@ pub mod cases {
             format!(
                 "read of a stored hit recorded as a miss gave {got:?}, expected Invalid naming probes.hit"
             )
-        })
+        })?;
+        // The author's own record (`[[probe]]`) is judged the same way: a
+        // miss whose paths name a truth path is refused, as is a hit with
+        // no paths, so neither decides a round or skips a probe.
+        for (name, k, paths, hit, key) in [
+            (
+                "judged-author",
+                3,
+                vec![truth_path(3, 0)],
+                false,
+                "probe[0].hit",
+            ),
+            ("judged-empty", 4, Vec::new(), true, "probe[0].hit"),
+        ] {
+            let mut case = case_of(clause, name, k, FULL)?;
+            let h = &case.hidden;
+            let probe = record(clause, "model-x", paths, hit)?;
+            case.hidden = Hidden::new(
+                h.set(),
+                h.category(),
+                h.kind().clone(),
+                h.oracle_path(),
+                h.truth().to_vec(),
+                h.canaries().to_vec(),
+                h.allow().to_vec(),
+                alloc::vec![probe],
+            )
+            .map_err(|e| fixture_fail(clause, format!("suite fixture rejected: {e:?}")))?;
+            write(clause, author, adapter, name, &case)?;
+            let got = adapter.read(case.visible.id()).map(|_| ());
+            let named = matches!(
+                &got,
+                Err(CasesError::Invalid { case, key: k, .. }) if case == name && k == key
+            );
+            ensure(named, PORT, clause, || {
+                format!(
+                    "read of a case whose own record says hit {hit} against its paths gave {got:?}, expected Invalid naming {key}"
+                )
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -13586,8 +13652,8 @@ mod tests {
     /// 3 and 3 entries with probe paths 0, 2 and 3, refuses a real case
     /// with a list of fewer than 3 entries (or no probe record with 3
     /// paths), and makes each part on each form that has it and every
-    /// list edit of each form: 20 parts and 96 list edits on the real
-    /// form, 19 parts and 22 list edits on the injected one.
+    /// list edit of each form: 20 parts and 93 list edits on the real
+    /// form, 19 parts and 21 list edits on the injected one.
     #[test]
     fn stale_clause_edits_every_part() {
         use cases::{ListName, ListOp, SourcePart};
@@ -13598,8 +13664,8 @@ mod tests {
                 .filter(|(r, part)| *r == real && matches!(part, SourcePart::List(..)) == list)
                 .count()
         };
-        assert_eq!((count(true, false), count(true, true)), (20, 96));
-        assert_eq!((count(false, false), count(false, true)), (19, 22));
+        assert_eq!((count(true, false), count(true, true)), (20, 93));
+        assert_eq!((count(false, false), count(false, true)), (19, 21));
         // QA's weaker shapes and a list of one: refused by the guard; a
         // shape with every list at 3 or more passes it, and the pin above
         // holds the documented one.
