@@ -78,7 +78,10 @@ pub fn prepare_allowlist(
     Ok(hosts)
 }
 
-fn canonical(entry: &str) -> Result<String, &'static str> {
+/// `entry` in canonical form (`host:port`, the host in lower case), or why
+/// no allowlist of this program takes it: not `host:port`, an address, or
+/// GitHub or beneath it. `[replica.agent] egress` is held to it too.
+pub(crate) fn canonical(entry: &str) -> Result<String, &'static str> {
     let Ok(Target::Authority { host, port }) = Target::parse_authority(entry) else {
         return Err("is no host:port");
     };

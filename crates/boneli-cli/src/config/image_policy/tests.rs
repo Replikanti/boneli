@@ -52,7 +52,7 @@ fn refused(images: &str, want: &str) {
 
 /// What a build of `config` is refused with.
 fn unbuilt(config: &Config) -> String {
-    match config.images.policy.build(config.trust.as_ref()) {
+    match config.images.policy.build(config.trust.as_ref(), None) {
         Ok(policy) => panic!("built {policy:?}"),
         Err(why) => why,
     }
@@ -110,7 +110,7 @@ fn absent_keys_change_nothing() {
     let before = SignaturePolicy::off()
         .with_agent_exemptions(vec![AgentExemption::docker_official_images()])
         .expect("the preset");
-    let built = config.images.policy.build(None).expect("a policy");
+    let built = config.images.policy.build(None, None).expect("a policy");
     assert_eq!(format!("{built:?}"), format!("{before:?}"));
     for repository in ["library/node", "me/app"] {
         let repository = Repository::parse(repository).expect("a repository");
@@ -380,7 +380,7 @@ fn files_build_the_librarys_policy() {
         let got = config
             .images
             .policy
-            .build(config.trust.as_ref())
+            .build(config.trust.as_ref(), None)
             .unwrap_or_else(|e| panic!("{text}\n{e}"));
         assert_eq!(format!("{got:?}"), format!("{want:?}"), "{text}");
     }
@@ -938,7 +938,7 @@ fn trusted_root_follows_the_root_name() {
         config
             .images
             .policy
-            .build(config.trust.as_ref())
+            .build(config.trust.as_ref(), None)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let why = unbuilt(&load_in(base.path(), &keyless_trust(other, "")));
         let path = base.path().join(other).join("trusted_root.json");
@@ -996,7 +996,7 @@ fn trusted_files_are_checked() {
         config
             .images
             .policy
-            .build(config.trust.as_ref())
+            .build(config.trust.as_ref(), None)
             .expect("a policy");
         fs::set_permissions(path, fs::Permissions::from_mode(0o620)).expect("chmod");
         check("writable by group or others");
@@ -1033,7 +1033,7 @@ fn aliased_trust_directories_are_refused() {
     config
         .images
         .policy
-        .build(config.trust.as_ref())
+        .build(config.trust.as_ref(), None)
         .expect("a policy");
 }
 
@@ -1048,7 +1048,7 @@ fn keyless_trust_needs_trust_base() {
         ["trust.base is missing: images.signatures.trusts[0].root is read below it"]
     );
     let config = load(&keyless_trust("sigstore", ""));
-    let why = config.images.policy.build(None).expect_err("refused");
+    let why = config.images.policy.build(None, None).expect_err("refused");
     assert!(why.starts_with("trust.base is missing"), "{why}");
 }
 
@@ -1079,7 +1079,7 @@ fn documented_policy_builds() {
     let text = file(Some(base.path()), "").replace("[images]\nroot = \"/i\"\n", example);
     let config = parse(text.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
     let policy = &config.images.policy;
-    let built = policy.build(config.trust.as_ref()).expect("a policy");
+    let built = policy.build(config.trust.as_ref(), None).expect("a policy");
     let decide = |registry: &str, repository: &str| {
         let repository = Repository::parse(repository).expect("a repository");
         matches!(

@@ -5,7 +5,9 @@
 //! playbooks, where `[agent.claude_code]` names them, are loaded and
 //! logged by id and version (ADR-099). The GitHub App key, where
 //! `[forge.github]` names it, is read and parsed, with no network call
-//! (ADR-114, D1).
+//! (ADR-114, D1). `[replica.agent]` and `[env_builder]` are logged as
+//! read, and the start builds the image store's agent pins from the
+//! former (ADR-112, D2).
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -15,6 +17,9 @@ use boneli_forge_github::App;
 use boneli_private_dir::{check_ancestor_dirs, prepare_root};
 use boneli_sys::fs::check_dir_writable;
 
+use boneli_json::Value;
+
+use crate::config::Config;
 use crate::log::{self, Level, Log};
 use crate::sandbox::{ADAPTERS, Adapter};
 use crate::{EXIT_CONFIG, EXIT_OK, config, playbooks, startup};
@@ -71,6 +76,7 @@ fn with(path: &Path, adapters: &[Adapter], out: &mut dyn Write, log: &Log) -> u8
             return EXIT_CONFIG;
         }
     }
+    log_onboarding(&config, log);
     let started = check_store_root(&config.store_root)
         .map_err(|e| format!("store.root: {e}"))
         .and_then(|()| startup::start(&config, adapters, log));
@@ -90,6 +96,72 @@ fn with(path: &Path, adapters: &[Adapter], out: &mut dyn Write, log: &Log) -> u8
         "ok: the configuration and this host hold for the sandbox adapter {adapter}"
     );
     EXIT_OK
+}
+
+/// One line for each of `[replica.agent]` and `[env_builder]` the file
+/// has, with the values a build runs under, so an operator sees them
+/// before the first build. The images are the operator's catalogue, the
+/// hosts names of the operator's; neither is a secret.
+fn log_onboarding(config: &Config, log: &Log) {
+    if let Some(policy) = &config.replica_agent {
+        let images = policy
+            .images()
+            .iter()
+            .map(|i| Value::from(format!("{}@{}", i.image, i.digest)))
+            .collect::<Vec<_>>();
+        let hosts = policy
+            .agent_egress()
+            .iter()
+            .map(|h| Value::from(h.as_str()))
+            .collect::<Vec<_>>();
+        let pod = policy.max_pod();
+        let command = policy.max_command();
+        log.event(
+            Level::Info,
+            "replica.agent",
+            [
+                ("images", Value::from(images)),
+                ("egress", Value::from(hosts)),
+                ("max_memory_bytes", pod.memory_bytes.into()),
+                ("max_processes", u64::from(pod.processes).into()),
+                ("max_cpu_millis", u64::from(pod.cpu_millis).into()),
+                ("max_workspace_bytes", pod.workspace_bytes.into()),
+                ("max_workspace_inodes", pod.workspace_inodes.into()),
+                ("max_tmp_bytes", pod.tmp_bytes.into()),
+                ("max_shm_bytes", pod.shm_bytes.into()),
+                ("max_wall_ms", command.wall_ms.into()),
+                ("max_output_bytes", command.output_bytes.into()),
+            ],
+        );
+    }
+    if let Some(builder) = &config.env_builder {
+        let image = &builder.pod.image;
+        log.event(
+            Level::Info,
+            "env_builder",
+            [
+                ("attempts", u64::from(builder.budget.attempts).into()),
+                (
+                    "cost_micro_usd",
+                    builder.budget.budget.cost_micro_usd.into(),
+                ),
+                ("duration_ms", builder.budget.budget.duration_ms.into()),
+                ("model", builder.job.model.as_str().into()),
+                ("max_turns", u64::from(builder.job.max_turns).into()),
+                (
+                    "max_job_cost_micro_usd",
+                    builder.job.max_job_cost_micro_usd.into(),
+                ),
+                ("job_wall_ms", builder.job.limits.wall_ms.into()),
+                ("job_output_bytes", builder.job.limits.output_bytes.into()),
+                (
+                    "pod_image",
+                    format!("{}@{}", image.image, image.digest).into(),
+                ),
+                ("pod_user", u64::from(builder.pod.user).into()),
+            ],
+        );
+    }
 }
 
 /// Whether the store may open at `root`, by the rules it opens under
@@ -454,5 +526,65 @@ mod tests {
         assert_eq!(entries(&root), before);
         FsStore::open(&root).expect_err("still held");
         drop(held);
+    }
+
+    /// `[replica.agent]` and `[env_builder]` are logged as read, before
+    /// the start, whose policy line names the pins; an image the policy
+    /// would refuse to an agent ends the check (ADR-112, D2).
+    #[test]
+    fn check_logs_the_onboarding_tables() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let tables = |image: &str| {
+            format!(
+                "[replica.agent]\negress = []\n[[replica.agent.images]]\nimage = \"{image}\"\n\
+                 digest = \"{digest}\"\n[replica.agent.max_pod]\nmemory_bytes = 1\nprocesses = 1\n\
+                 cpu_millis = 1\nworkspace_bytes = 1\nworkspace_inodes = 1\ntmp_bytes = 1\n\
+                 shm_bytes = 1\n[replica.agent.max_command]\nwall_ms = 1\noutput_bytes = 1\n\
+                 [env_builder]\nattempts = 1\ncost_micro_usd = 2\nduration_ms = 3\n\
+                 [env_builder.job]\nmodel = \"haiku\"\nmax_turns = 4\n\
+                 max_job_cost_micro_usd = 2\nwall_ms = 3\noutput_bytes = 5\n\
+                 [env_builder.pod]\nimage = \"{image}\"\ndigest = \"{digest}\"\nuser = 1000\n\
+                 memory_bytes = 1073741824\nprocesses = 64\ncpu_millis = 1000\n\
+                 workspace_bytes = 1048576\nworkspace_inodes = 1000\ntmp_bytes = 1048576\n\
+                 shm_bytes = 1048576\n"
+            )
+        };
+        let scratch = Scratch::new();
+        let store = scratch.path().join("s");
+        let (code, lines) = check_with(&scratch, &store, &tables("library/node"));
+        assert_eq!(code, EXIT_OK, "{:?}", lines.events());
+        assert_eq!(
+            lines.events(),
+            [
+                "replica.agent",
+                "env_builder",
+                "sandbox.selected",
+                "images.policy"
+            ]
+        );
+        let objects = lines.objects();
+        let agent = format!("{:?}", objects[0]);
+        assert!(agent.contains(&format!("library/node@{digest}")), "{agent}");
+        assert_eq!(text(&objects[1], "model"), "haiku");
+        let policy = format!("{:?}", objects[3]);
+        assert!(
+            policy.contains(&format!("docker.io/library/node@{digest}")),
+            "{policy}"
+        );
+
+        let scratch = Scratch::new();
+        let store = scratch.path().join("s");
+        let (code, lines) = check_with(&scratch, &store, &tables("node"));
+        assert_eq!(code, EXIT_CONFIG);
+        let error = lines
+            .objects()
+            .iter()
+            .find(|o| text(o, "event") == "start.failed")
+            .map(|o| text(o, "error"))
+            .expect("start.failed");
+        assert!(
+            error.contains("every agent pull of it would be refused"),
+            "{error}"
+        );
     }
 }

@@ -5,9 +5,10 @@
 
 use std::sync::Arc;
 
-use boneli_app::Sandbox;
+use boneli_app::{CatalogueImage, Sandbox};
 use boneli_json::Value;
 use boneli_oci::OciImageStore;
+use boneli_replica_toml::LoadPolicy;
 use boneli_sandbox_linux::check_program;
 
 use crate::cgroup;
@@ -62,8 +63,9 @@ pub(crate) fn start_over(
     check_program(&config.egress.binary).map_err(|e| format!("egress.binary: {e}"))?;
     // Before anything is made too: what cannot be checked as the file says
     // is not pulled at all.
-    let signatures = config.images.policy.build(config.trust.as_ref())?;
-    log_policy(&config.images.policy, log);
+    let agent = config.replica_agent.as_ref().map(LoadPolicy::images);
+    let signatures = config.images.policy.build(config.trust.as_ref(), agent)?;
+    log_policy(&config.images.policy, agent, log);
     let cgroup = cgroup::own();
     let work =
         WorkDir::open(&config.work, cgroup.as_deref().ok(), log).map_err(|e| e.to_string())?;
@@ -91,8 +93,10 @@ pub(crate) fn start_over(
 }
 
 /// Says which policy holds, so a log shows that no signature was asked for
-/// and an operator who thinks otherwise can see it.
-fn log_policy(policy: &ImagePolicy, log: &Log) {
+/// and an operator who thinks otherwise can see it, and which agent images
+/// are pinned: with `[replica.agent]` those are the only ones an agent's
+/// pull may name (ADR-112, D3).
+fn log_policy(policy: &ImagePolicy, agent: Option<&[CatalogueImage]>, log: &Log) {
     let names = |names: Vec<String>| Value::Array(names.into_iter().map(Value::from).collect());
     let default = match policy.default {
         Asked::Off => "off",
@@ -128,6 +132,11 @@ fn log_policy(policy: &ImagePolicy, log: &Log) {
                         .collect(),
                 ),
             ),
+            (
+                "agent_pins",
+                names(agent.map_or_else(Vec::new, |images| policy.agent_pin_names(images))),
+            ),
+            ("pinned_agent_images_only", agent.is_some().into()),
         ],
     );
 }

@@ -3726,6 +3726,26 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `refuse_descriptors`, `listen_refusing_descriptors` and
   `receive_no_control`, and `send_out_of_band`
   and `send_with_descriptor` behind `test-seam`.
+- `boneli-cli`: `[replica.agent]` and `[env_builder]` (ADR-112 D2,
+  proposed; #339 part 2), every key required and every problem named by
+  its key. `[[replica.agent.images]]` is both the loader's catalogue
+  (`Config::load_policy`, `LoadPolicy::default()` without the table) and
+  the image store's agent pins, made by the store's own reading of each
+  reference: an entry of an unlisted registry, two spellings of one pin,
+  the same pair twice and an empty list are refused at load, and an
+  entry no `Required` rule or exemption covers is refused at the start.
+  `egress` follows the CLI's allowlist rule and the format's port 443,
+  duplicates refused in any case; the nine maxima, `attempts` (1 to 32),
+  the build's cost and duration and the job's limits from 1, one job
+  within the build, the job pod's image one of the list as written and
+  its limits held to `PodLimits::check`. `boneli check` logs both
+  tables; the `images.policy` line gains `agent_pins` and
+  `pinned_agent_images_only`. `docs/cli.md`, "The onboarding policy",
+  with the live acceptance's values as its example.
+- `boneli-oci`: `SignaturePolicy::with_pinned_agent_images_only` (ADR-112
+  D3): an agent's reference that is not exactly a pin is refused before
+  any request, cold or warm, whatever rule or exemption covers it; the
+  CLI turns it on with `[replica.agent]`.
 
 ### Changed
 
