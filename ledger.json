@@ -62,11 +62,11 @@
    "title": "boneli-gw: LLM gateway with budget, transcripts and secret redaction",
    "epic": null,
    "order": 31,
-   "state": "claimed",
+   "state": "stopped",
    "owner": "015db632",
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-22T16:09:03+00:00",
+   "note": "scout: RESCOPE. Nothing shipped yet, deps closed; ARCHITECTURE and the issue say needed from the first customer on; if started, split into sub-issues first",
+   "updated_at": "2026-12-22T16:10:30+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -4408,14 +4408,6 @@
   {
    "at": "2026-12-22T00:58:07+00:00",
    "issue": 418,
-   "from": "stopped",
-   "to": "ready",
-   "by": "3e84f3c1",
-   "note": "waits for #407 (PR #411): same code and ADR-113"
-  },
-  {
-   "at": "2026-12-22T00:58:07+00:00",
-   "issue": 418,
    "from": "ready",
    "to": "blocked",
    "by": "sync",
@@ -4804,6 +4796,14 @@
    "to": "claimed",
    "by": "015db632",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-22T16:10:30+00:00",
+   "issue": 20,
+   "from": "claimed",
+   "to": "stopped",
+   "by": "015db632",
+   "note": "scout: RESCOPE. Nothing shipped yet, deps closed; ARCHITECTURE and the issue say needed from the first customer on; if started, split into sub-issues first"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T16:09:34+00:00",
+ "updated_at": "2026-12-22T16:10:30+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
