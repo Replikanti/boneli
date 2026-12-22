@@ -33,7 +33,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use boneli_app::{
     Agent, BuildCase, BuildCaseError, BuildOutcome, Built, Case, CaseRig, CaseRigs, CaseView,
@@ -315,7 +315,9 @@ pub enum RepoRule {
     /// A path a push writes through in the case's git directories, or the
     /// same paths of this repository's, cannot be read: a link that
     /// resolves to nothing or loops, a directory that cannot be listed,
-    /// more directories than the walk reads (ADR-113, D4 and D5).
+    /// more directories than the walk reads (ADR-113, D4 and D5), or a
+    /// case whose entries vanish under every one of [`WALK_ATTEMPTS`]
+    /// walks (ADR-117).
     GitDirUnreadable,
     /// The case's configuration names where git keeps its refs
     /// (`extensions.refStorage` with a path): a push would write them
@@ -549,14 +551,67 @@ pub struct WritePaths {
     resolved: Vec<PathBuf>,
 }
 
+/// Why a walk stopped: what it was reading vanished (`ENOENT`), so the
+/// case is walked again from its roots (ADR-117), or it cannot be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failed {
+    Vanished,
+    Unreadable,
+}
+
+impl From<Unreadable> for Failed {
+    fn from(_: Unreadable) -> Failed {
+        Failed::Unreadable
+    }
+}
+
+impl From<std::io::Error> for Failed {
+    fn from(e: std::io::Error) -> Failed {
+        if e.kind() == ErrorKind::NotFound {
+            Failed::Vanished
+        } else {
+            Failed::Unreadable
+        }
+    }
+}
+
+/// For a walk nobody repeats: what vanished cannot be read.
+impl From<Failed> for Unreadable {
+    fn from(_: Failed) -> Unreadable {
+        Unreadable
+    }
+}
+
+/// The steps of the case-side walk that [`repository_rule_watched`]
+/// reports, each just before its system call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkStep {
+    /// The `stat` of a walk root, a git or common directory.
+    Root,
+    /// The listing of a directory.
+    List,
+    /// The `lstat` of a listed directory, or a listed link's `stat`.
+    Entry,
+    /// The resolving of a listed link, after its `stat`.
+    Target,
+    /// The resolving of a `packed-refs`, after its `lstat`.
+    PackedRefs,
+    /// The `stat` of a file the case links to, after the walk.
+    Linked,
+}
+
+/// Told each [`WalkStep`] and the path it reads.
+type Watch<'a> = &'a mut dyn FnMut(WalkStep, &Path);
+
 /// What a step of the walk read: the value, or `None` when the entry
 /// vanished and the walk is `tolerant` of that (this repository's side,
-/// ADR-113 D4). Any other error is [`Unreadable`].
-fn read<T>(result: std::io::Result<T>, tolerant: bool) -> Result<Option<T>, Unreadable> {
+/// ADR-113 D4); on the case's side that is [`Failed::Vanished`]. Any
+/// other error is [`Failed::Unreadable`].
+fn read<T>(result: std::io::Result<T>, tolerant: bool) -> Result<Option<T>, Failed> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(e) if tolerant && e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(Unreadable),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -576,28 +631,35 @@ pub fn directory_ids(
     seen: &mut WritePaths,
     budget: &mut usize,
 ) -> Result<(), Unreadable> {
-    walk(root, seen, budget, false)
+    Ok(walk(root, seen, budget, false, &mut |_, _| {})?)
 }
 
-/// [`directory_ids`], where a `tolerant` walk takes an entry that
-/// vanished between its listing and its read as gone (ADR-113, D4).
+/// [`directory_ids`], telling `at` each step. A `tolerant` walk takes an
+/// entry that vanished between its listing and its read as gone (this
+/// repository's side, ADR-113 D4); any other walk ends there with
+/// [`Failed::Vanished`] and what it recorded so far judges nothing: the
+/// entry may live on under a name it did not list, or be a dangling link
+/// a push writes through (ADR-117).
 fn walk(
     root: &Path,
     seen: &mut WritePaths,
     budget: &mut usize,
     tolerant: bool,
-) -> Result<(), Unreadable> {
+    at: Watch<'_>,
+) -> Result<(), Failed> {
+    at(WalkStep::Root, root);
     let Some(meta) = read(fs::metadata(root), tolerant)? else {
         return Ok(());
     };
     if !meta.is_dir() {
-        return Err(Unreadable);
+        return Err(Failed::Unreadable);
     }
     seen.resolved
         .push(root.canonicalize().map_err(|_| Unreadable)?);
     let mut stack = Vec::new();
     enter(root, &meta, seen, budget, &mut stack)?;
     while let Some(dir) = stack.pop() {
+        at(WalkStep::List, &dir);
         let Some(entries) = read(fs::read_dir(&dir), tolerant)? else {
             continue;
         };
@@ -610,13 +672,16 @@ fn walk(
             };
             let path = entry.path();
             if kind.is_dir() {
+                at(WalkStep::Entry, &path);
                 if let Some(meta) = read(fs::symlink_metadata(&path), tolerant)? {
                     enter(&path, &meta, seen, budget, &mut stack)?;
                 }
             } else if kind.is_symlink() {
+                at(WalkStep::Entry, &path);
                 let Some(meta) = read(fs::metadata(&path), tolerant)? else {
                     continue;
                 };
+                at(WalkStep::Target, &path);
                 let Some(target) = read(path.canonicalize(), tolerant)? else {
                     continue;
                 };
@@ -653,8 +718,13 @@ fn enter(
 /// the `gc` it may start write beneath more names than `refs` and
 /// `objects` (`info/refs` among them, review run 2 of PR #411). `common`,
 /// the directory a push writes its refs and objects into, must have
-/// [`REQUIRED_DIRS`].
-fn case_write_paths(git_dirs: &[PathBuf], common: Option<&Path>) -> Result<WritePaths, Unreadable> {
+/// [`REQUIRED_DIRS`]. An entry that vanishes ends the walk with
+/// [`Failed::Vanished`].
+fn case_write_paths(
+    git_dirs: &[PathBuf],
+    common: Option<&Path>,
+    at: Watch<'_>,
+) -> Result<WritePaths, Failed> {
     let mut seen = WritePaths::default();
     let mut budget = MAX_WALKED_DIRS;
     if let Some(common) = common {
@@ -663,7 +733,7 @@ fn case_write_paths(git_dirs: &[PathBuf], common: Option<&Path>) -> Result<Write
         }
     }
     for dir in git_dirs {
-        directory_ids(dir, &mut seen, &mut budget)?;
+        walk(dir, &mut seen, &mut budget, false, at)?;
     }
     Ok(seen)
 }
@@ -678,32 +748,51 @@ fn this_write_paths(git_dirs: &[PathBuf]) -> Result<WritePaths, Unreadable> {
     let mut seen = WritePaths::default();
     let mut budget = MAX_WALKED_DIRS;
     for dir in git_dirs {
-        walk(dir, &mut seen, &mut budget, true)?;
+        walk(dir, &mut seen, &mut budget, true, &mut |_, _| {})?;
     }
     Ok(seen)
 }
 
 /// Where the `packed-refs` of the git directory `dir` resolves: `None`
-/// when there is none; [`Unreadable`] when it is a link that resolves to
-/// nothing (git would create the file at the link's target, ADR-113 D3).
-fn packed_refs(dir: &Path) -> Result<Option<PathBuf>, Unreadable> {
+/// when there is none; [`Failed::Vanished`] when it is gone by the time
+/// it is resolved, which a link that resolves to nothing looks like every
+/// time (git would create the file at the link's target, ADR-113 D3).
+fn packed_refs(dir: &Path, at: Watch<'_>) -> Result<Option<PathBuf>, Failed> {
     let file = dir.join("packed-refs");
     match fs::symlink_metadata(&file) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(Unreadable),
-        Ok(_) => file.canonicalize().map(Some).map_err(|_| Unreadable),
+        Err(_) => Err(Failed::Unreadable),
+        Ok(_) => {
+            at(WalkStep::PackedRefs, &file);
+            Ok(Some(file.canonicalize()?))
+        }
     }
 }
 
+/// How often the case's side is walked before a case whose entries keep
+/// vanishing is refused, with [`WALK_PAUSE`] between two walks (ADR-117,
+/// D3). A stand-in for the walk run against the post-push gc of a bare
+/// case with 12,000 loose objects failed for at most 0.104 s without a
+/// break; the 49 pauses are 4.9 s, about 47 times that. A link that stays
+/// dangling takes as long to be refused.
+pub const WALK_ATTEMPTS: u32 = 50;
+
+/// The pause after a walk an entry vanished under (ADR-117, D3).
+const WALK_PAUSE: Duration = Duration::from_millis(100);
+
 /// Whether a push to the case's git directories `case_git` could write
-/// into this repository's (ADR-113): a directory of the case's git
-/// directories that is a directory of this
-/// repository's git directories, by device and inode, or resolves beneath
-/// one of them by its path; or a file the case links to beneath them, or
-/// its `packed-refs`, that lies in one of this repository's directories or beneath
-/// one of this repository's git directories, or is this repository's
-/// `packed-refs` by device and inode (a bind mount of the file).
-fn shares_write_path(case_git: &[PathBuf], outside: &Outside) -> Result<bool, Unreadable> {
+/// into this repository's (ADR-113): this repository's side is read once,
+/// the case's side is judged by [`case_shares`], and judged again from
+/// its roots, at most [`WALK_ATTEMPTS`] times, when an entry vanished
+/// under the walk: the case's own gc removes folders after a push
+/// (ADR-117). So the answer always comes from one whole strict walk of
+/// the case; when none ended, or anything else cannot be read, it is
+/// [`Unreadable`].
+fn shares_write_path(
+    case_git: &[PathBuf],
+    outside: &Outside,
+    at: Watch<'_>,
+) -> Result<bool, Unreadable> {
     let this = this_write_paths(&outside.git_dirs)?;
     let mut this_files = Vec::new();
     for dir in &outside.git_dirs {
@@ -711,9 +800,38 @@ fn shares_write_path(case_git: &[PathBuf], outside: &Outside) -> Result<bool, Un
             this_files.push(identity(&meta));
         }
     }
-    let mut case = case_write_paths(case_git, case_git.get(1).map(PathBuf::as_path))?;
+    for attempt in 1..=WALK_ATTEMPTS {
+        match case_shares(case_git, outside, &this, &this_files, at) {
+            Ok(shares) => return Ok(shares),
+            Err(Failed::Unreadable) => return Err(Unreadable),
+            Err(Failed::Vanished) if attempt < WALK_ATTEMPTS => std::thread::sleep(WALK_PAUSE),
+            Err(Failed::Vanished) => {}
+        }
+    }
+    Err(Unreadable)
+}
+
+/// One walk of the case's git directories `case_git`, judged against
+/// this repository's directories `this` and `packed-refs` identities
+/// `this_files`: whether a directory of the case's git
+/// directories is a directory of this
+/// repository's git directories, by device and inode, or resolves beneath
+/// one of them by its path; or a file the case links to beneath them, or
+/// its `packed-refs`, lies in one of this repository's directories or beneath
+/// one of this repository's git directories, or is this repository's
+/// `packed-refs` by device and inode (a bind mount of the file). Nothing
+/// of an earlier walk is used: what it saw may be gone, and a directory
+/// it recorded would not be listed again (ADR-117, D1).
+fn case_shares(
+    case_git: &[PathBuf],
+    outside: &Outside,
+    this: &WritePaths,
+    this_files: &[(u64, u64)],
+    at: Watch<'_>,
+) -> Result<bool, Failed> {
+    let mut case = case_write_paths(case_git, case_git.get(1).map(PathBuf::as_path), at)?;
     for dir in case_git {
-        if let Some(file) = packed_refs(dir)? {
+        if let Some(file) = packed_refs(dir, at)? {
             case.linked.push(file);
         }
     }
@@ -726,7 +844,8 @@ fn shares_write_path(case_git: &[PathBuf], outside: &Outside) -> Result<bool, Un
         return Ok(true);
     }
     for file in &case.linked {
-        let meta = fs::metadata(file).map_err(|_| Unreadable)?;
+        at(WalkStep::Linked, file);
+        let meta = fs::metadata(file)?;
         if this_files.contains(&identity(&meta))
             || within_by_identity(file, &outside.git_dirs)
             || file
@@ -756,9 +875,22 @@ fn shares_write_path(case_git: &[PathBuf], outside: &Outside) -> Result<bool, Un
 /// `packed-refs` lies in one
 /// ([`shares_write_path`], ADR-113), and its configuration names no ref
 /// store elsewhere ([`ref_storage_moved`], D6); what cannot be read
-/// there is refused. `info/alternates` is not compared: a push only
-/// reads through it (ADR-113, D2).
+/// there is refused, after the case's side was walked again for up to
+/// about 5 s when an entry vanished under the walk, as one does while
+/// the case's own gc runs (ADR-117). `info/alternates` is not compared: a
+/// push only reads through it (ADR-113, D2).
 pub fn repository_rule(url: &RepoUrl, outside: &Outside) -> Result<PathBuf, RepoRule> {
+    repository_rule_watched(url, outside, &mut |_, _| {})
+}
+
+/// [`repository_rule`], telling `at` each step of the case-side walk just
+/// before its system call, so a test changes the case there without
+/// timing (ADR-117).
+pub fn repository_rule_watched(
+    url: &RepoUrl,
+    outside: &Outside,
+    at: &mut dyn FnMut(WalkStep, &Path),
+) -> Result<PathBuf, RepoRule> {
     let path = url
         .as_str()
         .strip_prefix("file://")
@@ -790,7 +922,7 @@ pub fn repository_rule(url: &RepoUrl, outside: &Outside) -> Result<PathBuf, Repo
         Ok(true) => return Err(RepoRule::RefStoreNamed),
         Err(Unreadable) => return Err(RepoRule::GitDirUnreadable),
     }
-    match shares_write_path(&case_git, outside) {
+    match shares_write_path(&case_git, outside, at) {
         Ok(false) => {}
         Ok(true) => return Err(RepoRule::ThisRepository),
         Err(Unreadable) => return Err(RepoRule::GitDirUnreadable),

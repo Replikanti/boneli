@@ -385,15 +385,18 @@ time touched there, as through the hard-linked objects of a local
 `git clone`). A link in the case's git directories that resolves to
 nothing or loops, a directory the rule cannot list, or more than 100,000
 directories in them is refused too ("a path git writes in a git
-directory cannot be read"), never skipped. That includes a folder the
-case repository's own background gc removes while the rule reads it:
-the build's push cannot switch that gc off, and a repository over git's
-`gc.auto` (6,700 loose objects) starts one after a push, so a case built
-right after another case pushed into the same repository may be refused
-this way; it pushed nothing and builds on the next run (see "Repeat
-runs"). In this repository's git directory a ref folder that another
-git process removes while the rule reads it is taken as gone, so
-branches created and deleted by parallel sessions refuse no case.
+directory cannot be read"), never skipped. When a folder vanishes while
+the rule reads it, the rule walks the whole case again, up to 50 times
+100 ms apart (ADR-117): the build's push cannot switch off the case
+repository's own background gc, and a repository over git's `gc.auto`
+(6,700 loose objects) starts one after a push, so a case built right
+after another case pushed into the same repository meets it. A link that
+stays dangling is still refused, after about 5 s. A case refused because
+its folders kept vanishing that long pushed nothing and builds on the
+next run (see "Repeat runs"). In this repository's git directory a ref
+folder that another git process removes while the rule reads it is taken
+as gone, so branches created and deleted by parallel sessions refuse no
+case.
 The build reads each case once: the repository rule and `BuildCase`
 judge the same bytes, so a `case.toml` rewritten while an earlier case
 builds is not built from a repository no rule saw. The repository must hold the
