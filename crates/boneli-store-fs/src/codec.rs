@@ -32,6 +32,9 @@
 //! version 5 the code checks' statuses with their observations, version 6
 //! the basis of a `SwitchedOff` and the sample of a `TooManyPlaces`
 //! (ADR-091, D7).
+//! The violation `BaseLinksLeftOut`, `{"kind":"BaseLinksLeftOut","count":n}`
+//! (#408), came within version 6: no log written before it holds one, and
+//! a reader before it refuses the unknown kind, so no log reads two ways.
 //! Logs of versions 1 and 2 are refused (ADR-069, D5): their agent events
 //! name no transcript, and reading them would need a value that says "not
 //! recorded", which the domain would then have to accept on events where
@@ -49,7 +52,8 @@
 //! Decoding is strict and fails closed: a wrong type, a missing or unknown
 //! key, an unknown variant, a number that is not a `u64` (or a `u32` for a
 //! citation's line, and a `u32` other than 0 for every count of a code
-//! check), a `NotRead` that missed more places than it planted, a
+//! check), a `BaseLinksLeftOut` count of 0, a `NotRead` that missed more
+//! places than it planted, a
 //! `TooManyPlaces` that probed as many places as it counted or more, a
 //! `CommitSha` or `EvidenceRef` the domain rejects.
 //! On top of that a line must be byte for byte the encoding of what it
@@ -98,23 +102,26 @@ pub const MAX_DEPTH: usize = 6;
 pub const MAX_VALUES: usize = 65_536;
 
 /// The most changed files a patch verdict can name and still fit one log
-/// line by its violations per change (ADR-023, D7; ADR-081, D5): a
-/// rejected `PatchChecked` is 17 values for the event and the size
-/// violation, plus at most 202 per change (134 before ADR-081, plus 17
-/// `SuppressesChecks` of 4 values each). So 324 changes are
-/// 17 + 202 × 324 = 65,465 values, within [`MAX_VALUES`], and 325 are
+/// line (ADR-023, D7; ADR-081, D5). The bound covers the whole verdict
+/// line, whatever the base. A judged rejection is 17 values for the event
+/// and the size violation, plus at most 202 per change (134 before
+/// ADR-081, plus 17 `SuppressesChecks` of 4 values each). So 324 changes
+/// are 17 + 202 × 324 = 65,465 values, within [`MAX_VALUES`], and 325 are
 /// 65,667, above it: a verdict on more files could not be appended and the
 /// run would stop on a store error. A patch file limit above this bound is
 /// therefore refused by the CLI (#338).
 ///
-/// The bound covers the violations per change only. The patch policy also
-/// names one `BaseLinkMalformed` per base link it cannot carry (ADR-018,
-/// D5), and their number is the base's, whatever the file limit: with a
-/// one-file fix, a base with 10,921 symlinks whose names hold a backslash
-/// gives a verdict whose line exceeds [`MAX_VALUES`] (measured at the
-/// review of #338 part 1). Such a verdict is not appended, so the run
-/// stops on a store error: it fails closed, and this bound does not keep
-/// it in one line.
+/// A malformed patch is never judged further, so its line holds none of
+/// those families: at most 6 `Malformed` per change (one per
+/// `ChangeProblem`, each at most 6 values, so 36 per change, far below
+/// 202), then the base links' part. That part's length was the base's
+/// (one `BaseLinkMalformed` per problem of every base link it cannot
+/// carry, ADR-018 D5; with a one-file fix, 10,921 symlinks whose names
+/// hold a backslash made a line over [`MAX_VALUES`], measured at the
+/// review of #338 part 1); since #408 the policy names at most
+/// `MAX_NAMED_VIOLATIONS` (32) of 6 values each and counts the rest in one
+/// `BaseLinksLeftOut` of 3, at most 195 values. A malformed line is
+/// therefore at most 17 + 36 × 324 + 195 = 11,876 values.
 pub const MAX_PATCH_FILES: u32 = 324;
 
 /// The `format` of the header.
@@ -438,6 +445,10 @@ fn violation_value(violation: &PatchViolation) -> Value {
             o.insert("kind", "BaseLinkMalformed");
             o.insert("index", index_value(*index));
             o.insert("problem", change_problem_value(*problem));
+        }
+        PatchViolation::BaseLinksLeftOut { count } => {
+            o.insert("kind", "BaseLinksLeftOut");
+            o.insert("count", index_value(*count));
         }
         PatchViolation::TooManyLines { limit } => {
             o.insert("kind", "TooManyLines");
@@ -1112,6 +1123,14 @@ fn violation(value: &Value) -> Decoded<PatchViolation> {
                 index: index(o, "index")?,
                 problem: change_problem(member(o, "problem")?, "problem")?,
             }
+        }
+        "BaseLinksLeftOut" => {
+            let o = with(&["kind", "count"])?;
+            let count = index(o, "count")?;
+            if count == 0 {
+                return Err(Malformed::Field("count", "zero"));
+            }
+            PatchViolation::BaseLinksLeftOut { count }
         }
         "TooManyLines" => {
             let o = with(&["kind", "limit"])?;
@@ -1814,7 +1833,8 @@ mod tests {
                     index: 1,
                     problem: ChangeProblem::OutOfOrder,
                 }),
-                V::BaseLinkMalformed { .. } => Some(V::TooManyLines { limit: 0 }),
+                V::BaseLinkMalformed { .. } => Some(V::BaseLinksLeftOut { count: 1 }),
+                V::BaseLinksLeftOut { .. } => Some(V::TooManyLines { limit: 0 }),
                 V::TooManyLines { .. } => Some(V::TooManyBytes { limit: u32::MAX }),
                 V::TooManyBytes { .. } => Some(V::Forbidden {
                     index: 2,
@@ -1871,6 +1891,10 @@ mod tests {
                     .into_iter()
                     .map(|directive| V::SuppressesChecks { index, directive })
                     .collect(),
+                V::BaseLinksLeftOut { .. } => vec![
+                    V::BaseLinksLeftOut { count: 1 },
+                    V::BaseLinksLeftOut { count: usize::MAX },
+                ],
                 other => vec![other],
             })
             .collect()
@@ -2978,9 +3002,9 @@ mod tests {
         assert_eq!(every_change_problem().len(), 15);
         assert_eq!(every_link_problem().len(), 18);
         assert_eq!(every_test_disabling().len(), 20);
-        // 5 variants without a nested enum, 15 + 15 + 6 + 3 + 18 + 20 + 17
-        // with.
-        assert_eq!(every_violation().len(), 99);
+        // 5 variants without a nested enum, `BaseLinksLeftOut` at 1 and
+        // `usize::MAX`, 15 + 15 + 6 + 3 + 18 + 20 + 17 with a nested enum.
+        assert_eq!(every_violation().len(), 101);
         for check in every_patch_check() {
             let event = RunEvent::PatchChecked {
                 check,
@@ -3019,6 +3043,8 @@ mod tests {
             judged(limits, r#"{"kind":"Pass","files":1,"lines":2}"#),
             reject(r#"{"kind":"TooManyLines","limit":4294967295}"#),
             reject(r#"{"kind":"Link","index":0,"problem":{"kind":"TooLong"}}"#),
+            reject(r#"{"kind":"BaseLinksLeftOut","count":1}"#),
+            reject(r#"{"kind":"BaseLinksLeftOut","count":18446744073709551615}"#),
             line(r#"{"kind":"Unreadable","path":{"kind":"Change","index":0}}"#),
         ];
         for text in &good {
@@ -3070,6 +3096,50 @@ mod tests {
         ];
         for text in &bad {
             assert!(read_event(text.as_bytes()).is_err(), "{text}");
+        }
+    }
+
+    /// The count of `BaseLinksLeftOut` (#408): the encoding round-trips at
+    /// 1 and `usize::MAX` byte for byte, and a count of 0 (which the policy
+    /// never writes), a missing or extra key, a count that is not a `u64`
+    /// and bytes the serializer never writes fail closed.
+    #[test]
+    fn base_links_left_out_zero_is_refused() {
+        let line = |violation: &str| {
+            format!(
+                r#"{{"event":"PatchChecked","check":{{"kind":"Judged","limits":{{"max_changed_files":25,"max_changed_lines":1000,"max_changed_bytes":42000}},"verdict":{{"kind":"Reject","violations":[{violation}]}}}},"usage":{{"cost_micro_usd":0,"duration_ms":0}}}}"#
+            )
+        };
+        for count in [1, 10_889, usize::MAX] {
+            let event = RunEvent::PatchChecked {
+                check: PatchCheck::Judged {
+                    limits: PatchLimits::DEFAULT,
+                    verdict: PatchVerdict::Reject(vec![PatchViolation::BaseLinksLeftOut { count }]),
+                },
+                usage: Usage::default(),
+            };
+            let written = event_line(&event).expect("writable");
+            let text = line(&format!(r#"{{"kind":"BaseLinksLeftOut","count":{count}}}"#));
+            assert_eq!(written, text.as_bytes(), "{count}");
+            assert_eq!(read_event(&written), Ok(event), "{count}");
+        }
+        assert_eq!(
+            read_event(line(r#"{"kind":"BaseLinksLeftOut","count":0}"#).as_bytes()),
+            Err(Malformed::Field("count", "zero"))
+        );
+        for bad in [
+            r#"{"kind":"BaseLinksLeftOut"}"#,
+            r#"{"kind":"BaseLinksLeftOut","index":1}"#,
+            r#"{"kind":"BaseLinksLeftOut","count":1,"index":0}"#,
+            r#"{"kind":"BaseLinksLeftOut","count":"1"}"#,
+            r#"{"kind":"BaseLinksLeftOut","count":-1}"#,
+            r#"{"kind":"BaseLinksLeftOut","count":1.0}"#,
+            r#"{"kind":"BaseLinksLeftOut","count":18446744073709551616}"#,
+            r#"{"count":1,"kind":"BaseLinksLeftOut"}"#,
+            r#"{"kind":"BaseLinksLeftOut", "count":1}"#,
+            r#"{"kind":"BaseLinksLeftOut","count":01}"#,
+        ] {
+            assert!(read_event(line(bad).as_bytes()).is_err(), "{bad}");
         }
     }
 

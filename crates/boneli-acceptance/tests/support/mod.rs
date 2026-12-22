@@ -11,8 +11,8 @@
 //!   `GitCli`, an evidence store in memory and the pinned binary;
 //! - [`egress`]: the real `boneli-egress` on a socket of its own, and
 //!   `RecordedEgress`, the `Egress` port over it (ADR-072, D8);
-//! - [`tally`]: `SocketTally`, the `Tally` port on Unix sockets (ADR-072,
-//!   D12);
+//! - [`tally`]: the socket directory of the rig's `UnixTally`, the runner's
+//!   `Tally` adapter (`boneli-tally-socket`, ADR-072 D12, ADR-112);
 //! - [`env_builder`]: the env builder's rig on the real adapters, run by
 //!   the live test with the real agent and by the sandbox target with a
 //!   scripted one (ADR-072, part 9);

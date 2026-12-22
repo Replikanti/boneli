@@ -1039,7 +1039,8 @@ workflow on both architectures, weekly and on every PR that touches
 `crates/boneli-shim/**` (the agent and
 replica pods run every exec under the shim, ADR-062),
 `crates/boneli-cases-toml/**`, the case and bench files of `boneli-app`
-and `boneli-domain` (ADR-100 D11) or
+and `boneli-domain` (ADR-100 D11), `crates/boneli-tally-socket/**` (the
+env builder's counted pods write to it, ADR-112) or
 `crates/boneli-acceptance/**` (the vitest rows skipped by name, as
 `replica::cal_diy` is), so a change to these or to the tests
 needs no run by hand; run them by hand
@@ -1164,9 +1165,9 @@ and an in-band
 single command and a preload that disarms the guard (J5 first), while
 the sound configuration on a repository with slow global hooks and a
 slow environment teardown must end `Ready`; every row prints P3's time; next to the
-test ports' contract suites `socket_tally_passes_contract` (every `cargo
-test`) and `egress_process_passes_contract` (needs
-`BONELI_EGRESS_BINARY`). Setup and what each line means:
+contract suites of the rig's production adapters, `boneli-tally-socket`'s
+`unix_tally_passes_contract` (every `cargo test`, ADR-112) and
+`egress_process_passes_contract` (needs `BONELI_EGRESS_BINARY`). Setup and what each line means:
 `docs/env-builder.md`.
 
 ```sh

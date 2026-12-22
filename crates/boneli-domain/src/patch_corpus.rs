@@ -687,6 +687,7 @@ mod tests {
             PatchViolation::BaseLinkMalformed { problem: p, .. } => {
                 vec!["base-link-malformed", problem(p)]
             }
+            PatchViolation::BaseLinksLeftOut { .. } => vec!["base-links-left-out"],
             PatchViolation::TooManyLines { .. } => vec!["too-many-lines"],
             PatchViolation::TooManyBytes { .. } => vec!["too-many-bytes"],
             PatchViolation::Forbidden { class: c, .. } => vec!["forbidden", class(c)],

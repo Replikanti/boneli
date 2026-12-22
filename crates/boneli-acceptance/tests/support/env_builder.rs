@@ -5,7 +5,8 @@
 //! `replica.toml` and `hidden/`, the one made from `fixtures/replica-jest`
 //! without its `replica.toml`, or a repository on GitHub at a pinned
 //! commit), the real `boneli-egress` per prepare ([`RecordedEgress`]), the
-//! tally on Unix sockets ([`SocketTally`]) and the build logs in `FsStore`.
+//! production tally on Unix sockets (`UnixTally` of `boneli-tally-socket`,
+//! ADR-112) and the build logs in `FsStore`.
 //!
 //! `claude_code.rs`'s `env_builder::fixture` runs it with the real
 //! `ClaudeCodeBuilder` on the real API, by hand; the sandbox target's
@@ -55,12 +56,13 @@ use boneli_replica_toml::artifact::ArtifactTimeouts;
 use boneli_replica_toml::{ArtifactFetch, DataAdapter, DataPlan, LoadPolicy, Parts, ReplicaPods};
 use boneli_sandbox_linux::{LinuxSandbox, SHIM_PATH};
 use boneli_store_fs::FsStore;
+use boneli_tally_socket::{UnixTally, UnixTallyConfig};
 use boneli_verifier_replica::outcome::failure_ended;
 use boneli_workspace::DEFAULT_MAX_NODES;
 
 use super::bench::classify::{CallLog, RecAgent, RecEgress, RecGit, RecReplica, RecTally};
 use super::egress::RecordedEgress;
-use super::tally::SocketTally;
+use super::tally::TallyDir;
 use super::{
     AGENT_CATALOGUE, BENCH_CATALOGUE, MapEvidence, NodeImage, Scratch, dial, environment,
     fixture_git, hex, host_git, platform,
@@ -357,10 +359,10 @@ impl EnvironmentAgent for Attempts<'_> {
     }
 }
 
-/// The rig's `SocketTally`, each closed session's record kept with the
+/// The rig's `UnixTally`, each closed session's record kept with the
 /// attempt it closed in.
 struct AttemptTally<'a> {
-    inner: &'a SocketTally,
+    inner: &'a UnixTally,
     attempt: &'a AtomicU32,
     closed: Mutex<Vec<(u32, TallyRecord)>>,
 }
@@ -947,7 +949,10 @@ pub struct Rig {
     pub evidence: MapEvidence,
     pub builds: FsStore,
     pub egress: RecordedEgress,
-    pub tally: SocketTally,
+    pub tally: UnixTally,
+    /// The directory of the tally's sockets, after the tally, which
+    /// removes its sockets when dropped.
+    pub tally_dir: TallyDir,
     pub clock: WallClock,
     pub ids: RandomIds,
     /// The build logs (the agent's proposals in them) and the egress
@@ -1011,7 +1016,12 @@ impl Rig {
         let private = Scratch::private(tag);
         let builds = FsStore::open(&private.path("builds")).expect("the build store");
         let egress = RecordedEgress::new(egress_binary, &scratch, &format!("{tag}-prep"));
-        let tally = SocketTally::new(scratch.path("tally"), &format!("{tag}-tally"));
+        let tally_dir = TallyDir::new(&scratch, &format!("{tag}-tally"));
+        // Needs Linux 6.16 (ADR-112, D1): both sandbox legs run 7.0.
+        let tally = UnixTally::new(UnixTallyConfig {
+            sockets: tally_dir.path(),
+        })
+        .unwrap_or_else(|e| panic!("the tally: {e}"));
         Rig {
             scratch,
             fixture,
@@ -1028,6 +1038,7 @@ impl Rig {
             builds,
             egress,
             tally,
+            tally_dir,
             clock: WallClock::new(),
             ids: RandomIds,
             private,

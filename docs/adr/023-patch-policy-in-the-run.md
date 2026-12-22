@@ -320,6 +320,15 @@ header has the same shape with `"version":2`.
     can have (ADR-013, D2 step 3), so about 4,095 fit in one line. A
     repository with more malformed links than that is refused for every
     fix anyway (ADR-018, D5); its append fails closed as above.
+    Superseded for the base links by #408: the policy names at most 32
+    `BaseLinkMalformed` (6 values each) and counts the rest in one
+    `BaseLinksLeftOut` (`{"kind":"BaseLinksLeftOut","count":n}`, 3
+    values, a count of 0 refused), so the base-link part is at most 195
+    values whatever the base, and a malformed verdict, which holds no
+    per-change family, is at most 17 + 36 per change + 195 values. The
+    file-limit bound (`MAX_PATCH_FILES`) covers the whole line. The log
+    stays at its version: no log written before holds the new kind, and
+    an older reader refuses it.
   A verdict over the bound is an `append` that fails: the request ends
   with `Err(Store)` and the log stays the accepted prefix, closed but not
   a recorded gate failure. That is why #32 must refuse a file limit above

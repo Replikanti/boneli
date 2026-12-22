@@ -78,6 +78,8 @@ fn least_config_has_the_defaults() {
             trust: None,
             claude_code: None,
             replica_user: DEFAULT_REPLICA_USER,
+            debug: None,
+            forge: None,
         }
     );
 }
@@ -703,6 +705,18 @@ fn every_key_is_documented() {
         "trust.sigstore.pin",
         "trust.github.initial_root",
         "trust.github.pin",
+        "debug.budget.cost_micro_usd",
+        "debug.budget.duration_ms",
+        "debug.patch.max_changed_files",
+        "debug.patch.max_changed_lines",
+        "debug.patch.max_changed_bytes",
+        "forge.github.client_id",
+        "forge.github.installation_id",
+        "forge.github.key_file",
+        "forge.github.repository",
+        "forge.github.commit_name",
+        "forge.github.commit_email",
+        "forge.github.base_branch",
     ] {
         assert!(docs.contains(&format!("| `{key}` |")), "{key}");
     }
@@ -1214,4 +1228,382 @@ fn replica_user_default_and_zero() {
         problems(&also("replica", "users = 1")),
         ["replica.users is no key this program knows"]
     );
+}
+
+/// `[debug]` with the budget alone, as the least a debug run needs.
+pub(crate) const DEBUG_KEYS: &str = "[debug.budget]\n\
+cost_micro_usd = 1000000\n\
+duration_ms = 9200000\n";
+
+/// [`LEAST`] with [`DEBUG_KEYS`] and `extra` lines in `[debug.patch]`
+/// (none when `extra` is `None`).
+fn debugged(budget: &str, patch: Option<&str>) -> String {
+    let mut text = format!("{LEAST}[debug]\n[debug.budget]\n{budget}\n");
+    if let Some(patch) = patch {
+        text.push_str(&format!("[debug.patch]\n{patch}\n"));
+    }
+    text
+}
+
+/// The budget lines of [`DEBUG_KEYS`].
+const BUDGET: &str = "cost_micro_usd = 1000000\nduration_ms = 9200000";
+
+/// The plan's edge cases: the file limit runs from 1 to the codec's bound
+/// of 324 (ADR-081 D5), the line and byte limits from 1 to
+/// 4,294,967,295; each absent one is the policy's default.
+#[test]
+fn patch_limits_keys() {
+    let limits = |patch: Option<&str>| {
+        load_text(&debugged(BUDGET, patch))
+            .debug
+            .expect("[debug]")
+            .patch_limits
+    };
+    assert_eq!(limits(None), PatchLimits::DEFAULT);
+    assert_eq!(limits(Some("")), PatchLimits::DEFAULT);
+    assert_eq!(PatchLimits::DEFAULT.max_changed_files.get(), 25);
+    assert_eq!(PatchLimits::DEFAULT.max_changed_lines.get(), 1_000);
+    assert_eq!(PatchLimits::DEFAULT.max_changed_bytes.get(), 42_000);
+
+    assert_eq!(MAX_PATCH_FILES, 324);
+    let files = limits(Some("max_changed_files = 324"));
+    assert_eq!(files.max_changed_files.get(), 324);
+    assert_eq!(
+        files.max_changed_lines,
+        PatchLimits::DEFAULT.max_changed_lines
+    );
+    assert_eq!(
+        files.max_changed_bytes,
+        PatchLimits::DEFAULT.max_changed_bytes
+    );
+    assert_eq!(
+        limits(Some("max_changed_files = 1"))
+            .max_changed_files
+            .get(),
+        1
+    );
+    for value in ["325", "0", "-1", "4294967296"] {
+        assert_eq!(
+            problems(&debugged(
+                BUDGET,
+                Some(&format!("max_changed_files = {value}"))
+            )),
+            ["debug.patch.max_changed_files must be an integer from 1 to 324"],
+            "{value}"
+        );
+    }
+
+    for key in ["max_changed_lines", "max_changed_bytes"] {
+        let max = limits(Some(&format!("{key} = 4294967295")));
+        let got = if key == "max_changed_lines" {
+            max.max_changed_lines
+        } else {
+            max.max_changed_bytes
+        };
+        assert_eq!(got.get(), u32::MAX, "{key}");
+        for value in ["0", "-1", "4294967296"] {
+            assert_eq!(
+                problems(&debugged(BUDGET, Some(&format!("{key} = {value}")))),
+                [format!(
+                    "debug.patch.{key} must be an integer from 1 to 4294967295"
+                )],
+                "{key} = {value}"
+            );
+        }
+    }
+    let all = limits(Some(
+        "max_changed_files = 26\nmax_changed_lines = 2\nmax_changed_bytes = 3",
+    ));
+    assert_eq!(
+        (
+            all.max_changed_files.get(),
+            all.max_changed_lines.get(),
+            all.max_changed_bytes.get()
+        ),
+        (26, 2, 3)
+    );
+    assert_eq!(
+        problems(&debugged(BUDGET, Some("max_changed_files = \"25\""))),
+        ["debug.patch.max_changed_files must be an integer, it is a string"]
+    );
+}
+
+/// The plan's edge cases: both budget keys are required, at least 1, and
+/// have no default (#338, decision 3); the largest TOML integer passes.
+#[test]
+fn budget_keys() {
+    let budget = |lines: &str| {
+        load_text(&debugged(lines, None))
+            .debug
+            .expect("[debug]")
+            .budget
+    };
+    assert_eq!(
+        budget(BUDGET),
+        Budget {
+            cost_micro_usd: 1_000_000,
+            duration_ms: 9_200_000
+        }
+    );
+    assert_eq!(
+        budget("cost_micro_usd = 1\nduration_ms = 1"),
+        Budget {
+            cost_micro_usd: 1,
+            duration_ms: 1
+        }
+    );
+    let max = "cost_micro_usd = 9223372036854775807\nduration_ms = 9223372036854775807";
+    assert_eq!(
+        budget(max),
+        Budget {
+            cost_micro_usd: 9_223_372_036_854_775_807,
+            duration_ms: 9_223_372_036_854_775_807
+        }
+    );
+    // `[debug]` may be left implicit by its subtable.
+    assert_eq!(
+        load_text(&debugged(BUDGET, None)).debug,
+        load_text(&format!("{LEAST}{DEBUG_KEYS}")).debug
+    );
+
+    for key in ["cost_micro_usd", "duration_ms"] {
+        let other = if key == "cost_micro_usd" {
+            "duration_ms = 1"
+        } else {
+            "cost_micro_usd = 1"
+        };
+        assert_eq!(
+            problems(&debugged(other, None)),
+            [format!("debug.budget.{key} is missing")],
+            "{key}"
+        );
+        for value in ["0", "-1", "-9223372036854775808"] {
+            assert_eq!(
+                problems(&debugged(&format!("{other}\n{key} = {value}"), None)),
+                [format!(
+                    "debug.budget.{key} must be an integer from 1 to 9223372036854775807"
+                )],
+                "{key} = {value}"
+            );
+        }
+        assert_eq!(
+            problems(&debugged(&format!("{other}\n{key} = \"1\""), None)),
+            [format!(
+                "debug.budget.{key} must be an integer, it is a string"
+            )],
+            "{key}"
+        );
+        // ADR-011's TOML has no floats: the parser refuses the file and
+        // says where, before any key is read.
+        let float = problems(&debugged(&format!("{other}\n{key} = 1.5"), None));
+        assert_eq!(float.len(), 1, "{float:?}");
+        assert!(
+            float[0].starts_with("it is no TOML this program reads"),
+            "{float:?}"
+        );
+    }
+    // A `[debug]` without its budget names both keys.
+    assert_eq!(
+        problems(&format!("{LEAST}[debug]\n")),
+        [
+            "debug.budget.cost_micro_usd is missing",
+            "debug.budget.duration_ms is missing"
+        ]
+    );
+    // Without `[debug]` nothing is read and nothing is missing.
+    assert_eq!(load_text(LEAST).debug, None);
+}
+
+/// Every key of `[forge.github]`, as the forge's live test repository
+/// would be configured.
+pub(crate) const FORGE_KEYS: &str = "client_id = \"Iv23liExample0000000\"\n\
+installation_id = 12345678\n\
+key_file = \"/etc/boneli/app.pem\"\n\
+repository = \"owner/name\"\n\
+commit_name = \"boneli\"\n\
+commit_email = \"boneli@example.com\"\n";
+
+/// The plan's edge cases: every key of `[forge.github]` goes through the
+/// forge's own constructor, and every problem is named by its key, all
+/// at once, never with its value.
+#[test]
+fn forge_keys() {
+    let forged = |keys: &str| format!("{LEAST}[forge.github]\n{keys}");
+    let forge = load_text(&forged(FORGE_KEYS))
+        .forge
+        .expect("[forge.github]");
+    assert_eq!(
+        forge.client_id,
+        ClientId::parse("Iv23liExample0000000").expect("an id")
+    );
+    assert_eq!(forge.installation_id.get(), 12_345_678);
+    assert_eq!(forge.key_file, Path::new("/etc/boneli/app.pem"));
+    assert_eq!(
+        forge.repository,
+        GitHubRepository::parse("owner/name").expect("a repository")
+    );
+    assert_eq!(forge.commit_name, "boneli");
+    assert_eq!(forge.commit_email, "boneli@example.com");
+    assert_eq!(forge.base_branch, None);
+    let branch = load_text(&forged(&format!(
+        "{FORGE_KEYS}base_branch = \"boneli/live\""
+    )));
+    assert_eq!(
+        branch.forge.expect("[forge.github]").base_branch.as_deref(),
+        Some("boneli/live")
+    );
+    // Without `[forge.github]`, or with an empty `[forge]`, no forge.
+    assert_eq!(load_text(LEAST).forge, None);
+    assert_eq!(load_text(&format!("{LEAST}[forge]\n")).forge, None);
+
+    // Each key required, named when missing.
+    for key in [
+        "client_id",
+        "installation_id",
+        "key_file",
+        "repository",
+        "commit_name",
+        "commit_email",
+    ] {
+        let kept: String = FORGE_KEYS
+            .lines()
+            .filter(|l| !l.starts_with(key))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(
+            problems(&forged(&kept)),
+            [format!("forge.github.{key} is missing")],
+            "{key}"
+        );
+    }
+
+    let replaced = |key: &str, value: &str| {
+        let line = FORGE_KEYS
+            .lines()
+            .find(|l| l.starts_with(key))
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let keys = if line.is_empty() {
+            format!("{FORGE_KEYS}{key} = {value}\n")
+        } else {
+            FORGE_KEYS.replace(&line, &format!("{key} = {value}"))
+        };
+        problems(&forged(&keys))
+    };
+    let one = |key: &str, value: &str, want: &str| {
+        let got = replaced(key, value);
+        assert_eq!(got.len(), 1, "{key} = {value}: {got:?}");
+        assert!(
+            got[0].starts_with(&format!("forge.github.{key} {want}")),
+            "{key} = {value}: {got:?}"
+        );
+    };
+    one("installation_id", "0", "must be an integer from 1 to");
+    one("installation_id", "-1", "must be an integer from 1 to");
+    one(
+        "installation_id",
+        "\"1\"",
+        "must be an integer, it is a string",
+    );
+    one("client_id", "\"\"", "must be");
+    one("client_id", "\"Iv23 li\"", "must be");
+    one("client_id", &format!("\"{}\"", "a".repeat(65)), "must be");
+    for repository in ["owner", "owner/name/x", "-owner/x", "owner/", "own er/x"] {
+        one("repository", &format!("\"{repository}\""), "must be");
+    }
+    one("key_file", "\"app.pem\"", "must be an absolute path");
+    one("key_file", "\"~/app.pem\"", "must be an absolute path");
+    one("commit_name", "\"bo\\neli\"", "must be");
+    one("commit_name", "\"bo<neli\"", "must be");
+    one("commit_name", "\" \"", "must be");
+    one("commit_email", "\"bo>neli@example.com\"", "must be");
+    one("commit_email", "\"boneli\"", "must be");
+    for branch in ["a b", "a~1", ""] {
+        one(
+            "base_branch",
+            &format!("\"{branch}\""),
+            "must be a branch name git accepts",
+        );
+    }
+
+    // All of them in one file: each named, none echoed.
+    let all = "client_id = \"Iv23 li\"\n\
+installation_id = 0\n\
+key_file = \"app.pem\"\n\
+repository = \"own er/x\"\n\
+commit_name = \"bo<neli\"\n\
+commit_email = \"bo>neli@example.com\"\n\
+base_branch = \"a~1\"\n";
+    let got = problems(&forged(all));
+    let keys: Vec<_> = got
+        .iter()
+        .map(|p| p.split(' ').next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "forge.github.client_id",
+            "forge.github.installation_id",
+            "forge.github.key_file",
+            "forge.github.repository",
+            "forge.github.commit_name",
+            "forge.github.commit_email",
+            "forge.github.base_branch",
+        ],
+        "{got:?}"
+    );
+    for value in ["Iv23 li", "own er", "bo<neli", "bo>neli", "a~1"] {
+        assert!(got.iter().all(|p| !p.contains(value)), "{value}: {got:?}");
+    }
+}
+
+/// The plan's edge cases: another forge, and a key of `[debug]` or
+/// `[debug.patch]` this version does not have, are each named.
+#[test]
+fn unknown_debug_and_forge_keys() {
+    for (text, want) in [
+        (
+            format!("{LEAST}[forge.gitlab]\nurl = \"x\"\n"),
+            "forge.gitlab",
+        ),
+        (format!("{LEAST}[forge]\ngithub2 = 1\n"), "forge.github2"),
+        (
+            format!("{LEAST}[forge.github]\n{FORGE_KEYS}app_id = 1\n"),
+            "forge.github.app_id",
+        ),
+        (
+            format!("{LEAST}[debug]\nbudget_usd = 1\n{DEBUG_KEYS}"),
+            "debug.budget_usd",
+        ),
+        (
+            debugged(BUDGET, Some("max_files = 1")),
+            "debug.patch.max_files",
+        ),
+        (
+            debugged(&format!("{BUDGET}\ncost_usd = 1"), None),
+            "debug.budget.cost_usd",
+        ),
+    ] {
+        assert_eq!(
+            problems(&text),
+            [format!("{want} is no key this program knows")],
+            "{text}"
+        );
+    }
+    for (text, want) in [
+        (
+            format!("debug = 1\n{LEAST}"),
+            "debug must be a table, it is an integer",
+        ),
+        (
+            format!("forge = 1\n{LEAST}"),
+            "forge must be a table, it is an integer",
+        ),
+        (
+            format!("{LEAST}[forge]\ngithub = 1\n"),
+            "forge.github must be a table, it is an integer",
+        ),
+    ] {
+        assert_eq!(problems(&text), [want], "{text}");
+    }
 }

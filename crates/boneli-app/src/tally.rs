@@ -10,8 +10,7 @@
 //! a retry or an execution in a copy of the workspace adds lines, and the
 //! builder refuses a run in which a case reported more than once (D12).
 //! The broker answers nothing and never passes a descriptor (ADR-050,
-//! D5). The production adapter belongs to the runner (#32), as the
-//! egress proxy's does.
+//! D5). The production adapter is `boneli-tally-socket` (ADR-112, D1).
 
 use alloc::string::String;
 use alloc::vec::Vec;

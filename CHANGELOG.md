@@ -3681,12 +3681,59 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   previous-run check of `DebugTicket` on its own, so a composition root
   can refuse `--previous` before it makes anything;
   `boneli_store_fs::MAX_PATCH_FILES` (324) is the most changed files a
-  patch verdict can name and still fit one log line by its violations per
-  change (a base with many malformed links can still make the line too
-  long, which fails the run closed on a store error).
+  patch verdict can name and still fit one log line, the whole verdict
+  line included: the patch policy names at most `MAX_NAMED_VIOLATIONS`
+  (32, now `boneli_domain::MAX_NAMED_VIOLATIONS`) `BaseLinkMalformed` and
+  counts the rest in one new violation `BaseLinksLeftOut { count }`
+  (`{"kind":"BaseLinksLeftOut","count":n}` in the run log, still version
+  6; a count of 0 is refused), so a base with 10,921 backslash-named links
+  and a one-file fix gives a verdict the store appends instead of a store
+  error (#408, ADR-013 D2 step 3 amended).
+- The configuration of `boneli debug` (#338 part 2, ADR-114 proposed):
+  `[debug.budget]` with `cost_micro_usd` and `duration_ms`, both
+  required, at least 1 and with no default; `[debug.patch]` with
+  `max_changed_files` (default 25, at most `MAX_PATCH_FILES`, 324),
+  `max_changed_lines` (default 1,000) and `max_changed_bytes` (default
+  42,000), the patch policy's own defaults; `[forge.github]` with
+  `client_id`, `installation_id`, `key_file`, `repository`,
+  `commit_name`, `commit_email` and an optional `base_branch`, each
+  through the forge's own rule, every problem named by its key and never
+  echoed. `boneli check` reads and parses the App key of
+  `[forge.github]` under the rules of secret files and asks GitHub for
+  nothing; a refused key is a `config.error` naming
+  `forge.github.key_file`. `docs/cli.md` and `docs/forge-github.md`,
+  "The CLI's keys".
+- `boneli-tally-socket` (ADR-112 D1, proposed; #339 part 1): `UnixTally`,
+  the production adapter of the `Tally` port. One socket `t<n>.sock` and
+  one reading thread per session in a private directory the runner
+  names (paths up to 107 bytes, an existing path refused and left as it
+  was); out-of-band bytes read in line; passed descriptors refused by
+  the session's socket from before its `bind` (`SO_PASSRIGHTS` 0), so
+  every connection inherits the setting and a lingering TCP socket a pod
+  passes cannot hold the reader, and a read that carries one all the
+  same marks the record. The adapter needs Linux 6.16 for that option:
+  `UnixTally::new` refuses on an older kernel with
+  `HostError::NoPassRights`, and an `open` that cannot set it fails
+  naming `REQUIRED_KERNEL`; the sandbox's floor stays 6.1. D12's line
+  and connection bounds; caps of 16,777,216 bytes and 4,160 accepted
+  connections per session, past which every connection and the listener
+  close and the record is incomplete; `close` bounded at 5,000 +
+  1,000 ms, after which the record is the lines read so far, marked
+  incomplete; nothing ever written to a connection.
+  The `Tally` contract suite and nineteen adapter tests run in every
+  `cargo test` (on a kernel before 6.16 the ones that need a running
+  adapter say so and pass). `boneli_sys::init` gains
+  `refuse_descriptors`, `listen_refusing_descriptors` and
+  `receive_no_control`, and `send_out_of_band`
+  and `send_with_descriptor` behind `test-seam`.
 
 ### Changed
 
+- `boneli-acceptance` (#339 part 1): the env builder's rig counts on
+  `UnixTally` of `boneli-tally-socket`; the test adapter `SocketTally` is
+  removed, and `support/tally.rs` keeps only the rig's socket directory.
+  `oci-acceptance` runs on every PR that touches
+  `crates/boneli-tally-socket/**`.
 - `[base] upstream` (ADR-100 D2, #16 part 5): the owner may hold `.`
   (not at either end), as GitLab groups and Gitea or Forgejo owners may,
   and an owner holding one of the leak scan's forge hosts in any ASCII

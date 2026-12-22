@@ -3,12 +3,15 @@
 //! opened: it has one user at a time (ADR-012), and a check must not fail
 //! because a run is under way. Its root is held to the rules only. The
 //! playbooks, where `[agent.claude_code]` names them, are loaded and
-//! logged by id and version (ADR-099).
+//! logged by id and version (ADR-099). The GitHub App key, where
+//! `[forge.github]` names it, is read and parsed, with no network call
+//! (ADR-114, D1).
 
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
+use boneli_forge_github::App;
 use boneli_private_dir::{check_ancestor_dirs, prepare_root};
 use boneli_sys::fs::check_dir_writable;
 
@@ -47,6 +50,25 @@ fn with(path: &Path, adapters: &[Adapter], out: &mut dyn Write, log: &Log) -> u8
                 }
                 return EXIT_CONFIG;
             }
+        }
+    }
+    // The App key, before anything is made: a key a debug run would
+    // refuse (a mode of 0644, a symlink, no key) is found here and not at
+    // the start of a paid run. Opening the App reads and parses the key
+    // and nothing else; no token is asked for (ADR-114, D1).
+    if let Some(forge) = &config.forge {
+        let opened = App::open(
+            forge.client_id.clone(),
+            forge.installation_id,
+            &forge.key_file,
+        );
+        if let Err(e) = opened {
+            let fields = [
+                ("file", log::path(path)),
+                ("error", format!("forge.github.key_file {e}").into()),
+            ];
+            log.event(Level::Error, "config.error", fields);
+            return EXIT_CONFIG;
         }
     }
     let started = check_store_root(&config.store_root)
@@ -339,6 +361,86 @@ mod tests {
         assert_eq!(text(&objects[0], "event"), "playbooks.error");
         assert!(text(&objects[0], "error").contains("fix"), "{objects:?}");
         assert!(!scratch.path().join("w").exists());
+    }
+
+    /// The plan's edge cases: with `[forge.github]`, `check` reads the App
+    /// key under the rules of secret files (ADR-106, D4) and refuses one
+    /// it cannot use as a `config.error` naming `forge.github.key_file`,
+    /// before anything is made. The key is the forge crate's test key,
+    /// which protects nothing. No dial is made: nothing in `check` holds a
+    /// `Dial`, and the run gets as far as the sandbox it builds.
+    #[test]
+    fn check_reads_the_forge_key() {
+        let pem = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../boneli-forge-github/tests/data/test-only-rsa-2048.key");
+        let pem = fs::read(pem).expect("the forge crate's test key");
+        type Make = fn(&Path, &[u8]) -> PathBuf;
+        let cases: [(&str, Make, Option<&str>); 6] = [
+            ("0600", |d, k| key(d, k, 0o600), None),
+            ("0400", |d, k| key(d, k, 0o400), None),
+            ("0644", |d, k| key(d, k, 0o644), Some("mode")),
+            ("0700", |d, k| key(d, k, 0o700), Some("mode")),
+            (
+                "a symlink",
+                |d, k| {
+                    let target = key(d, k, 0o600);
+                    symlink(&target, d.join("link.pem")).expect("symlink");
+                    d.join("link.pem")
+                },
+                Some("symlink"),
+            ),
+            (
+                "no key",
+                |d, _| key(d, b"this file holds no PEM section\n", 0o600),
+                Some("no usable key"),
+            ),
+        ];
+        for (case, make, refused) in cases {
+            let scratch = Scratch::new();
+            let keys = scratch.path().join("keys");
+            fs::create_dir(&keys).expect("mkdir");
+            let file = make(&keys, &pem);
+            let extra = format!(
+                "[forge.github]\n{}",
+                crate::config::tests::FORGE_KEYS.replace(
+                    "key_file = \"/etc/boneli/app.pem\"",
+                    &format!("key_file = \"{}\"", file.display())
+                )
+            );
+            let (code, lines) = check_with(&scratch, &scratch.path().join("s"), &extra);
+            let objects = lines.objects();
+            match refused {
+                None => {
+                    assert_eq!(code, EXIT_OK, "{case}: {objects:?}");
+                    assert!(
+                        objects.iter().all(|o| text(o, "event") != "config.error"),
+                        "{case}: {objects:?}"
+                    );
+                }
+                Some(want) => {
+                    assert_eq!(code, EXIT_CONFIG, "{case}");
+                    assert_eq!(objects.len(), 1, "{case}: {objects:?}");
+                    assert_eq!(text(&objects[0], "event"), "config.error", "{case}");
+                    let error = text(&objects[0], "error");
+                    assert!(
+                        error.starts_with("forge.github.key_file "),
+                        "{case}: {error}"
+                    );
+                    assert!(error.contains(want), "{case}: {error}");
+                    assert!(!error.contains("BEGIN"), "{case}: {error}");
+                    // Refused before anything is made.
+                    assert!(!scratch.path().join("w").exists(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// `bytes` as `keys/app.pem` of `mode`.
+    fn key(keys: &Path, bytes: &[u8], mode: u32) -> PathBuf {
+        let path = keys.join("app.pem");
+        fs::write(&path, bytes).expect("write");
+        chmod(&path, mode);
+        path
     }
 
     /// A store another process holds passes, and is left as it is.
