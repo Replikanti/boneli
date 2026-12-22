@@ -206,8 +206,8 @@
    "state": "implementing",
    "owner": "0080c58f",
    "pr": 311,
-   "note": "v1 frozen (operator 12-22); next: salt to boneli-cloud, draw, preflight, 18 rows",
-   "updated_at": "2026-12-22T13:57:17+00:00",
+   "note": "draw done 12-22 (18 rows, preflight ok, boneli-cloud#22); 18 drawn rows running with v1",
+   "updated_at": "2026-12-22T18:21:20+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T09:37:06+00:00",
-   "issue": 424,
-   "from": "ready",
-   "to": "claimed",
-   "by": "75e0ffa0",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-22T09:44:43+00:00",
    "issue": 417,
    "from": "claimed",
@@ -4804,6 +4796,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #430 open"
+  },
+  {
+   "at": "2026-12-22T18:21:20+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "0080c58f",
+   "note": "draw done 12-22 (18 rows, preflight ok, boneli-cloud#22); 18 drawn rows running with v1"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T18:17:07+00:00",
+ "updated_at": "2026-12-22T18:21:20+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
