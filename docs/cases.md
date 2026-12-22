@@ -391,12 +391,14 @@ the rule reads it, the rule walks the whole case again, up to 50 times
 repository's own background gc, and a repository over git's `gc.auto`
 (6,700 loose objects) starts one after a push, so a case built right
 after another case pushed into the same repository meets it. A link that
-stays dangling is still refused, after about 5 s. A case refused because
-its folders kept vanishing that long pushed nothing and builds on the
-next run (see "Repeat runs"). In this repository's git directory a ref
-folder that another git process removes while the rule reads it is taken
-as gone, so branches created and deleted by parallel sessions refuse no
-case.
+stays dangling is still refused, after all 50 walks: 4.9 s of pauses plus
+the walks, which add little in a small repository, brought one of 20,100
+folders to 42.7 s (measured), and take minutes near the 100,000
+(derived). A case refused because its folders kept vanishing that long
+pushed nothing and builds on the next run (see "Repeat runs"). In this
+repository's git directory a ref folder that another git process removes
+while the rule reads it is taken as gone, so branches created and deleted
+by parallel sessions refuse no case.
 The build reads each case once: the repository rule and `BuildCase`
 judge the same bytes, so a `case.toml` rewritten while an earlier case
 builds is not built from a repository no rule saw. The repository must hold the

@@ -583,7 +583,8 @@ impl From<Failed> for Unreadable {
 }
 
 /// The steps of the case-side walk that [`repository_rule_watched`]
-/// reports, each just before its system call.
+/// reports, each just before its system call, and the pause between two
+/// walks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkStep {
     /// The `stat` of a walk root, a git or common directory.
@@ -598,6 +599,9 @@ pub enum WalkStep {
     PackedRefs,
     /// The `stat` of a file the case links to, after the walk.
     Linked,
+    /// Between two walks: an entry vanished under the last one, and the
+    /// pause comes next. The path is the case's git directory.
+    Pause,
 }
 
 /// Told each [`WalkStep`] and the path it reads.
@@ -769,30 +773,59 @@ fn packed_refs(dir: &Path, at: Watch<'_>) -> Result<Option<PathBuf>, Failed> {
     }
 }
 
-/// How often the case's side is walked before a case whose entries keep
-/// vanishing is refused, with [`WALK_PAUSE`] between two walks (ADR-117,
-/// D3). A stand-in for the walk run against the post-push gc of a bare
-/// case with 12,000 loose objects failed for at most 0.104 s without a
-/// break; the 49 pauses are 4.9 s, about 47 times that. A link that stays
-/// dangling takes as long to be refused.
+/// How often the case is walked before one whose entries keep vanishing
+/// is refused, with [`WALK_PAUSE`] between two walks (ADR-117, D3). A
+/// stand-in for the walk run against the post-push gc of a bare case with
+/// 12,000 loose objects failed for at most 0.104 s without a break; the
+/// 49 pauses are 4.9 s, about 47 times that. The bound counts walks, not
+/// time: a link that stays dangling is refused after the pauses and the
+/// 50 walks, which take long in a case with many folders.
 pub const WALK_ATTEMPTS: u32 = 50;
 
-/// The pause after a walk an entry vanished under (ADR-117, D3).
+/// The pause after a walk an entry vanished under (ADR-117, D3). It, not
+/// the count, outlasts the gc: 50 walks of a small case take milliseconds.
 const WALK_PAUSE: Duration = Duration::from_millis(100);
 
 /// Whether a push to the case's git directories `case_git` could write
-/// into this repository's (ADR-113): this repository's side is read once,
-/// the case's side is judged by [`case_shares`], and judged again from
-/// its roots, at most [`WALK_ATTEMPTS`] times, when an entry vanished
-/// under the walk: the case's own gc removes folders after a push
-/// (ADR-117). So the answer always comes from one whole strict walk of
-/// the case; when none ended, or anything else cannot be read, it is
+/// into this repository's (ADR-113): judged by [`walk_shares`], and judged
+/// again from the start, at most [`WALK_ATTEMPTS`] times, when an entry of
+/// the case vanished under the walk: the case's own gc removes folders
+/// after a push (ADR-117). So the answer always comes from one whole
+/// strict walk of the case, compared with this repository as read just
+/// before it; when no walk ended, or anything else cannot be read, it is
 /// [`Unreadable`].
 fn shares_write_path(
     case_git: &[PathBuf],
     outside: &Outside,
     at: Watch<'_>,
 ) -> Result<bool, Unreadable> {
+    for attempt in 1..=WALK_ATTEMPTS {
+        match walk_shares(case_git, outside, at) {
+            Ok(shares) => return Ok(shares),
+            Err(Failed::Unreadable) => return Err(Unreadable),
+            Err(Failed::Vanished) if attempt < WALK_ATTEMPTS => {
+                at(WalkStep::Pause, &case_git[0]);
+                std::thread::sleep(WALK_PAUSE);
+            }
+            Err(Failed::Vanished) => {}
+        }
+    }
+    Err(Unreadable)
+}
+
+/// One attempt of [`shares_write_path`]: this repository's git
+/// directories are read, then the case's git directories `case_git`.
+/// Whether a directory of the case's is one of this repository's, by
+/// device and inode, or resolves beneath one of them by its path; or a
+/// file the case links to, or its `packed-refs`, lies beneath one of
+/// them, or is this repository's `packed-refs` by device and inode (a
+/// bind mount of the file). Paths are judged by their ancestors, so what
+/// was made here after this repository was read counts too, also in a
+/// store outside its git directories that they link to (ADR-117, D1).
+/// Nothing of an earlier attempt is used: what it saw may be gone, a
+/// directory it recorded would not be listed again, and this repository
+/// may have changed since.
+fn walk_shares(case_git: &[PathBuf], outside: &Outside, at: Watch<'_>) -> Result<bool, Failed> {
     let this = this_write_paths(&outside.git_dirs)?;
     let mut this_files = Vec::new();
     for dir in &outside.git_dirs {
@@ -800,35 +833,12 @@ fn shares_write_path(
             this_files.push(identity(&meta));
         }
     }
-    for attempt in 1..=WALK_ATTEMPTS {
-        match case_shares(case_git, outside, &this, &this_files, at) {
-            Ok(shares) => return Ok(shares),
-            Err(Failed::Unreadable) => return Err(Unreadable),
-            Err(Failed::Vanished) if attempt < WALK_ATTEMPTS => std::thread::sleep(WALK_PAUSE),
-            Err(Failed::Vanished) => {}
-        }
-    }
-    Err(Unreadable)
-}
-
-/// One walk of the case's git directories `case_git`, judged against
-/// this repository's directories `this` and `packed-refs` identities
-/// `this_files`: whether a directory of the case's git
-/// directories is a directory of this
-/// repository's git directories, by device and inode, or resolves beneath
-/// one of them by its path; or a file the case links to beneath them, or
-/// its `packed-refs`, lies in one of this repository's directories or beneath
-/// one of this repository's git directories, or is this repository's
-/// `packed-refs` by device and inode (a bind mount of the file). Nothing
-/// of an earlier walk is used: what it saw may be gone, and a directory
-/// it recorded would not be listed again (ADR-117, D1).
-fn case_shares(
-    case_git: &[PathBuf],
-    outside: &Outside,
-    this: &WritePaths,
-    this_files: &[(u64, u64)],
-    at: Watch<'_>,
-) -> Result<bool, Failed> {
+    let beneath_this = |path: &Path| {
+        within_by_identity(path, &outside.git_dirs)
+            || path
+                .ancestors()
+                .any(|dir| fs::metadata(dir).is_ok_and(|m| this.dirs.contains(&identity(&m))))
+    };
     let mut case = case_write_paths(case_git, case_git.get(1).map(PathBuf::as_path), at)?;
     for dir in case_git {
         if let Some(file) = packed_refs(dir, at)? {
@@ -836,23 +846,14 @@ fn case_shares(
         }
     }
     if case.dirs.intersection(&this.dirs).next().is_some()
-        || case
-            .resolved
-            .iter()
-            .any(|dir| within_by_identity(dir, &outside.git_dirs))
+        || case.resolved.iter().any(|dir| beneath_this(dir))
     {
         return Ok(true);
     }
     for file in &case.linked {
         at(WalkStep::Linked, file);
         let meta = fs::metadata(file)?;
-        if this_files.contains(&identity(&meta))
-            || within_by_identity(file, &outside.git_dirs)
-            || file
-                .ancestors()
-                .skip(1)
-                .any(|dir| fs::metadata(dir).is_ok_and(|m| this.dirs.contains(&identity(&m))))
-        {
+        if this_files.contains(&identity(&meta)) || beneath_this(file) {
             return Ok(true);
         }
     }
@@ -875,10 +876,13 @@ fn case_shares(
 /// `packed-refs` lies in one
 /// ([`shares_write_path`], ADR-113), and its configuration names no ref
 /// store elsewhere ([`ref_storage_moved`], D6); what cannot be read
-/// there is refused, after the case's side was walked again for up to
-/// about 5 s when an entry vanished under the walk, as one does while
-/// the case's own gc runs (ADR-117). `info/alternates` is not compared: a
-/// push only reads through it (ADR-113, D2).
+/// there is refused. When an entry vanished under the walk, as one does
+/// while the case's own gc runs, it is refused only after
+/// [`WALK_ATTEMPTS`] walks (ADR-117): 4.9 s of pauses plus the walks,
+/// which add little in a small case, brought one of 20,100 folders to
+/// 42.7 s (measured in review run 1 of PR #426) and take minutes in one
+/// near [`MAX_WALKED_DIRS`] (derived). `info/alternates` is not compared:
+/// a push only reads through it (ADR-113, D2).
 pub fn repository_rule(url: &RepoUrl, outside: &Outside) -> Result<PathBuf, RepoRule> {
     repository_rule_watched(url, outside, &mut |_, _| {})
 }

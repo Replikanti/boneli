@@ -5242,11 +5242,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ref folder removed while it is read is taken as gone.
   `info/alternates` stays allowed: a push through it changes nothing in
   this repository (pinned by a test).
-- The case repository rule walks the case again from its roots when an
-  entry vanishes under the walk (ADR-117, amends ADR-113 D4, #417), at
-  most 50 times 100 ms apart: the case repository's own background gc,
+- The case repository rule reads this repository and walks the case again
+  from its roots when an entry of the case vanishes under the walk
+  (ADR-117, amends ADR-113 D4, #417), at most 50 times 100 ms apart: the case repository's own background gc,
   which a push starts, made it refuse a legitimate case as
   `GitDirUnreadable` (68 of 27,529 rule calls in the 20 s after a push,
-  none of 26,976 now). A vanished entry is never taken as gone, since a
+  none of 6,617 now). A vanished entry is never taken as gone, since a
   push writes through a dangling link and a renamed folder lives on; a
-  link that stays dangling is refused after about 5 s.
+  link that stays dangling is refused after all 50 walks, 4.9 s of pauses
+  plus the walks. A folder the case links to is now judged by its
+  ancestors against every directory of this repository, so one made here
+  during the rule, in a store its `refs` or `logs` link to, is refused.
