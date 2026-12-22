@@ -3345,7 +3345,7 @@
    "title": "Gates: links the checkout does not hold (sealed dependency folders, links the open adds) can lead a base link back unseen",
    "epic": null,
    "order": 131,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "6a2379c6",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3354,7 +3354,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-22T16:49:31+00:00",
+   "updated_at": "2026-12-22T22:44:58+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T10:10:52+00:00",
-   "issue": 15,
-   "from": "pr-review",
-   "to": "plan-review",
-   "by": "0080c58f",
-   "note": "rows 1-2 rerun counted: Cal.diy exhausted.baseline (fail), Documenso question (pass); checkpoint STOP playbook v0 vs later"
-  },
-  {
    "at": "2026-12-22T10:48:25+00:00",
    "issue": 15,
    "from": "plan-review",
@@ -4804,6 +4796,14 @@
    "to": "stopped",
    "by": "3199736c",
    "note": "RESCOPE: approved plan predates #431, which moved the rule to crates/boneli-git-cli/src/case_repository.rs; plan needs an update, size medium, reviewer required"
+  },
+  {
+   "at": "2026-12-22T22:44:58+00:00",
+   "issue": 321,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "6a2379c6",
+   "note": null
   }
  ],
  "open": [
@@ -4834,7 +4834,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T22:31:53+00:00",
+ "updated_at": "2026-12-22T22:44:58+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
