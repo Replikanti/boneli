@@ -3,7 +3,8 @@
 - Status: accepted (2026-12-22, on the churn probe below)
 - Date: 2026-12-22
 
-Amends ADR-113: D4 (what cannot be read on the case's side is refused).
+Amends ADR-113: D4 (what cannot be read on the case's side is refused)
+and D1 (a folder a case link resolves to is judged by its ancestors too).
 
 ## Context
 
@@ -116,8 +117,9 @@ stretch of failures was 0.047 to 0.104 s. 4.9 s is about 47 times the
 longest. The most walks one call needed in the probe below was 4.
 
 The pause is what outlasts the gc, not the count: 50 walks with no pause
-took 4.8 ms on a small case whose dangling link the walk meets early
-(measured by review run 1 of PR #426), less than the shortest stretch. A
+took 4.8 ms on a case where the walk meets the dangling link early
+(measured by review run 1 of PR #426 on the case of 20,100 folders
+below), less than the shortest stretch. A
 test therefore asserts that the 49 pauses passed
 (`case_repository_vanishing_for_good_stays_refused`). At a much lower
 bound (2 walks with this pause) one stretch as long as the longest
@@ -203,7 +205,9 @@ so no walk can tell. That is a name renamed while its parent is being
 listed, which the listing may leave out (POSIX leaves this open for
 `readdir`), and a folder moved from a parent not listed yet into one
 already listed. Both need someone moving folders in the case's git
-directories during the rule.
+directories during the rule. In the same way, a link made in this
+repository's git directories after they were read for a walk, to a store
+not reached before, is not seen by that walk.
 
 ## Alternatives considered
 
