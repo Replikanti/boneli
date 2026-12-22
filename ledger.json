@@ -4335,16 +4335,16 @@
    "title": "Case repository rule: take a case-side entry that vanished during the walk as gone",
    "epic": null,
    "order": 171,
-   "state": "stopped",
-   "owner": "6d7e720f",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": null,
-   "note": "Blocked by #407: the rule to change exists only in open PR #411, not on main. Start after it merges.",
-   "updated_at": "2026-12-22T00:56:12+00:00",
+   "note": "waits for #407 (PR #411)",
+   "updated_at": "2026-12-22T00:58:03+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -4358,22 +4358,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-21T00:51:44+00:00",
-   "issue": 338,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "827ff39a",
-   "note": null
-  },
-  {
-   "at": "2026-12-21T00:58:33+00:00",
-   "issue": 373,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #405 open"
-  },
   {
    "at": "2026-12-21T00:58:37+00:00",
    "issue": 338,
@@ -4757,6 +4741,22 @@
    "to": "stopped",
    "by": "3e84f3c1",
    "note": "blocked by #407: PR #411 (ADR-113 and the same code in support/case.rs) is not merged; issue has no Depends on line"
+  },
+  {
+   "at": "2026-12-22T00:58:03+00:00",
+   "issue": 417,
+   "from": "stopped",
+   "to": "ready",
+   "by": "6d7e720f",
+   "note": "waits for #407 (PR #411)"
+  },
+  {
+   "at": "2026-12-22T00:58:03+00:00",
+   "issue": 417,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4793,7 +4793,7 @@
   418
  ],
  "xopen": [],
- "updated_at": "2026-12-22T00:57:58+00:00",
+ "updated_at": "2026-12-22T00:58:03+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
