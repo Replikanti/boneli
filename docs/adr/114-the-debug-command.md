@@ -1,6 +1,6 @@
 # ADR-114: The debug command
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-21
 
 #338. `boneli debug` runs one ticket end to end on a replica: seal the
@@ -466,7 +466,44 @@ the command pass on both `oci-acceptance` legs.
   The CLI step took 164 s on x86_64 and 270 s on arm64 (66 and 81 s in
   part 3's run), and the whole job 35 and 40 minutes, against the job's
   `timeout-minutes` of 75, which stays.
-- PLACEHOLDER: the live run in the forge live test's repository
-  (decision 6 of STOP 1): date, attempt, outcome and the pull request,
-  each stage's time, each job's charge and turns, the egress hosts of
-  every job, the base check, the gates and the layers after the release.
+- 2026-12-22, the live run (decision 6 of STOP 1) on the dev host
+  (x86_64, Fedora 44, Linux 7.3.6, `kernel.yama.ptrace_scope` 0 under
+  `allow_yama_ptrace_scope`, as the host tests there run), the release
+  build of part 4's head, in a delegated scope under `heavy.slice`: the
+  fixture project with the planted `util/greet.js` bug on a branch of its
+  own in the forge live test's private repository, `base_branch` set to
+  that branch, a ticket issue there, model `haiku`, `max_turns` 30,
+  `max_job_cost_micro_usd` 250,000, `debug.budget` 1,000,000 µUSD and
+  7,200 s. Three attempts, each a fresh run:
+
+  | Attempt | Playbooks | Outcome | Spent µUSD | Spent s |
+  |---|---|---|---|---|
+  | 1 | the format example's four | `gate_failed`, `CitationsNotVerified { indices: [1, 2] }` | 6,605 | 126.8 |
+  | 2 | the format example's four | `gate_failed`, `CitationsNotVerified { indices: [1] }` | 3,264 | 109.3 |
+  | 3 | the operator's own (private, version 0) | `delivered`, a pull request | 5,161 | 182.1 |
+
+  In attempts 1 and 2 the reproduction gate held (`failed_on_assertion`)
+  and the root cause's first citation, `util/greet.js` line 1, was
+  verified; the other citations named the reproduction test the run had
+  just written, which the base does not hold, so the citations gate
+  refused them as `Unverifiable`, as ADR-065 decides. The example's
+  texts say nothing about citations; the operator's playbooks for
+  attempt 3 say that only lines of the base count.
+
+  Attempt 3, seconds from each mark of the run's log to the next: seal
+  10.3, fetch 0.9, prepare 5.5, base 10.1, triage 18.9, reproduction
+  51.0, root cause 28.2, fix 91.0, outcome 0.1. Each job 5 turns: triage
+  1,242, reproduction 1,708, root cause 993, fix 1,218 µUSD, every cost
+  known. The base check found 5 passed, 1 skipped, 0 failed. Gates: the
+  reproduction `failed_on_assertion`; one citation, verified; the patch
+  policy passed 2 files, 9 lines; the fix gate's reproduction test,
+  unchanged test and previously green tests passed, lint and typecheck
+  not declared. Egress: every job's log `api.anthropic.com:443` alone
+  (3 connections each, 0 refused), the prepare's `registry.npmjs.org:443`
+  alone (1 connection, 0 refused). No layer kept after the release,
+  nothing left to clean up. The pull request was opened by the App
+  against that branch, with the reproduction test and the one-character
+  fix to `util/greet.js` and `Fixes #<ticket>` in its body; GitHub lists
+  no closing reference for it, since it links closing keywords only on
+  pull requests into the default branch. The pull request was closed
+  and its branch deleted afterwards, the ticket closed by hand.

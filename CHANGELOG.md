@@ -3782,6 +3782,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   step. The fixture runs of `boneli run` and `boneli debug` hold one
   lock in the test binary. `docs/cli.md`, "The debug run by hand", and
   `docs/forge-github.md`, "The live debug run".
+- ADR-114 accepted (#338 part 4): the live run on the real API delivered
+  a pull request in the forge live test's repository on its third
+  attempt, for 5,161 µUSD; the first two, on the format example's
+  playbooks, failed the citations gate on citations of the run's own
+  reproduction test. Figures in its Record.
 
 ### Changed
 
