@@ -4309,7 +4309,7 @@
    "title": "Case repository rule: refuse single files shared with this repository outside objects/",
    "epic": null,
    "order": 170,
-   "state": "claimed",
+   "state": "implementing",
    "owner": "3199736c",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4317,8 +4317,8 @@
    "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "plan update to post-#431 layout; operator approved going on without a second STOP 1 unless the design changes",
-   "updated_at": "2026-12-22T22:47:05+00:00",
+   "note": "plan updated in place (ADR-120); local heavy runs wait for #15's 'bench done'",
+   "updated_at": "2026-12-22T22:53:47+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -4405,14 +4405,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T10:52:23+00:00",
-   "issue": 424,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "75e0ffa0",
-   "note": null
-  },
   {
    "at": "2026-12-22T10:55:27+00:00",
    "issue": 424,
@@ -4804,6 +4796,14 @@
    "to": "claimed",
    "by": "3199736c",
    "note": "plan update to post-#431 layout; operator approved going on without a second STOP 1 unless the design changes"
+  },
+  {
+   "at": "2026-12-22T22:53:47+00:00",
+   "issue": 418,
+   "from": "claimed",
+   "to": "implementing",
+   "by": "3199736c",
+   "note": "plan updated in place (ADR-120); local heavy runs wait for #15's 'bench done'"
   }
  ],
  "open": [
@@ -4834,7 +4834,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T22:47:05+00:00",
+ "updated_at": "2026-12-22T22:53:47+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -4844,7 +4844,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797958121,
+  "at": 1797980027,
   "private": false
  },
  "schema": 2,
