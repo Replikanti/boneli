@@ -3850,7 +3850,7 @@
    "title": "`boneli case build` and `boneli bench`: benchmark rounds in the CLI",
    "epic": 25,
    "order": 151,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "43009c1c",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3859,7 +3859,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-22T12:29:41+00:00",
+   "updated_at": "2026-12-22T15:03:54+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4407,14 +4407,6 @@
  "log": [
   {
    "at": "2026-12-22T00:54:47+00:00",
-   "issue": 418,
-   "from": "ready",
-   "to": "claimed",
-   "by": "3e84f3c1",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-22T00:54:47+00:00",
    "issue": 417,
    "from": "ready",
    "to": "claimed",
@@ -4804,6 +4796,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-22T15:03:54+00:00",
+   "issue": 359,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "43009c1c",
+   "note": null
   }
  ],
  "open": [
@@ -4837,7 +4837,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T14:34:33+00:00",
+ "updated_at": "2026-12-22T15:03:54+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
