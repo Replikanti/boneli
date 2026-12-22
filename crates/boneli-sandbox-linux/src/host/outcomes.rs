@@ -1436,13 +1436,27 @@ fn a_pod_its_own_processes_fill_is_the_workloads() {
     let id = host.pod(&spec);
     let want = own_limit_origin(&host, &id);
     eprintln!("pids.events.local told apart: {}", pids_told(&host, &id));
+    // The 16 tasks are the pod's anchor, perl and its 14 children. A refused
+    // fork is retried: the service's first stage (ADR-042, D3) is charged to
+    // the pod until the runner reaps it, while perl already runs, so a fill
+    // that gave up at its first refusal could stay one child short for good
+    // (inferred cause of #424). It stops at 14, or its own refusals would
+    // raise the count that the refused exec below has to raise.
     let fill = perl(
-        "for (1..64) { my $p = fork; last unless defined $p; if (!$p) { sleep 1000; exit } } \
+        "my $n = 0; while ($n < 14) { my $p = fork; \
+         if (!defined $p) { select(undef, undef, undef, 0.01); next } \
+         if (!$p) { sleep 1000; exit } $n++ } \
          sleep 1000;",
     );
     host.adapter.start(&id, &fill).expect("start");
+    let mut seen = String::new();
     until("the pod is full", || {
-        host.cgroup_file(&id, "pids.current").trim() == "16"
+        let now = host.cgroup_file(&id, "pids.current").trim().to_string();
+        if now != seen {
+            eprintln!("pids.current: {now}");
+            seen = now;
+        }
+        seen == "16"
     });
     let got = host.adapter.exec(&id, &sh(":"), &limits());
     assert!(
