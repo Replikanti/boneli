@@ -424,3 +424,36 @@ refused; an argument after it is a value of no flag and refused as such.
 Part 4's live run delivers a pull request in the forge live test's
 repository under a configuration with these keys, and the host tests of
 the command pass on both `oci-acceptance` legs.
+
+## Record
+
+- 2026-12-22, part 4's host tests on the dev host (x86_64, Fedora 44,
+  Linux 7.3.6, in `heavy.slice` at 300 % beside other sessions' work,
+  load average 4 to 8.5): `debug::debug_end_to_end_on_the_fake_api`
+  (delivered, exit 0) and `debug::wrong_fix_fails_the_gate_on_the_fake_api`
+  (`gate_failed` on `FixCheckFailed(ReproductionTest)`, exit 1), each
+  twice, the second time inside the whole CLI host suite (20 passed).
+  Seconds from each mark of the run's log to the next; a job session's
+  time holds the job and the gate after it (the reproduction gate after
+  `reproduction`, the citations after `root_cause`, the patch check and
+  the fix gate after `fix`), and `seal` holds the two images' pull:
+
+  | Run | seal | prepare | base | triage | reproduction | root cause | fix | debug stage | whole |
+  |---|---|---|---|---|---|---|---|---|---|
+  | right, 1 | 181.4 | 89.4 | 5.4 | 8.4 | 14.6 | 8.0 | 39.4 | 70.4 | 346.9 |
+  | wrong, 1 | 163.1 | 65.3 | 2.9 | 5.7 | 12.0 | 5.9 | 25.1 | 48.7 | 281.3 |
+  | right, 2 | 131.1 | 56.5 | 2.8 | 3.9 | 6.1 | 5.6 | 25.8 | 41.4 | 232.2 |
+  | wrong, 2 | 68.3 | 30.0 | 2.3 | 2.7 | 5.2 | 4.6 | 20.5 | 33.0 | 133.9 |
+
+  The base check (pod B alone) took 2.3 to 5.4 s and found 5 passed,
+  1 skipped. Every run: four claude execs, each job 2 or 3 turns on the
+  fake API (4 to 7 µUSD as claude prices the fake's token counts), five
+  egress logs in the store (the prepare's to registry.npmjs.org:443, each
+  job's to api.anthropic.com:443 alone), every transcript of the
+  replayed run log in the store, no layer kept after the release, nothing
+  pushed to the scratch repository and nothing left in `work`. The
+  `oci-acceptance` legs: PLACEHOLDER (this PR's run).
+- PLACEHOLDER: the live run in the forge live test's repository
+  (decision 6 of STOP 1): date, attempt, outcome and the pull request,
+  each stage's time, each job's charge and turns, the egress hosts of
+  every job, the base check, the gates and the layers after the release.

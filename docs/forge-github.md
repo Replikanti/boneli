@@ -174,3 +174,31 @@ The test:
 
 Record the printed sizes and the push line in ADR-014 (D10 and D2) when
 the run is for a change that affects them.
+
+## The live debug run
+
+`boneli debug` (ADR-114) is proven against the same App and private test
+repository by one run by hand ([`cli.md`](cli.md), "The debug run by
+hand"), on a branch of its own, so the default branch the live test
+above needs stays as it is:
+
+- **A branch of its own** (for example `debug-fixture`), holding
+  `boneli-acceptance`'s fixture project `fixtures/replica-node` without
+  its `replica.toml`, plus one commit that plants a bug the fixture's
+  own suites do not load: `util/greet.js` without the space after
+  `hello`. The planted commit is `--base`; the branch contains it.
+- **`forge.github.base_branch`** set to that branch, so the base's
+  comparison and the pull request go to it and not to the default
+  branch. Protect it as the default branch is protected.
+- **The replica's configuration**: the fixture's `replica.toml` with
+  `[repository] url = "https://github.com/<owner>/<name>.git"` of the
+  test repository and `commit` the planted commit.
+- **A dedicated open issue** that describes the symptom as a reporter
+  would, as the ticket (`key = "<owner>/<name>#N"`), so the pull request
+  carries `Fixes #N` for it and for nothing else.
+- The run's figures (each stage's time, each job's charge and turns, the
+  egress hosts of every job, the outcome and the layers after the
+  release, never a playbook id or text) go to ADR-114's Record.
+- **Afterwards**: close the pull request and delete its `boneli/`
+  branch, as the live test does; leave the fixture branch for the next
+  run.

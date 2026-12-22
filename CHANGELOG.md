@@ -3772,6 +3772,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refusals at start exit 2. `GitHubForge` reads the default branch once,
   compares `refs/heads/<branch>` and compares again after the push,
   before the create, opening nothing on a branch that lost the base.
+- `boneli debug` end to end on a prepared host (#338 part 4, ADR-114
+  Record): the host tests `debug::debug_end_to_end_on_the_fake_api`
+  (`delivered` on the memory forge) and
+  `debug::wrong_fix_fails_the_gate_on_the_fake_api` (`gate_failed`, exit
+  1) run the dry run on the fixture replica with a planted bug, the real
+  egress, the real verifier and one fake Messages API per job session,
+  and print each stage's time; `oci-acceptance` runs them in its CLI
+  step. The fixture runs of `boneli run` and `boneli debug` hold one
+  lock in the test binary. `docs/cli.md`, "The debug run by hand", and
+  `docs/forge-github.md`, "The live debug run".
 
 ### Changed
 

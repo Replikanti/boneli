@@ -6,8 +6,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use boneli_json::{Limits, Object, Value};
@@ -165,6 +165,15 @@ pub fn stub_egress(scratch: &Scratch) -> PathBuf {
     let path = scratch.file("egress", b"#!/bin/sh\nexit 1\n");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
     path
+}
+
+/// Held by each host test that runs the fixture replica's whole line
+/// (`boneli run`, and `boneli debug` twice): one at a time, so the stage
+/// times each prints are its own and not three runs' sharing the host's
+/// cores, and so at most one line's pods are up at once.
+pub fn one_fixture_line() -> MutexGuard<'static, ()> {
+    static LINE: Mutex<()> = Mutex::new(());
+    LINE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Set to `self` in a delegated scope of the run's own (CLAUDE.md, "Host

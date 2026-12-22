@@ -399,6 +399,27 @@ the probe pod's network namespace is not the runner's and holds no
 interface out (`lo` and at most the kernel's fallback tunnels), that the probe's direct commands could not connect in the pod
 while the IPv4 one does not hold when run on the host, and that nothing
 is left in `work` (about 90 s on the dev host).
+`debug::debug_end_to_end_on_the_fake_api` and
+`debug::wrong_fix_fails_the_gate_on_the_fake_api`
+(`tests/boneli_cli_tests/debug.rs`, ADR-114) run `boneli debug
+--dry-run` the same way (the test binary again,
+`debug::debugs_the_fixture`) on that fixture with one planted bug,
+`util/greet.js` without its space, committed in a scratch repository
+that a git program of the test's maps the replica's `https://` URL onto
+(`url.<file URL>.insteadOf`, so the verifier's git calls reach it too):
+the real egress for the prepare, then one copy of the fake Messages API
+per job session, each with its job's script (triage `ready`, a
+reproduction test written through `Bash`, a root cause citing
+`util/greet.js` line 1, the fix), the real `ReplicaVerifier` on real
+pods and the memory forge. The first scripts the space back and needs
+`delivered` with every fix check passed (lint and typecheck not
+declared), the second a comment only and needs `gate_failed` on
+`ReproductionTest` and exit 1. Both check the summary, five egress logs
+in the store, every transcript of the replayed run log, the sessions'
+host lists, four claude execs, nothing pushed (`git for-each-ref`) and
+nothing left in `work`, and print each stage's time (134 to 347 s each
+on the dev host). The three fixture runs hold one lock, so they run one
+after another.
 `boneli-egress-process` has one ignored test, the `Egress` contract suite on
 the real proxy. They need the host and the `BONELI_SYS_TEST_CGROUP` of
 boneli-sys's, and fail, naming the variable, when a binary is not named.
