@@ -65,8 +65,8 @@
    "state": "stopped",
    "owner": "015db632",
    "pr": null,
-   "note": "scout: RESCOPE. Nothing shipped yet, deps closed; ARCHITECTURE and the issue say needed from the first customer on; if started, split into sub-issues first",
-   "updated_at": "2026-12-22T16:10:30+00:00",
+   "note": "operator 12-22: deferred until the first customer (ARCHITECTURE, LLM access and egress); when started, split into sub-issues first",
+   "updated_at": "2026-12-22T16:48:53+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T06:01:12+00:00",
-   "issue": 338,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #422 open"
-  },
-  {
    "at": "2026-12-22T06:36:14+00:00",
    "issue": 403,
    "from": "implementing",
@@ -4804,6 +4796,14 @@
    "to": "stopped",
    "by": "a7eaba61",
    "note": "operator 2026-12-22: postponed until the control plane design (boneli-cloud#7) decides the runner protocol; then resume with a plan split into several PRs"
+  },
+  {
+   "at": "2026-12-22T16:48:53+00:00",
+   "issue": 20,
+   "from": "stopped",
+   "to": "stopped",
+   "by": "015db632",
+   "note": "operator 12-22: deferred until the first customer (ARCHITECTURE, LLM access and egress); when started, split into sub-issues first"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T16:48:50+00:00",
+ "updated_at": "2026-12-22T16:48:53+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
