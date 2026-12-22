@@ -3758,9 +3758,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the git root and handed to the run (`FirstThen`), jobs are timed on a
   monotonic clock; a JSON summary of `kind` `debug`, one line on
   standard output, exit 0 for a delivery or triage questions, 1 for
-  every other end, 2 for a refusal before anything is made. A fault at
-  every port call of a memory run leaves no pod, layer, session or git
-  root behind.
+  every other end, 2 for a refusal or a failed start before any stage
+  (no summary). A fault at every port call of a memory run leaves no
+  pod, layer, session or git root behind. Review fixes: the forge's
+  references are kept and printed on every path, so a pull request whose
+  run-log append failed is still named; `Forge::contains_base` (contract
+  clause `base-containment`, `GitHubForge` through GitHub's compare
+  endpoint) refuses a `--base` the target branch does not contain before
+  any stage; a job failure without an origin is `host` in `debug` and
+  `run` alike (the `agent` origin is gone); the repository rule and a
+  refused App key log no repository name or key path; a dry run's id is
+  `dry-…` and a live run refuses it as `--previous`; the adapters'
+  refusals at start exit 2.
 
 ### Changed
 

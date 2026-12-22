@@ -455,6 +455,10 @@ nothing else:
 | `GET /repos/{o}/{r}/pulls?head={o}:{branch}&state=all&per_page=2` | token | the lookup of an ambiguous creation (D9) |
 | `POST /repos/{o}/{r}/issues/{n}/comments` | token | the questions comment |
 
+ADR-114 D3 adds a sixth, `GET
+/repos/{o}/{r}/compare/{branch}...{sha}?per_page=1`, for
+`Forge::contains_base`; its branch is percent-encoded but for `/`.
+
 There is no merge, `PATCH`, `PUT` or `DELETE`, so the adapter cannot
 merge, edit or delete anything (`endpoints_are_a_closed_set`). Every value
 in a target comes from a checked type (the repository, D2's

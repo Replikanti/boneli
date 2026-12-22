@@ -85,6 +85,14 @@ pub trait Forge {
 
     /// Opens the pull request. A human always merges.
     fn open_pull_request(&self, request: &PullRequest) -> Result<ForgeRef, JobFailure>;
+
+    /// Whether the branch this forge opens pull requests into contains
+    /// `base`: `base` is that branch's tip or one of its ancestors. Only
+    /// then does a pull request on `base` carry the fix and nothing else;
+    /// on any other commit it also carries every commit between the
+    /// branch and `base`, which no gate judged (ADR-114, D3). A forge that
+    /// cannot tell fails; it never guesses `true`.
+    fn contains_base(&self, base: &CommitSha) -> Result<bool, JobFailure>;
 }
 
 #[cfg(test)]

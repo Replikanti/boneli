@@ -525,6 +525,10 @@ impl Forge for Recording<'_, MemoryForge> {
         let result = self.inner.open_pull_request(request);
         self.job(Call::OpenPullRequest, result)
     }
+    /// `DebugTicket` never asks it; not recorded.
+    fn contains_base(&self, base: &CommitSha) -> Result<bool, JobFailure> {
+        self.inner.contains_base(base)
+    }
 }
 
 impl EventStore for Recording<'_, MemoryEventStore> {
@@ -1522,14 +1526,14 @@ pub fn hand_written() -> Vec<AppScenario> {
             agent: agent_after(vec![needs(questions())]),
             forge: ForgeScript {
                 post_questions: vec![Response::Fail(failure("rate limited", "HTTP 429", 9))],
-                open_pull_request: vec![],
+                ..ForgeScript::default()
             },
             ..scenario("forge-questions-failure", vec![request()])
         },
         AppScenario {
             forge: ForgeScript {
-                post_questions: vec![],
                 open_pull_request: vec![Response::Fail(failure("", "HTTP 502", 9))],
+                ..ForgeScript::default()
             },
             ..scenario("forge-pull-request-failure", vec![request()])
         },

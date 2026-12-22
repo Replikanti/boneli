@@ -8,8 +8,11 @@
 //!   repository must be the forge's ([`crate::forge::repository_problem`]),
 //!   and unless `--dry-run` the App's key is read. A run that is not dry
 //!   refuses to start without `[forge.github]`. Then the store opens and a
-//!   `--previous` run is checked ([`super::check_previous`]). Each refusal
-//!   ends the command with 2 before anything is pulled or made.
+//!   `--previous` run is checked ([`super::check_previous`]); after the
+//!   start, the adapters open and the forge says whether its branch
+//!   contains `--base` ([`super::check_target`]). Each refusal and each
+//!   start failure ends the command with 2 before any stage runs and with
+//!   no summary ([`start_failed`], ADR-114 D9).
 //! - **One repository value**: the replica's `[repository] url` goes to the
 //!   request, every job's agent, the verifier and the credentials, and the
 //!   forge pushes to the same URL (checked above).
@@ -29,19 +32,24 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use boneli_agent_claude_code::{Access, ClaudeCodeAgent, Playbooks};
-use boneli_app::{Evidence, Forge, Git, Ids, JobFailure, PreparedId, Replica, RepoUrl, Sandbox};
+use boneli_app::{
+    DataSnapshot, Evidence, Forge, Git, Ids, ImageStore, JobFailure, PreparedId, Replica, RepoUrl,
+    Sandbox,
+};
 use boneli_domain::{CommitSha, RunId};
-use boneli_forge_github::{App, ForgeConfig, GitHubForge};
+use boneli_forge_github::{App, ForgeConfig, GitHubForge, InstallationTokens};
 use boneli_git_cli::{Credentials, DEFAULT_MAX_NODES, GitCli, GitCliConfig};
 use boneli_memory::MemoryForge;
-use boneli_replica_toml::{ArtifactFetch, LoadPolicy, Parts};
+use boneli_replica_toml::{ArtifactFetch, LoadPolicy, Parts, ReplicaPods};
 use boneli_sandbox_linux::SHIM_PATH;
 use boneli_store_fs::FsStore;
 use boneli_verifier_replica::{BaseCheck, ReplicaVerifier, VerifierConfig};
 
 use super::{
     DebugPlan, DebugPorts, JobAgent, JobAgents, JobSession, RunVerifier, Verifiers, check_previous,
+    check_target, plan_id,
 };
+use crate::EXIT_CONFIG;
 use crate::clock::Monotonic;
 use crate::config::{ClaudeCode, DebugKeys, ForgeKeys};
 use crate::egress::{self, Sessions};
@@ -55,7 +63,6 @@ use crate::wire::{
     self as run_wire, CliHost, DATA_PREFIX, Files, GitRoot, Inputs, Refused, Seams, agent_config,
     data_factory, git_root, host_platform,
 };
-use crate::{EXIT_CONFIG, EXIT_FAILED};
 
 /// What `debug` takes beside the three files.
 #[derive(Clone, Debug)]
@@ -128,12 +135,58 @@ pub fn inputs(files: &Files<'_>, dry_run: bool, platform: &str) -> Result<DebugI
             if dry_run {
                 None
             } else {
-                let app = open_app(keys).map_err(|e| refused("config.error", &keys.key_file, e))?;
+                // The configuration file, not the key's path, as `check`
+                // logs it: a path is the operator's own (ADR-114, D1).
+                let app = open_app(keys).map_err(|e| refused("config.error", files.config, e))?;
                 Some((keys.clone(), app))
             }
         }
     };
     Ok(DebugInputs { run, debug, forge })
+}
+
+/// Logs a start that failed before any stage and gives its exit code, 2
+/// (ADR-114, D9): nothing was fetched, no pod ran, nothing was paid and no
+/// summary was stored.
+pub fn start_failed(log: &Log, why: String) -> u8 {
+    log.event(Level::Error, "start.failed", [("error", why.into())]);
+    EXIT_CONFIG
+}
+
+/// The git adapter of a run.
+pub fn open_git(config: GitCliConfig) -> Result<Arc<GitCli>, String> {
+    GitCli::open(config)
+        .map(Arc::new)
+        .map_err(|e| format!("the git adapter: {e}"))
+}
+
+/// The replica adapter of a run, from its parts.
+pub fn open_replicas<I, S, D>(parts: Parts<I, S, D>) -> Result<ReplicaPods<I, S, D>, String>
+where
+    I: ImageStore + ?Sized,
+    S: Sandbox + ?Sized,
+    D: DataSnapshot,
+{
+    ReplicaPods::new(parts).map_err(|e| format!("the replica adapter: {e:?}"))
+}
+
+/// The forge of a run: `GitHubForge` on `tokens` pushing through `git`, or
+/// `MemoryForge` under `--dry-run` (no tokens).
+pub fn open_forge(
+    tokens: Option<(ForgeKeys, Arc<InstallationTokens>)>,
+    git: Arc<dyn Git + Send + Sync>,
+) -> Result<Box<dyn Forge>, String> {
+    let Some((keys, tokens)) = tokens else {
+        return Ok(Box::new(MemoryForge::new()));
+    };
+    let config = ForgeConfig {
+        commit_name: keys.commit_name.clone(),
+        commit_email: keys.commit_email.clone(),
+        base_branch: keys.base_branch.clone(),
+    };
+    GitHubForge::new(tokens, git, config)
+        .map(|forge| Box::new(forge) as Box<dyn Forge>)
+        .map_err(|e| format!("the forge: {e}"))
 }
 
 /// The git credentials of a run: the forge's token for its own URL, or
@@ -228,10 +281,7 @@ pub fn with(
 ) -> u8 {
     let platform = match host_platform() {
         Ok(platform) => platform,
-        Err(why) => {
-            log.event(Level::Error, "start.failed", [("error", why.into())]);
-            return EXIT_CONFIG;
-        }
+        Err(why) => return start_failed(log, why),
     };
     let inputs = match inputs(files, args.dry_run, platform) {
         Ok(inputs) => inputs,
@@ -246,30 +296,20 @@ pub fn with(
     let config = &inputs.run.config;
     let store = match FsStore::open(&config.store_root) {
         Ok(store) => store,
-        Err(e) => {
-            let why = format!("store.root: {e}");
-            log.event(Level::Error, "start.failed", [("error", why.into())]);
-            return EXIT_CONFIG;
-        }
+        Err(e) => return start_failed(log, format!("store.root: {e}")),
     };
     if let Some(previous) = &args.previous
-        && !check_previous(&store, previous, &inputs.run.ticket, log)
+        && !check_previous(&store, previous, &inputs.run.ticket, args.dry_run, log)
     {
         return EXIT_CONFIG;
     }
     let runtime = match startup::start_over(config, adapters, seams.images_dial.take(), log) {
         Ok(runtime) => runtime,
-        Err(why) => {
-            log.event(Level::Error, "start.failed", [("error", why.into())]);
-            return EXIT_CONFIG;
-        }
+        Err(why) => return start_failed(log, why),
     };
     let ids = match RandomIds::new() {
         Ok(ids) => Arc::new(ids),
-        Err(e) => {
-            log.event(Level::Error, "start.failed", [("error", e.into())]);
-            return EXIT_CONFIG;
-        }
+        Err(e) => return start_failed(log, e),
     };
     wired(
         inputs, args, runtime, &store, ids, seams, platform, out, log,
@@ -303,14 +343,15 @@ fn wired(
     } = runtime;
     let sandbox: Arc<dyn Sandbox> = Arc::from(sandbox);
     // The run's id, drawn now: it names the git root, and `FirstThen` gives
-    // it to the run, so the run log and the summary carry it too.
-    let run_id = ids.run_id();
+    // it to the run, so the run log and the summary carry it too. A dry
+    // run's starts with `dry-` (ADR-114, D8).
+    let run_id = plan_id(&*ids, args.dry_run);
     let root = GitRoot::new(git_root(work.path(), run_id.as_str()), log);
     let tokens = forge.map(|(keys, app)| {
         let tokens = open_tokens(app, &keys, dial.clone());
         (keys, tokens)
     });
-    let git_cli = match GitCli::open(GitCliConfig {
+    let git_cli = match open_git(GitCliConfig {
         git: seams.git.clone(),
         root: root.path().to_path_buf(),
         transports: seams.transports,
@@ -321,14 +362,10 @@ fn wired(
                 .map(|(_, t)| Arc::clone(t) as Arc<dyn TokenSource>),
         ),
     }) {
-        Ok(git) => Arc::new(git),
-        Err(e) => {
-            let why = format!("the git adapter: {e}");
-            log.event(Level::Error, "start.failed", [("error", why.into())]);
-            return EXIT_FAILED;
-        }
+        Ok(git) => git,
+        Err(why) => return start_failed(log, why),
     };
-    let replicas = Replicas::new(Parts {
+    let replicas: Result<Replicas, String> = open_replicas(Parts {
         images: Arc::clone(&images),
         sandbox: Arc::clone(&sandbox),
         data: data_factory(Arc::clone(&sandbox), Arc::clone(&images)),
@@ -351,31 +388,18 @@ fn wired(
     )]
     let replicas = match replicas {
         Ok(replicas) => Arc::new(replicas),
-        Err(e) => {
-            let why = format!("the replica adapter: {e:?}");
-            log.event(Level::Error, "start.failed", [("error", why.into())]);
-            return EXIT_FAILED;
-        }
+        Err(why) => return start_failed(log, why),
     };
-    let forge: Box<dyn Forge> = match tokens {
-        None => Box::new(MemoryForge::new()),
-        Some((keys, tokens)) => {
-            let config = ForgeConfig {
-                commit_name: keys.commit_name.clone(),
-                commit_email: keys.commit_email.clone(),
-                base_branch: keys.base_branch.clone(),
-            };
-            let git = Arc::clone(&git_cli) as Arc<dyn Git + Send + Sync>;
-            match GitHubForge::new(tokens, git, config) {
-                Ok(forge) => Box::new(forge),
-                Err(e) => {
-                    let why = format!("the forge: {e}");
-                    log.event(Level::Error, "start.failed", [("error", why.into())]);
-                    return EXIT_CONFIG;
-                }
-            }
-        }
+    let forge = match open_forge(tokens, Arc::clone(&git_cli) as Arc<dyn Git + Send + Sync>) {
+        Ok(forge) => forge,
+        Err(why) => return start_failed(log, why),
     };
+    // Before any stage, and so before any paid job (ADR-114, D3). Under a
+    // live forge this is the run's first request to GitHub, and it mints
+    // the installation token.
+    if !check_target(&*forge, &args.base, log) {
+        return EXIT_CONFIG;
+    }
     let pods: Rc<dyn AgentPods> = Rc::new(Arc::clone(&replicas));
     let verifiers = ReplicaVerifiers {
         git: Arc::clone(&git_cli),

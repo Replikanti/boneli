@@ -67,7 +67,7 @@ takes no value (ADR-114 D8).
 |---|---|
 | 0 | done |
 | 1 | a check or a run did not hold: a root that `trust refresh` did not refresh, a stage of `run` that failed or a cleanup after it; a `debug` run that did not deliver or ask questions, failed a stage or a cleanup, or whose summary was not stored |
-| 2 | the command line, the configuration, a file of `run` or `debug`, the forge's repository rule, the App key, `--previous` or the host was refused: nothing was run |
+| 2 | the command line, the configuration, a file of `run` or `debug`, the forge's repository rule, the App key, `--previous` or the host was refused, or for `debug` an adapter did not open or the forge's branch does not contain `--base`: nothing was run, and `debug` stored no summary |
 
 ## Starting it
 
@@ -521,8 +521,10 @@ is not, and a backslash in a path as two.
 | `egress.closed` | `phase`, `bytes`, `log`, and `error` when the log is not whole | It ended; `log` is the reference of its connection log in the evidence store |
 | `trust.refreshed` | `root`, `outcome` (`updated`, `unchanged`), `root_version`, `timestamp_version`, `snapshot_version`, `targets_version`, `sha256` | A root's `trusted_root.json` is current |
 | `trust.failed` | `root`, `step`, `error` | A root did not refresh; `step` is where (the table in [`sigstore-trust.md`](sigstore-trust.md), "Failures", plus `directories apart`, `identity` and `initial root` below) |
-| `start.failed` | `error` | The host or a store was refused |
-| `previous.error` | `run`, `error` | `debug --previous` names a run it refuses; nothing was made |
+| `start.failed` | `error` | The host, a store or an adapter was refused |
+| `previous.error` | `run`, `error` | `debug --previous` names a run it refuses (a dry run's for a live run among them); nothing was made |
+| `base.error` | `base`, `error` | The branch `debug`'s pull requests go into does not contain `--base`, or the forge could not tell; nothing was fetched |
+| `forge.reference` | `run`, `call` (`pull_request`, `questions`), `reference` | The forge opened a pull request or posted the questions |
 | `debug.stage` | `stage` | A stage of `debug` starts |
 | `debug.base` | `green`, `passed`, `failed`, `errored`, `skipped`, `problems` | The base check's verdict |
 | `debug.outcome` | `outcome` | `DebugTicket` ended the run |
@@ -590,7 +592,8 @@ summary's reference and the references of the egress logs and the
 transcript (`boneli-store-fs` keeps them below `store.root`, ADR-012). The
 log names every stage as it starts (`run.stage`), the baseline's counts
 (`run.baseline`), the probe's results (`run.probe`), a failure with its
-stage and whose it is (`run.failed`: `host`, `workload` or `agent`) and a
+stage and whose it is (`run.failed`: `host` or `workload`; a job that
+ended without an origin is `host`, ADR-114 D2) and a
 cleanup that failed (`run.cleanup_failed`). The summary is JSON: the
 failure, the cleanup problems, the egress logs, the baseline, the probe,
 the prepare's image exemptions, the layers' disk before and after the
@@ -641,21 +644,29 @@ The demo runs triage on the shipped Documenso replica and costs at most
 ## The debug run
 
 `boneli debug` takes the files of `run` and `--base`, the full lower-case
-SHA of the commit to debug, which may be any commit of the replica's
-repository. The configuration needs `[debug.budget]` and
+SHA of the commit to debug, which may be any commit that the target
+branch contains: `forge.github.base_branch`, else the repository's
+default branch. A pull request on any other commit would also carry the
+commits between that branch and the base, which no gate judged, so the
+forge is asked first and a base off the branch is a `base.error` and
+exit 2 (ADR-114 D3). The configuration needs `[debug.budget]` and
 `[agent.claude_code]`, and `[forge.github]` unless the run is dry. With
 `[forge.github]` the replica's `[repository] url` must be exactly
 `https://github.com/<owner>/<name>.git` of `forge.github.repository`, byte
-for byte, or the run is refused (ADR-114 D4). `--previous <run>` names an
-earlier run of the same ticket that ended with triage questions; the new
-run's triage gets them. Every file, the App's key and the previous run are
-checked before anything is made; a problem ends the run with 2.
+for byte, or the run is refused (ADR-114 D4); the refusal names the keys,
+not the repository. `--previous <run>` names an earlier run of the same
+ticket that ended with triage questions; the new run's triage gets them.
+A dry run's id starts with `dry-`, and a live run refuses it as
+`--previous`: its questions were never posted (ADR-114 D8). Every file,
+the App's key and the previous run are checked before anything is made,
+the adapters and the base's place on the branch before any stage; a
+problem ends the run with 2 and no summary.
 
 Then, in this order (ADR-114 D2):
 
 1. **seal**, **fetch**, **prepare**: as `run`'s, on the tree at `--base`.
    The git adapter gets the forge's installation token for the forge's
-   URL only, minted at the fetch.
+   URL only, minted at the base's comparison before the stages.
 2. **base**: the fix gate's pod B alone on the base. A red base (a
    failed case, a baseline under `min_passed`, an excluded file that
    fails, a declared check that finds something, a base link the gate
@@ -673,9 +684,12 @@ nothing is pushed and no token is minted, so it reaches public and
 `file://` repositories only (ADR-114 D8).
 
 Standard output gets one line: `ok` or `failed`, the run, the outcome,
-the summary's reference and the root of the store that holds it. The
-summary is JSON (ADR-114 D7): the outcome, a failure with its stage and
-whose it is, the cleanup, the repository, the base and the replica's
+each reference the forge returned (`pull_request <ref>`, `questions
+<ref>`), the summary's reference and the root of the store that holds it,
+so a pull request that exists is named even when the run log or the
+summary could not record it. The summary is JSON (ADR-114 D7): the
+outcome, the forge's references, a failure with its stage and whose it
+is (`host` or `workload`; a job that failed without an origin is `host`), the cleanup, the repository, the base and the replica's
 commit, the budget and what was spent, the patch limits, the base check,
 the gates, the declared code checks and who declared them, the egress
 logs, each job's record and transcript, the exemptions and the layers'

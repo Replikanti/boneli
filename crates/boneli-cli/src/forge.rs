@@ -94,15 +94,15 @@ impl std::fmt::Debug for TokenCredentials {
 }
 
 /// Why the replica's repository is not the forge's, or `None` when it is,
-/// byte for byte. The message names the form the forge expects, which is
-/// the operator's own repository name, and not the replica's value.
+/// byte for byte. The message names the two keys and the form, never a
+/// value: a repository name is the operator's own, and a log travels
+/// further than the file (ADR-114, D1).
 pub fn repository_problem(replica: &RepoUrl, forge: &GitHubRepository) -> Option<String> {
-    let expected = forge.git_url();
-    (*replica != expected).then(|| {
-        format!(
-            "[repository] url must be exactly {}, the git URL of forge.github.repository: \
-             one repository value is fetched, verified and pushed (ADR-114, D4)",
-            expected.as_str()
+    (*replica != forge.git_url()).then(|| {
+        String::from(
+            "[repository] url must be exactly the git URL of forge.github.repository, \
+             https://github.com/<owner>/<name>.git, byte for byte: one repository value is \
+             fetched, verified and pushed (ADR-114, D4)",
         )
     })
 }
@@ -167,32 +167,33 @@ pub(crate) mod tests {
     }
 
     /// The plan's edge case: only the forge's git URL, byte for byte,
-    /// passes; every other spelling is refused and the message names the
-    /// expected form, not the replica's value.
+    /// passes; every other spelling is refused, and the message names the
+    /// keys and the form, neither the replica's value nor the forge's
+    /// repository (reviewer R5).
     #[test]
     fn forge_repository_must_be_the_replicas() {
-        let forge = repository();
+        let forge = GitHubRepository::parse("acme/invoices").expect("a repository");
         let url = |text: &str| RepoUrl::new(String::from(text));
         assert_eq!(
-            repository_problem(&url("https://github.com/owner/name.git"), &forge),
+            repository_problem(&url("https://github.com/acme/invoices.git"), &forge),
             None
         );
         for other in [
-            "https://github.com/Owner/Name.git",
-            "https://github.com/owner/name",
-            "https://github.com/owner/name.git/",
-            "http://github.com/owner/name.git",
-            "git@github.com:owner/name.git",
-            // Cyrillic о in the owner.
-            "https://github.com/\u{043e}wner/name.git",
+            "https://github.com/Acme/Invoices.git",
+            "https://github.com/acme/invoices",
+            "https://github.com/acme/invoices.git/",
+            "http://github.com/acme/invoices.git",
+            "git@github.com:acme/invoices.git",
+            // Cyrillic а in the owner.
+            "https://github.com/\u{430}cme/invoices.git",
         ] {
             let why = repository_problem(&url(other), &forge).expect("refused");
             assert!(
-                why.contains("https://github.com/owner/name.git"),
+                why.contains("https://github.com/<owner>/<name>.git"),
                 "{other}: {why}"
             );
-            if !"https://github.com/owner/name.git".contains(other) {
-                assert!(!why.contains(other), "{other}: {why}");
+            for value in ["acme", "invoices", "Acme", other] {
+                assert!(!why.contains(value), "{other}: {value} in {why}");
             }
         }
     }

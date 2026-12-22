@@ -10,7 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use boneli_app::{BranchName, CommitInfo, Forge, ForgeRef, Git, GitError, JobFailure, PullRequest};
-use boneli_domain::{RunId, Ticket, TicketSource};
+use boneli_domain::{CommitSha, RunId, Ticket, TicketSource};
 use boneli_https::fill_random;
 use boneli_json::{Object, Value};
 
@@ -183,6 +183,46 @@ impl GitHubForge {
             )));
         }
         Ok(branch.to_owned())
+    }
+
+    /// Whether the pull requests' branch contains `base`, by GitHub's
+    /// comparison of the branch with `base`: `ahead_by` counts the commits
+    /// `base` has that the branch lacks, so 0 is contained. The `status`
+    /// must agree (`identical` or `behind` with 0, `ahead` or `diverged`
+    /// with more); any other answer is unusable, never a guess. A commit
+    /// or a branch GitHub does not know is its 404, a failure.
+    fn compare(&self, base: &CommitSha) -> Result<bool, Failure> {
+        let endpoint = Endpoint::Compare {
+            branch: self.base_branch()?,
+            head: base.clone(),
+        };
+        let reply = self.call(&endpoint, None)?;
+        if reply.status != endpoint.expected_status() {
+            return Err(self.failure(&reply, &endpoint));
+        }
+        let unusable = |reason: String| {
+            Failure::new(
+                format!(
+                    "{}: GitHub's answer {} is unusable",
+                    endpoint.what(),
+                    reply.status
+                ),
+                reason,
+            )
+        };
+        let value = reply.json(&self.tokens.http().limits).map_err(unusable)?;
+        let status = value.get("status").and_then(Value::as_str);
+        let ahead = value
+            .get("ahead_by")
+            .and_then(Value::as_number)
+            .and_then(|n| n.as_u64());
+        match (status, ahead) {
+            (Some("identical" | "behind"), Some(0)) => Ok(true),
+            (Some("ahead" | "diverged"), Some(1..)) => Ok(false),
+            _ => Err(unusable(format!(
+                "status {status:?} with ahead_by {ahead:?}"
+            ))),
+        }
     }
 
     fn open(&self, request: &PullRequest) -> Result<ForgeRef, Failure> {
@@ -403,6 +443,12 @@ impl Forge for GitHubForge {
     /// ready for review; the reference is `pull/<number>`.
     fn open_pull_request(&self, request: &PullRequest) -> Result<ForgeRef, JobFailure> {
         self.open(request).map_err(|f| self.port_failure(f))
+    }
+
+    /// Compares the pull requests' branch (the configured one, or the
+    /// repository's default branch read now) with `base` (ADR-114, D3).
+    fn contains_base(&self, base: &CommitSha) -> Result<bool, JobFailure> {
+        self.compare(base).map_err(|f| self.port_failure(f))
     }
 }
 

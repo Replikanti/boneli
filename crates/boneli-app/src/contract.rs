@@ -1255,12 +1255,28 @@ pub mod forge {
 
     const PORT: &str = "Forge";
 
-    /// The clauses, in the order [`run`] checks them.
-    pub const CLAUSES: &[&str] = &["distinct-references", "silent-failure-detail"];
+    /// The clauses, in the order [`run`] checks them. `base-containment`
+    /// is ADR-114's (D3).
+    pub const CLAUSES: &[&str] = &[
+        "distinct-references",
+        "base-containment",
+        "silent-failure-detail",
+    ];
 
     /// The operations `silent-failure-detail` checks, in order; a violation
     /// detail starts with one of them.
-    pub const OPERATIONS: &[&str] = &["post_questions", "open_pull_request"];
+    pub const OPERATIONS: &[&str] = &["post_questions", "open_pull_request", "contains_base"];
+
+    /// Two commits of the adapter's repository, which only its own test
+    /// knows: one the branch its pull requests go into contains, and one
+    /// it does not.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Bases {
+        /// A commit on the target branch.
+        pub contained: CommitSha,
+        /// A commit off it.
+        pub outside: CommitSha,
+    }
 
     fn sample_request(clause: &'static str, ticket: &Ticket) -> Result<PullRequest, Violation> {
         let attached = |reference: &str, content: &[u8]| {
@@ -1293,11 +1309,14 @@ pub mod forge {
     /// own test knows which ticket keys its forge can post on
     /// ([`sample_ticket`] for a forge that takes any). A ticket with a
     /// blank key or title is a fixture violation, because the domain never
-    /// hands a forge such a ticket.
+    /// hands a forge such a ticket, and so are `bases` that name one
+    /// commit twice, on which a forge that always answers one value would
+    /// pass.
     pub fn run<F: Forge>(
         working: impl Fn() -> F,
         silent: impl Fn() -> SilentFailure<F>,
         ticket: &Ticket,
+        bases: &Bases,
     ) -> Result<(), Violation> {
         let clause = "distinct-references";
         if let Some(field) = ticket.blank_field() {
@@ -1336,13 +1355,45 @@ pub mod forge {
             format!("references repeat: {references:?}")
         })?;
 
+        let clause = "base-containment";
+        if bases.contained == bases.outside {
+            return Err(violation(
+                PORT,
+                clause,
+                String::from("fixture: the two bases are one commit"),
+            ));
+        }
+        let forge = working();
+        for (base, want) in [(&bases.contained, true), (&bases.outside, false)] {
+            let got = forge
+                .contains_base(base)
+                .map_err(|f| String::from(f.detail()));
+            ensure(got == Ok(want), PORT, clause, || {
+                format!("{}: {got:?}, not Ok({want})", base.as_str())
+            })?;
+        }
+
         let fixture = silent();
         let result = fixture.adapter.post_questions(ticket, &questions);
         silent_detail(PORT, "post_questions", result, &fixture.status)?;
         let fixture = silent();
         let request = sample_request("silent-failure-detail", ticket)?;
         let result = fixture.adapter.open_pull_request(&request);
-        silent_detail(PORT, "open_pull_request", result, &fixture.status)
+        silent_detail(PORT, "open_pull_request", result, &fixture.status)?;
+        let fixture = silent();
+        let result = fixture.adapter.contains_base(&bases.contained);
+        silent_detail(PORT, "contains_base", result, &fixture.status)
+    }
+
+    /// Two bases for a forge whose fixture says which commits its target
+    /// branch holds (the in-memory one): the suites' base on it, and
+    /// another commit off it.
+    pub fn sample_bases() -> Bases {
+        let commit = |sha| CommitSha::parse(sha).expect("the suite's commits are valid");
+        Bases {
+            contained: commit(BASE),
+            outside: commit("1111111111111111111111111111111111111111"),
+        }
     }
 }
 

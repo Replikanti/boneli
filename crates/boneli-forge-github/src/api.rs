@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use boneli_app::{BranchName, JobFailure};
+use boneli_domain::CommitSha;
 use boneli_http::{Connection, Method, RequestBody, RequestHead, ResponseHead, Target};
 use boneli_https::{Dial, Timed};
 use boneli_json::Value;
@@ -72,13 +73,21 @@ pub enum Endpoint {
         /// The issue.
         issue: u64,
     },
+    /// `GET /repos/{owner}/{name}/compare/{branch}...{head}?per_page=1`:
+    /// whether the pull requests' branch contains a commit (ADR-114, D3).
+    Compare {
+        /// The branch, as [`crate::base_branch_problem`] passed it.
+        branch: String,
+        /// The commit.
+        head: CommitSha,
+    },
 }
 
 impl Endpoint {
     /// `GET` or `POST`.
     pub fn method(&self) -> &'static str {
         match self {
-            Endpoint::Repository | Endpoint::PullsByHead { .. } => "GET",
+            Endpoint::Repository | Endpoint::PullsByHead { .. } | Endpoint::Compare { .. } => "GET",
             Endpoint::AccessToken { .. } | Endpoint::CreatePull | Endpoint::IssueComment { .. } => {
                 "POST"
             }
@@ -86,8 +95,12 @@ impl Endpoint {
     }
 
     /// The origin-form target for `repository`. Every value in it comes
-    /// from a checked type ([`GitHubRepository`], [`BranchName`], a
-    /// number), whose characters need no percent-encoding.
+    /// from a checked type ([`GitHubRepository`], [`BranchName`],
+    /// [`CommitSha`], a number), whose characters need no percent-encoding,
+    /// except the branch of [`Endpoint::Compare`], which git's rule allows
+    /// to hold `#`, `%` or any non-ASCII character and which is therefore
+    /// percent-encoded but for its `/`. Its `...` cannot be part of the
+    /// branch, which holds no `..`.
     pub fn target(&self, repository: &GitHubRepository) -> String {
         let repo = format!("/repos/{}/{}", repository.owner(), repository.name());
         match self {
@@ -102,6 +115,11 @@ impl Endpoint {
                 branch.as_str()
             ),
             Endpoint::IssueComment { issue } => format!("{repo}/issues/{issue}/comments"),
+            Endpoint::Compare { branch, head } => format!(
+                "{repo}/compare/{}...{}?per_page=1",
+                path_encoded(branch),
+                head.as_str()
+            ),
         }
     }
 
@@ -113,6 +131,7 @@ impl Endpoint {
             Endpoint::CreatePull => "the pull request",
             Endpoint::PullsByHead { .. } => "the pull-request lookup",
             Endpoint::IssueComment { .. } => "the comment",
+            Endpoint::Compare { .. } => "the base's comparison with the branch",
         }
     }
 
@@ -350,6 +369,20 @@ fn digits(text: Option<&str>, max_len: usize) -> Option<u64> {
     let text = text?;
     let ok = (1..=max_len).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
     if ok { text.parse().ok() } else { None }
+}
+
+/// `text` with every byte but the unreserved ones of RFC 3986 and `/`
+/// percent-encoded.
+fn path_encoded(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// A positive integer: a JSON number lexeme without fraction, exponent or

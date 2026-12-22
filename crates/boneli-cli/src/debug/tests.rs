@@ -641,6 +641,11 @@ impl Forge for FForge {
         }
         self.inner.open_pull_request(request)
     }
+
+    /// Asked by the wiring before the stages, never inside them.
+    fn contains_base(&self, base: &CommitSha) -> Result<bool, JobFailure> {
+        self.inner.contains_base(base)
+    }
 }
 
 /// The verifier of a run: the gates as scripted, the base check as given.
@@ -1273,7 +1278,8 @@ fn go_on(knobs: Knobs, shared: Shared) -> Ran {
         f: Rc::clone(&f),
     };
     let clock = StepClock::new(1_000, knobs.step);
-    let run = shared.ids.run_id();
+    // As the wiring draws it: `dry-` for a dry run (ADR-114, D8).
+    let run = plan_id(&*shared.ids, knobs.dry_run);
     let ids = crate::ids::FirstThen::new(run.clone(), Arc::clone(&shared.ids));
     let plan = DebugPlan {
         run,
@@ -1421,7 +1427,7 @@ fn a_debug_run_that_delivers() {
     assert_eq!(text(&json, "run"), ran.plan.run.as_str());
     assert!(
         ran.line
-            .starts_with("ok: run run-1 outcome delivered summary "),
+            .starts_with("ok: run run-1 outcome delivered pull_request pull-1 summary "),
         "{}",
         ran.line
     );
@@ -1755,7 +1761,7 @@ fn previous_reaches_triage() {
     let id = first.plan.run.clone();
     let shared = share(first);
     let (log, lines) = Lines::log();
-    assert!(check_previous(&shared.events, &id, &ticket(), &log));
+    assert!(check_previous(&shared.events, &id, &ticket(), false, &log));
     assert!(lines.events().is_empty());
     let second = go_on(
         Knobs {
@@ -1791,7 +1797,7 @@ fn previous_refusals_name_their_reason() {
     ];
     for (run, ticket, want) in cases {
         let (log, lines) = Lines::log();
-        assert!(!check_previous(&shared.events, &run, &ticket, &log));
+        assert!(!check_previous(&shared.events, &run, &ticket, false, &log));
         let objects = lines.objects();
         assert_eq!(objects.len(), 1);
         assert_eq!(
@@ -1813,6 +1819,7 @@ fn previous_refusals_name_their_reason() {
         &questions.events,
         &questions.plan.run,
         &other,
+        false,
         &log
     ));
     let error = crate::log::tests::text(&lines.objects()[0], "error").to_owned();
@@ -1840,7 +1847,13 @@ fn previous_refusals_name_their_reason() {
         )
         .expect("appended");
     let (log, lines) = Lines::log();
-    assert!(!check_previous(&questions.events, &broken, &ticket(), &log));
+    assert!(!check_previous(
+        &questions.events,
+        &broken,
+        &ticket(),
+        false,
+        &log
+    ));
     let error = crate::log::tests::text(&lines.objects()[0], "error").to_owned();
     assert!(error.contains("does not replay"), "{error}");
 }
@@ -1857,7 +1870,7 @@ fn previous_load_fault_makes_nothing() {
     };
     let (log, lines) = Lines::log();
     let id = RunId::new(String::from("run-1"));
-    assert!(!check_previous(&events, &id, &ticket(), &log));
+    assert!(!check_previous(&events, &id, &ticket(), false, &log));
     assert_eq!(*f.calls.borrow(), ["events.load"]);
     let error = crate::log::tests::text(&lines.objects()[0], "error").to_owned();
     assert!(
@@ -1912,6 +1925,25 @@ fn a_fault_at_every_port_call_leaves_nothing() {
             "{what}: calls differ"
         );
         ran.assert_clean(&what);
+        if ran.calls[at - 1] == "events.create" {
+            let failure = ran.summary.failure.as_ref().expect("a failure");
+            assert_eq!(
+                (failure.stage, failure.origin),
+                ("debug", Origin::Fault(FaultOrigin::Host)),
+                "{what}"
+            );
+        }
+        // A pull request the forge opened before the fault is reported,
+        // whatever failed after it (reviewer R1).
+        let opened = ran.calls[..at - 1].contains(&"forge.open_pull_request");
+        let named = ran.summary.forge.iter().any(|f| f.call == "pull_request");
+        assert_eq!(named, opened, "{what}: the pull request in the summary");
+        assert_eq!(
+            ran.line.contains(" pull_request pull-"),
+            opened,
+            "{what}: {}",
+            ran.line
+        );
         assert!(!ran.summary.held() || ran.stored.is_none(), "{what}: held");
         assert!(ran.line.starts_with("failed: "), "{what}: {}", ran.line);
         assert_eq!(
@@ -1926,6 +1958,154 @@ fn a_fault_at_every_port_call_leaves_nothing() {
             );
         }
     }
+}
+
+/// Reviewer R1: the run log's append after the pull request fails. The
+/// pull request exists, so the summary, the log and the line name it.
+#[test]
+fn a_pull_request_the_run_log_lost_is_reported() {
+    let clean = go(Knobs::default());
+    let open = clean
+        .calls
+        .iter()
+        .position(|c| *c == "forge.open_pull_request")
+        .expect("a pull request");
+    assert_eq!(clean.calls[open + 1], "events.append");
+    let ran = go(Knobs {
+        at: open + 2,
+        ..Knobs::default()
+    });
+    assert_eq!(ran.calls[open + 1], "events.append");
+    assert_eq!(ran.forge.len(), 1, "{:?}", ran.forge);
+    let failure = ran.failure();
+    assert_eq!(
+        (failure.stage, failure.origin),
+        ("debug", Origin::Fault(FaultOrigin::Host))
+    );
+    assert!(ran.summary.outcome.is_none());
+    let pull = ForgeRef::parse("pull-1").expect("not blank");
+    assert_eq!(
+        ran.summary.forge,
+        [ForgeReference {
+            call: "pull_request",
+            reference: pull.clone(),
+        }]
+    );
+    let json = ran.json();
+    let forge = json
+        .get("forge")
+        .and_then(boneli_json::Value::as_array)
+        .expect("a forge array");
+    assert_eq!(forge.len(), 1);
+    let entry = forge[0].as_object().expect("an object");
+    assert_eq!(
+        (text(entry, "call"), text(entry, "reference")),
+        ("pull_request", "pull-1")
+    );
+    assert!(
+        ran.line.starts_with(&format!(
+            "failed: run {} outcome none pull_request pull-1 summary ",
+            ran.plan.run.as_str()
+        )),
+        "{}",
+        ran.line
+    );
+    let logged: Vec<_> = ran
+        .lines
+        .objects()
+        .into_iter()
+        .filter(|o| text(o, "event") == "forge.reference")
+        .collect();
+    assert_eq!(logged.len(), 1);
+    assert_eq!(text(&logged[0], "reference"), pull.as_str());
+    assert_eq!(text(&logged[0], "call"), "pull_request");
+    ran.assert_clean("the append after the pull request");
+}
+
+/// Reviewer R2: the forge's branch must contain `--base`. A base off it
+/// and a forge that cannot tell are each a `base.error` naming the base;
+/// the in-memory forge of a dry run contains every commit.
+#[test]
+fn a_base_off_the_target_branch_is_refused() {
+    let (log, lines) = Lines::log();
+    assert!(check_target(&MemoryForge::new(), &base(), &log));
+    assert!(lines.events().is_empty());
+    let off = MemoryForge::scripted(ForgeScript {
+        outside: vec![base()],
+        ..ForgeScript::default()
+    });
+    let failing = MemoryForge::scripted(ForgeScript {
+        contains_base: vec![Response::Fail(ScriptedFailure {
+            error_output: String::new(),
+            status: String::from("HTTP 404"),
+            cost_micro_usd: 0,
+            transcript: Transcript::NotRun,
+        })],
+        ..ForgeScript::default()
+    });
+    for (forge, want) in [
+        (&off, "does not contain it"),
+        (&failing, "could not compare it"),
+    ] {
+        let (log, lines) = Lines::log();
+        assert!(!check_target(forge, &base(), &log), "{want}");
+        let objects = lines.objects();
+        assert_eq!(objects.len(), 1, "{objects:?}");
+        assert_eq!(text(&objects[0], "event"), "base.error");
+        assert_eq!(text(&objects[0], "base"), base().as_str());
+        let error = text(&objects[0], "error");
+        assert!(error.contains(want), "{error}");
+    }
+}
+
+/// Reviewer R6: a dry run's id starts with `dry-`, so a live run refuses
+/// it as `--previous` by name before reading the store: its questions
+/// went to the in-memory forge, which no reporter reads. Another dry run
+/// takes it.
+#[test]
+fn a_dry_runs_questions_are_no_live_runs_previous() {
+    let first = go(Knobs {
+        agent: agent_script(needs(&["Which invoice?"]), AGENT_COST),
+        dry_run: true,
+        ..Knobs::default()
+    });
+    assert!(
+        matches!(first.outcome(), Outcome::NeedsInformation { .. }),
+        "{:?}",
+        first.outcome()
+    );
+    let id = first.plan.run.clone();
+    assert_eq!(id.as_str(), "dry-1");
+    assert_eq!(first.summary.run, "dry-1");
+    assert!(first.summary.dry_run);
+    let shared = share(first);
+    let (log, lines) = Lines::log();
+    assert!(!check_previous(&shared.events, &id, &ticket(), false, &log));
+    let objects = lines.objects();
+    assert_eq!(objects.len(), 1, "{objects:?}");
+    assert_eq!(text(&objects[0], "event"), "previous.error");
+    assert_eq!(text(&objects[0], "run"), "dry-1");
+    assert!(
+        text(&objects[0], "error").contains("it was a dry run"),
+        "{objects:?}"
+    );
+    // Refused before the store is read: an empty store says the same.
+    let (log, lines) = Lines::log();
+    assert!(!check_previous(
+        &MemoryEventStore::new(),
+        &id,
+        &ticket(),
+        false,
+        &log
+    ));
+    assert!(text(&lines.objects()[0], "error").contains("it was a dry run"));
+    let (log, lines) = Lines::log();
+    assert!(check_previous(&shared.events, &id, &ticket(), true, &log));
+    assert!(lines.events().is_empty());
+    // Live ids keep their `run-`.
+    let ids = SequentialIds::new();
+    assert_eq!(plan_id(&ids, false).as_str(), "run-1");
+    assert_eq!(plan_id(&ids, true).as_str(), "dry-2");
 }
 
 /// The plan's edge case: a summary the store refuses still names the run
@@ -2109,14 +2289,18 @@ fn exit_codes_by_outcome() {
         "{:?}",
         failed.outcome()
     );
-    // The adapter's failure names no origin: the agent's.
-    assert_eq!(failed.summary.job_origin, Some(Origin::Agent));
+    // The adapter's failure names no origin: the host's, fail closed
+    // (ADR-087 D2, ADR-114 D2).
+    assert_eq!(
+        failed.summary.job_origin,
+        Some(Origin::Fault(FaultOrigin::Host))
+    );
     assert_eq!(
         exit_code(&failed.summary, failed.stored.as_ref()),
         crate::EXIT_FAILED
     );
     let json = failed.json();
-    assert_eq!(text(object(&json, "outcome"), "origin"), "agent");
+    assert_eq!(text(object(&json, "outcome"), "origin"), "host");
 }
 
 /// A forge that refuses the pull request fails the job as the forge's;
@@ -2125,13 +2309,13 @@ fn exit_codes_by_outcome() {
 fn a_refused_pull_request_keeps_the_gates() {
     let ran = go(Knobs {
         forge: ForgeScript {
-            post_questions: Vec::new(),
             open_pull_request: vec![Response::Fail(ScriptedFailure {
                 error_output: String::from("422"),
                 status: String::new(),
                 cost_micro_usd: 0,
                 transcript: Transcript::NotRun,
             })],
+            ..ForgeScript::default()
         },
         ..Knobs::default()
     });
@@ -2142,6 +2326,10 @@ fn a_refused_pull_request_keeps_the_gates() {
     );
     assert!(ran.summary.gates.fix.is_some());
     assert!(ran.summary.gates.reproduction.is_some());
+    assert_eq!(
+        ran.summary.job_origin,
+        Some(Origin::Fault(FaultOrigin::Host))
+    );
     ran.assert_clean("forge");
 }
 
@@ -2248,7 +2436,8 @@ mod wiring {
     /// passes; every other spelling of the replica's repository is
     /// refused before anything is made, a dry run with `[forge.github]`
     /// included: by the replica format where it is no https URL of
-    /// visible ASCII, else by the forge rule, which names the URL.
+    /// visible ASCII, else by the forge rule, which names the keys and
+    /// neither repository (reviewer R5).
     #[test]
     fn forge_repository_must_be_the_replicas() {
         let scratch = Scratch::new();
@@ -2277,9 +2466,13 @@ mod wiring {
                 // The format refuses what is no https URL of visible ASCII
                 // already; the rest is the forge rule's.
                 assert!(
-                    why.contains(GIT_URL) || why.contains("repository.url: an https:// URL"),
+                    why.contains("forge.github.repository")
+                        || why.contains("repository.url: an https:// URL"),
                     "{why}"
                 );
+                for value in ["acme", "invoices", "Acme", "Invoices"] {
+                    assert!(!why.contains(value), "{value} in {why}");
+                }
             }
         }
     }
@@ -2379,5 +2572,176 @@ mod wiring {
         fs::write(&paths[0], &text[..start]).expect("write");
         let why = inputs_of(&paths, true).err().expect("refused");
         assert!(why.starts_with("config.error debug is missing"), "{why}");
+    }
+
+    /// Reviewer R5: a refused App key is logged against the configuration
+    /// file, as `boneli check` logs it, and no problem holds the key's
+    /// path.
+    #[test]
+    fn a_refused_key_names_the_configuration_not_its_path() {
+        let scratch = Scratch::new();
+        let key = write(&scratch, "app.pem", b"no key here\n");
+        let (paths, _playbooks) = files(&scratch, GIT_URL, Some((OWNER_NAME, &key)));
+        let files = Files {
+            config: &paths[0],
+            replica: &paths[1],
+            ticket: &paths[2],
+        };
+        let Err(refused) = wire::inputs(&files, false, host_platform().expect("a platform")) else {
+            panic!("a key file without a key passed");
+        };
+        assert_eq!(refused.event, "config.error");
+        assert_eq!(refused.file, paths[0]);
+        let key_text = key.display().to_string();
+        for problem in &refused.problems {
+            assert!(problem.starts_with("forge.github.key_file "), "{problem}");
+            assert!(!problem.contains(&key_text), "{problem}");
+        }
+    }
+
+    /// Reviewer R6 through the wiring: a live run refuses a dry run's id as
+    /// `--previous` with 2 before anything is made.
+    #[test]
+    fn a_dry_run_is_no_live_previous_before_anything() {
+        let scratch = Scratch::new();
+        let key = app_key(&scratch);
+        let (paths, _playbooks) = files(&scratch, GIT_URL, Some((OWNER_NAME, &key)));
+        let files = Files {
+            config: &paths[0],
+            replica: &paths[1],
+            ticket: &paths[2],
+        };
+        let args = wire::DebugArgs {
+            base: base(),
+            previous: Some(RunId::new(String::from("dry-1"))),
+            dry_run: false,
+        };
+        let (log, lines) = Lines::log();
+        let mut out = Vec::new();
+        let seams = Seams::production().expect("a pin for this host");
+        let code = wire::with(&files, &args, &[("linux", memory)], seams, &mut out, &log);
+        let objects = lines.objects();
+        assert_eq!(code, crate::EXIT_CONFIG, "{objects:?}");
+        assert_eq!(objects.len(), 1, "{objects:?}");
+        assert_eq!(text(&objects[0], "event"), "previous.error");
+        assert!(text(&objects[0], "error").contains("it was a dry run"));
+        assert!(out.is_empty());
+        assert!(!scratch.path().join("w").exists(), "work made");
+    }
+
+    /// QA (exit codes): a start that fails before any stage ends with 2
+    /// and one `start.failed` (ADR-114, D9).
+    #[test]
+    fn a_failed_start_exits_2() {
+        let (log, lines) = Lines::log();
+        assert_eq!(
+            wire::start_failed(&log, String::from("the forge: refused")),
+            crate::EXIT_CONFIG
+        );
+        let objects = lines.objects();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(text(&objects[0], "event"), "start.failed");
+        assert_eq!(text(&objects[0], "error"), "the forge: refused");
+    }
+
+    /// QA (exit codes): a git adapter that does not open ends the run with
+    /// 2, one `start.failed` and nothing on standard output.
+    #[test]
+    fn a_git_adapter_that_does_not_open_exits_2() {
+        let scratch = Scratch::new();
+        let (paths, _playbooks) = files(&scratch, GIT_URL, None);
+        let files = Files {
+            config: &paths[0],
+            replica: &paths[1],
+            ticket: &paths[2],
+        };
+        let args = wire::DebugArgs {
+            base: base(),
+            previous: None,
+            dry_run: true,
+        };
+        let seams = Seams {
+            git: scratch.path().join("no-git"),
+            ..Seams::production().expect("a pin for this host")
+        };
+        let (log, lines) = Lines::log();
+        let mut out = Vec::new();
+        let code = wire::with(&files, &args, &[("linux", memory)], seams, &mut out, &log);
+        let objects = lines.objects();
+        assert_eq!(code, crate::EXIT_CONFIG, "{objects:?}");
+        let failed: Vec<_> = objects
+            .iter()
+            .filter(|o| text(o, "event") == "start.failed")
+            .collect();
+        assert_eq!(failed.len(), 1, "{objects:?}");
+        assert!(
+            text(failed[0], "error").starts_with("the git adapter: "),
+            "{objects:?}"
+        );
+        assert!(!lines.events().iter().any(|e| e == "debug.stage"));
+        assert!(out.is_empty());
+    }
+
+    /// QA (exit codes): the forge and the replica adapter refuse their
+    /// parts as a start failure, which `wired` ends with 2
+    /// ([`wire::start_failed`]).
+    #[test]
+    fn forge_and_replica_refusals_are_start_failures() {
+        use boneli_forge_github::{InstallationTokens, Limits, SystemClock};
+        use boneli_memory::{MemoryDataSnapshot, MemoryImageStore, MemorySandbox};
+        use boneli_replica_toml::{LoadPolicy, Parts};
+
+        struct NoDial;
+        impl boneli_https::Dial for NoDial {
+            fn dial(
+                &self,
+                _host: &str,
+                _port: u16,
+                _deadline: std::time::Instant,
+            ) -> std::io::Result<Box<dyn boneli_https::Stream>> {
+                Err(std::io::Error::other("no network in this test"))
+            }
+        }
+
+        let scratch = Scratch::new();
+        let key = app_key(&scratch);
+        let (paths, _playbooks) = files(&scratch, GIT_URL, Some((OWNER_NAME, &key)));
+        let inputs = inputs_of(&paths, false).expect("the inputs");
+        let (mut keys, app) = inputs.forge.expect("a forge");
+        keys.commit_name = String::from("a<b");
+        let tokens = Arc::new(InstallationTokens::open(
+            app,
+            keys.repository.clone(),
+            Arc::new(NoDial),
+            Arc::new(SystemClock),
+            Limits::GITHUB,
+        ));
+        let git: Arc<dyn Git + Send + Sync> = Arc::new(MemoryGit::new(Vec::new()));
+        let Err(why) = wire::open_forge(Some((keys, tokens)), Arc::clone(&git)) else {
+            panic!("a commit name git refuses passed");
+        };
+        assert!(why.starts_with("the forge: "), "{why}");
+        assert!(wire::open_forge(None, git).is_ok(), "the dry run's forge");
+
+        let parts = |user| Parts {
+            images: Arc::new(MemoryImageStore::new(Vec::new())),
+            sandbox: Arc::new(MemorySandbox::new(Vec::new())),
+            data: Box::new(|_: &boneli_replica_toml::DataPlan| {
+                Err::<boneli_replica_toml::DataAdapter<MemoryDataSnapshot>, String>(String::from(
+                    "no data",
+                ))
+            }) as boneli_replica_toml::DataFactory<MemoryDataSnapshot>,
+            data_prefix: crate::wire::DATA_PREFIX.to_owned(),
+            shim_path: boneli_sandbox_linux::SHIM_PATH.to_owned(),
+            platform: String::from("linux/amd64"),
+            user,
+            policy: LoadPolicy::default(),
+            artifacts: None,
+        };
+        assert!(wire::open_replicas(parts(1000)).is_ok());
+        let Err(why) = wire::open_replicas(parts(u32::MAX)) else {
+            panic!("user u32::MAX passed");
+        };
+        assert!(why.starts_with("the replica adapter: "), "{why}");
     }
 }

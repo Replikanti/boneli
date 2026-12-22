@@ -679,11 +679,11 @@ fn stages(
         }
         return Err(failure("job", FaultOrigin::Host, detail));
     }
-    let report = ran.result.map_err(|detail| Failure {
-        stage: "job",
-        origin: Origin::Agent,
-        detail,
-    })?;
+    // A job that ended without a report is the host's: the adapter gave
+    // no origin, and ADR-087 (D2) fails closed to the host (ADR-114, D2).
+    let report = ran
+        .result
+        .map_err(|detail| failure("job", FaultOrigin::Host, detail))?;
     summary.verdict = Some(report.verdict);
     if let Some(problem) = phase.problem {
         return Err(failure("job", FaultOrigin::Host, problem));

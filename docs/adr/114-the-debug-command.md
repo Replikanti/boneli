@@ -129,7 +129,13 @@ runner's (the previous run is checked before anything is made, below),
 so `host`.
 `DebugTicket` records a `JobFailed` without an origin, so the CLI notes
 the origin of the last failed job or gate call and reports it beside the
-outcome (`agent` for a failure the adapter gave without one).
+outcome. A failure the adapter gave without an origin is `host`: ADR-087
+counts the adapter as the host and fails closed to it where the side
+cannot be told (D2), and the Claude Code adapter names no origin even for
+its own host steps (the fetch of the base, an exec the sandbox refused).
+This amends ADR-106 D1 for `boneli run` too, whose job without a report
+was `agent`, so the two commands report the same failure alike; the
+`agent` value is gone.
 
 `--previous` is checked before anything is made, against the same store
 the run will append to (`boneli_app::previous_run`): unknown, not ending
@@ -137,6 +143,31 @@ with triage questions, about another ticket key, or not replaying, each
 is a `previous.error` with its reason and exit 2.
 
 **D3: The base check always runs, on `--base`, before any paid job.**
+
+Before any stage the forge says whether the branch its pull requests go
+into (`forge.github.base_branch`, else the repository's default branch)
+contains `--base` (`Forge::contains_base`). A pull request on any other
+commit would also carry every commit between that branch and the base:
+the title, the body and the closing reference would present all of them
+as the verified fix although no gate and no patch limit judged them, and
+merging it would merge them (ADR-014's own Consequences state this for a
+base outside the branch's history). A base the branch does not contain,
+and a forge that cannot tell, are each a `base.error` naming the base,
+and the run ends with 2 before anything is fetched or paid. The port
+gained the method for it, with the contract clause `base-containment` (a
+commit on the branch is `true`, one off it `false`, a failure never
+`true`) and its mutant (invariant 7). `GitHubForge` asks GitHub's
+comparison of the branch with the commit, `GET
+/repos/{o}/{r}/compare/{branch}...{sha}?per_page=1`, a sixth endpoint
+beside ADR-014 D7's five: `ahead_by` counts the commits of the base the
+branch lacks, so 0 is contained, and `status` must agree (`identical` or
+`behind` with 0, `ahead` or `diverged` with more), any other answer is
+unusable. It reads the default branch the way the pull request will;
+the branch moving between the check and the pull request is not
+guarded, as the pull request's own read is not. The in-memory forge of a
+dry run contains every commit, since its pull request goes nowhere, so a
+dry run does not check this. A failed comparison is no refusal of the
+base itself but is still exit 2: no stage ran.
 
 After the prepare, the verifier's `check_base` (part 1) runs the fix
 gate's pod B alone on the base: the baseline, the excluded files, the
@@ -146,9 +177,10 @@ run log and nothing charged: on a red base no fix can pass the gate
 (ADR-065), so every job would be paid for nothing. It has no opt-out
 (operator at STOP 1): a red base is not a state a fix gate can judge.
 
-`--base` may be any commit the repository has (STOP 1): the ticket's
-bug is in some commit, which need not be the one the replica was written
-for. The replica's `[repository] commit` is reported beside it and used
+`--base` may be any commit that the target branch contains (STOP 1
+allowed any commit of the repository; review narrowed it to the branch,
+above): the ticket's bug is in some commit, which need not be the one the
+replica was written for. The replica's `[repository] commit` is reported beside it and used
 for nothing else; the base check is what says whether the replica
 carries that commit. The commands of the declared code checks are read
 from the prepared layer here too, for the report (D7).
@@ -166,11 +198,20 @@ one the push goes to while the fetch read another.
 
 The git adapter gets credentials (`TokenCredentials`) that answer only
 for that URL, with an installation token minted when git asks; every
-other URL gets none. The token is minted at the first fetch, so a wrong
-App id or installation is found before any agent job. The App's key is
-read before anything is made. There is no network probe per debug run
-(STOP 1): the fetch is that probe. A run that is not dry needs
+other URL gets none. The token is minted at the run's first request to
+GitHub, the base's comparison (D3), so a wrong App id or installation is
+found before any stage. The App's key is read before anything is made.
+There is no network probe per debug run (STOP 1): the comparison and the
+fetch are requests the run needs anyway. A run that is not dry needs
 `[forge.github]`.
+
+Neither refusal of this decision writes a value into the log (D1): the
+repository rule names the two keys and the form
+`https://github.com/<owner>/<name>.git`, not the forge's repository nor
+the replica's URL, and a refused App key is a `config.error` whose
+`file` is the configuration file and whose error names
+`forge.github.key_file` and the reason, as `boneli check` logs it, not
+the key's path.
 
 **D5: The patch limits default to the policy's own, and the file limit is
 capped at 324.**
@@ -249,7 +290,9 @@ the summary's reference and the store's root, escaped as the log
 escapes paths, so every reference the summary names resolves in a store
 the line names (ADR-069 D3). The summary holds the outcome (with the pull
 request, the comment, the gate failure, the overrun or the job's detail
-and origin), the first failure with its stage and origin, the cleanup
+and origin), every reference the forge returned (`forge`: the call,
+`pull_request` or `questions`, and the reference, kept as the forge
+returns it and logged at once as `forge.reference`), the first failure with its stage and origin, the cleanup
 problems, the repository, the base and the replica's commit, the
 previous run, the budget and what was spent, the patch limits, the base
 check, the gates as the stored run log has them (what is reported is
@@ -260,7 +303,12 @@ record of each job, the run's transcripts, the prepare's exemptions and
 the layers' disk before and after the release. It holds no token, no
 transcript text and no ticket text: the ticket is in the run log, and a
 transcript is a reference. The line says `ok` exactly when the exit code
-is 0 (D9), so a summary the store refused prints `failed`.
+is 0 (D9), so a summary the store refused prints `failed`. After the
+outcome the line names each forge reference (`pull_request <ref>`,
+`questions <ref>`): a pull request that exists is named even when the run
+log could not record it (the append after the forge's answer failed, so
+the outcome is unknown) and even when the summary was not stored, so the
+operator sees it before rerunning and opening a second one.
 
 **D8: `--dry-run`: the memory forge, no App, no token.**
 
@@ -271,6 +319,15 @@ reaches public and `file://` repositories only. It needs no
 `[forge.github]` (STOP 1); with one, D4's repository rule applies. The
 summary says `dry_run`, and its pull request reference is the memory
 forge's.
+
+A dry run's id is `dry-` and the 32 hexadecimal digits of a drawn id, in
+place of `run-`. Its questions went to the in-memory forge, which no
+reporter reads, so a live run refuses a dry run as `--previous`, by that
+prefix and with that reason, before the store is read and before
+anything is made (exit 2); a dry run may take either. The mark is in the
+id because the id is the one value the run log, the summary, the git
+root and `--previous` all carry; a field in the run start would change
+the codec of every run log for one bit.
 
 `--dry-run` is the command line's one switch, a flag with no value. This
 amends ADR-093 D2 (`--flag value` only) for it alone: a value would be a
@@ -285,10 +342,18 @@ refused; an argument after it is a value of no flag and refused as such.
   (they answer and rerun with `--previous`), not a failure.
 - **1**: every other outcome (a gate failure, a budget crossed, a job
   failed, an invalid agent output), a stage that failed, a cleanup
-  problem or a summary not stored.
-- **2**: refused before anything was made: the command line, a file, the
-  forge rule (D4), the App key, `--previous` (D2), the store or the
-  host. Nothing was pulled and no work directory was made.
+  problem or a summary not stored. A run that ends with 1 printed its
+  line.
+- **2**: no stage ran, so nothing was fetched, no pod ran, nothing was
+  paid and no summary was stored or line printed: the command line, a
+  file, the forge rule (D4), the App key, `--previous` (D2, D8), the
+  store, the host's start, an adapter that would not open (git, replica
+  or forge), or the base's comparison (D3). The process's work directory,
+  where the start had made it, is removed on exit. The rule is what an
+  operator scripts against: 2 means fix the input or the host and run
+  again at no cost, 1 means read the summary. (`boneli run` ends with 1
+  when its git or replica adapter does not open; ADR-106 is not changed
+  here.)
 
 **D10: Ids and the clock.**
 

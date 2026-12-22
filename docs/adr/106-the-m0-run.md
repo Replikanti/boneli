@@ -71,7 +71,8 @@ ADR-099 D4.
 
 A failure names its stage and whose it is: `host` or `workload`, from
 the port error's `FaultOrigin` (ADR-087), or `agent`, for a job that
-ended without a report (its detail and its charge). The exit code is 0
+ended without a report (its detail and its charge; ADR-114 D2 makes that
+job `host`). The exit code is 0
 only when every check held and the summary was stored, 1 otherwise, and
 2 when a file is refused before anything is made.
 

@@ -1,9 +1,11 @@
 //! The stages of `boneli debug` (ADR-114, D2): one ticket end to end on a
-//! replica. Generic over the ports, as [`crate::run`] is, so every stage
+//! replica. Generic over the ports, as [`mod@crate::run`] is, so every stage
 //! and a fault at every port call are tested on `boneli-memory`;
 //! [`wire`] builds the real adapters.
 //!
-//! In order:
+//! Before the stages the wiring ([`wire`]) refuses, with 2, a `--base` the
+//! forge's branch does not contain ([`check_target`], ADR-114 D3). Then,
+//! in order:
 //!
 //! 1. **seal** the agent's binary as a layer (the pin first);
 //! 2. **fetch** the replica's repository at `--base`;
@@ -34,8 +36,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use boneli_app::{
-    Clock, ContainerName, DebugRequest, DebugTicket, EventStore, Evidence, FaultOrigin, Forge, Git,
-    Ids, JobFailure, PreparedId, ReplicaConfig, RepoUrl, Sandbox, Verifier,
+    Clock, ContainerName, DebugRequest, DebugTicket, EventStore, Evidence, FaultOrigin, Forge,
+    ForgeRef, Git, Ids, JobFailure, PreparedId, PullRequest, ReplicaConfig, RepoUrl, Sandbox,
+    Verifier,
 };
 use boneli_domain::{
     Budget, Citation, CitationStatus, CommitSha, EvidenceRef, FixChecks, PatchLimits, RunId, Stage,
@@ -51,7 +54,7 @@ use crate::run::RunHost;
 use crate::stages::{self, Failure, Held, Origin, failure};
 
 pub use agent::{JobAgent, JobAgents, JobSession, PerJob};
-pub use report::{DebugSummary, Gates};
+pub use report::{DebugSummary, ForgeReference, Gates};
 
 /// The log event of a stage's start.
 const STAGE: &str = "debug.stage";
@@ -174,6 +177,58 @@ impl Verifier for NotingVerifier<'_> {
         test: &[u8],
     ) -> Result<FixChecks, JobFailure> {
         self.note(self.inner.verify_fix(base, diff, test))
+    }
+}
+
+/// The forge as `DebugTicket` sees it: every reference it returns is kept
+/// for the summary and logged (`forge.reference`) as it comes, so a pull
+/// request or a comment that exists is reported even when the run log's
+/// append after it fails (ADR-114, D7).
+struct NotingForge<'a> {
+    inner: &'a dyn Forge,
+    log: &'a Log,
+    run: &'a RunId,
+    kept: &'a RefCell<Vec<ForgeReference>>,
+}
+
+impl NotingForge<'_> {
+    fn note(
+        &self,
+        call: &'static str,
+        result: Result<ForgeRef, JobFailure>,
+    ) -> Result<ForgeRef, JobFailure> {
+        if let Ok(reference) = &result {
+            let fields = [
+                ("run", self.run.as_str().into()),
+                ("call", call.into()),
+                ("reference", reference.as_str().into()),
+            ];
+            self.log.event(Level::Info, "forge.reference", fields);
+            self.kept.borrow_mut().push(ForgeReference {
+                call,
+                reference: reference.clone(),
+            });
+        }
+        result
+    }
+}
+
+impl Forge for NotingForge<'_> {
+    fn post_questions(
+        &self,
+        ticket: &Ticket,
+        questions: &[String],
+    ) -> Result<ForgeRef, JobFailure> {
+        self.note("questions", self.inner.post_questions(ticket, questions))
+    }
+
+    fn open_pull_request(&self, request: &PullRequest) -> Result<ForgeRef, JobFailure> {
+        self.note("pull_request", self.inner.open_pull_request(request))
+    }
+
+    /// Asked before the run ([`check_target`]), never by `DebugTicket`.
+    fn contains_base(&self, base: &CommitSha) -> Result<bool, JobFailure> {
+        self.inner.contains_base(base)
     }
 }
 
@@ -330,10 +385,17 @@ fn stages(
         inner: &*verifier as &dyn Verifier,
         noted: &noted,
     };
+    let kept = RefCell::new(Vec::new());
+    let forge = NotingForge {
+        inner: ports.forge,
+        log: ports.log,
+        run: &plan.run,
+        kept: &kept,
+    };
     let ticket = DebugTicket {
         agent: &per_job,
         verifier: &noting,
-        forge: ports.forge,
+        forge: &forge,
         git: ports.git,
         events: ports.events,
         evidence: ports.evidence,
@@ -351,9 +413,11 @@ fn stages(
     // A `DebugTicketError` is the runner's in every case: the previous run
     // was checked before anything was made, the ticket and the budget when
     // they were read, and the event store is the runner's.
-    let report = ticket
-        .run(request)
-        .map_err(|e| failure("debug", FaultOrigin::Host, e))?;
+    let result = ticket.run(request);
+    // Kept on every path: a pull request the run log could not record
+    // exists all the same.
+    summary.forge = kept.take();
+    let report = result.map_err(|e| failure("debug", FaultOrigin::Host, e))?;
     summary.spent = Some(report.run.spent());
     summary.transcripts = report.run.transcripts().to_vec();
     if report.run.id() != &plan.run {
@@ -390,15 +454,47 @@ fn stages(
     Ok(())
 }
 
-/// Checks `--previous` before anything is made (ADR-114, D2): the run must
-/// be in `events`, replay, have ended with triage questions and be about
-/// `ticket`. A refusal is logged as `previous.error` with its reason.
+/// The prefix of a dry run's id, in place of `run-` (ADR-114, D8).
+pub const DRY_RUN_PREFIX: &str = "dry-";
+
+/// The id of the run `plan` will be: drawn from `ids`, with `dry-` in place
+/// of its `run-` under `--dry-run`, so the one value the run log, the
+/// summary and `--previous` all carry says whether the run was dry.
+pub fn plan_id(ids: &dyn Ids, dry_run: bool) -> RunId {
+    let drawn = ids.run_id();
+    if !dry_run {
+        return drawn;
+    }
+    let text = drawn.as_str();
+    let rest = text.strip_prefix("run-").unwrap_or(text);
+    RunId::new(format!("{DRY_RUN_PREFIX}{rest}"))
+}
+
+/// Checks `--previous` before anything is made (ADR-114, D2): a live run
+/// never takes a dry run's questions, which went to the in-memory forge
+/// and so to no reporter (D8); and the run must be in `events`, replay,
+/// have ended with triage questions and be about `ticket`. A refusal is
+/// logged as `previous.error` with its reason.
 pub fn check_previous(
     events: &dyn EventStore,
     previous: &RunId,
     ticket: &Ticket,
+    dry_run: bool,
     log: &Log,
 ) -> bool {
+    if !dry_run && previous.as_str().starts_with(DRY_RUN_PREFIX) {
+        let fields = [
+            ("run", previous.as_str().into()),
+            (
+                "error",
+                "it was a dry run: its questions were posted on the in-memory forge, \
+                 which no reporter reads, so a live run cannot take their answers"
+                    .into(),
+            ),
+        ];
+        log.event(Level::Error, "previous.error", fields);
+        return false;
+    }
     match boneli_app::previous_run(events, previous, ticket) {
         Ok(_) => true,
         Err(e) => {
@@ -412,10 +508,36 @@ pub fn check_previous(
     }
 }
 
+/// Checks, before any stage, that the branch the forge opens pull
+/// requests into contains `base` (ADR-114, D3): on any other commit the
+/// pull request would also carry every commit between that branch and
+/// the base, which no gate judged. A base off the branch, and a forge that
+/// cannot tell, are each a `base.error` naming the base and the reason.
+/// The in-memory forge of a dry run contains every commit, since its pull
+/// request goes nowhere.
+pub fn check_target(forge: &dyn Forge, base: &CommitSha, log: &Log) -> bool {
+    let error = match forge.contains_base(base) {
+        Ok(true) => return true,
+        Ok(false) => String::from(
+            "the branch pull requests go into does not contain it: a pull request on it \
+             would also carry every commit between that branch and the base, which no \
+             gate judged; debug a commit that branch contains",
+        ),
+        Err(f) => format!(
+            "the forge could not compare it with the branch pull requests go into: {}",
+            f.detail()
+        ),
+    };
+    let fields = [("base", base.as_str().into()), ("error", error.into())];
+    log.event(Level::Error, "base.error", fields);
+    false
+}
+
 /// The exit code of a debug run (ADR-114, D9): 0 when it delivered (a dry
 /// run's memory pull request included) or ended with triage questions,
 /// with no failure, every cleanup done and the summary stored; 1 for
-/// everything else.
+/// everything else. A run refused before its first stage never gets here:
+/// it ends with 2 and no summary.
 pub fn exit_code(summary: &DebugSummary, stored: Option<&EvidenceRef>) -> u8 {
     if summary.held() && stored.is_some() {
         crate::EXIT_OK

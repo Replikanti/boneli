@@ -3,7 +3,9 @@
 //! standard output.
 //!
 //! The summary names what the run did and where its evidence is: the
-//! outcome, the first failure with its stage and origin, the cleanup, the
+//! outcome, every reference the forge returned (so a pull request that
+//! exists is reported even when the run log could not record it), the
+//! first failure with its stage and origin, the cleanup, the
 //! repository, the base and the replica's own commit, the budget and what
 //! was spent, the patch limits, the base check, the gates as the stored
 //! run log has them, the declared code checks and who declared them, the
@@ -21,7 +23,7 @@ use std::fmt::Debug;
 use std::path::Path;
 
 use boneli_agent_claude_code::JobRecord;
-use boneli_app::{CheckCommand, CodeCheck, ImageOrigin, PulledExemption};
+use boneli_app::{CheckCommand, CodeCheck, ForgeRef, ImageOrigin, PulledExemption};
 use boneli_domain::{
     Budget, CitationStatus, CodeCheckStatus, EvidenceRef, FixChecks, JobTranscript, Outcome,
     Overrun, PatchCheck, PatchLimits, RunEvent, TestStatus, Transcript, Usage,
@@ -91,6 +93,9 @@ pub struct DebugSummary {
     pub outcome: Option<Outcome>,
     /// Whose a `JobFailed` outcome is, as the CLI saw it (ADR-087).
     pub job_origin: Option<Origin>,
+    /// Every reference the forge returned, in order, whatever the run did
+    /// after it.
+    pub forge: Vec<ForgeReference>,
     /// The first failure of a stage, `None` when every stage ran.
     pub failure: Option<Failure>,
     /// Problems of the cleanup and of the report itself.
@@ -132,6 +137,15 @@ pub struct DebugSummary {
     pub disk_after: Option<LayerDisk>,
 }
 
+/// A reference the forge returned: a pull request or a triage comment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeReference {
+    /// `pull_request` or `questions`.
+    pub call: &'static str,
+    /// The forge's reference.
+    pub reference: ForgeRef,
+}
+
 impl DebugSummary {
     /// The summary of `plan` before anything ran.
     pub fn new(plan: &DebugPlan) -> DebugSummary {
@@ -140,6 +154,7 @@ impl DebugSummary {
             dry_run: plan.dry_run,
             outcome: None,
             job_origin: None,
+            forge: Vec::new(),
             failure: None,
             cleanup: Vec::new(),
             repository: plan.repo.as_str().to_owned(),
@@ -195,6 +210,20 @@ impl DebugSummary {
         out.insert("dry_run", self.dry_run);
         out.insert("held", self.held());
         out.insert("outcome", self.outcome_json());
+        out.insert(
+            "forge",
+            Value::Array(
+                self.forge
+                    .iter()
+                    .map(|f| {
+                        let mut o = Object::new();
+                        o.insert("call", f.call);
+                        o.insert("reference", f.reference.as_str());
+                        Value::Object(o)
+                    })
+                    .collect(),
+            ),
+        );
         out.insert(
             "failure",
             self.failure.as_ref().map_or(Value::Null, |f| {
@@ -558,10 +587,12 @@ fn disk(d: Option<LayerDisk>) -> Value {
 }
 
 /// The log line of a summary's stored reference, and the line on standard
-/// output: whether it held, the run, the outcome, the summary's reference
-/// and the root of the store it resolves in, escaped as the log escapes
-/// paths, so every reference the summary names resolves in a store the
-/// line names.
+/// output: whether it held, the run, the outcome, each reference the
+/// forge returned (`pull_request <ref>`, `questions <ref>`), the summary's
+/// reference and the root of the store it resolves in, the forge's
+/// references and the root escaped as the log escapes paths, so every
+/// reference the summary names resolves in a store the line names and a
+/// pull request that exists is named even when the summary is lost.
 pub fn report(
     log: &Log,
     summary: &DebugSummary,
@@ -581,8 +612,19 @@ pub fn report(
         ("store", root_text.as_str().into()),
     ];
     log.event(Level::Info, "debug.summary", fields);
+    let forge: String = summary
+        .forge
+        .iter()
+        .map(|f| {
+            format!(
+                " {} {}",
+                f.call,
+                log::escaped(f.reference.as_str().as_bytes())
+            )
+        })
+        .collect();
     format!(
-        "{}: run {} outcome {} summary {} store {}",
+        "{}: run {} outcome {}{forge} summary {} store {}",
         if ok { "ok" } else { "failed" },
         summary.run,
         summary.outcome_name(),

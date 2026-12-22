@@ -2,7 +2,7 @@
 //! share, over the ports: the binary's layer sealed, the repository
 //! fetched at a commit, the replica prepared through an egress of its own
 //! list, and the cleanup every run ends with, however it ended. Moved out
-//! of [`crate::run`] unchanged; each command names its own log events
+//! of [`mod@crate::run`] unchanged; each command names its own log events
 //! (`run.stage`, `debug.stage`).
 //!
 //! A failure names its stage and its origin (ADR-087).
@@ -21,13 +21,12 @@ use crate::egress::{self, Sessions};
 use crate::log::{Level, Log};
 use crate::run::RunHost;
 
-/// Whose a failure is (ADR-087), and the agent's, which is neither.
+/// Whose a failure is (ADR-087). A job that ended without an origin is
+/// the host's (ADR-114, D2), so there is no third value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
-    /// The host's or the runner's.
+    /// The host's (the runner and the adapters) or the workload's.
     Fault(FaultOrigin),
-    /// The agent job's.
-    Agent,
 }
 
 impl Origin {
@@ -36,7 +35,6 @@ impl Origin {
         match self {
             Origin::Fault(FaultOrigin::Host) => "host",
             Origin::Fault(FaultOrigin::Workload) => "workload",
-            Origin::Agent => "agent",
         }
     }
 }

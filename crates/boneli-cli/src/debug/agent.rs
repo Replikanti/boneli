@@ -154,9 +154,12 @@ impl PerJob<'_> {
         call: impl FnOnce(&dyn JobAgent) -> Result<T, JobFailure>,
     ) -> Result<T, JobFailure> {
         let result = self.session(name, call);
+        // An adapter failure without an origin fails closed to the host's,
+        // as ADR-087 (D2) counts the adapter: the same default as the
+        // verifier's.
         if let Err(f) = &result {
             self.noted
-                .set(Some(f.origin().map_or(Origin::Agent, Origin::Fault)));
+                .set(Some(Origin::Fault(f.origin().unwrap_or(FaultOrigin::Host))));
         }
         result
     }
