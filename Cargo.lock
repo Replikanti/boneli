@@ -36,6 +36,7 @@ dependencies = [
  "boneli-sandbox-linux",
  "boneli-store-fs",
  "boneli-sys",
+ "boneli-tally-socket",
  "boneli-toml",
  "boneli-verifier-replica",
  "boneli-workspace",
@@ -281,6 +282,14 @@ version = "0.0.0"
 dependencies = [
  "boneli-json",
  "libc",
+]
+
+[[package]]
+name = "boneli-tally-socket"
+version = "0.0.0"
+dependencies = [
+ "boneli-app",
+ "boneli-sys",
 ]
 
 [[package]]

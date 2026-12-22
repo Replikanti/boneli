@@ -284,3 +284,8 @@ const _: () = assert!(core::mem::offset_of!(CredMessage, data) == CMSG_LEN_0);
 // SAFETY: CMSG_SPACE is pure arithmetic on its argument.
 const _: () =
     assert!(core::mem::size_of::<CredMessage>() == unsafe { libc::CMSG_SPACE(12) } as usize);
+
+/// `SO_PASSRIGHTS`, `include/uapi/asm-generic/socket.h` (Linux 6.16): 83
+/// on x86_64 and aarch64, which take the generic numbers; libc 0.2.191
+/// defines it for sparc only.
+pub(crate) const SO_PASSRIGHTS: libc::c_int = 83;

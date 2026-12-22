@@ -38,7 +38,7 @@ use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::raw::c_int;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::Duration;
 
@@ -613,6 +613,170 @@ pub fn queued(fd: BorrowedFd<'_>) -> Result<usize> {
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
+/// Sets `SO_PASSRIGHTS` to 0 on the Unix socket `fd` (Linux 6.16): a
+/// write that passes descriptors (`SCM_RIGHTS`) to it then fails in the
+/// writer with `EPERM`, so no descriptor of the writer's is ever queued
+/// for this process and no last close of one runs here. On a listening
+/// socket the setting is inherited by every connection made to it from
+/// then on, a connection still waiting in the backlog included (both
+/// measured on Linux 7.3.6). `Ok(false)` when the kernel lacks the option
+/// (`ENOPROTOOPT`, before 6.16); any other failure is an error.
+pub fn refuse_descriptors(fd: BorrowedFd<'_>) -> Result<bool> {
+    let off: c_int = 0;
+    // SAFETY: off is a valid int for the call's duration, of the length
+    // passed.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            ffi::SO_PASSRIGHTS,
+            (&off as *const c_int).cast(),
+            std::mem::size_of::<c_int>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return match errno() {
+            libc::ENOPROTOOPT => Ok(false),
+            errno => Err(Error::Sys {
+                call: "setsockopt(SO_PASSRIGHTS)",
+                errno,
+            }),
+        };
+    }
+    Ok(true)
+}
+
+/// One read of [`receive_no_control`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delivery {
+    /// The bytes read into the buffer; 0 is the end of the stream.
+    pub len: usize,
+    /// The read carried ancillary data (`MSG_CTRUNC`): a passed
+    /// descriptor, which the kernel closed itself for want of room.
+    pub control: bool,
+}
+
+/// One `recvmsg(MSG_DONTWAIT)` on the Unix stream socket `fd` with no
+/// room for ancillary data: `None` when nothing is there. A read that
+/// carried any (a descriptor; credentials only with `SO_PASSCRED` on
+/// `fd`) says so in [`Delivery::control`], and the kernel closes what it
+/// could not deliver itself, in this thread. That last close can wait (a
+/// lingering TCP socket's, ADR-062 D5 (c)), so a reader of hostile
+/// writers sets [`refuse_descriptors`] first, under which no descriptor
+/// arrives at all (ADR-112, D1). An empty `buf` is refused (`EINVAL`).
+pub fn receive_no_control(fd: BorrowedFd<'_>, buf: &mut [u8]) -> Result<Option<Delivery>> {
+    if buf.is_empty() {
+        return Err(Error::Sys {
+            call: "recvmsg",
+            errno: libc::EINVAL,
+        });
+    }
+    loop {
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        // SAFETY: an all-zero msghdr is a valid value to fill in: no name
+        // and no room for ancillary data.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        // SAFETY: msg points at iov, which points at buf, valid for the
+        // call's duration and of the length given.
+        let n = unsafe { libc::recvmsg(fd.as_raw_fd(), &mut msg, libc::MSG_DONTWAIT) };
+        if n < 0 {
+            match errno() {
+                libc::EINTR => continue,
+                libc::EAGAIN => return Ok(None),
+                errno => {
+                    return Err(Error::Sys {
+                        call: "recvmsg",
+                        errno,
+                    });
+                }
+            }
+        }
+        return Ok(Some(Delivery {
+            len: n as usize,
+            control: msg.msg_flags & libc::MSG_CTRUNC != 0,
+        }));
+    }
+}
+
+/// Sends `byte` on the Unix stream socket `fd` as out-of-band data
+/// (`send(MSG_OOB)`), as a hostile writer may: the reader's tests show
+/// that [`inline_out_of_band`] makes it an ordinary byte of the stream.
+/// Built for this crate's tests and, through the `test-seam` feature,
+/// which only `[dev-dependencies]` enable, for the tests of adapters that
+/// read pod-written sockets (ADR-112, D1), since no crate but this one
+/// may hold `unsafe`.
+#[cfg(any(test, feature = "test-seam"))]
+pub fn send_out_of_band(fd: BorrowedFd<'_>, byte: u8) -> Result<()> {
+    let bytes = [byte];
+    // SAFETY: the byte is valid for the call's duration, of the length
+    // passed.
+    let sent = unsafe {
+        libc::send(
+            fd.as_raw_fd(),
+            bytes.as_ptr().cast(),
+            1,
+            libc::MSG_OOB | libc::MSG_NOSIGNAL,
+        )
+    };
+    if sent < 0 {
+        return Err(Error::last("send(MSG_OOB)"));
+    }
+    Ok(())
+}
+
+/// Sends `bytes` on the Unix stream socket `fd` with the descriptor
+/// `passed` attached as `SCM_RIGHTS`, as a hostile writer may; returns
+/// the bytes sent. [`receive`] never keeps such a descriptor, and
+/// [`refuse_descriptors`] on the reader makes the send fail. Built for
+/// this crate's tests and, through the `test-seam` feature, for the tests
+/// of adapters that read pod-written sockets (ADR-112, D1). An empty
+/// `bytes` is refused (`EINVAL`): a message with no data carries no
+/// ancillary data on a stream socket.
+#[cfg(any(test, feature = "test-seam"))]
+pub fn send_with_descriptor(
+    fd: BorrowedFd<'_>,
+    bytes: &[u8],
+    passed: BorrowedFd<'_>,
+) -> Result<usize> {
+    if bytes.is_empty() {
+        return Err(Error::Sys {
+            call: "sendmsg",
+            errno: libc::EINVAL,
+        });
+    }
+    let mut control = ffi::FdMessage {
+        // SAFETY: an all-zero cmsghdr is a valid value to fill.
+        hdr: unsafe { std::mem::zeroed() },
+        fds: [passed.as_raw_fd(), -1],
+    };
+    control.hdr.cmsg_len = ffi::CMSG_LEN_1 as _;
+    control.hdr.cmsg_level = libc::SOL_SOCKET;
+    control.hdr.cmsg_type = libc::SCM_RIGHTS;
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    // SAFETY: an all-zero msghdr is a valid value to fill.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = (&mut control as *mut ffi::FdMessage).cast();
+    msg.msg_controllen = ffi::CMSG_SPACE_1 as _;
+    // SAFETY: msg points at iov, which points at bytes, and at control,
+    // all valid for the call's duration and of the lengths given; the
+    // kernel only reads them.
+    let sent = unsafe { libc::sendmsg(fd.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
+    if sent < 0 {
+        return Err(Error::last("sendmsg"));
+    }
+    Ok(sent as usize)
+}
+
 /// [`Init::forward`] without the init, for the unit tests.
 pub(crate) fn forward_to(pid: i32, signo: c_int) -> Result<()> {
     if pid <= 0 {
@@ -1024,6 +1188,44 @@ pub fn poll(fds: &mut [PollFd<'_>], timeout: Option<Duration>) -> Result<usize> 
 /// included, is an error. A path that is empty, holds NUL or does not fit
 /// `sun_path` with its NUL (107 bytes) is refused before any call.
 pub fn connect_unix(path: &Path) -> Result<Option<UnixStream>> {
+    let (addr, len) = unix_address(path)?;
+    // SAFETY: socket takes plain integers.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(Error::last("socket"));
+    }
+    // SAFETY: socket returned a new descriptor that nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: addr is a valid sockaddr_un of at least len bytes.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            len,
+        )
+    };
+    if rc < 0 {
+        return match errno() {
+            libc::EAGAIN => Ok(None),
+            errno => Err(Error::Sys {
+                call: "connect",
+                errno,
+            }),
+        };
+    }
+    Ok(Some(UnixStream::from(fd)))
+}
+
+/// The address of the Unix socket at `path` and its length. A path that
+/// is empty, holds NUL or does not fit `sun_path` with its NUL (107
+/// bytes) is refused.
+fn unix_address(path: &Path) -> Result<(libc::sockaddr_un, libc::socklen_t)> {
     let bytes = path.as_os_str().as_bytes();
     if bytes.contains(&0) {
         return Err(Error::Nul("a socket path"));
@@ -1040,6 +1242,34 @@ pub fn connect_unix(path: &Path) -> Result<Option<UnixStream>> {
     for (to, &from) in addr.sun_path.iter_mut().zip(bytes) {
         *to = from as libc::c_char;
     }
+    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    Ok((addr, len as libc::socklen_t))
+}
+
+/// Binds a new Unix stream listener at `path` that refuses passed
+/// descriptors from its first connection on: `SO_PASSRIGHTS` is set to 0
+/// ([`refuse_descriptors`]) on the socket before `bind`, so no connection
+/// can reach it without the setting, which every connection inherits (a
+/// connection made to a listener before the option is set on it does not
+/// inherit it; measured on Linux 7.3.6). `None` when the kernel lacks the
+/// option (before 6.16), with nothing bound. The listener is non-blocking
+/// and close-on-exec, with the backlog `std`'s `UnixListener::bind` takes
+/// on Linux (`-1`, capped to `net.core.somaxconn`). `bind` refuses a path
+/// where something exists (`EADDRINUSE`) and never replaces it. A path
+/// that is empty, holds NUL or does not fit `sun_path` with its NUL (107
+/// bytes) is refused before any call.
+pub fn listen_refusing_descriptors(path: &Path) -> Result<Option<UnixListener>> {
+    listen_refusing_then(path, |_| {})
+}
+
+/// [`listen_refusing_descriptors`], calling `listening` as soon as the
+/// socket listens: the tests connect there, the earliest a connection can
+/// be made.
+fn listen_refusing_then(
+    path: &Path,
+    listening: impl FnOnce(&Path),
+) -> Result<Option<UnixListener>> {
+    let (addr, len) = unix_address(path)?;
     // SAFETY: socket takes plain integers.
     let fd = unsafe {
         libc::socket(
@@ -1053,25 +1283,26 @@ pub fn connect_unix(path: &Path) -> Result<Option<UnixStream>> {
     }
     // SAFETY: socket returned a new descriptor that nothing else owns.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    if !refuse_descriptors(fd.as_fd())? {
+        return Ok(None);
+    }
     // SAFETY: addr is a valid sockaddr_un of at least len bytes.
     let rc = unsafe {
-        libc::connect(
+        libc::bind(
             fd.as_raw_fd(),
             (&addr as *const libc::sockaddr_un).cast(),
-            len as libc::socklen_t,
+            len,
         )
     };
     if rc < 0 {
-        return match errno() {
-            libc::EAGAIN => Ok(None),
-            errno => Err(Error::Sys {
-                call: "connect",
-                errno,
-            }),
-        };
+        return Err(Error::last("bind"));
     }
-    Ok(Some(UnixStream::from(fd)))
+    // SAFETY: listen takes plain integers.
+    if unsafe { libc::listen(fd.as_raw_fd(), -1) } < 0 {
+        return Err(Error::last("listen"));
+    }
+    listening(path);
+    Ok(Some(UnixListener::from(fd)))
 }
 
 #[cfg(test)]
@@ -1530,16 +1761,7 @@ mod tests {
     fn inline_out_of_band_returns_the_byte_without_credentials() {
         let (reader, writer) = UnixStream::pair().expect("socketpair");
         inline_out_of_band(reader.as_fd()).expect("inline_out_of_band");
-        // SAFETY: the byte is valid for the call's duration, of the length
-        // passed.
-        let sent =
-            unsafe { libc::send(writer.as_raw_fd(), b"X".as_ptr().cast(), 1, libc::MSG_OOB) };
-        assert_eq!(
-            sent,
-            1,
-            "send(MSG_OOB): {}",
-            std::io::Error::last_os_error()
-        );
+        send_out_of_band(writer.as_fd(), b'X').expect("send(MSG_OOB)");
         (&writer).write_all(b"program-error\n").expect("write");
         assert_eq!(queued(reader.as_fd()).expect("queued"), 15);
         drop(writer);
@@ -1551,36 +1773,6 @@ mod tests {
         let bytes: Vec<u8> = reads.iter().flat_map(|(b, _)| b.iter().copied()).collect();
         assert_eq!(bytes, b"Xprogram-error\n", "reads: {reads:?}");
         assert_eq!(queued(reader.as_fd()).expect("queued"), 0);
-    }
-
-    /// Sends `bytes` with `fd` attached as `SCM_RIGHTS`.
-    fn send_with_descriptor(sock: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) {
-        let mut control = ffi::FdMessage {
-            // SAFETY: an all-zero cmsghdr is a valid value to fill.
-            hdr: unsafe { std::mem::zeroed() },
-            fds: [fd.as_raw_fd(), -1],
-        };
-        control.hdr.cmsg_len = ffi::CMSG_LEN_1 as _;
-        control.hdr.cmsg_level = libc::SOL_SOCKET;
-        control.hdr.cmsg_type = libc::SCM_RIGHTS;
-        let mut iov = libc::iovec {
-            iov_base: bytes.as_ptr() as *mut libc::c_void,
-            iov_len: bytes.len(),
-        };
-        // SAFETY: an all-zero msghdr is a valid value to fill.
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = (&mut control as *mut ffi::FdMessage).cast();
-        msg.msg_controllen = ffi::CMSG_SPACE_1 as _;
-        // SAFETY: msg points at iov and control, both valid for the call.
-        let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) };
-        assert_eq!(
-            n,
-            bytes.len() as isize,
-            "sendmsg: {}",
-            std::io::Error::last_os_error()
-        );
     }
 
     /// A descriptor sent along with the bytes is never kept: with
@@ -1596,7 +1788,9 @@ mod tests {
                 pass_credentials(reader.as_fd()).expect("SO_PASSCRED");
             }
             let (pipe_read, pipe_write) = cloexec_pipe().expect("pipe");
-            send_with_descriptor(&writer, b"with-fd", pipe_write.as_fd());
+            let sent = send_with_descriptor(writer.as_fd(), b"with-fd", pipe_write.as_fd())
+                .expect("sendmsg");
+            assert_eq!(sent, 7);
             drop(pipe_write);
             let mut buf = [0u8; 64];
             let got = receive(reader.as_fd(), &mut buf)
@@ -1613,6 +1807,138 @@ mod tests {
                 "credentials {credentials}: the passed write end is still open"
             );
         }
+    }
+
+    /// `receive_no_control` reads plain bytes as they are and marks a
+    /// read that carried a descriptor, which the kernel then closes, so
+    /// the pipe hangs up.
+    #[test]
+    fn receive_no_control_marks_a_passed_descriptor() {
+        let (reader, writer) = UnixStream::pair().expect("socketpair");
+        let (pipe_read, pipe_write) = cloexec_pipe().expect("pipe");
+        (&writer).write_all(b"plain").expect("write");
+        let mut buf = [0u8; 64];
+        let got = receive_no_control(reader.as_fd(), &mut buf)
+            .expect("receive")
+            .expect("queued");
+        assert_eq!(
+            got,
+            Delivery {
+                len: 5,
+                control: false
+            }
+        );
+        send_with_descriptor(writer.as_fd(), b"fd", pipe_write.as_fd()).expect("sendmsg");
+        drop(pipe_write);
+        let got = receive_no_control(reader.as_fd(), &mut buf)
+            .expect("receive")
+            .expect("queued");
+        assert_eq!(
+            got,
+            Delivery {
+                len: 2,
+                control: true
+            }
+        );
+        // Another test's fork may hold a copy for a moment before its
+        // exec closes it: wait for the hang-up, bounded.
+        let mut fds = [PollFd::new(pipe_read.as_fd(), Events::READ)];
+        poll(&mut fds, Some(Duration::from_secs(10))).expect("poll");
+        assert!(
+            fds[0].found().contains(Events::HANGUP),
+            "the passed write end is still open"
+        );
+        assert!(
+            receive_no_control(reader.as_fd(), &mut buf)
+                .expect("receive")
+                .is_none()
+        );
+        assert!(receive_no_control(reader.as_fd(), &mut []).is_err());
+    }
+
+    /// `refuse_descriptors` keeps a passed descriptor out where the kernel
+    /// has `SO_PASSRIGHTS` (the writer's `sendmsg` fails with `EPERM`,
+    /// and plain bytes still pass); where it lacks it, as on the 6.1
+    /// floor, the call says so.
+    #[test]
+    fn refuse_descriptors_keeps_them_out() {
+        let (reader, writer) = UnixStream::pair().expect("socketpair");
+        let (_pipe_read, pipe_write) = cloexec_pipe().expect("pipe");
+        let refused = refuse_descriptors(reader.as_fd()).expect("SO_PASSRIGHTS");
+        let sent = send_with_descriptor(writer.as_fd(), b"fd", pipe_write.as_fd());
+        if refused {
+            match sent {
+                Err(Error::Sys { errno, .. }) => assert_eq!(errno, libc::EPERM),
+                other => panic!("a descriptor passed a refusing socket: {other:?}"),
+            }
+        } else {
+            eprintln!("refuse_descriptors: the kernel lacks SO_PASSRIGHTS");
+            assert_eq!(sent.expect("sendmsg"), 2);
+            let mut buf = [0u8; 2];
+            receive_no_control(reader.as_fd(), &mut buf).expect("receive");
+        }
+        (&writer).write_all(b"plain").expect("write");
+        let mut buf = [0u8; 16];
+        let got = receive_no_control(reader.as_fd(), &mut buf)
+            .expect("receive")
+            .expect("queued");
+        assert_eq!(&buf[..got.len], b"plain");
+        assert!(!got.control);
+    }
+
+    /// A listener from `listen_refusing_descriptors` refuses a descriptor
+    /// on a connection made the moment it listens, still in the backlog;
+    /// a listener given the setting only after `bind` and `listen` lets
+    /// such a connection pass one (the window review run 3 of #339 PR 1
+    /// found), so the order is what this pins.
+    #[test]
+    fn listen_refusing_descriptors_covers_the_first_connection() {
+        let dir = std::env::temp_dir().join(format!("bsys-refuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("a directory");
+        let (_pipe_read, pipe_write) = cloexec_pipe().expect("pipe");
+        let path = dir.join("early.sock");
+        let early = std::cell::RefCell::new(None);
+        let listening = |at: &Path| {
+            *early.borrow_mut() = Some(UnixStream::connect(at).expect("connect"));
+        };
+        match listen_refusing_then(&path, listening).expect("listen") {
+            None => eprintln!("listen_refusing_descriptors: the kernel lacks SO_PASSRIGHTS"),
+            Some(listener) => {
+                let early = early.take().expect("connected while listening");
+                match send_with_descriptor(early.as_fd(), b"fd", pipe_write.as_fd()) {
+                    Err(Error::Sys { errno, .. }) => assert_eq!(errno, libc::EPERM),
+                    other => panic!("a descriptor passed the backlog: {other:?}"),
+                }
+                (&early).write_all(b"plain").expect("write");
+                let (accepted, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 16];
+                let got = receive_no_control(accepted.as_fd(), &mut buf)
+                    .expect("receive")
+                    .expect("queued");
+                assert_eq!(&buf[..got.len], b"plain");
+                assert!(!got.control);
+                assert!(matches!(
+                    listen_refusing_descriptors(&path),
+                    Err(Error::Sys {
+                        call: "bind",
+                        errno: libc::EADDRINUSE
+                    })
+                ));
+                // The other order: a connection made before the setting.
+                let late_path = dir.join("late.sock");
+                let late = UnixListener::bind(&late_path).expect("bind");
+                let before = UnixStream::connect(&late_path).expect("connect");
+                assert!(refuse_descriptors(late.as_fd()).expect("SO_PASSRIGHTS"));
+                assert_eq!(
+                    send_with_descriptor(before.as_fd(), b"fd", pipe_write.as_fd())
+                        .expect("a connection made before the setting passes one"),
+                    2
+                );
+            }
+        }
+        assert!(listen_refusing_descriptors(Path::new("")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `queued` counts every byte waiting, across writers, and what a
