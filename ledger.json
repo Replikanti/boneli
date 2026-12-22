@@ -4309,16 +4309,16 @@
    "title": "Case repository rule: refuse single files shared with this repository outside objects/",
    "epic": null,
    "order": 170,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "3199736c",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "plan approved 2026-12-22 (STOP 1 done, see plan comment); implement after #417 merges, revise the vanish section if #417 changed design",
-   "updated_at": "2026-12-22T18:58:23+00:00",
+   "note": "",
+   "updated_at": "2026-12-22T22:30:27+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -4405,14 +4405,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T09:58:27+00:00",
-   "issue": 417,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "917d9f67",
-   "note": null
-  },
   {
    "at": "2026-12-22T09:58:35+00:00",
    "issue": 424,
@@ -4804,6 +4796,14 @@
    "to": "implementing",
    "by": "43009c1c",
    "note": "PR 1 of 3 merged (#431); PR 2 case build in work"
+  },
+  {
+   "at": "2026-12-22T22:30:27+00:00",
+   "issue": 418,
+   "from": "ready",
+   "to": "claimed",
+   "by": "3199736c",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4834,7 +4834,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T22:15:40+00:00",
+ "updated_at": "2026-12-22T22:30:27+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
