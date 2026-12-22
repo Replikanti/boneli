@@ -205,8 +205,8 @@ fn sweep_comes_before_the_own_directory() {
                 .collect();
             assert_eq!(dirs.len(), 1, "only the dead one's: {dirs:?}");
             // Nor is the lock of `work` held over a removal.
-            FileLock::try_take(lock_file(&work.join(LOCK)).expect("open"), Kind::Exclusive)
-                .expect("free");
+            let file = lock_file(&work.join(LOCK)).expect("open");
+            drop(FileLock::try_take(file, Kind::Exclusive).expect("free"));
             fs::remove_dir_all(pod)
         },
         ..FAKE
