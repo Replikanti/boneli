@@ -93,9 +93,14 @@ push, while the same oracle and fix pass on the source commit
 
 In both gate calls `Git::snapshot` moved after `Git::files` and the
 snapshot-file rule, so the rules take no snapshot and a gate refused by
-one no longer pays for it. Verdicts on inputs do not change; which Git
-fault surfaces first does (the call-order tests and the scan's fault walk
-follow it).
+one no longer pays for it. Verdicts on inputs do not change; which fault
+surfaces first does (the call-order tests and the scan's fault walk follow
+it). This also moves `Replica::check_commands` after the base listing and
+the snapshot-file rule in the fix gate, so on a base that holds the
+oracle's snapshot file a `check_commands` fault is now reported as the
+author's snapshot-file refusal rather than as a fault with no origin. The
+TOML adapter's `check_commands` fails only on `UnknownPrepared`, so the
+shipped adapter does not reach this order difference.
 
 ### D3. The seam and the port operation
 
@@ -187,7 +192,9 @@ build.
   the pushed base differs from `B0`; D4 makes that a contract break of
   the Git adapter, and step 10 still refuses such a case (fail closed).
 - The gates take their first snapshot after the rules (D2), so a Git
-  fault in `files` now surfaces before one in `snapshot`.
+  fault in `files` now surfaces before one in `snapshot`, and in the fix
+  gate a `check_commands` fault on a base holding the oracle's snapshot
+  file is reported as the author's snapshot-file refusal.
 - `RunBench` and `DebugTicket` never call `check_inputs`; the CLI's case
   build (#359) gets the new `CaseRigs` method by a compile error when it
   lands.
