@@ -332,9 +332,12 @@ const EXECA_COMMAND: &str = "Command ";
 /// [`NODE_CHILD_FAILED`].
 pub const EXECA_ERRORS: [&str; 2] = ["ExecaError: Command ", "ExecaSyncError: Command "];
 
-/// The name execa 2 to 8 give their errors, a plain `Error`, before the
-/// start of their own message (ADR-118, D2): only after it does a sentence
-/// that a runner cut before its colon count ([`execa_cut`]).
+/// The name of the errors of execa 2 to 8 for a child that failed, a plain
+/// `Error`, before the start of their own message (ADR-118, D2): only after
+/// it does a sentence that a runner cut before its colon count
+/// ([`execa_cut`]). execa keeps the name of an error Node throws for a wrong
+/// argument, so `TypeError: Command failed with ERR_INVALI…` does not count;
+/// no missing file causes one (ADR-118, D4).
 const EXECA_PLAIN_ERROR: &str = "Error: Command ";
 
 /// How the runner says a failure inside a case ended.
@@ -519,9 +522,9 @@ fn child_failed(text: &str) -> bool {
 /// D2): one of [`EXECA_ERRORS`]; [`EXECA_COMMAND`] and the rest of one of
 /// execa's sentences ([`execa_sentence`]); or [`EXECA_PLAIN_ERROR`] and a
 /// sentence cut before its colon ([`execa_cut`]). Each with no word byte (an
-/// ASCII letter, an ASCII digit or `_`) before it; the last two also right
-/// after the two characters `\n` or `\t`, as Node's and vitest's `inspect`
-/// write a line break or a tab inside a value. Anywhere in the text, right
+/// ASCII letter, an ASCII digit or `_`) before it, or right after the two
+/// characters `\n` or `\t`, as Node's and vitest's `inspect` write a line
+/// break or a tab inside a value. Anywhere in the text, right
 /// after another error's name included: execa 9 and 10 write their own
 /// there, and no sentence but execa's has the whole form.
 fn execa_failed(text: &str) -> bool {
@@ -538,9 +541,7 @@ fn execa_failed(text: &str) -> bool {
         text.match_indices(start)
             .any(|(at, _)| starts(at) && text.get(at + start.len()..).is_some_and(rest))
     };
-    EXECA_ERRORS
-        .iter()
-        .any(|name| text.match_indices(name).any(|(at, _)| whole(before(at))))
+    EXECA_ERRORS.iter().any(|name| holds(name, |_| true))
         || holds(EXECA_COMMAND, execa_sentence)
         || holds(EXECA_PLAIN_ERROR, execa_cut)
 }

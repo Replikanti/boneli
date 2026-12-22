@@ -111,9 +111,9 @@ execa's own `SIGTERM` before its timer is read; the rows take either.
 
 vitest and the chai it carries show a value named in a message as 40
 characters (`loupe`, read in the published 4.1.8 and 4.1.12, which are the
-same here; `chaiConfig.truncateThreshold` changes it). For an error that is
-its name and 34 characters of a plain `Error`'s message, for its string 30
-characters after `Error: `, then `…`:
+same here; `chaiConfig.truncateThreshold` changes it). For a plain `Error`
+that is its name and 34 characters of its message, for its string 30
+characters after `Error: `, then `…`; a longer name leaves fewer:
 
 | sentence | the error itself | its string |
 |---|---|---|
@@ -123,15 +123,20 @@ characters after `Error: `, then `…`:
 | a timeout | `…after 300 millis…` | `…after 300 mi…` |
 | `ENOENT`, `ETIMEDOUT` | the colon is there | the colon is there |
 | `ENAMETOOLONG` | the colon is there | `…with ENAMETOOLO…` |
-| `ERR_INVALID_ARG_VALUE` | `…with ERR_INVALID_AR…` | `…with ERR_INVALI…` |
+| `ERR_INVALID_ARG_VALUE`, a `TypeError` | `TypeError: …with ERR_INVALI…` | `TypeError [ERR_INVALID_ARG_VALUE]: Co…` |
 | canceled | the colon is there | the colon is there |
 
-An error named `ExecaError` is read by its name whatever is cut. In most
-failures the diff or the serialized error holds the whole sentence once
-more. Not under `toMatchObject` or `toHaveProperty` on the result object
-of `reject: false`, whose diff has the compared property alone, nor under
-chai's own `include` and `match`, which print no diff: there the cut
-sentence is all the failure holds.
+execa 3 to 8 give a child that failed a plain `Error`, but keep the name of
+an error Node throws for a wrong argument (a null byte), hence the last row.
+An error named `ExecaError` or `ExecaSyncError` is read by its name wherever
+the cut leaves the name and `Command ` whole. That is so for the error and
+for its string, but not when a test puts a long text of its own before the
+string and the cut falls inside the name. In most failures the diff or the
+serialized error holds the whole sentence once more. Not under
+`toMatchObject` or `toHaveProperty` on the result object of `reject: false`,
+whose diff has the compared property alone, nor under chai's own `include`
+and `match`, which print no diff: there the cut sentence is all the failure
+holds.
 
 Node's `inspect` and vitest's write the line break before a sentence as
 the two characters `\n` and a tab as `\t`.
@@ -164,8 +169,8 @@ failure as `Other` when its message or its text holds one of
   Command timed out after a long wait…` is no such start, and three full
   stops are no cut.
 
-Each counts with no ASCII letter, digit or `_` right before it; the last two
-also right after the two characters `\n` or `\t`. The rule runs after
+Each counts with no ASCII letter, digit or `_` right before it, or right
+after the two characters `\n` or `\t`. The rule runs after
 ADR-109's rules and before the type is read, under every runner. Case and
 spacing as execa writes them. The bound of 100 bytes is ours: the longest
 description execa's own table of signals holds is 65 bytes (`SIGBUS`,
@@ -173,10 +178,13 @@ human-signals 2.1.0 and 8.0.1), and a longer name than ours is none of
 execa's. The search in a name stops at the first parenthesis, so the rule
 reads a text a bounded number of times whatever it holds.
 
-The cut start needs `Error: ` before it, the name of the only errors of
-execa's that need this rule: `Command timed out after 5…` alone may be a
-product's own words. Inside the fixed words nothing is read (`Error:
-Command failed…`), since a product's sentence begins the same way.
+The cut start needs `Error: ` before it, the name execa 2 to 8 give every
+error of a child that failed: `Command timed out after 5…` alone may be a
+product's own words. `TypeError: Command failed with ERR_INVALI…`, execa's
+error for a wrong argument, has another name and is not read. That changes
+no gate: a missing script, tool or fixture never causes it. Inside the fixed
+words nothing is read (`Error: Command failed…`), since a product's sentence
+begins the same way.
 
 The whole sentence counts anywhere, unlike Node's prefix, which ADR-109 D2 reads
 only where Node's message starts and never after another error's name.
@@ -189,10 +197,24 @@ it.
 
 A product that writes execa's exact form (`Command failed with exit code
 3: header`) and a test that compares that text read "other", so an honest
-reproduction of such a bug is refused, never wrongly passed. So does a
-product's own `Error: Command timed out after 5 …` where vitest cuts it
-right there. The way out is a test that compares the result's `exitCode`
-or output.
+reproduction of such a bug is refused, never wrongly passed.
+
+So does a product's own sentence with an exit code and no colon, once vitest
+cuts it: `expect(output).toBe("ok")` on `Error: Command failed with exit code
+3. See the log` prints `expected 'Error: Command failed with exit code …' to
+be 'ok'`, which is what execa's own error prints there. The cut falls right
+after `exit code ` for every such string of more than 38 characters, under
+each matcher that names the value. The diff below it shows the product's
+words, but a rule that read the diff to let the failure through could pass
+execa's own, so the rule stays as it is (accepted by the operator,
+2026-12-22). A product's `Error: Command timed out after 5 …` reads the same
+only where the cut falls right behind the number. Pinned by
+`execa_cut_of_a_products_own_sentence`, with the uncut sentence, which stays
+an assertion.
+
+The cost of both is a refused reproduction, and 0 on the corpus below. The
+way out is a test that asserts on the exit code (the result's `exitCode`) or
+on the output, not on the sentence.
 
 Counted on ADR-109 D4's corpus, the query run again: 767 fixes (Cal.diy
 291, Documenso 295, Twenty 181). Our script takes a JS or TS file as a
@@ -209,6 +231,10 @@ counts:
   text: 20 with no changed line (images, PDFs, renames), and six with
   changed lines it does not serve (two lockfiles, two translation files, a
   generated `graphql.ts`, and one test file, which is among the 612).
+  Counted twice on 2026-12-22 from `pulls/<number>/files`, every page of
+  100, for the pull requests of ADR-109's search (at most 300 a repository)
+  whose title starts with `fix`: Cal.diy 905 files, Documenso 3,101, Twenty
+  1,995, which is also the sum of GitHub's `changedFiles` for them.
 - One changed line, in no test file, holds `command failed` or another of
   execa's phrases in any case; one test file imports execa, with `reject:
   false`.
@@ -241,6 +267,9 @@ read "other" if the product broke it.
    - *An error of another name.* The same matchers on the string of a
      test's own `StepError` that carries execa's message. Reading a cut
      sentence after any name is of #427's kind (its item 3).
+   - *A wrong argument.* `TypeError: Command failed with ERR_INVALI…` and
+     its string, which hides the sentence altogether. No missing file
+     causes one (D2).
    - *A cut inside the fixed words*, for which a test must put text of its
      own before the error's string or lower `truncateThreshold`.
    - *Gracefully canceled*, cut only in the string: execa 9.3 and later
@@ -284,8 +313,9 @@ read "other" if the product broke it.
   - Twenty, the env builder rows and `pod-order` green.
 - Push with the rule, commit fec35b67, `replica-acceptance` run
   51119206419, `oci-acceptance` run 51119206279, CI run 51119206362,
-  `pod-order` run 51119206287 and `floor` run 51119206384, all green on
-  x86_64 and arm64 at their first attempt:
+  `pod-order` run 51119206287 and `floor` run 51119206384, all green at
+  their first attempt, on x86_64 and arm64 (`floor` has an x86_64 job
+  only):
   - Documenso, in all four runs: G5 and G6 failed the fix gate with
     `reproduction_test` `Unknown`
     (`FixCheckInconclusive(ReproductionTest)`), R5 read `Errored`
@@ -300,9 +330,20 @@ read "other" if the product broke it.
   whole sentence. The rows that show it (the result object of a killed
   child and of one past its timeout, the error's string under `include`)
   joined the shape file with the fix, so they never ran in a pod on main's
-  rule; the unit tests of this round fail on the rule of fec35b67. Their
-  readings in the pods are those of the runs of the pull request's last
-  commit, listed in its text.
+  rule; the unit tests of this round fail on the rule of fec35b67.
+- Push with the cut start, commit 4898c324, `replica-acceptance` run
+  51146360630, `oci-acceptance` run 51146360635, CI run 51146360636,
+  `pod-order` run 51146360309 and `floor` run 51146360260 (x86_64 only),
+  all green at their first attempt: the three new rows read other on
+  Cal.diy with 5.1.1, 8.0.1 and 9.3.0 and on Documenso with 5.1.1, on both
+  architectures; 24 other and 3 assertions under vitest, the rest and the
+  four gates as before.
+- Review run 2: the names did not take the `\n` and `\t` boundary, so
+  `step:\nExecaError: Command failed wit…` under chai's `include` stayed an
+  assertion (measured on a hosted runner, vitest 4.1.8 with execa 10.2.1).
+  All three now share one boundary; its unit rows fail on the rule of
+  4898c324. The runs with it are those of the pull request's last commit,
+  listed in its text.
 - Hand mutants of the rule, each killed by the unit tests: the rule removed;
   ADR-109's anchors and name guard applied; the left boundary dropped for
   the sentence and for the names; the colon not required; the space after it
@@ -325,6 +366,11 @@ read "other" if the product broke it.
   `milliseconds` dropped; the timeout's digits not required; the grammar
   before the cut not checked, for each of the four sentences; the cut error
   code dropped; `\t` dropped, and `t` alone taken for it (22 mutants).
+- Hand mutants of the shared boundary, Actions run 51190514073 (a throwaway
+  branch), each killed by the unit tests: `\n` dropped, `\t` dropped, `n` or
+  `t` alone taken for them, the whole word dropped; the names on the old
+  boundary, with `\n` only, with `\t` only, with none, and dropped; the cut
+  rule removed; `Error: ` of any name taken (12 mutants).
 
 ## Consequences
 
@@ -366,5 +412,4 @@ Both legs of `replica-acceptance` (Cal.diy, Documenso, Twenty) and of
 `oci-acceptance` are green on the commit with the rule: every row of the
 shape files at its reading under every execa it runs on, G5 and G6 fail the
 fix gate with `reproduction_test` `Unknown`, R5 is `Errored`, and C5
-reproduces. Met on fec35b67; the rows of review run 1 by the last commit
-of the pull request.
+reproduces. Met on fec35b67, with the rows of review run 1 on 4898c324.

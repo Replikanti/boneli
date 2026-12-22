@@ -7306,6 +7306,11 @@ fn execa_errors_by_name() {
         "ExecaSyncError: Command ",
         "[ExecaError: Command failed\u{2026}]",
         "MyExecaError: x ExecaError: Command x",
+        // After an escaped line break or tab, as `inspect` writes one.
+        "expected 'step:\\nExecaError: Command failed wit\u{2026}' to include 'ok'",
+        "expected 'step:\\nExecaSyncError: Command failed\u{2026}' to include 'ok'",
+        "expected 'step:\\tExecaError: Command failed wit\u{2026}' to include 'ok'",
+        "expected 'step:\\tExecaSyncError: Command failed\u{2026}' to include 'ok'",
     ] {
         assert_eq!(execa_probe(text), Ended::Other, "{text:?}");
     }
@@ -7313,6 +7318,9 @@ fn execa_errors_by_name() {
         "MyExecaError: Command x",
         "_ExecaError: Command x",
         "9ExecaSyncError: Command x",
+        "nExecaError: Command x",
+        "tExecaSyncError: Command x",
+        "a\\rExecaError: Command x",
         "ExecaError: x",
         "ExecaError: command x",
         "ExecaError:Command x",
@@ -7352,7 +7360,6 @@ fn execa_form_cut_by_vitest() {
          object { exitCode: +0 }",
         "expected Error: Command failed with exit code 1 (E\u{2026} { \u{2026}(9) } to have \
          property 'exitCode' of +0, but got 1",
-        "expected Error: Command failed with ERR_INVALID_AR\u{2026} { \u{2026}(9) } to be 2",
         // The error as a string under chai's `include` and `match`.
         "expected 'Error: Command failed with exit code \u{2026}' to include 'ok'",
         "expected 'Error: Command was killed with SIGKIL\u{2026}' to match /ok/",
@@ -7366,6 +7373,7 @@ fn execa_form_cut_by_vitest() {
         "Error: Command failed with exit code 127 \u{2026}",
         "Error: Command failed with exit code 127 (\u{2026}",
         "Error: Command failed with exit code 1 (EPIPE)\u{2026}",
+        "Error: Command failed with ERR_INVALID_AR\u{2026}",
         "Error: Command was killed with\u{2026}",
         "Error: Command was killed with \u{2026}",
         "Error: Command was killed with SI\u{2026}",
@@ -7389,6 +7397,8 @@ fn execa_form_cut_by_vitest() {
         "Command failed with exit code 127 (Unk\u{2026}",
         "StepError: Command timed out after 300\u{2026}",
         "AssertionError: Command timed out after 300\u{2026}",
+        // A wrong argument: execa keeps the name of Node's error.
+        "expected TypeError: Command failed with ERR_INVALI\u{2026} { \u{2026}(15) } to be 2",
         "_Error: Command timed out after 300\u{2026}",
         "nError: Command timed out after 300\u{2026}",
         "error: Command timed out after 300\u{2026}",
@@ -7497,6 +7507,42 @@ fn execa_result_cut_by_vitest_is_no_assertion() {
             file_status(&one_failure(cut), &rel(REPRO)),
             TestStatus::Errored,
             "{what}"
+        );
+    }
+}
+
+/// #396: a product's own sentence with an exit code but no colon is not
+/// execa's, but vitest cuts its string right after `exit code `, where the
+/// two are the same, so an honest reproduction reads "other" and is refused
+/// (ADR-118 D3, accepted: it fails closed). Uncut, as a shorter value or
+/// in a message that holds it whole, it stays an assertion. The cut failure
+/// and the short one are vitest 4.1.8's.
+#[test]
+fn execa_cut_of_a_products_own_sentence() {
+    let vitest = |shown: &str, received: &str| {
+        let message = format!("expected '{shown}' to be 'ok' // Object.is equality");
+        failure(
+            Some("AssertionError"),
+            Some(&message),
+            &format!(
+                "\nAssertionError: {message}\n\nExpected: \"ok\"\nReceived: \
+                 \"{received}\"\n\n \u{276f} s/p.test.ts:3:83\n            "
+            ),
+        )
+    };
+    let whole = "Error: Command failed with exit code 3. See the log";
+    let short = "Error: Command failed with exit code 3";
+    let cut = vitest("Error: Command failed with exit code \u{2026}", whole);
+    assert_eq!(failure_ended(&cut), Ended::Other);
+    assert_eq!(
+        file_status(&one_failure(cut), &rel(REPRO)),
+        TestStatus::Errored
+    );
+    for uncut in [vitest(short, short), vitest(whole, whole)] {
+        assert_eq!(failure_ended(&uncut), Ended::Assertion, "{uncut:?}");
+        assert_eq!(
+            file_status(&one_failure(uncut), &rel(REPRO)),
+            TestStatus::FailedOnAssertion
         );
     }
 }
