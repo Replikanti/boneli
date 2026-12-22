@@ -94,7 +94,7 @@ impl World {
             cases: dir(&at, "kase", 0o700),
             out: dir(&at, "aus", 0o700),
             work: dir(&at, "wrk", 0o700),
-            store: dir(&at, "sto", 0o700),
+            store: dir(&at, "depot", 0o700),
             base,
         }
     }
@@ -390,8 +390,8 @@ fn clones_are_refused(w: &World, project: &Project) {
     assert_eq!(rule.check(&url(&own)), Ok(own.clone()));
     // One whose history git cannot tell: refused, not passed.
     let broken = repository(w.at(), "broken", "a case");
-    fs::write(broken.join(".git/refs/heads/bad"), "not a commit\n").expect("a ref");
     git(&broken, &["fetch", "-q", from, "HEAD"]);
+    fs::write(broken.join(".git/refs/heads/bad"), "not a commit\n").expect("a ref");
     assert_eq!(
         rule.check(&url(&broken)),
         Err(CaseRepoRule::HistoryUnreadable)
@@ -486,9 +486,10 @@ fn what_git_cannot_answer_is_refused() {
         w.root.clone(),
     )
     .expect("no checkout is asked about");
+    let e = w.open(&no_git, &w.cases, &w.out).expect_err("refused");
     assert_eq!(
-        w.refused(&no_git, &w.cases),
-        "lies in a repository git cannot read"
+        e.to_string(),
+        "--cases lies in a repository git cannot read"
     );
 }
 
