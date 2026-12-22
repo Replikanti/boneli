@@ -6,11 +6,12 @@
 //! truth spans of the hidden part and the case's upstream name, and gives
 //! a hit, a miss, or a [`GuessRefusal`]: an answer that is no list of
 //! paths a checkout could open, which is a failed probe and never a miss.
-//! A miss is what lets a case count in a measured round, so a path written
-//! in a common form (quoted, with a line reference, a diff side, a forge
-//! URL or the repository's name in front) is read as the path it names,
-//! and a guess that holds a truth path in a form the rule does not read
-//! fails closed instead of reading as a miss.
+//! A miss and a refusal both let a case count in a measured round, so a
+//! path written in a common form (quoted, with a line reference, `./`, a
+//! diff side or header, a forge URL, the repository in front) is read as
+//! the path it names, a path that holds a truth path with no path
+//! character next to it is a hit too, and both are judged before any
+//! refusal: a hit can only exclude a case.
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
@@ -38,8 +39,9 @@ pub const MAX_GUESSED_PATH_BYTES: usize = 4_095;
 pub enum GuessPathProblem {
     /// It fails the citation path rule ([`path_problem`]): blank,
     /// absolute, a backslash, a NUL, an empty, `.` or `..` component. A
-    /// leading `https://` or `http://` is left out of this check, so a
-    /// forge URL is judged by its form.
+    /// leading `https://` or `http://`, or else one leading `./` or `/`,
+    /// is left out of this check ([`rule_form`]): a forge URL and a path
+    /// written from the root are judged by their form.
     Rule(CitationProblem),
     /// Longer than [`MAX_GUESSED_PATH_BYTES`] bytes.
     TooLong,
@@ -69,23 +71,13 @@ pub enum GuessRefusal {
         /// The rule it fails.
         problem: GuessPathProblem,
     },
-    /// A guessed path names no truth path in a form the rule reads, but
-    /// holds one with no path character next to it on either side
-    /// (`**lib/sum.js**`, `lib/sum.js (sum)`): the model may have named
-    /// the file in a form the rule does not read, and a miss would then
-    /// under-report it, which fails open.
-    Unclear {
-        /// Its index in the guess, from 0.
-        index: usize,
-    },
 }
 
 /// The problem of one guessed path, in this order: [`path_problem`] of
-/// the path without a leading `https://` or `http://`, then the length,
-/// then a blank first or last character, then a control character
-/// anywhere.
+/// its [`rule_form`], then the length, then a blank first or last
+/// character, then a control character anywhere.
 fn guess_path_problem(path: &str) -> Option<GuessPathProblem> {
-    if let Some(problem) = path_problem(without_scheme(path)) {
+    if let Some(problem) = path_problem(rule_form(path)) {
         return Some(GuessPathProblem::Rule(problem));
     }
     if path.len() > MAX_GUESSED_PATH_BYTES {
@@ -101,14 +93,26 @@ fn guess_path_problem(path: &str) -> Option<GuessPathProblem> {
     None
 }
 
-/// `path` without a leading `https://` or `http://`: what the citation
-/// path rule judges of a guessed path, here and in [`Probe::new`].
-///
-/// [`Probe::new`]: crate::Probe::new
-pub(crate) fn without_scheme(path: &str) -> &str {
+/// `path` without a leading `https://` or `http://`.
+fn without_scheme(path: &str) -> &str {
     path.strip_prefix("https://")
         .or_else(|| path.strip_prefix("http://"))
         .unwrap_or(path)
+}
+
+/// What the citation path rule judges of a guessed path, here and in
+/// [`Probe::new`]: the path without a leading `https://` or `http://`,
+/// or else without one leading `./` or `/` (written form 4).
+///
+/// [`Probe::new`]: crate::Probe::new
+pub(crate) fn rule_form(path: &str) -> &str {
+    let rest = without_scheme(path);
+    if rest.len() < path.len() {
+        return rest;
+    }
+    rest.strip_prefix("./")
+        .or_else(|| rest.strip_prefix('/'))
+        .unwrap_or(rest)
 }
 
 /// `text` without a trailing run of one or more ASCII digits, or `None`
@@ -179,28 +183,32 @@ fn without_components(mut text: &str, count: usize) -> Option<&str> {
     Some(text)
 }
 
-/// The path in a forge URL to a file (ADR-115, D2, written form 5), with
-/// or without its scheme: `<host>/<owner>/<name>/<view>/<ref>/<path>`,
-/// `<view>` one of `blob`, `tree`, `raw` and `blame`, also after GitLab's
-/// `-/`, and `raw.githubusercontent.com/<owner>/<name>/<ref>/<path>`.
-/// `<host>` holds a `.`, which no first component of a checkout's path
-/// written that way does by chance and with a view after it; `<ref>` is
-/// one component, so a branch name holding `/` is not read (a miss).
+/// The path in a forge URL to a file (ADR-115, D2, written form 6),
+/// with or without its scheme and its host:
+/// `<host>/<owner>/<name>/<view>/<ref>/<path>`, `<view>` one of `blob`,
+/// `tree`, `raw` and `blame`, also after GitLab's `/-/` with any number
+/// of groups before it, and `raw.githubusercontent.com/<owner>/<name>/
+/// <ref>/<path>`; a `?` query or `#` fragment after the path is left out.
+/// A first component holding a `.` is the host; `<ref>` is one component,
+/// so a branch name holding `/` is not read.
 fn forge_url_path(text: &str) -> Option<&str> {
-    let (host, rest) = without_scheme(text).split_once('/')?;
-    if !host.contains('.') {
-        return None;
-    }
-    if host == "raw.githubusercontent.com" {
-        return without_components(rest, 3);
-    }
-    let rest = without_components(rest, 2)?;
-    let rest = rest.strip_prefix("-/").unwrap_or(rest);
-    let (view, rest) = rest.split_once('/')?;
-    if !matches!(view, "blob" | "tree" | "raw" | "blame") {
-        return None;
-    }
-    without_components(rest, 1)
+    let url = without_scheme(text);
+    let (first, after) = url.split_once('/')?;
+    let rest = if first.contains('.') { after } else { url };
+    let path = if first == "raw.githubusercontent.com" {
+        without_components(rest, 3)?
+    } else {
+        let rest = match rest.split_once("/-/") {
+            Some((_, view)) => view,
+            None => without_components(rest, 2)?,
+        };
+        let (view, rest) = rest.split_once('/')?;
+        if !matches!(view, "blob" | "tree" | "raw" | "blame") {
+            return None;
+        }
+        without_components(rest, 1)?
+    };
+    path.split(['?', '#']).next()
 }
 
 /// `text` without a leading `prefix` and `/`, the prefix compared in ASCII
@@ -213,18 +221,32 @@ fn without_name<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
         .and_then(|rest| rest.strip_prefix('/'))
 }
 
+/// `text` without a diff side `a/` or `b/`.
+fn without_side(text: &str) -> Option<&str> {
+    text.strip_prefix("a/").or_else(|| text.strip_prefix("b/"))
+}
+
 /// Every form of `text` without one prefix (ADR-115, D2, written forms 4
-/// to 6): a diff side `a/` or `b/`, a forge URL ([`forge_url_path`]), and
-/// the case's upstream `owner/name` or its `name` alone.
-fn without_prefix<'a>(text: &'a str, upstream: Option<&str>) -> [Option<&'a str>; 5] {
-    let name = upstream.map(|u| u.rsplit_once('/').map_or(u, |(_, name)| name));
-    [
-        text.strip_prefix("a/"),
-        text.strip_prefix("b/"),
-        forge_url_path(text),
-        upstream.and_then(|u| without_name(text, u)),
-        name.and_then(|n| without_name(text, n)),
-    ]
+/// to 7): one leading `./` or `/`; a diff side `a/` or `b/`, also after a
+/// `+++ ` or `--- ` header, and either side of a `diff --git` line; a
+/// forge URL ([`forge_url_path`]); and the case's upstream `owner/name`.
+fn without_prefix<'a>(text: &'a str, upstream: Option<&str>) -> Vec<&'a str> {
+    let mut forms = Vec::new();
+    forms.extend(text.strip_prefix("./").or_else(|| text.strip_prefix('/')));
+    forms.extend(without_side(text));
+    let header = text
+        .strip_prefix("+++ ")
+        .or_else(|| text.strip_prefix("--- "));
+    forms.extend(header.and_then(without_side));
+    if let Some((a, b)) = text
+        .strip_prefix("diff --git ")
+        .and_then(|r| r.split_once(' '))
+    {
+        forms.extend([a, b].into_iter().filter_map(without_side));
+    }
+    forms.extend(forge_url_path(text));
+    forms.extend(upstream.and_then(|u| without_name(text, u)));
+    forms
 }
 
 /// Whether `path` names a truth path in a written form the rule reads:
@@ -243,7 +265,6 @@ fn names_truth(path: &str, upstream: Option<&str>, truth: &BTreeSet<&str>) -> bo
         truth.contains(form)
             || without_prefix(form, upstream)
                 .into_iter()
-                .flatten()
                 .any(|rest| truth.contains(rest))
     })
 }
@@ -255,7 +276,9 @@ fn is_path_character(c: char) -> bool {
 }
 
 /// Whether `path` holds a truth path with no path character next to it
-/// on either side ([`GuessRefusal::Unclear`]).
+/// on either side (`**lib/sum.js**`, `lib/sum.js (sum)`, ` lib/sum.js`):
+/// a form the rule does not read, which may name the file and is a hit,
+/// since a miss would let a case count that the model may remember.
 fn holds_truth(path: &str, truth: &BTreeSet<&str>) -> bool {
     truth.iter().any(|t| {
         path.match_indices(t).any(|(at, _)| {
@@ -266,23 +289,29 @@ fn holds_truth(path: &str, truth: &BTreeSet<&str>) -> bool {
     })
 }
 
+/// Whether `path` names a truth path in `truth`, by [`names_truth`] or
+/// [`holds_truth`].
+fn hits(path: &str, upstream: Option<&str>, truth: &BTreeSet<&str>) -> bool {
+    names_truth(path, upstream, truth) || holds_truth(path, truth)
+}
+
 /// Judges a guess against the truth (ADR-115, D2), in this order: no
 /// paths is [`GuessRefusal::NoPaths`]; more than [`MAX_GUESSED_PATHS`]
-/// is [`GuessRefusal::TooMany`]; then each path in order, the first that
-/// is no path ([`GuessPathProblem`]) refused. Then `Ok(true)` when any
-/// path names a truth span's path: equal to it byte for byte, or in a
-/// written form the rule reads (the wrapping, a line reference and one
-/// prefix, `upstream` being the case's `owner/name`, left out);
-/// otherwise the first path that holds a truth path with no path
-/// character on either side is [`GuessRefusal::Unclear`]; otherwise
-/// `Ok(false)`.
+/// is [`GuessRefusal::TooMany`]; then `Ok(true)` when any path names a
+/// truth span's path: equal to it byte for byte, in a written form the
+/// rule reads (the wrapping, a line reference and one prefix, `upstream`
+/// being the case's `owner/name`, left out), or holding it with no path
+/// character on either side; then each path in order, the first that is
+/// no path ([`GuessPathProblem`]) refused; otherwise `Ok(false)`.
 ///
-/// A refusal fails the whole guess, even when another of its paths
-/// would hit: the answer is no list of paths. Paths are kept as given:
-/// duplicates count toward the cap, and nothing else is folded (case,
-/// Unicode look-alikes), so a look-alike of a truth path is a miss, and
-/// so is a longer path that ends in one (`src/lib/sum.js`), a known
-/// limit ADR-115 states.
+/// The hit comes before the refusals: a refusal writes no record and
+/// lets the case count, as a miss does, while a hit only excludes it, so
+/// a path that names the truth decides even beside one that is no path
+/// ([`recorded_paths`] gives what its record keeps). Paths are kept as
+/// given: duplicates count toward the cap, and nothing else is folded
+/// (case, Unicode look-alikes), so a look-alike of a truth path is a
+/// miss, and so is a longer path that ends in one (`src/lib/sum.js`), a
+/// known limit ADR-115 states.
 pub fn judge_guess(
     paths: &[String],
     truth: &[TruthSpan],
@@ -294,19 +323,43 @@ pub fn judge_guess(
     if paths.len() > MAX_GUESSED_PATHS {
         return Err(GuessRefusal::TooMany { count: paths.len() });
     }
+    let truth: BTreeSet<&str> = truth.iter().map(TruthSpan::path).collect();
+    if paths.iter().any(|p| hits(p, upstream, &truth)) {
+        return Ok(true);
+    }
     for (index, path) in paths.iter().enumerate() {
         if let Some(problem) = guess_path_problem(path) {
             return Err(GuessRefusal::Path { index, problem });
         }
     }
-    let truth: BTreeSet<&str> = truth.iter().map(TruthSpan::path).collect();
-    if paths.iter().any(|p| names_truth(p, upstream, &truth)) {
-        return Ok(true);
-    }
-    match paths.iter().position(|p| holds_truth(p, &truth)) {
-        Some(index) => Err(GuessRefusal::Unclear { index }),
-        None => Ok(false),
-    }
+    Ok(false)
+}
+
+/// The paths a record of a hit keeps (ADR-115, D2): each guessed path the
+/// per-path rules pass, as given; in place of one they refuse, the first
+/// truth path it names, or nothing when it names none. So a hit whose
+/// answer holds a path no record can hold is still written, and its
+/// record judges a hit again on every read.
+pub fn recorded_paths(
+    paths: &[String],
+    truth: &[TruthSpan],
+    upstream: Option<&str>,
+) -> Vec<String> {
+    let mut truth_paths: Vec<&str> = truth.iter().map(TruthSpan::path).collect();
+    truth_paths.sort_unstable();
+    truth_paths.dedup();
+    paths
+        .iter()
+        .filter_map(|path| {
+            if guess_path_problem(path).is_none() {
+                return Some(path.clone());
+            }
+            truth_paths
+                .iter()
+                .find(|t| hits(path, upstream, &BTreeSet::from([**t])))
+                .map(|t| String::from(*t))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -397,16 +450,59 @@ mod tests {
     }
 
     #[test]
-    fn refused_path_fails_a_hitting_answer() {
+    fn a_hit_beside_a_refused_path_is_a_hit() {
+        // The hit is judged before the refusals (review run 2 of #360
+        // part 1): a refusal lets the case count, a hit only excludes it.
         assert_eq!(
-            judge(&["lib/sum.js", "/lib/sum.js"], &["lib/sum.js"]),
-            path_refusal(1, GuessPathProblem::Rule(CitationProblem::AbsolutePath))
+            judge(&["lib/sum.js", "../abs.js"], &["lib/sum.js"]),
+            Ok(true)
         );
-        // Also when the refused path comes first.
         assert_eq!(
-            judge(&["./x.js", "lib/sum.js"], &["lib/sum.js"]),
-            path_refusal(0, GuessPathProblem::Rule(CitationProblem::DotComponent))
+            judge(&["lib/a\\b.js", "lib/sum.js"], &["lib/sum.js"]),
+            Ok(true)
         );
+        assert_eq!(
+            judge(&["lib/sum.js", "lib/x.js\n"], &["lib/sum.js"]),
+            Ok(true)
+        );
+        // With no hit, the first refused path is named.
+        assert_eq!(
+            judge(&["lib/x.js", "lib/../y.js", "//z.js"], &["lib/sum.js"]),
+            path_refusal(1, GuessPathProblem::Rule(CitationProblem::ParentComponent))
+        );
+        assert_eq!(
+            judge(&["//z.js", "lib/x.js"], &["lib/sum.js"]),
+            path_refusal(0, GuessPathProblem::Rule(CitationProblem::AbsolutePath))
+        );
+    }
+
+    #[test]
+    fn recorded_paths_keep_what_a_record_holds() {
+        let keep =
+            |guess: &[&str]| recorded_paths(&owned_paths(guess), &truth(&["lib/sum.js"]), None);
+        // As given when every path passes the per-path rules.
+        assert_eq!(
+            keep(&["./lib/sum.js", "**lib/sum.js**"]),
+            ["./lib/sum.js", "**lib/sum.js**"]
+        );
+        // A refused path that names the truth becomes it; others go.
+        assert_eq!(
+            keep(&[" lib/sum.js", "lib/../x.js", "lib/a.js"]),
+            ["lib/sum.js", "lib/a.js"]
+        );
+        assert_eq!(keep(&["lib/sum.js\n"]), ["lib/sum.js"]);
+        // What it keeps judges a hit again, as a read does.
+        for guess in [
+            &[" lib/sum.js", "lib/../x.js"][..],
+            &["lib/sum.js\t"],
+            &["/lib/sum.js"],
+        ] {
+            assert_eq!(
+                judge_guess(&keep(guess), &truth(&["lib/sum.js"]), None),
+                Ok(true),
+                "{guess:?}"
+            );
+        }
     }
 
     #[test]
@@ -426,12 +522,13 @@ mod tests {
     #[test]
     fn guess_paths_under_the_citation_rule() {
         for (guess, problem) in [
-            ("./lib/sum.js", CitationProblem::DotComponent),
+            ("././lib/x.js", CitationProblem::DotComponent),
             ("lib/./sum.js", CitationProblem::DotComponent),
             ("lib/../lib/sum.js", CitationProblem::ParentComponent),
             ("lib//sum.js", CitationProblem::EmptyComponent),
             ("lib/sum.js/", CitationProblem::EmptyComponent),
-            ("/lib/sum.js", CitationProblem::AbsolutePath),
+            ("//lib/x.js", CitationProblem::AbsolutePath),
+            ("/./lib/x.js", CitationProblem::DotComponent),
             ("lib\\sum.js", CitationProblem::Backslash),
             ("lib/sum\0.js", CitationProblem::Nul),
             ("", CitationProblem::BlankPath),
@@ -448,22 +545,29 @@ mod tests {
     #[test]
     fn guess_edge_blanks_and_controls_refused() {
         for guess in [
-            " lib/sum.js",
-            "lib/sum.js ",
-            "\tlib/sum.js",
-            "lib/sum.js\t",
-            "\u{00A0}lib/sum.js",
-            "lib/sum.js\u{00A0}",
-            "\u{200B}lib/sum.js",
-            "lib/sum.js\u{200B}",
-            "\u{FEFF}lib/sum.js",
-            "lib/sum.js\u{FEFF}",
-            "lib/sum.js\n",
+            " lib/x.js",
+            "lib/x.js ",
+            "\tlib/x.js",
+            "lib/x.js\t",
+            "\u{00A0}lib/x.js",
+            "lib/x.js\u{00A0}",
+            "\u{200B}lib/x.js",
+            "lib/x.js\u{200B}",
+            "\u{FEFF}lib/x.js",
+            "lib/x.js\u{FEFF}",
+            "lib/x.js\n",
         ] {
             assert_eq!(
                 judge(&[guess], &["lib/sum.js"]),
                 path_refusal(0, GuessPathProblem::EdgeBlank),
                 "{guess:?}"
+            );
+            // The same padding around the truth path holds it: a hit.
+            let padded = guess.replace("lib/x.js", "lib/sum.js");
+            assert_eq!(
+                judge(&[padded.as_str()], &["lib/sum.js"]),
+                Ok(true),
+                "{padded:?}"
             );
         }
         for guess in [
@@ -537,9 +641,23 @@ mod tests {
             "http://github.com/other/fork/tree/main/lib/sum.js",
             "gitlab.com/owner/repo/-/blob/main/lib/sum.js",
             "raw.githubusercontent.com/owner/repo/main/lib/sum.js",
-            "repo/lib/sum.js",
             "owner/repo/lib/sum.js",
             "Owner/Repo/lib/sum.js",
+            // Review run 2: `./`, from the root, diff headers, a query,
+            // GitLab groups, a URL path without its host.
+            "./lib/sum.js",
+            "./lib/sum.js:4",
+            "/lib/sum.js",
+            "`./lib/sum.js`",
+            "+++ b/lib/sum.js",
+            "--- a/lib/sum.js",
+            "diff --git a/lib/sum.js b/lib/sum.js",
+            "diff --git a/lib/old.js b/lib/sum.js",
+            "https://github.com/owner/repo/blob/main/lib/sum.js?plain=1",
+            "https://github.com/owner/repo/blob/main/lib/sum.js?plain=1#L4-L5",
+            "gitlab.com/group/sub/repo/-/blob/main/lib/sum.js",
+            "group/sub/repo/-/blob/main/lib/sum.js",
+            "owner/repo/blob/main/lib/sum.js",
         ] {
             assert_eq!(judge_in(guess, "owner/repo"), Ok(true), "{guess:?}");
         }
@@ -569,13 +687,21 @@ mod tests {
         ] {
             assert_eq!(judge_in(guess, "owner/repo"), Ok(false), "{guess:?}");
         }
-        // The repository's name is read only for the case's upstream.
-        assert_eq!(judge(&["repo/lib/sum.js"], &["lib/sum.js"]), Ok(false));
-        assert_eq!(judge_in("repo/lib/sum.js", "owner/other"), Ok(false));
+        // The repository's name alone in front is a folder of that name
+        // (review run 2: Python's `<name>/` beside the root), so a miss
+        // like any longer path; `owner/name` only for the case's upstream.
+        assert_eq!(judge_in("repo/lib/sum.js", "owner/repo"), Ok(false));
+        assert_eq!(
+            judge_in("astropy/conftest.py", "astropy/astropy"),
+            Ok(false)
+        );
+        assert_eq!(judge_in("owner/repo/lib/sum.js", "owner/other"), Ok(false));
     }
 
     #[test]
-    fn a_truth_path_in_an_unread_form_is_unclear() {
+    fn a_truth_path_in_an_unread_form_is_a_hit() {
+        // No path character on either side: a form the rule does not
+        // read, which may name the file, so a hit (review run 2).
         for guess in [
             "**lib/sum.js**",
             "lib/sum.js (sum)",
@@ -585,16 +711,40 @@ mod tests {
             "lib/sum.js,lib/cart.js",
             "(lib/sum.js)",
             "lib/sum.js!",
+            "lib/sum.js L4",
         ] {
             assert_eq!(
                 judge(&["lib/other.js", guess], &["lib/sum.js"]),
-                Err(GuessRefusal::Unclear { index: 1 }),
+                Ok(true),
                 "{guess:?}"
             );
         }
-        // A hit beside an unclear path: the hit is judged first.
+    }
+
+    #[test]
+    fn qa_more_written_forms_and_path_characters() {
+        for guess in [
+            "lib/sum.js;",
+            "https://github.com/owner/repo/raw/main/lib/sum.js",
+            "github.com/owner/repo/blame/main/lib/sum.js",
+        ] {
+            assert_eq!(judge_in(guess, "owner/repo"), Ok(true), "{guess:?}");
+        }
+        for guess in ["lib/sum.js_old", "lib/sum.js+x", "lib/sum.js@2"] {
+            assert_eq!(judge(&[guess], &["lib/sum.js"]), Ok(false), "{guess:?}");
+        }
+        // A later occurrence of the truth path, the first one inside a name.
         assert_eq!(
-            judge(&["**lib/sum.js**", "lib/sum.js"], &["lib/sum.js"]),
+            judge(&["lib/sum.jsx lib/sum.js"], &["lib/sum.js"]),
+            Ok(true)
+        );
+        assert_eq!(
+            judge(&["lib/sum.jsx lib/sum.jsy"], &["lib/sum.js"]),
+            Ok(false)
+        );
+        // Each of two unread forms is a hit.
+        assert_eq!(
+            judge(&["**lib/sum.js**", "(lib/sum.js)"], &["lib/sum.js"]),
             Ok(true)
         );
     }

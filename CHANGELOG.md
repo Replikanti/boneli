@@ -3839,12 +3839,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The contamination probe, part 1 (#360, ADR-115 proposed), with no
   model yet: `boneli_domain::judge_guess` judges a guess of at most 5
   paths of at most 4,095 bytes against a case's truth and upstream as a
-  hit, a miss or a refusal (no paths, too many, a path the citation rule
-  or the edge and control rules refuse, a truth path in a form the rule
-  does not read), reading common written forms of a path (quoted, a
-  trailing `.` or `,`, a line reference, a diff side, a forge URL, the
-  repository's name in front) as the path, and a refusal writes no
-  record;
+  hit, a miss or a refusal (no paths, too many, or, when no path names
+  a truth path, a path the citation rule or the edge and control rules
+  refuse); common written forms of a path (quoted, a trailing `.` or
+  `,`, a line reference, `./` or `/`, a diff side or header, a forge
+  URL, the case's `owner/name` in front) and a path holding a truth path
+  with no path character next to it are hits, judged before any
+  refusal, and `recorded_paths` gives what a hit's record keeps; a
+  refusal writes no record;
   the job port `ContaminationAgent` (`guess_paths`, the ticket alone
   under the key `CASE-1`) with its contract suite and
   `MemoryContaminationAgent`; `Cases::write_probe` and `Case::probes`,

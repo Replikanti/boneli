@@ -89,7 +89,7 @@ A diff whose context lines are longer is regenerated with less context
 | `[[truth]] path`, `lines`, `label` | string, `[start, end]`, string | the root cause's spans: the citation path rule, `1 <= start <= end` (integers up to 4,294,967,295), a label that is not blank; at most 1,000 spans and 25 distinct paths (the patch policy's line and file limits) |
 | `[leakage] canaries` | array of strings | texts the visible text must not hold (ADR-100, D4): not blank, printable ASCII, no space at either end; `[base] upstream` is one too, without being listed |
 | `[[leakage.allow]] class`, `text` | strings | an acknowledged finding (ADR-100, D3): a class that can be acknowledged (`host-like`, `encoded`, `hex-run`, `fix-line` or `oracle-name`) and a text that is not empty |
-| `[[probe]] model`, `probed_on`, `paths`, `hit` | string, date, array of strings, boolean | a probe record (ADR-100, D8, part 5): a model that is not blank, every path under the citation path rule (after a leading `https://` or `http://`); `hit` must be what the guess rule gives for `paths` against the current truth (ADR-115, D2 and D3), so a record with no paths is a miss, and one whose paths the rule refuses is refused as `probe[i].paths` |
+| `[[probe]] model`, `probed_on`, `paths`, `hit` | string, date, array of strings, boolean | a probe record (ADR-100, D8, part 5): a model that is not blank, every path under the citation path rule (after a leading `https://` or `http://`, or else one leading `./` or `/`); `hit` must be what the guess rule gives for `paths` against the current truth (ADR-115, D2 and D3), so a record with no paths is a miss, and a miss whose paths the rule refuses is refused as `probe[i].paths` |
 
 `[leakage]`, `[[truth]]`, `[[leakage.allow]]` and `[[probe]]` may be
 absent. The leak class names are `character`, `url`, `forge-host`,
@@ -229,9 +229,11 @@ hit = true
 Exactly these keys. `model` is not blank, at most 128 bytes and holds no
 control character; `paths` are the model's guess as it gave it, 1 to 5
 paths of at most 4,095 bytes under the citation path rule; `hit` is
-whether one of them names a truth path, as written or in a written form
-ADR-115 D2 reads (quoted, with a line reference, a diff side, a forge
-URL or the case's repository in front). Records are outside the stamp: a
+whether one of them names a truth path, as written, in a written form
+ADR-115 D2 reads (quoted, with a line reference, `./`, a diff side or
+header, a forge URL, the case's `owner/name` in front) or holding it
+with no path character next to it. A hit keeps the paths a record can
+hold, a refused one as the truth path it names (ADR-115 D2). Records are outside the stamp: a
 probe leaves the build record and the case's calibrations as they were,
 and so does removing a record.
 

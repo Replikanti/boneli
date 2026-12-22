@@ -1058,7 +1058,7 @@ mod tests {
             ),
             (|t| t.probes[0].model = " ".to_string(), "probe[0].model"),
             (
-                |t| t.probes[0].paths[1] = "/x".to_string(),
+                |t| t.probes[0].paths[1] = "//x".to_string(),
                 "probe[0].paths[1]",
             ),
             (|t| t.probes[0].hit = false, "probe[0].hit"),
@@ -1554,8 +1554,8 @@ mod tests {
                 "not what the paths give against the current truth",
             ),
             (
-                |t| t.probes[0].paths = vec!["**lib/sum.js**".to_string()],
-                "probe[0].paths",
+                |t| t.probes[1].paths = vec!["lib/x.js ".to_string()],
+                "probe[1].paths",
                 "fails the guess rule",
             ),
             (

@@ -20,7 +20,10 @@
 //!    job's cost included;
 //! 5. judges the guess by the domain's rule
 //!    ([`judge_guess`](boneli_domain::judge_guess)): a refusal is a failed
-//!    probe and writes nothing; a hit or a miss is written as the case's
+//!    probe and writes nothing (no path of it names a truth path, since a
+//!    hit is judged first); a hit, its paths as a record holds them
+//!    ([`recorded_paths`](boneli_domain::recorded_paths)), or a miss is
+//!    written as the case's
 //!    record of the model through [`Cases::write_probe`] with the stamp
 //!    the case was read at, against the truth and the case's upstream
 //!    name; a write that gives a skip keeps the judgement as
@@ -36,7 +39,7 @@ use core::fmt;
 
 use boneli_domain::{
     CaseError, CaseId, Date, GuessPathProblem, GuessRefusal, Probe, Transcript, Visible,
-    judge_guess,
+    judge_guess, recorded_paths,
 };
 
 use crate::cases::{Case, Cases, CasesError, probe_model_problem};
@@ -333,7 +336,14 @@ impl ProbeCases<'_> {
                 return Ok(());
             }
         };
-        let probe = match Probe::new(&run.model, run.probed_on, entry.paths.clone(), hit) {
+        // A hit's record keeps what a record holds (ADR-115, D2); a miss
+        // passed every per-path rule, so it keeps the paths as given.
+        let kept = if hit {
+            recorded_paths(&entry.paths, case.hidden.truth(), upstream)
+        } else {
+            entry.paths.clone()
+        };
+        let probe = match Probe::new(&run.model, run.probed_on, kept, hit) {
             Ok(probe) => probe,
             Err(error) => match record_refusal(error) {
                 Some(refusal) => {

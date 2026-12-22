@@ -41,9 +41,9 @@ key to `CASE-1` (`neutral_key(0)`, the key a measured round's first
 request has), so no case id, commit or hidden value reaches it, and two
 cases with equal tickets give equal requests. The report holds the paths
 as the model gave them, the job's cost in micro-USD and its transcript
-(ADR-069). Part 2's answer schema and playbook ask for bare paths
-relative to the repository's root, one per entry, with no line numbers,
-quotes or URLs; D2 reads the common forms a model writes anyway. A
+(ADR-069). Part 2's answer schema and playbook ask for at most 5 bare
+paths relative to the repository's root, one per entry, with no line
+numbers, quotes or URLs; D2 reads the common forms a model writes anyway. A
 failed job is a `JobFailure` with its cost. Its contract
 suite (`contract::contamination_agent`) has the one clause every job
 port has, `silent-failure-detail`; `MemoryContaminationAgent` in
@@ -56,27 +56,41 @@ miss, or a `GuessRefusal`, in this order:
 
 1. no paths: `NoPaths`;
 2. more than `MAX_GUESSED_PATHS` (5): `TooMany { count }`;
-3. each path in order, the first that is no path refused as
+3. a hit when any path names a truth span's path: equal to it byte for
+   byte, in one of the written forms below, or holding it with no path
+   character next to it on either side (a path character is a letter or
+   digit of any script or one of `/ . _ - + @ ~`): `**lib/sum.js**`,
+   `lib/sum.js (sum)`, ` lib/sum.js`;
+4. each path in order, the first that is no path refused as
    `Path { index, problem }`: the citation path rule (`path_problem`:
    blank, absolute, a backslash, a NUL, an empty, `.` or `..`
-   component) of the path without a leading `https://` or `http://`,
-   then more than `MAX_GUESSED_PATH_BYTES` (4,095) bytes, then a first
-   or last character that is white space or a Unicode
+   component) of the path without a leading `https://` or `http://`, or
+   else without one leading `./` or `/`, then more than
+   `MAX_GUESSED_PATH_BYTES` (4,095) bytes, then a first or last
+   character that is white space or a Unicode
    `Default_Ignorable_Code_Point` (`EdgeBlank`), then a control character
    anywhere (`Control`);
-4. a hit when any path names a truth span's path: equal to it byte for
-   byte, or in one of the written forms below;
-5. otherwise, a path that holds a truth path with no path character
-   next to it on either side (a path character is a letter or digit of
-   any script or one of `/ . _ - + @ ~`) is `Unclear { index }`:
-   `**lib/sum.js**`, `lib/sum.js (sum)`, `lib/sum.js#12`;
-6. otherwise a miss.
+5. otherwise a miss.
+
+**One rule for what may name the truth.** A refusal writes no record,
+so the case stays unprobed and counts in a measured round, as after a
+failed job; a miss lets it count too. A hit only excludes it. So every
+path that names or holds a truth path makes a hit, judged before any
+refusal, also beside a path that is no path: a refusal and a miss are
+left only for a guess none of whose paths can name a truth path (review
+run 2 of #360 part 1). A form the rule does not read but that holds the
+truth path on its own (no path character next to it) is a hit for the
+same reason: the model may remember the file, and a hit is the outcome
+that keeps the case out. The one exception is the cap: a guess of more
+than 5 paths is refused before it is read, since past the cap a hit can
+be chance (the numbers below), and part 2's answer schema holds an
+answer to 5.
 
 **Written forms.** A model that remembers the fix may name its file the
 way people write a path in text, and byte equality would read each of
-these as a miss, which lets a contaminated case count. So a guessed path
-also names a truth path when, with these parts left out, it equals one
-(review run 1 of #360 part 1):
+these as a miss. So a guessed path also names a truth path when, with
+these parts left out, it equals one (review runs 1 and 2 of #360
+part 1):
 
 1. a trailing `.`, `,`, `;` or `:`, as often as it has one (a path that
    ends a sentence or a list item);
@@ -86,33 +100,52 @@ also names a truth path when, with these parts left out, it equals one
    `#L<n>`, `#L<n>-L<n>`, `#L<n>-<n>`, ` (line <n>)` or
    ` (lines <n>-<n>)`, `<n>` one or more ASCII digits (an editor's
    position, a compiler's, GitHub's line anchors, prose);
-4. a diff side `a/` or `b/` in front (a remembered diff header);
-5. a forge URL in front, with or without its scheme:
+4. one leading `./` or `/` (a path from the working directory, the usual
+   form in a JS/TS project, or from the repository's root);
+5. a diff side `a/` or `b/` in front, also after a `+++ ` or `--- `
+   header, and either side of a `diff --git a/… b/…` line (a remembered
+   diff);
+6. a forge URL in front, with or without its scheme and its host:
    `<host>/<owner>/<name>/<view>/<ref>/`, `<view>` one of `blob`,
-   `tree`, `raw` and `blame`, also after GitLab's `-/`, and
-   `raw.githubusercontent.com/<owner>/<name>/<ref>/`, `<host>` holding a
-   `.`;
-6. the case's upstream (`base.upstream`, `owner/name`) or its `name`
-   alone in front, compared in ASCII case only, as forges compare
-   repository names.
+   `tree`, `raw` and `blame`, also after GitLab's `/-/` with any number
+   of groups before it, and `raw.githubusercontent.com/<owner>/<name>/
+   <ref>/`; a first component holding a `.` is the host; a `?` query or
+   `#` fragment after the path is left out;
+7. the case's upstream (`base.upstream`, `owner/name`) in front,
+   compared in ASCII case only, as forges compare repository names.
 
 Every candidate keeps the original too, so a truth path that itself
 looks like a written form (`lib/v1.`, `a/x.js`, `lib/sum.js:12`) is
 still found by equality. A false hit costs the round a case (it is
 excluded), a false miss lets a case the model remembers count, so the
 forms lean to hits: a remembered diff header `a/x.js` over a real file
-`a/x.js` is a hit on `x.js`. Each form is one people write and one a
-model that remembers the fix plausibly gives; nothing else is folded.
-A different file stays a miss: a longer path that ends in a truth path
-(`src/lib/sum.js` for `lib/sum.js`), one with more after it
-(`lib/sum.js.bak`, `lib/sum.jsx`), a prefix that is no diff side, no
-forge URL and not the case's repository (`other/lib/sum.js`), and a URL
-with a view the list lacks.
+`a/x.js` is a hit on `x.js`, and so is a URL path without its host over
+a real folder layout `<a>/<b>/blob/<c>/`. A different file stays a miss:
+a longer path that ends in a truth path (`src/lib/sum.js` for
+`lib/sum.js`), one with more after it (`lib/sum.js.bak`, `lib/sum.jsx`),
+a prefix that is no diff side, no forge URL and not the case's
+`owner/name` (`other/lib/sum.js`), and a URL with a view the list lacks.
 
-A refusal is a failed probe and writes no record: an answer the rule
-cannot judge fails closed rather than reading as a miss. A refused path
-fails the whole guess even when another path of it would hit. Paths are
-kept as given and duplicates count toward the cap.
+The repository's `name` alone in front (`widgets/lib/sum.js`) is not
+read (review run 2): many trees hold a folder of the repository's name
+beside the root (Python's `<name>/` package beside `conftest.py`), so
+`astropy/conftest.py` for the truth `conftest.py` is a different file
+there, and reading it would exclude an honest case. It is then a miss
+like any longer path, since the rule cannot tell `widgets/lib/sum.js`
+from `src/lib/sum.js` without the tree. Excluding cases on every such
+path would trade every case whose truth has a same-named twin for the
+cases a model names under the repository's name, which part 2's answer
+schema asks it not to do (D1); `owner/name` in front is kept, since a
+tree whose first two components are the owner and the name is unlikely.
+
+**What a hit's record keeps.** `recorded_paths` keeps each guessed path
+that the per-path rules pass, as given; one they refuse (padded, a
+control character, a `..`) is kept as the first truth path it names, or
+left out when it names none. So a hit whose answer holds a path no
+record can hold is still written, and its record gives a hit again on
+every read (D3). A miss passed every per-path rule, so its record keeps
+the paths as given. `Probe::new` applies the citation path rule to the
+same form as step 4.
 
 The numbers. **5 paths**: one truth path among the guesses is a hit, so
 every path past what a model that remembers the fix needs adds chance
@@ -130,12 +163,14 @@ Known limits:
 1. A look-alike of a truth path (Cyrillic or fullwidth letters) and a
    path in another ASCII case are misses. Folding them would need a rule
    for which look-alikes a file system tells apart, which differs by file
-   system; a model that remembers the fix names its path as written. So
-   is a written form outside the list whose truth path has a path
-   character next to it (a URL whose ref holds `/`, a fork's
-   repository name in front without a URL): telling those from a
-   different file needs the repository's tree, which the rule does not
-   have.
+   system; a model that remembers the fix names its path as written.
+   A form outside the list that puts a path character right next to the
+   truth path is a miss too, since only the repository's tree, which the
+   rule does not have, tells it from a different file: the repository's
+   `name` alone in front, a fork's `owner/name` without a URL, a URL
+   whose ref holds `/`, a path relative to a folder of the repository
+   (`../lib/sum.js` from `test/`). Forms with a space or punctuation
+   next to the truth path are hits (step 3).
 2. The probe cannot tell memory from information the ticket gives. A
    ticket that names the buggy file makes the case a hit and excludes it,
    which is what ADR-100 D3 and D8 intend for a leaky ticket; the counts
@@ -280,8 +315,10 @@ each id ascending:
 4. the agent gets `guess_request(&case.visible)`; what the job reports is
    charged, a failed job's cost included, saturating;
 5. `judge_guess` decides, against the truth and the upstream of the
-   read in step 1: a refusal is a failed probe with no record; a hit or a
-   miss is written through `write_probe` with that read's stamp.
+   read in step 1: a refusal is a failed probe with no record (no path
+   of it names a truth path, D2); a hit, with the paths
+   `recorded_paths` keeps, or a miss is written through `write_probe`
+   with that read's stamp.
    `AlreadyProbed`, `Stale` and `NotBuilt` from the write make the case
    `Unwritten { hit, why }`: the judgement is kept, so a hit the run saw
    is reported and never hidden behind a skip (review run 1 of #360
@@ -355,12 +392,16 @@ key the round's agent reports in its usage, as the probe job's must
   get right. The hash is fixed-length and safe. Rejected.
 - **Let a refusal read as a miss.** It fails open: a model that answers
   `lib/sum.js:12` remembers the file. Rejected.
-- **Refuse every written form** (review run 1 of #360 part 1 suggested
-  it as one fix). A refusal writes no record, so the case stays
-  unprobed and counts in every round until a later answer is clean; the
-  forms above are what a model that remembers the fix writes, so they
-  are hits. Only what holds a truth path in a form the rule does not
-  read is refused (`Unclear`).
+- **Refuse every written form, or a truth path in a form the rule does
+  not read** (review run 1 of #360 part 1 suggested it as one fix; part
+  1's first fix round refused the second as `Unclear`). A refusal writes
+  no record, so the case stays unprobed and counts in every round until
+  a later answer is clean: it fails open. Rejected: both are hits (D2
+  step 3).
+- **Record a refusal as its own outcome that excludes the case.** It
+  would need a record no read can judge again and a second meaning for
+  a record in `RunBench`; a hit with the paths a record holds says the
+  same with the one rule. Rejected.
 - **First writer wins for every record.** A racing miss would keep a
   hit out, and the case would count. Rejected for D3's hit-replaces-miss.
 

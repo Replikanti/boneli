@@ -994,6 +994,58 @@ fn contamination_by_the_rounds_model() {
 /// round's case `Contaminated` whatever the author's records say, written
 /// after the oracle round without breaking its calibration; an oracle
 /// round reads no record.
+/// End to end through `ProbeCases` and `RunBench` (review run 2 of #360
+/// part 1): an answer that names the truth path in a written form, holds
+/// it in a form the rule does not read, or pads it, writes a hit, and the
+/// measured round excludes the case as contaminated; an answer naming
+/// another file writes a miss and the case counts.
+#[test]
+fn probe_answers_decide_the_round_end_to_end() {
+    use boneli_app::{Cases, ProbeCases, ProbeOutcome};
+    use boneli_memory::{MemoryCases, MemoryContaminationAgent};
+    use boneli_replay_check::bench_app::MODEL;
+    use boneli_replay_check::case_app::case_id;
+    use boneli_replay_check::probe_app::{build, guess, run_of};
+    for (answer, hit) in [
+        ("./lib/sum.js", true),
+        ("**lib/sum.js**", true),
+        (" lib/sum.js", true),
+        ("+++ b/lib/sum.js", true),
+        ("lib/cart.js", false),
+    ] {
+        let mut s = measured("probed-end-to-end");
+        let cases = MemoryCases::new();
+        cases.put(REAL, s.cases[0].1.clone());
+        build(&cases, REAL);
+        let agent = MemoryContaminationAgent::new(vec![guess(&[answer], 10)]);
+        let mut run = run_of(1_000, 10_000);
+        run.model = String::from(MODEL);
+        let report = ProbeCases {
+            cases: &cases,
+            agent: &agent,
+        }
+        .run(&run)
+        .expect("runs");
+        assert_eq!(
+            report.entries()[0].outcome,
+            ProbeOutcome::Probed { hit },
+            "{answer:?}"
+        );
+        let probes = cases.read(&case_id(REAL)).expect("reads").probes;
+        s.written = probes
+            .into_iter()
+            .map(|p| (String::from(REAL), p))
+            .collect();
+        let played = play(&s);
+        let round = only(&played);
+        if hit {
+            assert_eq!(excluded(round, REAL), Exclusion::Contaminated, "{answer:?}");
+        } else {
+            assert_eq!(score(round, REAL).fix, Mark::Hit, "{answer:?}");
+        }
+    }
+}
+
 #[test]
 fn contamination_reads_written_records() {
     let written = |model: &str, hit: bool| {

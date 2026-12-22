@@ -428,7 +428,12 @@ fn edit_during_the_probe_writes_nothing() {
 /// naming it, so it neither skips the probe nor lets the case count.
 #[test]
 fn author_miss_naming_the_truth_is_refused() {
-    for path in ["lib/sum.js", "`lib/sum.js:4`", "widgets/lib/sum.js"] {
+    for path in [
+        "lib/sum.js",
+        "`lib/sum.js:4`",
+        "./lib/sum.js",
+        "**lib/sum.js**",
+    ] {
         let cases = MemoryCases::new();
         let mut case = real_case();
         case.text.id = String::from("case-0001");
@@ -454,43 +459,58 @@ fn author_miss_naming_the_truth_is_refused() {
     }
 }
 
-/// A written form of the truth path is a hit through the run, and the
-/// record reads back: the read judges it again with the case's upstream
-/// name, so the repository's name in front is a hit there too.
+/// A written form of the truth path, or a path that holds it in a form
+/// the rule does not read, is a hit through the run, and the record reads
+/// back: the read judges it again with the case's upstream name. A path
+/// no record can hold is kept as the truth path it names (review run 2 of
+/// #360 part 1), so a padded or `./` answer is a hit, never a refusal
+/// that lets the case count.
 #[test]
 fn written_forms_are_hits_and_read_back() {
-    let cases = built_set(3);
+    let answers: [(&[&str], &[&str]); 6] = [
+        (&["acme/widgets/lib/sum.js"], &["acme/widgets/lib/sum.js"]),
+        (
+            &["https://github.com/acme/widgets/blob/main/lib/sum.js#L4-L5"],
+            &["https://github.com/acme/widgets/blob/main/lib/sum.js#L4-L5"],
+        ),
+        (&["**lib/sum.js**"], &["**lib/sum.js**"]),
+        (
+            &["./lib/sum.js", "lib/cart.js"],
+            &["./lib/sum.js", "lib/cart.js"],
+        ),
+        (&[" lib/sum.js", "../x.js"], &["lib/sum.js"]),
+        (
+            &["lib/cart.js", "lib/sum.js\n"],
+            &["lib/cart.js", "lib/sum.js"],
+        ),
+    ];
+    let cases = built_set(answers.len());
     let (result, _) = run(
         &cases,
-        vec![
-            guess(&["widgets/lib/sum.js"], 10),
-            guess(
-                &["https://github.com/acme/widgets/blob/main/lib/sum.js#L4-L5"],
-                10,
-            ),
-            guess(&["**lib/sum.js**"], 10),
-        ],
+        answers
+            .iter()
+            .map(|(guessed, _)| guess(guessed, 10))
+            .collect(),
         &run_of(1_000, 10_000),
     );
     let report = result.expect("runs");
-    let hit = ProbeOutcome::Probed { hit: true };
-    assert_eq!(
-        outcomes(&report),
-        [
-            ("case-0001", hit),
-            ("case-0002", hit),
-            (
-                "case-0003",
-                ProbeOutcome::Failed(ProbeFailure::Refused(GuessRefusal::Unclear { index: 0 }))
-            ),
-        ]
-    );
-    for name in ["case-0001", "case-0002"] {
-        let kept = records(&cases, name);
-        assert_eq!(kept.len(), 1, "{name}");
-        assert!(kept[0].hit(), "{name}");
+    for (k, (guessed, kept)) in answers.iter().enumerate() {
+        let name = format!("case-{:04}", k + 1);
+        let entry = &report.entries()[k];
+        assert_eq!(
+            entry.outcome,
+            ProbeOutcome::Probed { hit: true },
+            "{guessed:?}"
+        );
+        assert_eq!(
+            entry.paths, *guessed,
+            "the report keeps the answer as given"
+        );
+        let records = records(&cases, &name);
+        assert_eq!(records.len(), 1, "{name}");
+        assert!(records[0].hit(), "{name}");
+        assert_eq!(records[0].paths(), *kept, "{guessed:?}");
     }
-    assert_eq!(records(&cases, "case-0003"), []);
 }
 
 /// The request comes from the ticket alone, under the key `CASE-1`: two
@@ -534,7 +554,7 @@ fn a_refused_guess_keeps_its_refusal_and_paths() {
     let cases = built_set(1);
     let (result, _) = run(
         &cases,
-        vec![guess(&["lib/sum.js", "./lib/sum.js"], 5)],
+        vec![guess(&["lib/cart.js", "lib/../x.js"], 5)],
         &run_of(1_000, 10_000),
     );
     let report = result.expect("runs");
@@ -543,11 +563,11 @@ fn a_refused_guess_keeps_its_refusal_and_paths() {
         entry.outcome,
         ProbeOutcome::Failed(ProbeFailure::Refused(GuessRefusal::Path { index: 1, .. }))
     ));
-    assert_eq!(entry.paths, ["lib/sum.js", "./lib/sum.js"]);
+    assert_eq!(entry.paths, ["lib/cart.js", "lib/../x.js"]);
     assert_eq!(records(&cases, "case-0001"), []);
     // The rendered report names no case, path or model.
     let text = report.render();
-    for hidden in ["case-0001", "lib/sum.js", MODEL] {
+    for hidden in ["case-0001", "lib/cart.js", MODEL] {
         assert!(!text.contains(hidden), "{hidden} in {text}");
     }
 }
@@ -582,7 +602,8 @@ fn stored_record_failing_the_guess_rule_is_refused_on_read() {
         ),
         "probes.paths"
     );
-    assert_eq!(key_of(MODEL, &["**lib/sum.js**"], false), "probes.paths");
+    assert_eq!(key_of(MODEL, &["lib/x.js "], false), "probes.paths");
+    assert_eq!(key_of(MODEL, &["**lib/sum.js**"], false), "probes.hit");
     assert_eq!(key_of(MODEL, &["lib/sum.js:12"], false), "probes.hit");
     assert_eq!(key_of("m\u{1}x", &["lib/sum.js"], true), "probes.model");
 }
@@ -623,5 +644,59 @@ fn render_counts_follow_the_outcomes() {
         "probe cases 7 hit 2 miss 1 unwritten-hit 0 unwritten-miss 0 failed-job 1 \
          refused 1 not-built 0 stale 0 already-probed 0 over-budget 2 \
          charged-micro-usd 1100\n"
+    );
+}
+
+/// QA: a stored hit whose paths miss the truth is refused on read.
+#[test]
+fn stored_hit_with_missing_paths_is_refused_on_read() {
+    let day = boneli_domain::Date::parse("2027-04-01").expect("date");
+    let cases = built_set(1);
+    let record = Probe::new(MODEL, day, vec![String::from("lib/other.js")], true).expect("record");
+    cases.put_probe("case-0001", record);
+    match cases.read(&case_id("case-0001")) {
+        Err(CasesError::Invalid { key, .. }) => assert_eq!(key, "probes.hit"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// QA: a build record that goes between the read and the write is reported
+/// as an unwritten judgement, not-built.
+struct NotBuiltOnWrite<'a>(&'a MemoryCases);
+
+impl Cases for NotBuiltOnWrite<'_> {
+    fn ids(&self) -> Result<Vec<CaseId>, CasesError> {
+        self.0.ids()
+    }
+    fn read(&self, id: &CaseId) -> Result<Case, CasesError> {
+        self.0.read(id)
+    }
+    fn write_built(&self, id: &CaseId, s: &SourceStamp, b: &Built) -> Result<(), CasesError> {
+        self.0.write_built(id, s, b)
+    }
+    fn write_probe(&self, id: &CaseId, _: &SourceStamp, _: &Probe) -> Result<(), CasesError> {
+        Err(CasesError::NotBuilt(id.clone()))
+    }
+}
+
+#[test]
+fn a_build_record_gone_before_the_write_is_unwritten_not_built() {
+    let cases = built_set(1);
+    let wrapped = NotBuiltOnWrite(&cases);
+    let (result, _) = run(
+        &wrapped,
+        vec![guess(&["lib/sum.js"], 40)],
+        &run_of(1_000, 10_000),
+    );
+    let report = result.expect("runs");
+    assert_eq!(
+        outcomes(&report),
+        [(
+            "case-0001",
+            ProbeOutcome::Unwritten {
+                hit: true,
+                why: ProbeSkip::NotBuilt
+            }
+        )]
     );
 }
