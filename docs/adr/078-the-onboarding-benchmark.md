@@ -524,12 +524,13 @@ settings.
 - **Budget per row:** 16 attempts, 32 USD and the run file's
   `build_duration_ms` (`row_budget`).
 - **What a row runs** (`run_row`, `tests/support/bench/row.rs`):
-  1. Fetch the commit on the host (`GitCli`, HTTPS), count its files by
-     the runners' default names (`test_name_matches` over
-     `PLANT_TEMPLATES`) and size the agent's pod for its snapshot (below,
-     `fetch_row`); a commit over the pod's ceiling or the workspace's
-     node cap is `too-large` (D7) and runs no build, not even a public
-     row's operator build.
+  1. Probe the host's workspace tmpfs (below), fetch the commit on the
+     host (`GitCli`, HTTPS), count its files by the runners' default
+     names (`test_name_matches` over `PLANT_TEMPLATES`) and size the
+     agent's pod for its snapshot (below, `fetch_row`); a host whose
+     tmpfs takes more than base pages is `void.host`, a commit over the
+     snapshot ceiling or the workspace's node cap is `too-large` (D7),
+     and neither runs a build, not even a public row's operator build.
   2. A public row runs the operator build with its shipped
      configuration, then a check run of it; if either is not green the
      row is void for the host and no agent build starts, so the model
@@ -578,15 +579,33 @@ settings.
   4 GiB, ADR-072 D14's three runs on the dev host, so under SELinux)
   and `PodLimits::check` holds by construction (the fixture's memory
   covers its own workspace, `/tmp` and `/dev/shm`). Before the
-  snapshot, the commit's listing (`Git::files`) is counted as the
-  snapshot counts it against its node cap (`snapshot_nodes`: every
-  entry, every implied directory and the 12 nodes of the generated
-  `.git`, through `Workspace::from_sorted` itself; a gitlink, which the
-  snapshot leaves out, counts too, so the count is never low); over
-  200,000 (ADR-010 D2) the row is `too-large` and no snapshot is taken.
-  Preflight refuses a drawn commit by the same count. The snapshot is
-  taken twice, once to size and once by the job; both come from one
-  checkout of one commit.
+  snapshot, the commit's listing (`Git::files`) is counted as the pod's
+  copy-in counts it against the node cap (`pod_nodes`: every entry,
+  every implied directory and the 12 nodes of the generated `.git`,
+  through `Workspace::from_sorted` itself, plus the binary layer's mount
+  point `.boneli-claude-code`, which `materialize` counts as it counts a
+  gitlink; a gitlink, which the snapshot leaves out, counts too, so the
+  count is never low, and `pod_nodes_are_the_copy_ins` runs
+  `materialize` at the count and one below it so the two cannot drift);
+  over 200,000 (ADR-010 D2) the row is `too-large` and no snapshot is
+  taken. Preflight refuses a drawn commit by the same count. Then the
+  snapshot's bytes are bounded from the listing, still before any
+  snapshot (`listed_bounds`): the blob sizes of `git ls-tree -r -l` in
+  the adapter's store (`store_of`; the port gives no sizes), page-rounded
+  as above, the pack `git pack-objects --revs` writes for the commit,
+  counted as it streams and never held, and bounds of the index and the
+  pack index from the entry count and path bytes; the encoded bound adds
+  the workspace format's 17 bytes and the path per entry. On the test
+  repository of `listed_bounds_cover_the_snapshot` both bounds sit at or
+  above the snapshot's own values, within 4,096 encoded bytes and 3
+  pages; on the public rows (`agent_pod_sizes_public_rows`, dev host,
+  2026-12-21) they were 339,256,584 encoded bytes and 360,394,752 of
+  charge for Cal.diy's 338,453,770 and 359,591,936, and 152,436,606 and
+  160,268,288 for Documenso's 152,120,423 and 159,956,992, so at most
+  0.24 % over, the index bounds' slack of about 100 bytes per entry. A commit whose larger bound passes the snapshot ceiling (below)
+  is `too-large` and no snapshot is taken; only a commit under it is
+  snapshotted, once to size and once by the job, both from one checkout
+  of one commit.
   Measured at the pins (`agent::env_builder::agent_pod_sizes_public_rows`,
   dev host, 2026-12-21), and `df -k` of the created pod's workspace
   stayed within the charge and `df -i` within the inodes with their
@@ -598,8 +617,10 @@ settings.
   | Documenso | 3,232 | 152,119,430 | 159,956,992 | 3,845 | 227,065,856 | 17,690 | 4,454,924,288 |
 
   The encoded sizes are those of both CI legs; the dev host's git gave
-  338,452,864 and 152,119,418, since the generated `.git` differs by a few
-  hundred bytes with the host's git, and the charge and the inodes do not.
+  338,452,864 and 152,119,418 in one run and 338,453,770 and 152,120,423
+  in a later one, since the generated `.git` differs by a few hundred
+  bytes from run to run and host to host, and the charge and the inodes
+  do not.
   tmpfs used 359,563,264 bytes for Cal.diy (its 7 symlinks' pages less)
   and exactly the charge for Documenso, and, under SELinux enforcing,
   11,230 and 4,191 inodes, 9 % over the snapshots' 10,304 and 3,845 by
@@ -608,18 +629,50 @@ settings.
   (10,303 and 3,844). The fixture's pod refuses both
   in the same test: Cal.diy by inodes (10,304 over 10,000) before the
   copy, Documenso at the copy-in's entry 392, as the live row.
-- **The ceiling** is the row policy's own pod maxima (`max_pod()`, equal
-  in `acceptance_policy()` and `bench_policy()`): 6,442,450,944 bytes of
-  workspace, 1,000,000 inodes and 12,884,901,888 bytes of memory, what a
-  configuration's pod may take on the same host. So the agent's pod
-  never asks the host for more than a `Verify` pod of the row may: at
-  the byte ceiling its memory is 4 GiB + 6 GiB − 64 MiB, under 12 GiB,
-  and a snapshot under the node cap asks at most 10,000 + 2 × 200,001 =
-  410,002 inodes, under 1,000,000, so of the three only the workspace
-  bytes can bind, and the node cap binds before the inodes. A snapshot
-  over the ceiling or the cap is not shrunk to fit: the row is
-  `too-large` (D7). The public rows sit at 6.6 % (Cal.diy) and 3.5 % of
-  it.
+- **The ceiling** is the runner's memory, under the row policy's pod
+  maxima. A row runs in a scope of `MemoryMax=16G` (docs/env-builder.md),
+  and its pods are cgroups inside it. `Git::snapshot` holds `cat-file`'s
+  output and the blobs, then the workspace and its encoding, together,
+  and the sizing decodes a second copy while the snapshot lives: twice
+  the snapshot (measured at review: a 1,074,622,377-byte snapshot grew
+  the peak RSS by 2.0 times). The job then takes the snapshot again and
+  `Sandbox::create` decodes it while the encoded copy lives and writes
+  its pages into the pod's tmpfs, which the scope charges too: three
+  times the snapshot at the end of the copy-in. So a snapshot of S bytes
+  (the larger of its encoded size and its tmpfs charge) needs 3 S plus
+  the runner's own memory in the scope. With 1 GiB left to the runner
+  (the test process, the egress proxy, the decoded workspace's
+  per-entry bookkeeping; a margin, not a measurement) the ceiling is
+  `SNAPSHOT_MAX` = (16 GiB − 1 GiB) / 3 = 5 GiB (5,368,709,120 bytes):
+  a row at it peaks at 15 GiB during the copy-in and at 10 GiB while
+  sizing. After the copy-in the runner frees the copies, and the pod
+  grows to at most its memory of 4 GiB + 5 GiB. The builder's own pods
+  run one at a time after the agent's pod is gone and take at most the
+  policy's 12 GiB. The 6 GiB of the first sizing would have needed
+  18 GiB plus the runner. The row policy's maxima (`max_pod()`, equal in
+  `acceptance_policy()` and `bench_policy()`: 6,442,450,944 bytes of
+  workspace, 1,000,000 inodes and 12,884,901,888 bytes of memory) stay a
+  second check, so the agent's pod never asks the host for more than a
+  `Verify` pod of the row may. None of them can bind first: at the
+  snapshot ceiling the workspace is 5 GiB + 64 MiB and the memory
+  9 GiB, and a snapshot under the node cap asks at most 10,000 + 2 ×
+  200,000 = 410,000 inodes. A snapshot over the ceiling or the cap is
+  not shrunk to fit: the row is `too-large` (D7). The public rows sit
+  at 6.7 % (Cal.diy, 359,591,936 bytes of charge) and 3.0 % of it.
+- **Huge pages.** The charge assumes base pages, and the adapter mounts
+  the workspace tmpfs without `huge=`. A host whose shmem huge pages are
+  forced on every tmpfs (`shmem_enabled` `force`) or whose tmpfs mounts
+  default to huge pages charges a file of one byte a whole huge folio
+  (the reviewer measured 6,656 KiB for ten one-byte files under
+  `huge=always`, 40 KiB without), so no sized pod holds its repository
+  there. The row probes it before anything else (`huge_page_probe`): a
+  pod of the fixture's limits on the real adapter whose workspace holds
+  16 files of one byte, and `df -k` of it; more than 16 pages used makes
+  the row `void.host` (D7) with no fetch, no build and no model call.
+  Mounting the workspace with `huge=never` would remove the condition,
+  but it changes the mount of every pod of `boneli-sandbox-linux`, a
+  product change outside this benchmark; the probe is the smaller
+  change. A probe that cannot run sizes no pod (`void.port`).
 - **Green, the headline:** the agent build is `Ready` within 16
   attempts with origin `Agent`, its events show the judge ran (`judged`),
   and its check run is green. N counts green rows of 2 + k.
@@ -651,18 +704,21 @@ whose origin is the workload's (ADR-087), such as an output over
 `output_bytes`, 16 MiB; anything else),
 `builder-limit` (the builder failed the job with no failed adapter call,
 for example on ADR-072 D13's counted-plan limits), `over-budget.<cost|
-duration>`, `too-large` (the commit's snapshot does not fit the agent's
-pod under the ceiling, or makes more nodes than the workspace's cap,
-D6), `void.<host|api|port|fetch>` and `defect` (a `Ready` whose
+duration>`, `too-large` (the commit's snapshot passes the snapshot
+ceiling or does not fit the agent's pod under the policy's maxima, or
+makes more nodes than the workspace's cap, D6), `void.<host|api|port|fetch>` and `defect` (a `Ready` whose
 events do not show the judge, from an operator or over 16 attempts: a
 false green, never expected).
 
-Precedence, first match: a public row whose hand build or check is not
-green is `void.host`; an unfetched commit `void.fetch` (an
+Precedence, first match: a host whose workspace tmpfs takes more than
+base pages (D6's probe) is `void.host`; a public row whose hand build or
+check is not green is `void.host`; an unfetched commit `void.fetch` (an
 `UnknownCommit` stops the run instead: the list is wrong); a commit
-whose snapshot is over the agent pod's ceiling, or whose listing makes
-more nodes than the workspace's cap (counted as the snapshot counts
-them, D6; preflight refuses a drawn row by the same count), `too-large`,
+whose snapshot is over the snapshot ceiling or the agent pod's maxima
+(by the listing's bounds before any snapshot, then by the snapshot
+itself), or whose listing makes more nodes than the workspace's cap
+(counted as the pod's copy-in counts them, D6; preflight refuses a
+drawn row by the same count), `too-large`,
 before any build (none runs). It is no void: the size is the commit's
 and would be the same on a rerun, so it counts in the 2 + k as a row
 that is not green, by its own count, and costs no model call. A
@@ -1228,11 +1284,16 @@ JSON goes through `boneli-json`.
   limit after the job's first answered turn is `agent-job.other`, not
   void, since only the job's text could tell (D7).
 - **Negative:** a drawn repository whose snapshot passes the ceiling
-  (about 6 GiB of files plus its pack) is `too-large` and can never be
-  green on this harness, though the product might onboard it with a
-  larger pod; the class counts it, so the headline does not hide it.
-  The sizing reads the snapshot once more on the runner, up to the
-  snapshot's size in memory for a moment (338 MB for Cal.diy).
+  (5 GiB of files and pack in tmpfs pages, or encoded) is `too-large`
+  and can never be green on this harness, though the product might
+  onboard it with a larger pod or a runner with more memory; the class
+  counts it, so the headline does not hide it. The listing's bounds sit
+  about 0.24 % above the snapshot, so a commit that close to the
+  ceiling is `too-large` though its snapshot would fit. The sizing reads the
+  snapshot once more on the runner, twice its size in memory for a
+  moment (676 MB for Cal.diy), and only for a commit under the ceiling;
+  the bounds run `git ls-tree` and `git pack-objects` once more on the
+  host. A host with forced tmpfs huge pages runs no row at all.
 - **Negative:** a void row costs a rerun; an adapter's or the host's
   error voids any build that did not end `Ready`, also one the agent
   would have lost anyway.

@@ -607,7 +607,8 @@ env BONELI_BENCH_RUN=<run file> BONELI_BENCH_LIST=<list> \
 
 # One row: the variables of the live acceptance's command, plus
 #   BONELI_BENCH_RUN, BONELI_BENCH_ROW, BONELI_BENCH_OUT
-#   (and BONELI_BENCH_LIST for a drawn row)
+#   (and BONELI_BENCH_LIST for a drawn row), in a scope of 16 GiB:
+#   systemd-run --user --scope -q -p Delegate=yes -p MemoryMax=16G \
 #   ... -- --ignored --nocapture --exact bench::row
 
 # The public aggregate.
@@ -637,15 +638,23 @@ the snapshot's tmpfs charge in workspace bytes and in memory and twice
 its inodes (room for the security xattrs tmpfs charges against
 `nr_inodes`), under the row policy's pod maxima (6 GiB, 1,000,000
 inodes, 12 GiB). A commit whose listing makes more nodes than the
-workspace's cap of 200,000 (entries, implied directories and the
-generated `.git`) is `too-large` before any snapshot. The block's
+workspace's cap of 200,000 (entries, implied directories, the generated
+`.git` and the pod's `.boneli-claude-code` mount point), or whose
+snapshot, bounded from the listing's blob sizes and its pack before it
+is taken, passes 5 GiB, is `too-large`: the row's 16 GiB scope must hold
+three copies of the snapshot during the job's copy-in. First of all the
+row probes the host's workspace tmpfs with 16 files of one byte; a host
+that charges them more than base pages (forced tmpfs huge pages) is
+`void.host` before any fetch or build. The block's
 `row.agent_pod` line gives the sizes. At their pins Cal.diy takes
 426,700,800 bytes and 30,608 inodes, Documenso 227,065,856 and 17,690.
 
-**Classes** (ADR-078 D7, with their precedence), one per row: `void.host` (a public row's hand
-build or check is not green: no agent build runs), `void.fetch`,
-`too-large` (the commit's snapshot does not fit the agent's pod under
-those maxima or the node cap: no build runs; counted, not void),
+**Classes** (ADR-078 D7, with their precedence), one per row: `void.host` (the host's workspace
+tmpfs takes more than base pages, or a public row's hand build or check
+is not green: no agent build runs), `void.fetch`,
+`too-large` (the commit's snapshot passes 5 GiB, does not fit the
+agent's pod under those maxima or passes the node cap: no build runs;
+counted, not void),
 `void.port` (a build error; an adapter's or the host's error anywhere
 in a build that did not end `Ready`, or in the check run of a `Ready`
 one; a job that failed before its claude exec; a port error is the

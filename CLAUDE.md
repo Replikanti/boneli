@@ -1227,10 +1227,15 @@ a scripted agent in `oci-acceptance`. A row sizes its agent's pod from
 its commit's snapshot (ADR-078 D6: the fixture's pod plus the snapshot's
 tmpfs charge and twice its inodes, room for the security xattrs tmpfs
 charges against `nr_inodes`, under the row policy's pod maxima; over
-them, or over the workspace's node cap as the snapshot counts it, the
-row is `too-large`), and `agent::env_builder::agent_pod_sizes_public_rows`
+them, over the workspace's node cap as the pod's copy-in counts it, or
+over a snapshot of 5 GiB, which the row's 16 GiB scope holds three
+times during the job's copy-in and which the listing's blob sizes and
+pack bound before any snapshot, the row is `too-large`; a host whose
+workspace tmpfs takes more than base pages is `void.host`, probed first),
+and `agent::env_builder::agent_pod_sizes_public_rows`
 creates that pod on both public rows' snapshots on the real adapter in
-`oci-acceptance`, checks `df -k` and `df -i` against the sizes, with the
+`oci-acceptance`, checks `df -k` and `df -i` against the sizes and the
+listing's bounds against the snapshot, runs the huge page probe, with the
 fixture's pod refused as the control.
 Formats and commands:
 `docs/env-builder.md`, "The onboarding benchmark".

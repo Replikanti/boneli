@@ -2481,8 +2481,9 @@ fn preflight_judges_rows_and_samples_by_class() {
     assert_eq!(failures.len(), 3, "{failures:?}");
     assert_eq!(samples.len(), 5);
     assert!(failures.iter().all(|f| !f.contains("acme")), "{failures:?}");
-    // The cap is the workspace's, over the nodes the snapshot makes:
-    // entries, implied directories and the generated `.git`'s 12.
+    // The cap is the workspace's, over the nodes the agent pod's copy-in
+    // counts: entries, implied directories, the generated `.git`'s 12 and
+    // the binary layer's mount point.
     let cap = boneli_workspace::DEFAULT_MAX_NODES;
     let top = |n: usize| boneli_app::TreeFiles {
         files: (0..n)
@@ -2490,8 +2491,8 @@ fn preflight_judges_rows_and_samples_by_class() {
             .collect(),
         ..Default::default()
     };
-    assert!(!super::over_node_cap(&top(cap - 12)));
-    assert!(super::over_node_cap(&top(cap - 11)));
+    assert!(!super::over_node_cap(&top(cap - 13)));
+    assert!(super::over_node_cap(&top(cap - 12)));
     // Half the cap in entries, each in a directory of its own: under the
     // cap by entries alone, over it as the snapshot counts.
     let nested = boneli_app::TreeFiles {

@@ -405,8 +405,8 @@ fn agent_pod_sizes_public_rows() {
     use boneli_workspace::DEFAULT_MAX_NODES;
 
     use crate::support::bench::pod::{
-        AgentPod, FIXTURE_AGENT_POD, Footprint, agent_pod, inodes_with_xattrs, page_size,
-        snapshot_nodes,
+        AgentPod, FIXTURE_AGENT_POD, Footprint, agent_pod, huge_page_probe, inodes_with_xattrs,
+        listed_bounds, page_size, snapshot_nodes, store_of,
     };
     use crate::support::bench::{public_row, row_policy};
     use crate::support::{AGENT_USER, host_git};
@@ -425,6 +425,11 @@ fn agent_pod_sizes_public_rows() {
     let page = page_size();
     println!("bench pod: page {page} bytes");
     let mut failures = Vec::new();
+    // The host's workspace tmpfs takes base pages, as the sizes assume.
+    match huge_page_probe(&sandbox, &image, page) {
+        Ok(None) => println!("bench pod: the workspace tmpfs takes base pages"),
+        other => failures.push(format!("the huge page probe: {other:?}")),
+    }
     for id in [RowId::CalDiy, RowId::Documenso] {
         let row = public_row(id);
         let commit = CommitSha::parse(&row.commit).expect("the pin");
@@ -455,8 +460,30 @@ fn agent_pod_sizes_public_rows() {
                 footprint.inodes - 1
             ));
         }
-        let fetched =
-            AgentPod::of_checkout(&git, &checkout, &files, &row_policy(id).max_pod(), page);
+        let store = store_of(&host_git(), git.root(), commit.as_str())
+            .unwrap_or_else(|| panic!("{id}: no store holds the commit"));
+        let bounds = listed_bounds(&host_git(), &store, commit.as_str(), page)
+            .unwrap_or_else(|e| panic!("{id}: bounds: {e}"));
+        println!(
+            "bench pod {id}: listed bounds {} encoded bytes, charge {} (snapshot {}, {})",
+            bounds.encoded,
+            bounds.charge,
+            snapshot.len(),
+            footprint.charge
+        );
+        if bounds.encoded < snapshot.len() as u64 || bounds.charge < footprint.charge {
+            failures.push(format!(
+                "{id}: the listed bounds {bounds:?} are under the snapshot"
+            ));
+        }
+        let fetched = AgentPod::of_checkout(
+            &git,
+            &checkout,
+            &files,
+            Some(bounds),
+            &row_policy(id).max_pod(),
+            page,
+        );
         if fetched != pod {
             failures.push(format!("{id}: fetch_row's pod {}", fetched.line()));
         }

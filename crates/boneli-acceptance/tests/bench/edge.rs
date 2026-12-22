@@ -45,8 +45,10 @@ use crate::support::bench::record::{
 use boneli_workspace::{DEFAULT_MAX_NODES, Kind};
 
 use crate::support::bench::pod::{
-    AgentPod, FIXTURE_AGENT_POD, Footprint, INODE_XATTR_ALLOWANCE, Oversized, TMPFS_INODE_UNIT,
-    agent_pod_limits, inodes_with_xattrs, nodes_over_cap, snapshot_nodes,
+    AgentPod, FIXTURE_AGENT_POD, Footprint, INODE_XATTR_ALLOWANCE, Listed, Oversized, PROBE_FILES,
+    ROW_SCOPE_BYTES, RUNNER_MARGIN, SNAPSHOT_MAX, TMPFS_INODE_UNIT, agent_mount_points,
+    agent_pod_limits, charges_base_pages, copy_in_nodes, inodes_with_xattrs, listed_bounds,
+    listing_workspace, nodes_over_cap, pod_nodes, snapshot_ceiling, snapshot_nodes, store_of,
 };
 use crate::support::bench::row::RowRun;
 use crate::support::bench::{
@@ -1367,6 +1369,7 @@ fn over(dimension: BudgetDimension) -> BuildOutcome {
 
 fn facts<'a>(build: Option<Result<&'a BuildOutcome, &'a BuildEnvironmentError>>) -> RowFacts<'a> {
     RowFacts {
+        huge_pages: false,
         hand: None,
         fetched: true,
         too_large: false,
@@ -3597,32 +3600,57 @@ fn public_rows_size_under_their_policy() {
     }
 }
 
-/// The ceiling: a snapshot that fills the policy's workspace exactly
-/// sizes, one byte or one inode more is `TooLarge` naming its field, and
-/// memory over a policy's maximum too; saturated sums never wrap.
+/// The ceiling: a snapshot of exactly [`SNAPSHOT_MAX`] sizes, one byte
+/// more is `TooLarge` on `snapshot_bytes`; a policy's workspace bytes,
+/// inodes and memory refuse too, naming their field; saturated sums never
+/// wrap.
 #[test]
 fn agent_pod_ceiling() {
+    // The row's scope holds the copy-in's three copies and the margin.
+    assert_eq!(SNAPSHOT_MAX, 5 << 30);
+    const { assert!(3 * SNAPSHOT_MAX + RUNNER_MARGIN <= ROW_SCOPE_BYTES) };
     let max = row_policy(RowId::Drawn(1)).max_pod();
-    let room = max.workspace_bytes - FIXTURE_AGENT_POD.workspace_bytes;
     let at = Footprint {
-        charge: room,
+        charge: SNAPSHOT_MAX,
         inodes: 1,
     };
     let limits = agent_pod_limits(at, &max).expect("at the ceiling");
-    assert_eq!(limits.workspace_bytes, max.workspace_bytes);
+    assert_eq!(
+        limits.workspace_bytes,
+        FIXTURE_AGENT_POD.workspace_bytes + SNAPSHOT_MAX
+    );
+    assert!(limits.workspace_bytes < max.workspace_bytes);
     assert!(limits.memory_bytes <= max.memory_bytes);
     limits.check(1).expect("the largest pod fits itself");
     assert_eq!(
         agent_pod_limits(
             Footprint {
-                charge: room + 1,
+                charge: SNAPSHOT_MAX + 1,
                 ..at
             },
             &max
         ),
+        Err(Oversized::Snapshot {
+            needed: SNAPSHOT_MAX + 1,
+            max: SNAPSHOT_MAX
+        })
+    );
+    // A policy whose workspace is below the fixture's plus the snapshot.
+    let narrow = PodLimits {
+        workspace_bytes: (64 << 20) + 100,
+        ..max
+    };
+    assert_eq!(
+        agent_pod_limits(
+            Footprint {
+                charge: 101,
+                inodes: 1
+            },
+            &narrow
+        ),
         Err(Oversized::WorkspaceBytes {
-            needed: max.workspace_bytes + 1,
-            max: max.workspace_bytes
+            needed: (64 << 20) + 101,
+            max: (64 << 20) + 100
         })
     );
     let inodes = (max.workspace_inodes - FIXTURE_AGENT_POD.workspace_inodes) / 2;
@@ -3677,11 +3705,18 @@ fn agent_pod_ceiling() {
     };
     assert!(matches!(
         agent_pod_limits(huge, &max),
-        Err(Oversized::WorkspaceBytes {
+        Err(Oversized::Snapshot {
             needed: u64::MAX,
             ..
         })
     ));
+    assert_eq!(snapshot_ceiling(SNAPSHOT_MAX), Ok(()));
+    let listed = Listed {
+        encoded: SNAPSHOT_MAX + 1,
+        charge: 1,
+    };
+    assert_eq!(listed.needed(), SNAPSHOT_MAX + 1);
+    assert!(snapshot_ceiling(listed.needed()).is_err());
     for pod in [
         AgentPod::of_footprint(huge, &max),
         AgentPod::of_footprint(at, &max),
@@ -3740,8 +3775,10 @@ fn snapshot_nodes_and_the_cap() {
         others: vec![TreePath::parse(b"a/link").expect("a path")],
         links: vec![TreePath::parse(b"a/link").expect("a path")],
     };
-    // 3 entries, `a` and `a/b`, and `.git`'s 7 files under 5 directories.
+    // 3 entries, `a` and `a/b`, and `.git`'s 7 files under 5 directories;
+    // the pod's copy-in adds the binary layer's mount point.
     assert_eq!(snapshot_nodes(&listed), Some(3 + 2 + 12));
+    assert_eq!(pod_nodes(&listed), Some(3 + 2 + 12 + 1));
     assert_eq!(snapshot_nodes(&TreeFiles::default()), Some(12));
     assert_eq!(nodes_over_cap(&listed), None);
     let cap = DEFAULT_MAX_NODES as u64;
@@ -3751,8 +3788,12 @@ fn snapshot_nodes_and_the_cap() {
             .collect(),
         ..Default::default()
     };
-    assert_eq!(nodes_over_cap(&top(cap - 12)), None);
-    let over = nodes_over_cap(&top(cap - 11));
+    // Review run 2: a snapshot of exactly the cap passed the count, and the
+    // copy-in refused it for the mount point.
+    assert_eq!(snapshot_nodes(&top(cap - 12)), Some(cap));
+    assert!(nodes_over_cap(&top(cap - 12)).is_some());
+    assert_eq!(nodes_over_cap(&top(cap - 13)), None);
+    let over = nodes_over_cap(&top(cap - 12));
     assert_eq!(
         over,
         Some(Oversized::Nodes {
@@ -3768,6 +3809,181 @@ fn snapshot_nodes_and_the_cap() {
     assert_eq!(
         pod.line(),
         format!("too large: no snapshot; nodes {} over {cap}", cap + 1)
+    );
+}
+
+/// The count is the copy-in's own: `materialize` with the agent pod's
+/// mount points as the adapter calls it admits a listing's workspace at
+/// exactly [`copy_in_nodes`] and refuses it one below, with or without a
+/// tree that already holds the mount point's name.
+#[test]
+fn pod_nodes_are_the_copy_ins() {
+    use boneli_app::{RelativePath, TreeFiles};
+    use boneli_workspace::{MaterializeError, Metadata, materialize};
+
+    let scratch = Scratch::new("bench-copy-in");
+    let mut n = 0;
+    let mut target = || {
+        n += 1;
+        let dir = scratch.path(&format!("t{n}"));
+        fs::create_dir(&dir).expect("mkdir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+        dir
+    };
+    let plain = TreeFiles {
+        files: ["a/b/c.ts", "d/e.ts", "z.ts"]
+            .map(|p| RelativePath::parse(p).expect("a path"))
+            .to_vec(),
+        ..Default::default()
+    };
+    let workspace = listing_workspace(&plain).expect("a workspace");
+    let nodes = copy_in_nodes(&workspace);
+    assert_eq!(Some(nodes), pod_nodes(&plain));
+    assert_eq!(nodes, snapshot_nodes(&plain).expect("nodes") + 1);
+    let mounts = agent_mount_points();
+    let cap = usize::try_from(nodes).expect("small");
+    assert!(
+        materialize(&workspace, &target(), &mounts, cap, Metadata::Carry).is_ok(),
+        "at its count"
+    );
+    assert!(matches!(
+        materialize(&workspace, &target(), &mounts, cap - 1, Metadata::Carry),
+        Err(MaterializeError::TooManyNodes { .. })
+    ));
+}
+
+/// The bounds from the listing hold the snapshot's own sizes from above
+/// and stay within a few pages of them, on a repository with directories,
+/// a symlink, an executable, an empty file and an incompressible blob; the
+/// pod sized through them is the snapshot's, and without them no snapshot
+/// is taken.
+#[test]
+fn listed_bounds_cover_the_snapshot() {
+    use boneli_app::{Git, RepoUrl};
+    use boneli_domain::CommitSha;
+    use boneli_git_cli::{GitCli, GitCliConfig, Transports};
+
+    use crate::support::{fixture_git, host_git};
+
+    let scratch = Scratch::new("bench-listed");
+    let source = scratch.path("repo");
+    fs::create_dir(&source).expect("mkdir repo");
+    fixture_git(&source, &["init", "-q", "-b", "main", "."]);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let noise: Vec<u8> = (0..300_000)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.to_le_bytes()[0]
+        })
+        .collect();
+    for (path, bytes) in [
+        ("a/b/c.ts", vec![b'x'; 5000]),
+        ("big.bin", noise),
+        ("empty", Vec::new()),
+        ("run.sh", b"#!/bin/sh\n".to_vec()),
+        ("z/y/x/w.txt", b"w\n".to_vec()),
+    ] {
+        let at = source.join(path);
+        fs::create_dir_all(at.parent().expect("a parent")).expect("mkdir -p");
+        fs::write(&at, bytes).expect("a file");
+    }
+    fs::set_permissions(source.join("run.sh"), fs::Permissions::from_mode(0o755)).expect("chmod");
+    symlink("b/c.ts", source.join("a/link")).expect("a symlink");
+    fixture_git(&source, &["add", "-A"]);
+    fixture_git(&source, &["commit", "-q", "--no-verify", "-m", "base"]);
+    let sha = fixture_git(&source, &["rev-parse", "HEAD"]);
+    let commit = CommitSha::parse(sha.trim()).expect("sha");
+    let git = GitCli::open(GitCliConfig {
+        git: host_git(),
+        root: scratch.path("git"),
+        transports: Transports::HttpsAndFile,
+        max_workspace_nodes: DEFAULT_MAX_NODES,
+        credentials: None,
+    })
+    .expect("open git");
+    let checkout = git
+        .fetch_base(
+            &RepoUrl::new(format!("file://{}", source.display())),
+            &commit,
+        )
+        .expect("fetch");
+    let store = store_of(&host_git(), git.root(), commit.as_str()).expect("the store");
+    let page = 4096;
+    let listed = listed_bounds(&host_git(), &store, commit.as_str(), page).expect("bounds");
+    let snapshot = git.snapshot(&checkout).expect("snapshot");
+    let footprint = Footprint::of_snapshot(&snapshot, page).expect("a footprint");
+    let encoded = snapshot.len() as u64;
+    assert!(listed.encoded >= encoded, "{listed:?} {encoded}");
+    assert!(
+        listed.charge >= footprint.charge,
+        "{listed:?} {footprint:?}"
+    );
+    assert!(listed.encoded - encoded <= 4096, "{listed:?} {encoded}");
+    assert!(
+        listed.charge - footprint.charge <= 3 * page,
+        "{listed:?} {footprint:?}"
+    );
+    let files = git.files(&checkout).expect("files");
+    let max = row_policy(RowId::Drawn(1)).max_pod();
+    assert_eq!(
+        AgentPod::of_checkout(&git, &checkout, &files, Some(listed), &max, page),
+        AgentPod::of_footprint(footprint, &max)
+    );
+    assert_eq!(
+        AgentPod::of_checkout(&git, &checkout, &files, None, &max, page),
+        AgentPod::Unknown
+    );
+    let over = Listed {
+        encoded: SNAPSHOT_MAX + 1,
+        ..listed
+    };
+    assert_eq!(
+        AgentPod::of_checkout(&git, &checkout, &files, Some(over), &max, page),
+        AgentPod::TooLarge {
+            why: Oversized::Snapshot {
+                needed: SNAPSHOT_MAX + 1,
+                max: SNAPSHOT_MAX
+            },
+            footprint: None
+        }
+    );
+    assert_eq!(
+        store_of(&host_git(), &scratch.path("nowhere"), commit.as_str()),
+        None
+    );
+}
+
+/// A host that charges a tmpfs file of one byte more than a base page is
+/// the host's: the probe's judgement, at the reviewer's measurement of a
+/// `huge=always` tmpfs (6,656 KiB for ten files), and the class it gives
+/// before anything else.
+#[test]
+fn huge_pages_are_the_hosts() {
+    assert!(charges_base_pages(PROBE_FILES * 4096, 4096));
+    assert!(!charges_base_pages(PROBE_FILES * 4096 + 1, 4096));
+    assert!(!charges_base_pages(6_656 * 1024, 4096));
+    assert!(charges_base_pages(PROBE_FILES * 65_536, 65_536));
+    let pod = AgentPod::HugePages { used: 6_656 * 1024 };
+    assert!(pod.limits().is_none());
+    assert!(pod.line().starts_with("host: "));
+    assert_eq!(
+        classify(&RowFacts {
+            huge_pages: true,
+            fetched: false,
+            ..facts(None)
+        }),
+        Class::Void(VoidKind::Host)
+    );
+    let ok = ready(true, 3);
+    assert_eq!(
+        classify(&RowFacts {
+            huge_pages: true,
+            too_large: true,
+            ..facts(Some(Ok(&ok)))
+        }),
+        Class::Void(VoidKind::Host)
     );
 }
 

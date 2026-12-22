@@ -18,7 +18,7 @@ use super::classify::{
     names_skia, row_clock_bound,
 };
 use super::inputs::{InputError, OutDir};
-use super::pod::{AgentPod, page_size};
+use super::pod::{AgentPod, huge_page_probe, listed_bounds, page_size, store_of};
 use super::record::{Class, LastRefusal, Record, RowId, Verdict};
 use super::row_policy;
 use super::rule::is_test_file;
@@ -26,6 +26,7 @@ use crate::support::env_builder::{
     ATTEMPTS, BuildRun, CheckRun, Rig, build_lines, check_lines, counted_cost_line, judged,
     raw_texts,
 };
+use crate::support::host_git;
 
 /// What a row is.
 pub struct RowSpec {
@@ -135,6 +136,16 @@ pub fn fetch_row(id: RowId, rig: &Rig) -> Fetched {
 /// [`fetch_row`] under `max` with pages of `page` bytes.
 pub fn fetch_row_with(id: RowId, rig: &Rig, max: &PodLimits, page: u64) -> Fetched {
     let started = Instant::now();
+    // The host first: a workspace tmpfs that takes more than base pages
+    // holds no size, so the row is the host's before anything is fetched.
+    let probe = huge_page_probe(rig.sandbox.as_ref(), &rig.image, page);
+    if let Ok(Some(used)) = probe {
+        return Fetched {
+            tree: None,
+            pod: AgentPod::HugePages { used },
+            started,
+        };
+    }
     let checkout = match rig.git.fetch_base(&rig.repo, &rig.commit) {
         Ok(checkout) => Some(checkout),
         Err(GitError::UnknownCommit) => {
@@ -143,8 +154,15 @@ pub fn fetch_row_with(id: RowId, rig: &Rig, max: &PodLimits, page: u64) -> Fetch
         Err(_) => None,
     };
     let tree = checkout.as_ref().and_then(|c| rig.git.files(c).ok());
-    let pod = match (&checkout, &tree) {
-        (Some(c), Some(files)) => AgentPod::of_checkout(&rig.git, c, files, max, page),
+    let pod = match (&checkout, &tree, probe) {
+        (Some(c), Some(files), Ok(None)) => {
+            let git = host_git();
+            let store = store_of(&git, rig.git.root(), rig.commit.as_str()).unwrap_or_else(|| {
+                panic!("{id}: no store of the git adapter holds the commit; its layout changed")
+            });
+            let listed = listed_bounds(&git, &store, rig.commit.as_str(), page).ok();
+            AgentPod::of_checkout(&rig.git, c, files, listed, max, page)
+        }
         _ => AgentPod::Unknown,
     };
     Fetched { tree, pod, started }
@@ -170,6 +188,7 @@ pub fn run_row(
     // agent's pod sized for it: a pod that is not sized runs no build.
     let fetched = tree.is_some();
     let too_large = matches!(pod, AgentPod::TooLarge { .. });
+    let huge_pages = matches!(pod, AgentPod::HugePages { .. });
     let agent = match (pod.limits(), agent) {
         (Some(_), Some(agent)) => Some(agent),
         (Some(_), None) => panic!(
@@ -263,6 +282,7 @@ pub fn run_row(
         .as_ref()
         .map(|b| b.onboarded.as_ref().map(|o| &o.outcome));
     let class = classify(&RowFacts {
+        huge_pages,
         hand,
         fetched,
         too_large,
