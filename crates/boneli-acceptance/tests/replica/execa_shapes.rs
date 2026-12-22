@@ -44,15 +44,17 @@ pub(super) struct Row {
     pub ended: Ended,
     /// The words the raw failure must hold, one of them.
     pub holds: &'static [&'static str],
-    /// Whether nothing but execa's form may read it "other": no code or
-    /// word of ADR-109's rule and no Node prefix in the failure.
+    /// Whether the failure must hold no code or word of ADR-109 and no
+    /// Node prefix. Some of these read "other" without ADR-118 all the
+    /// same, by their type or for want of a matcher's words (`thrown` but
+    /// under vitest with execa 3 to 8, jest's `node:assert` rows).
     pub alone: bool,
 }
 
 /// What execa writes for `cat` of the fixture no folder holds.
 const CAT: &[&str] = &["Command failed with exit code 1: cat boneli-absent.txt"];
 
-/// A failure only execa's form can read "other".
+/// A failure that must read "other" and hold no code or word of ADR-109.
 const fn refused(name: &'static str, body: &'static str, holds: &'static [&'static str]) -> Row {
     Row {
         name,
@@ -89,7 +91,7 @@ const fn kept(name: &'static str, body: &'static str, holds: &'static [&'static 
 /// 127, a killed, a timed out and a canceled child and a missing tool,
 /// each awaited by `.resolves`. Three stay `Assertion`: the `exitCode`
 /// alone, and the two sentences. Under jest the result object stays one
-/// too ([`rows`]).
+/// too ([`rows`]). vitest runs three more ([`VITEST_ROWS`]).
 const MATCHER_ROWS: [Row; 24] = [
     refused("thrown", "await p();", CAT),
     worded(
@@ -303,6 +305,43 @@ const NODE_ROWS: [Row; 20] = [
     ),
 ];
 
+/// The three rows vitest alone runs (#428's review run 1), whose only copy
+/// of a plain `Error`'s sentence vitest cuts before the colon: the result
+/// object of `reject: false` of a child past its timeout and of a killed
+/// one, whose diff prints the compared property alone, and the error's
+/// string under chai's `include`, which prints no diff. jest's result
+/// object holds no word of execa's whatever ended the child
+/// ([`JEST_RESULT_OBJECT`]), and its `expect` has no `include`.
+const VITEST_ROWS: [Row; 3] = [
+    refused(
+        "the result object of a child past its timeout",
+        "expect(await run(\"sh\", [\"-c\", WAITS], { ...inherit, timeout: 300, reject: false }))\
+         .toMatchObject({ exitCode: 0 });",
+        &[
+            "expected Error: Command timed out after 300 millis\u{2026}",
+            "expected Error: Command was killed with SIGTERM (T\u{2026}",
+            "expected ExecaError: Command timed out after 300 m\u{2026}",
+        ],
+    ),
+    refused(
+        "the result object of a killed child",
+        "expect(await run(\"sh\", [\"-c\", KILLED], { ...inherit, reject: false }))\
+         .toMatchObject({ exitCode: 0 });",
+        &[
+            "expected Error: Command was killed with SIGKILL (F\u{2026}",
+            "expected ExecaError: Command was killed with SIGKI\u{2026}",
+        ],
+    ),
+    refused(
+        "the error as a string under include",
+        "expect(String(await caught())).to.include(\"ok\");",
+        &[
+            "expected 'Error: Command failed with exit code \u{2026}'",
+            "expected 'ExecaError: Command failed with exit \u{2026}'",
+        ],
+    ),
+];
+
 /// jest's row of the result object: its diff prints the compared
 /// properties alone and no word of execa's, so it stays an assertion
 /// (ADR-118, D4), as the `exitCode` alone does.
@@ -315,7 +354,7 @@ const JEST_RESULT_OBJECT: Row = kept(
 /// The rows of `runner`, in the order of its file.
 pub(super) fn rows(runner: Runner) -> Vec<&'static Row> {
     match runner {
-        Runner::Vitest => MATCHER_ROWS.iter().collect(),
+        Runner::Vitest => MATCHER_ROWS.iter().chain(&VITEST_ROWS).collect(),
         Runner::Jest => MATCHER_ROWS
             .iter()
             .map(|row| {
@@ -488,8 +527,8 @@ fn execa_rows_with_their_readings() {
     for (runner, all, other, file) in [
         (
             Runner::Vitest,
+            27,
             24,
-            21,
             vitest_file("node_modules/execa", "5.1.1"),
         ),
         (Runner::Jest, 24, 20, jest_file()),

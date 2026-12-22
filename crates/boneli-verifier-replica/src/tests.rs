@@ -7325,26 +7325,112 @@ fn execa_errors_by_name() {
     }
 }
 
-/// #396: vitest cuts a value it names in a message at 40 characters and
-/// writes `…` there, so the space after the colon may be gone. A cut
-/// before the colon leaves a plain `Error` nothing whole to read, which
-/// stays an assertion (a known limit: the text of every measured failure
-/// but execa 2's compared error object holds the sentence again), and
-/// three full stops are no cut.
+/// #396: vitest shows a value it names in a message as 40 characters: 34
+/// of an error's message after `Error: `, 30 when the error is a string,
+/// and `…` for the rest. That may leave the colon without its space, or cut
+/// the sentence before the colon. In an ordinary failure the diff or the
+/// serialized error holds the sentence once more, but `toMatchObject` on
+/// the result object of `reject: false` prints the compared properties
+/// alone, and chai's own `include` and `match` print no diff, so the cut
+/// sentence is then all there is (#428's review run 1). It counts after
+/// `Error: ` as a whole word, once its fixed words are there and only what
+/// the sentence has at that place comes before the `…`; three full stops
+/// are no cut.
 #[test]
 fn execa_form_cut_by_vitest() {
+    let longest = "n".repeat(100);
     for text in [
         "expected Error: Command failed with exit code 127:\u{2026} { \u{2026}(12) } to be 2",
         "Command failed with exit code 1:\u{2026}",
         "Command was canceled:\u{2026}",
+        // The result object, as vitest 4.1.8 prints it.
+        "expected Error: Command timed out after 300 millis\u{2026} { \u{2026}(13) } to match \
+         object { exitCode: +0 }",
+        "expected Error: Command timed out after 600000 mil\u{2026} { \u{2026}(13) } to match \
+         object { exitCode: +0 }",
+        "expected Error: Command was killed with SIGTERM (T\u{2026} { \u{2026}(12) } to match \
+         object { exitCode: +0 }",
+        "expected Error: Command failed with exit code 1 (E\u{2026} { \u{2026}(9) } to have \
+         property 'exitCode' of +0, but got 1",
+        "expected Error: Command failed with ERR_INVALID_AR\u{2026} { \u{2026}(9) } to be 2",
+        // The error as a string under chai's `include` and `match`.
+        "expected 'Error: Command failed with exit code \u{2026}' to include 'ok'",
+        "expected 'Error: Command was killed with SIGKIL\u{2026}' to match /ok/",
+        "expected 'Error: Command timed out after 300 mi\u{2026}' to include 'ok'",
+        "expected 'Error: Command failed with ENAMETOOLO\u{2026}' to include 'ok'",
+        "expected 'step:\\nError: Command timed out after 5\u{2026}' to include 'ok'",
+        "expected 'step:\\tError: Command timed out after \u{2026}' to include 'ok'",
+        // Every other place after the fixed words.
+        "Error: Command failed with exit code\u{2026}",
+        "Error: Command failed with exit code 1\u{2026}",
+        "Error: Command failed with exit code 127 \u{2026}",
+        "Error: Command failed with exit code 127 (\u{2026}",
+        "Error: Command failed with exit code 1 (EPIPE)\u{2026}",
+        "Error: Command was killed with\u{2026}",
+        "Error: Command was killed with \u{2026}",
+        "Error: Command was killed with SI\u{2026}",
+        "Error: Command was killed with SIG\u{2026}",
+        "Error: Command was killed with SIGTERM \u{2026}",
+        "Error: Command was killed with SIGTERM (Termination)\u{2026}",
+        "Error: Command timed out after\u{2026}",
+        "Error: Command timed out after 300\u{2026}",
+        "Error: Command timed out after 300.5 \u{2026}",
+        "Error: Command timed out after 300 milliseconds\u{2026}",
+        &format!("Error: Command was killed with SIGTERM ({longest}\u{2026}"),
+        "Error: Command timed out after a while, Error: Command timed out after 5\u{2026}",
     ] {
         assert_eq!(execa_probe(text), Ended::Other, "{text:?}");
     }
     for text in [
-        "expected Error: Command failed with exit code\u{2026} { \u{2026}(12) } to be 2",
+        // No `Error: ` as a whole word: a limit for the message alone.
+        "expected 'Command timed out after 300 milliseco\u{2026}' to match /ok/",
+        "expected 'Command was killed with SIGTERM (Term\u{2026}' to match /ok/",
         "Command failed with exit code 1\u{2026}",
         "Command failed with exit code 127 (Unk\u{2026}",
-        "Command was killed with SIGTERM (Term\u{2026}",
+        "StepError: Command timed out after 300\u{2026}",
+        "AssertionError: Command timed out after 300\u{2026}",
+        "_Error: Command timed out after 300\u{2026}",
+        "nError: Command timed out after 300\u{2026}",
+        "error: Command timed out after 300\u{2026}",
+        "Error:Command timed out after 300\u{2026}",
+        "Error:  Command timed out after 300\u{2026}",
+        // Not what the sentence has at that place.
+        "Error: Command timed out after a long wait\u{2026}",
+        "Error: Command timed out after 5 minutes\u{2026}",
+        "Error: Command timed out after .\u{2026}",
+        "Error: Command timed out after 300 milliseconds of waiting\u{2026}",
+        "Error: Command timed out after300\u{2026}",
+        "Error: Command timed out afterwards\u{2026}",
+        "Error: Command failed with exit code x\u{2026}",
+        "Error: Command failed with exit codes\u{2026}",
+        "Error: Command failed with exit code: \u{2026}",
+        "Error: Command failed with exit code  (n\u{2026}",
+        "Error: Command failed with exit code 1 of\u{2026}",
+        "Error: Command failed with exit code 1 (a (b\u{2026}",
+        "Error: Command failed with exit code 1 (EPIPE) for\u{2026}",
+        "Error: Command was killed with TERM\u{2026}",
+        "Error: Command was killed with SIGTERM by the user\u{2026}",
+        "Error: Command was killed with a hammer\u{2026}",
+        "Error: Command failed with status\u{2026}",
+        "Error: Command failed with E\u{2026}",
+        "Error: Command failed with ERR_INVALID x\u{2026}",
+        &format!("Error: Command was killed with SIGTERM ({longest}n\u{2026}"),
+        // A cut inside the fixed words, which a product's sentence may share.
+        "Error: Command\u{2026}",
+        "Error: Command \u{2026}",
+        "Error: Command failed\u{2026}",
+        "Error: Command failed with exit\u{2026}",
+        "Error: Command was killed\u{2026}",
+        "Error: Command timed out\u{2026}",
+        "Error: Command was gracefully cancele\u{2026}",
+        // Another line, three full stops, or nothing.
+        "Error: Command was killed with SIGTERM (Term\n\u{2026}",
+        "Error: Command was killed with SIGTERM (Term\r\u{2026}",
+        "Error: Command timed out after 300\n\u{2026}",
+        "Error: Command failed with exit code 1...",
+        "Error: Command timed out after 300 millis...",
+        "Error: Command timed out after 300 millis",
+        "Error: Command was killed with SIGTERM (Term",
         "Command failed with exit code 1:...",
         "Command failed with exit code 1...",
     ] {
@@ -7352,21 +7438,88 @@ fn execa_form_cut_by_vitest() {
     }
 }
 
+/// #396 (#428's review run 1): the raw failures whose only copy of execa's
+/// sentence is cut, on execa 5.1.1 under vitest 4.1.8, read "other", so the
+/// file is `Errored` and no fix is judged on it.
+#[test]
+fn execa_result_cut_by_vitest_is_no_assertion() {
+    // The message, what follows it, the diff and the place of the call.
+    let vitest_cut = |head: &str, omitted: &str, diff: &str, at: &str| {
+        let (space, line) = if omitted.is_empty() {
+            ("", "")
+        } else {
+            (" ", "\n")
+        };
+        failure(
+            Some("AssertionError"),
+            Some(&format!("{head}{space}{omitted}")),
+            &format!(
+                "\nAssertionError: {head}{line}{omitted}{diff}\n \u{276f} \
+                 packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:{at}\n            "
+            ),
+        )
+    };
+    for (what, cut) in [
+        (
+            "the result object of a child past its timeout",
+            vitest_cut(
+                "expected Error: Command timed out after 300 millis\u{2026} { \u{2026}(13) } to match \
+                 object { exitCode: +0 }",
+                "(12 matching properties omitted from actual)",
+                "\n\n- Expected\n+ Received\n\n- {\n-   \"exitCode\": 0,\n+ Error {\n+   \
+                 \"exitCode\": undefined,\n  }\n",
+                "145:87",
+            ),
+        ),
+        (
+            "the result object of a killed child",
+            vitest_cut(
+                "expected Error: Command was killed with SIGKILL (F\u{2026} { \u{2026}(12) } to match \
+                 object { exitCode: +0 }",
+                "(11 matching properties omitted from actual)",
+                "\n\n- Expected\n+ Received\n\n- {\n-   \"exitCode\": 0,\n+ Error {\n+   \
+                 \"exitCode\": undefined,\n  }\n",
+                "149:74",
+            ),
+        ),
+        (
+            "the error as a string under include",
+            vitest_cut(
+                "expected 'Error: Command failed with exit code \u{2026}' to include 'ok'",
+                "",
+                "",
+                "153:37",
+            ),
+        ),
+    ] {
+        assert_eq!(failure_ended(&cut), Ended::Other, "{what}");
+        assert_eq!(
+            file_status(&one_failure(cut), &rel(REPRO)),
+            TestStatus::Errored,
+            "{what}"
+        );
+    }
+}
+
 /// #396: Node's `inspect` writes a line break inside a value as a backslash
-/// and an `n`, so the byte before the sentence is a letter there; those two
-/// characters count as a boundary, an `n` alone does not.
+/// and an `n`, and a tab as a backslash and a `t` (#428's review run 1), so
+/// the byte before the sentence is a letter there; those two characters
+/// count as a boundary, the letter alone does not.
 #[test]
 fn execa_form_after_an_escaped_line_break() {
     for text in [
         "'a\\nCommand failed with exit code 1: cat x\\nb'",
         "\\nCommand was canceled: x",
         "+ 'a\\r\\nCommand timed out after 300 milliseconds: x'",
+        "'a\\tCommand failed with exit code 1: cat x'",
+        "'step 1:\\n\\tCommand failed with exit code 1: cat x'",
     ] {
         assert_eq!(execa_probe(text), Ended::Other, "{text:?}");
     }
     for text in [
         "'anCommand failed with exit code 1: cat x'",
-        "'a\\tCommand failed with exit code 1: cat x'",
+        "'atCommand failed with exit code 1: cat x'",
+        "'a\\rCommand failed with exit code 1: cat x'",
         "nCommand was canceled: x",
         "'a/nCommand was canceled: x'",
     ] {
