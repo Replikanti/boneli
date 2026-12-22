@@ -4208,16 +4208,16 @@
    "title": "BuildCase: run the verifier's pod-less rules before the first push",
    "epic": null,
    "order": 166,
-   "state": "pr-review",
-   "owner": "a3ffa65f",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 423,
    "note": "",
-   "updated_at": "2026-12-22T06:36:14+00:00",
+   "updated_at": "2026-12-22T14:34:27+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4378,33 +4378,33 @@
    "xdeps": [],
    "areas": [],
    "manual": false
+  },
+  {
+   "issue": 427,
+   "title": "fix(gates): failures of tinyexec, nano-spawn and a renamed Node child error on a missing file must not read as assertions",
+   "epic": null,
+   "order": 173,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-22T14:34:33+00:00",
+   "priority": "P3",
+   "size": "?",
+   "deps": [
+    396
+   ],
+   "xdeps": [],
+   "areas": [],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-21T22:26:16+00:00",
-   "issue": 338,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "827ff39a",
-   "note": "part 3 PR #416 in review"
-  },
-  {
-   "at": "2026-12-22T00:54:47+00:00",
-   "issue": 418,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-22T00:54:47+00:00",
-   "issue": 417,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-22T00:54:47+00:00",
    "issue": 418,
@@ -4780,6 +4780,30 @@
    "to": "implementing",
    "by": "93d752c5",
    "note": null
+  },
+  {
+   "at": "2026-12-22T14:34:27+00:00",
+   "issue": 403,
+   "from": "pr-review",
+   "to": "done",
+   "by": "a3ffa65f",
+   "note": null
+  },
+  {
+   "at": "2026-12-22T14:34:33+00:00",
+   "issue": 427,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-22T14:34:33+00:00",
+   "issue": 427,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4808,12 +4832,12 @@
   393,
   396,
   397,
-  403,
   417,
-  418
+  418,
+  427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T14:33:50+00:00",
+ "updated_at": "2026-12-22T14:34:33+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
