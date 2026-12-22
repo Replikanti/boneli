@@ -52,6 +52,9 @@ pub const KEY: &str = "octo-org/demo.repo#7";
 /// The base commit of the sample request.
 pub const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 
+/// A commit the hub's branches do not contain.
+pub const OUTSIDE: &str = "2222222222222222222222222222222222222222";
+
 /// The test key.
 pub fn key() -> RsaSha256Key {
     let mut pem = KEY_PEM.to_vec();
@@ -302,8 +305,9 @@ pub fn token_answer(token: &str, expires_at: &str) -> String {
 
 /// A small GitHub: tokens that expire an hour after the clock, the
 /// repository with default branch `main`, pull requests numbered from 1,
-/// comments with ids from 9001, and a lookup that finds what was created
-/// for a head branch.
+/// comments with ids from 9001, a lookup that finds what was created for
+/// a head branch, and branches that contain every commit but
+/// [`OUTSIDE`].
 pub struct Hub {
     clock: Arc<FakeClock>,
     exchanges: AtomicU32,
@@ -358,6 +362,15 @@ impl Hub {
                 .map(|(k, _)| format!(r#"{{"number":{}}}"#, k + 1))
                 .collect();
             return Reply::json(200, &format!("[{}]", found.join(",")));
+        }
+        if let Some(compared) = seen.target.strip_prefix(&format!("{repo}/compare/"))
+            && seen.method == "GET"
+        {
+            return if compared.contains(&format!("...{OUTSIDE}?")) {
+                Reply::json(200, r#"{"status":"diverged","ahead_by":2,"behind_by":5}"#)
+            } else {
+                Reply::json(200, r#"{"status":"behind","ahead_by":0,"behind_by":5}"#)
+            };
         }
         if seen.target.starts_with(&format!("{repo}/issues/")) && seen.method == "POST" {
             let id = self.comments.fetch_add(1, Ordering::SeqCst) + 1;

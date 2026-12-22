@@ -1,12 +1,14 @@
 # The command line: operator guide
 
 `boneli` runs Boneli by hand on one host (`boneli-cli`, ADR-093). This
-version has three commands: `check`, which shows whether a configuration
+version has four commands: `check`, which shows whether a configuration
 and a host can carry a run, `run`, the M0 run of the agent's triage job on
-a replica (ADR-106), and `trust refresh`, which keeps the trusted roots of
-image signatures current (ADR-095). The reasons behind the rules are in
+a replica (ADR-106), `debug`, one ticket end to end on a replica, ending
+in a pull request or in triage questions (ADR-114), and `trust refresh`,
+which keeps the trusted roots of image signatures current (ADR-095). The
+reasons behind the rules are in
 `docs/adr/093-boneli-cli-and-its-configuration.md`,
-`docs/adr/106-the-m0-run.md`,
+`docs/adr/106-the-m0-run.md`, `docs/adr/114-the-debug-command.md`,
 `docs/adr/095-the-trust-refresh-command.md` and
 `docs/adr/110-image-policy-configuration.md`.
 
@@ -15,6 +17,8 @@ image signatures current (ADR-095). The reasons behind the rules are in
 ```
 boneli check --config <file>
 boneli run --config <file> --replica <file> --ticket <file>
+boneli debug --config <file> --replica <file> --ticket <file> --base <sha>
+             [--previous <run>] [--dry-run]
 boneli trust refresh --config <file> [--root sigstore|github]
 boneli --help
 ```
@@ -49,19 +53,21 @@ this user cannot write in and ends with 2. That is the safe side: `check`
 may refuse a root a run opens, never pass one a run refuses. Give the
 root back its mode 0700.
 
-`run` is described in [The run](#the-run) below.
+`run` is described in [The run](#the-run) below, `debug` in
+[The debug run](#the-debug-run).
 
 `trust refresh` refreshes `trusted_root.json` of each root `[trust]`
 configures, below; it needs no cgroup of its own and builds no sandbox.
 
 A value is the argument after its flag, exactly as given; `--config=<file>`
-is refused, and so is a flag given twice.
+is refused, and so is a flag given twice. `--dry-run` is the one switch: it
+takes no value (ADR-114 D8).
 
 | Exit code | Meaning |
 |---|---|
 | 0 | done |
-| 1 | a check or a run did not hold: a root that `trust refresh` did not refresh, a stage of `run` that failed or a cleanup after it |
-| 2 | the command line, the configuration, a file of `run` or the host was refused: nothing was run |
+| 1 | a check or a run did not hold: a root that `trust refresh` did not refresh, a stage of `run` that failed or a cleanup after it; a `debug` run that did not deliver or ask questions, failed a stage or a cleanup, or whose summary was not stored |
+| 2 | the command line, the configuration, a file of `run` or `debug`, the forge's repository rule, the App key, `--previous` or the host was refused, or for `debug` an adapter did not open or the forge's branch does not contain `--base` or GitHub could not be asked (a 5xx, a rate limit, a failed connection during the comparison): nothing was run, and `debug` stored no summary |
 
 ## Starting it
 
@@ -249,7 +255,7 @@ user = 999
 | `forge.github.repository` | `owner/name` | required in `[forge.github]` | The one repository the App's tokens are scoped to and a pull request goes to |
 | `forge.github.commit_name` | text | required in `[forge.github]` | The fix commit's author and committer name: 1 to 128 bytes, not blank, no control character, `<` or `>` |
 | `forge.github.commit_email` | text | required in `[forge.github]` | Their email: 3 to 254 bytes of visible ASCII with an `@` and no `<` or `>` |
-| `forge.github.base_branch` | branch | the repository's default branch | The branch a pull request goes into, under git's branch name rules. Without it the forge reads the default branch at each pull request (ADR-014) |
+| `forge.github.base_branch` | branch | the repository's default branch | The branch a pull request goes into, under git's branch name rules. Without it the forge reads the default branch, once per run (ADR-014, ADR-114 D3) |
 
 **The two programs**, `egress.binary` and `sandbox.linux.shim`, are checked
 at every start by the same rules: the path has no symlink in it, the file
@@ -515,7 +521,15 @@ is not, and a backslash in a path as two.
 | `egress.closed` | `phase`, `bytes`, `log`, and `error` when the log is not whole | It ended; `log` is the reference of its connection log in the evidence store |
 | `trust.refreshed` | `root`, `outcome` (`updated`, `unchanged`), `root_version`, `timestamp_version`, `snapshot_version`, `targets_version`, `sha256` | A root's `trusted_root.json` is current |
 | `trust.failed` | `root`, `step`, `error` | A root did not refresh; `step` is where (the table in [`sigstore-trust.md`](sigstore-trust.md), "Failures", plus `directories apart`, `identity` and `initial root` below) |
-| `start.failed` | `error` | The host or a store was refused |
+| `start.failed` | `error` | The host, a store or an adapter was refused |
+| `previous.error` | `run`, `error` | `debug --previous` names a run it refuses (a dry run's for a live run among them); nothing was made |
+| `base.error` | `base`, `error` | The branch `debug`'s pull requests go into does not contain `--base`, or the forge could not tell; nothing was fetched |
+| `forge.reference` | `run`, `call` (`pull_request`, `questions`), `reference` | The forge opened a pull request or posted the questions |
+| `debug.stage` | `stage` | A stage of `debug` starts |
+| `debug.base` | `green`, `passed`, `failed`, `errored`, `skipped`, `problems` | The base check's verdict |
+| `debug.outcome` | `outcome` | `DebugTicket` ended the run |
+| `debug.failed` | `stage`, `origin`, `error` | A stage of `debug` failed |
+| `debug.summary` | `run`, `held`, `outcome`, `summary`, `store` | The summary's reference, or `null` when it was not stored |
 
 ## The run
 
@@ -578,7 +592,8 @@ summary's reference and the references of the egress logs and the
 transcript (`boneli-store-fs` keeps them below `store.root`, ADR-012). The
 log names every stage as it starts (`run.stage`), the baseline's counts
 (`run.baseline`), the probe's results (`run.probe`), a failure with its
-stage and whose it is (`run.failed`: `host`, `workload` or `agent`) and a
+stage and whose it is (`run.failed`: `host` or `workload`; a job that
+ended without an origin is `host`, ADR-114 D2) and a
 cleanup that failed (`run.cleanup_failed`). The summary is JSON: the
 failure, the cleanup problems, the egress logs, the baseline, the probe,
 the prepare's image exemptions, the layers' disk before and after the
@@ -625,6 +640,63 @@ The demo runs triage on the shipped Documenso replica and costs at most
    transcript, three egress logs. The run prints no memory or process
    peaks; read `memory.peak` and `pids.peak` of the pods' cgroups, below
    the scope's, while it runs.
+
+## The debug run
+
+`boneli debug` takes the files of `run` and `--base`, the full lower-case
+SHA of the commit to debug, which may be any commit that the target
+branch contains: `forge.github.base_branch`, else the repository's
+default branch. A pull request on any other commit would also carry the
+commits between that branch and the base, which no gate judged, so the
+forge is asked first and a base off the branch is a `base.error` and
+exit 2 (ADR-114 D3); it is asked again right before the pull request is
+created. A dry run's memory forge contains every commit, so a dry run
+does not check this. The configuration needs `[debug.budget]` and
+`[agent.claude_code]`, and `[forge.github]` unless the run is dry. With
+`[forge.github]` the replica's `[repository] url` must be exactly
+`https://github.com/<owner>/<name>.git` of `forge.github.repository`, byte
+for byte, or the run is refused (ADR-114 D4); the refusal names the keys,
+not the repository. `--previous <run>` names an earlier run of the same
+ticket that ended with triage questions; the new run's triage gets them.
+A dry run's id starts with `dry-`, and a live run refuses it as
+`--previous`: its questions were never posted (ADR-114 D8). Every file,
+the App's key and the previous run are checked before anything is made,
+the adapters and the base's place on the branch before any stage; a
+problem ends the run with 2 and no summary.
+
+Then, in this order (ADR-114 D2):
+
+1. **seal**, **fetch**, **prepare**: as `run`'s, on the tree at `--base`.
+   The git adapter gets the forge's installation token for the forge's
+   URL only, minted at the base's comparison before the stages.
+2. **base**: the fix gate's pod B alone on the base. A red base (a
+   failed case, a baseline under `min_passed`, an excluded file that
+   fails, a declared check that finds something, a base link the gate
+   refuses) ends the run here, before any agent job, with its problems in
+   the summary (ADR-114 D3).
+3. **debug**: triage, reproduction, root cause and fix, each in an
+   egress session of its own allowing `api.anthropic.com:443` and in job
+   pods of its own, under the gates and the budget of `[debug]`, ending
+   in a pull request or in triage questions posted on the ticket.
+4. Every job pod is closed, the prepared and the binary's layers are
+   released, the git directory is removed and the summary is stored.
+
+`--dry-run` opens its pull request or posts its questions in memory:
+nothing is pushed and no token is minted, so it reaches public and
+`file://` repositories only (ADR-114 D8).
+
+Standard output gets one line: `ok` or `failed`, the run, the outcome,
+each reference the forge returned (`pull_request <ref>`, `questions
+<ref>`), the summary's reference and the root of the store that holds it,
+so a pull request that exists is named even when the run log or the
+summary could not record it. The summary is JSON (ADR-114 D7): the
+outcome, the forge's references, a failure with its stage and whose it
+is (`host` or `workload`; a job that failed without an origin is `host`), the cleanup, the repository, the base and the replica's
+commit, the budget and what was spent, the patch limits, the base check,
+the gates, the declared code checks and who declared them, the egress
+logs, each job's record and transcript, the exemptions and the layers'
+disk. It holds no token, no transcript text and no ticket text. Exit 0
+means the run delivered or asked questions (ADR-114 D9).
 
 ## Refreshing the trusted roots
 

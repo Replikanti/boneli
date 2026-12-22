@@ -216,7 +216,7 @@ pub fn inputs(files: &Files<'_>, platform: &str) -> Result<Inputs, Refused> {
             "config.error",
             files.config,
             vec![String::from(
-                "agent.claude_code is missing: run needs the agent's keys",
+                "agent.claude_code is missing: run and debug need the agent's keys",
             )],
         )
     })?;
@@ -406,16 +406,16 @@ pub fn postgres_config(plan: &DataPlan, environment: Vec<(String, String)>) -> P
 
 /// The host's side of a run: the binary's layer, sealed once on the first
 /// container's image, and the sealed layers' disk.
-struct CliHost<'a> {
-    images: &'a OciImageStore,
-    first: &'a ImageRef,
-    user: u32,
-    binary: &'a Path,
-    pin: Pin,
-    sealed: Cell<bool>,
-    rootfs: RefCell<Option<RootfsRef>>,
-    disk: &'a DiskCell,
-    git_root: &'a GitRoot,
+pub(crate) struct CliHost<'a> {
+    pub(crate) images: &'a OciImageStore,
+    pub(crate) first: &'a ImageRef,
+    pub(crate) user: u32,
+    pub(crate) binary: &'a Path,
+    pub(crate) pin: Pin,
+    pub(crate) sealed: Cell<bool>,
+    pub(crate) rootfs: RefCell<Option<RootfsRef>>,
+    pub(crate) disk: &'a DiskCell,
+    pub(crate) git_root: &'a GitRoot,
 }
 
 impl CliHost<'_> {
@@ -509,13 +509,35 @@ pub fn claude_config(
     playbooks: &Playbooks,
     job: &AgentJob<'_>,
 ) -> ClaudeCodeConfig {
+    agent_config(
+        claude,
+        repo,
+        access,
+        playbooks,
+        Rc::clone(&job.pods),
+        job.binary,
+        job.egress_socket,
+    )
+}
+
+/// [`claude_config`] from its parts, as `boneli debug` builds each job's
+/// agent (ADR-114, D2).
+pub fn agent_config(
+    claude: &ClaudeCode,
+    repo: &RepoUrl,
+    access: &Access,
+    playbooks: &Playbooks,
+    pods: Rc<dyn boneli_agent_claude_code::JobPods>,
+    binary: &boneli_agent_claude_code::BinaryLayer,
+    egress_socket: &str,
+) -> ClaudeCodeConfig {
     ClaudeCodeConfig {
         repo: repo.clone(),
         access: access.clone(),
         playbooks: playbooks.clone(),
-        pods: Pods::Provided(Rc::clone(&job.pods)),
-        binary: job.binary.clone(),
-        egress_socket: job.egress_socket.to_owned(),
+        pods: Pods::Provided(pods),
+        binary: binary.clone(),
+        egress_socket: egress_socket.to_owned(),
         proxy_port: claude.proxy_port,
         shim_path: SHIM_PATH.to_owned(),
         model: claude.model.clone(),

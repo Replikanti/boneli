@@ -79,12 +79,22 @@ pub fn answering_verifier() -> contract::verifier::Answering<MemoryVerifier> {
     }
 }
 
+/// A forge whose target branch lacks the suite's commit off it.
+pub fn outside_forge() -> MemoryForge {
+    MemoryForge::scripted(ForgeScript {
+        outside: vec![contract::forge::sample_bases().outside],
+        ..ForgeScript::default()
+    })
+}
+
 /// A forge whose every operation fails silently.
 pub fn silent_forge() -> SilentFailure<MemoryForge> {
     SilentFailure {
         adapter: MemoryForge::scripted(ForgeScript {
             post_questions: vec![Response::Fail(silent())],
             open_pull_request: vec![Response::Fail(silent())],
+            contains_base: vec![Response::Fail(silent())],
+            outside: Vec::new(),
         }),
         status: String::from(STATUS),
     }
@@ -360,7 +370,12 @@ fn in_memory_verifier_passes_contract() {
 #[test]
 fn in_memory_forge_passes_contract() {
     assert_eq!(
-        contract::forge::run(MemoryForge::new, silent_forge, &contract::sample_ticket()),
+        contract::forge::run(
+            outside_forge,
+            silent_forge,
+            &contract::sample_ticket(),
+            &contract::forge::sample_bases()
+        ),
         Ok(())
     );
 }

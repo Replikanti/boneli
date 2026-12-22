@@ -171,15 +171,16 @@ fn assert_sent_once_more(run: &Run, control: &Run, k: usize) {
 }
 
 /// AC 1: early input on a new connection, on each send of a pull request
-/// (token exchange, repository read, create) and of a comment (token
-/// exchange, comment `POST`), is sent once more and succeeds.
+/// (token exchange, repository read, the base's comparison, create) and
+/// of a comment (token exchange, comment `POST`), is sent once more and
+/// succeeds.
 #[test]
 fn early_input_on_a_new_connection_is_sent_once_more() {
     let control = open(|_| Act::Pass);
     assert_eq!(control.result.as_ref().expect("opened").as_str(), "pull/1");
-    assert_eq!(control.dial.dials(), 3);
+    assert_eq!(control.dial.dials(), 4);
     for act in [Act::Byte, Act::Eof] {
-        for k in 0..3 {
+        for k in 0..4 {
             let run = open(at(k, act.clone()));
             assert_sent_once_more(&run, &control, k);
         }
@@ -209,9 +210,9 @@ fn early_response_is_never_the_answer() {
     )
     .into_bytes();
     forged.extend_from_slice(body);
-    let run = open(at(2, Act::Early(forged)));
+    let run = open(at(3, Act::Early(forged)));
     assert_eq!(run.result.expect("opened").as_str(), "pull/1");
-    assert_eq!(run.dial.dials(), 4);
+    assert_eq!(run.dial.dials(), 5);
     assert_eq!(run.fake.seen().iter().filter(|s| is_create(s)).count(), 1);
 }
 
@@ -219,7 +220,7 @@ fn early_response_is_never_the_answer() {
 #[test]
 fn reset_before_the_request_is_sent_once_more() {
     let control = open(|_| Act::Pass);
-    for k in 0..3 {
+    for k in 0..4 {
         let run = open(at(k, Act::Reset));
         assert_sent_once_more(&run, &control, k);
     }
@@ -254,14 +255,14 @@ fn early_input_twice_fails_after_two_dials() {
     assert_eq!(run.dial.dials(), 3);
     assert_eq!(run.fake.seen().len(), 1, "the token exchange only");
 
-    let run = open(twice(2));
+    let run = open(twice(3));
     let failure = run.result.expect_err("nothing was created");
     let detail = failure.detail();
     assert!(detail.contains(&format!("{EARLY}{EARLY_NOTE}")), "{detail}");
     assert!(detail.contains("the pull-request lookup"), "{detail}");
     assert_eq!(run.fake.seen().iter().filter(|s| is_create(s)).count(), 0);
     assert_eq!(run.fake.seen().iter().filter(|s| is_lookup(s)).count(), 1);
-    assert_eq!(run.dial.dials(), 5);
+    assert_eq!(run.dial.dials(), 6);
 
     // The first request of a run, the token exchange.
     let run = post_via(twice(0));
@@ -360,7 +361,7 @@ fn only_unsent_requests_are_sent_once_more() {
     assert_eq!(run.fake.seen().len(), 1);
 
     // A reset after the create was written: seen once, the lookup finds it.
-    let run = open(at(2, Act::ResetAfterWrite));
+    let run = open(at(3, Act::ResetAfterWrite));
     assert_eq!(no_note(&run), "pull/1");
     assert_eq!(run.fake.seen().iter().filter(|s| is_create(s)).count(), 1);
     assert_eq!(run.fake.seen().iter().filter(|s| is_lookup(s)).count(), 1);
@@ -379,13 +380,13 @@ fn only_unsent_requests_are_sent_once_more() {
         (
             "422 on create",
             |s| is_create(s).then(|| Reply::json(422, r#"{"message":"Validation Failed"}"#)),
-            2,
+            3,
             false,
         ),
         (
             "500 on create",
             |s| is_create(s).then(|| Reply::json(500, r#"{"message":"Server Error"}"#)),
-            2,
+            3,
             false,
         ),
         (
@@ -408,7 +409,7 @@ fn only_unsent_requests_are_sent_once_more() {
                     )
                 })
             },
-            2,
+            3,
             false,
         ),
         (
@@ -509,8 +510,8 @@ fn early_input_on_every_request_doubles_the_dials() {
     };
     let run = open(every);
     assert_eq!(run.result.as_ref().expect("opened").as_str(), "pull/1");
-    assert_eq!(run.fake.seen().len(), 3);
-    assert_eq!(run.dial.dials(), 6);
+    assert_eq!(run.fake.seen().len(), 4);
+    assert_eq!(run.dial.dials(), 8);
 
     let refused_once = Mutex::new(false);
     let run = open_via(Limits::GITHUB, every, move |s| {
@@ -534,18 +535,19 @@ fn early_input_on_every_request_doubles_the_dials() {
             "GET /repos/octo-org/demo.repo",
             "POST /app/installations/4242/access_tokens",
             "GET /repos/octo-org/demo.repo",
+            "GET /repos/octo-org/demo.repo/compare/refs/heads/main...0123456789abcdef0123456789abcdef01234567?per_page=1",
             "POST /repos/octo-org/demo.repo/pulls",
         ]
     );
-    assert_eq!(run.dial.dials(), 10);
+    assert_eq!(run.dial.dials(), 12);
 }
 
 /// The honest path: one dial per request.
 #[test]
 fn no_input_no_extra_dial() {
     let run = open(|_| Act::Pass);
-    assert_eq!(run.fake.seen().len(), 3);
-    assert_eq!(run.dial.dials(), 3);
+    assert_eq!(run.fake.seen().len(), 4);
+    assert_eq!(run.dial.dials(), 4);
     let run = post_via(|_| Act::Pass);
     assert_eq!(run.fake.seen().len(), 2);
     assert_eq!(run.dial.dials(), 2);

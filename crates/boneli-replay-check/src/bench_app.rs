@@ -978,6 +978,11 @@ impl Forge for BenchForge<'_> {
             ForgeRef::parse("pull-1").ok_or_else(|| JobFailure::new("ref", "ref", 0))
         })
     }
+
+    /// `DebugTicket` never asks it; the rig's branch holds every commit.
+    fn contains_base(&self, _base: &CommitSha) -> Result<bool, JobFailure> {
+        Ok(true)
+    }
 }
 
 struct Rigs<'a> {

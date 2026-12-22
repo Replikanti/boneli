@@ -6,7 +6,7 @@ mod support;
 use std::sync::Arc;
 
 use boneli_app::contract::{self, SilentFailure};
-use boneli_domain::{Ticket, TicketSource};
+use boneli_domain::{CommitSha, Ticket, TicketSource};
 use support::*;
 
 #[test]
@@ -35,5 +35,12 @@ fn github_forge_passes_contract() {
             status: "503".to_owned(),
         }
     };
-    assert_eq!(contract::forge::run(working, silent, &ticket), Ok(()));
+    let bases = contract::forge::Bases {
+        contained: CommitSha::parse(BASE).expect("a sha"),
+        outside: CommitSha::parse(OUTSIDE).expect("a sha"),
+    };
+    assert_eq!(
+        contract::forge::run(working, silent, &ticket, &bases),
+        Ok(())
+    );
 }
