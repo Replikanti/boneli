@@ -308,7 +308,7 @@ impl Sessions for Seen<'_> {
 /// cleans up after itself: `pods, layers, kept bytes, sealing bytes`, and
 /// the git roots beside its directory, which the process's directory would
 /// take with it unseen a moment later.
-static HELD: Mutex<Option<(usize, usize, u64, u64, usize)>> = Mutex::new(None);
+static HELD: Mutex<Option<[u64; 5]>> = Mutex::new(None);
 
 /// The Linux adapter, which says in [`HELD`] what it held at its end.
 const WATCHED: &[Adapter] = &[("linux", watched)];
@@ -332,17 +332,18 @@ struct Watched {
 impl Drop for Watched {
     fn drop(&mut self) {
         // The adapter makes both directories as it starts.
-        let count =
-            |name: &str| fs::read_dir(self.root.join(name)).map_or(usize::MAX, Iterator::count);
+        let count = |name: &str| {
+            fs::read_dir(self.root.join(name)).map_or(u64::MAX, |entries| entries.count() as u64)
+        };
         let disk = disk_now(&self.disk).map_or((u64::MAX, u64::MAX), |d| (d.kept, d.sealing));
-        let roots = self.root.parent().map_or(usize::MAX, |process| {
+        let roots = self.root.parent().map_or(u64::MAX, |process| {
             names(process)
                 .iter()
                 .filter(|name| name.starts_with("git-"))
-                .count()
+                .count() as u64
         });
         *HELD.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((count("pods"), count("layers"), disk.0, disk.1, roots));
+            Some([count("pods"), count("layers"), disk.0, disk.1, roots]);
     }
 }
 
@@ -446,7 +447,7 @@ fn runs_a_stage() {
     let held = HELD.lock().unwrap_or_else(PoisonError::into_inner).take();
     assert_eq!(
         held,
-        Some((0, 0, 0, 0, 0)),
+        Some([0, 0, 0, 0, 0]),
         "pods, layers, kept, sealing, git roots"
     );
     let calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
