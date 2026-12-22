@@ -639,8 +639,8 @@
    "state": "stopped",
    "owner": "a7eaba61",
    "pr": null,
-   "note": "scout RESCOPE: no control plane exists yet (boneli-cloud#7 open, no design); operator decides: plan now as split PRs with an in-repo test control plane, or wait for boneli-cloud#7",
-   "updated_at": "2026-12-22T16:12:16+00:00",
+   "note": "operator 2026-12-22: postponed until the control plane design (boneli-cloud#7) decides the runner protocol; then resume with a plan split into several PRs",
+   "updated_at": "2026-12-22T16:48:50+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T04:45:36+00:00",
-   "issue": 339,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "006c63bc",
-   "note": null
-  },
-  {
    "at": "2026-12-22T06:01:12+00:00",
    "issue": 338,
    "from": "implementing",
@@ -4804,6 +4796,14 @@
    "to": "implementing",
    "by": "3c5926bd",
    "note": null
+  },
+  {
+   "at": "2026-12-22T16:48:50+00:00",
+   "issue": 33,
+   "from": "stopped",
+   "to": "stopped",
+   "by": "a7eaba61",
+   "note": "operator 2026-12-22: postponed until the control plane design (boneli-cloud#7) decides the runner protocol; then resume with a plan split into several PRs"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T16:48:41+00:00",
+ "updated_at": "2026-12-22T16:48:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
