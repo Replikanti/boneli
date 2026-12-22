@@ -37,8 +37,9 @@
 //! tree can cause or end ([`SYSTEM_ERROR_CODES`]) or the words a C library
 //! or a shell writes for one ([`SYSTEM_ERROR_PHRASES`]), nor one that holds
 //! Node's prefix for a child process that failed ([`NODE_CHILD_FAILED`])
-//! where Node's message starts, under any runner (ADR-096 D2, ADR-104 D3,
-//! ADR-109 D2 and D3). Under vitest the missing symbol is a
+//! where Node's message starts, nor one that holds execa's own sentence
+//! for one ([`EXECA_ERRORS`]) as a whole word, wherever it stands, under any
+//! runner (ADR-096 D2, ADR-104 D3, ADR-109 D2 and D3, ADR-118 D2). Under vitest the missing symbol is a
 //! heuristic over message text (ADR-065 D6), and a plain `Error` with
 //! vitest's snapshot message is an assertion only when one of vitest's two
 //! comparison blocks follows the message in its text; without one, vitest
@@ -107,8 +108,9 @@ pub const VITEST_ASSERTION: &str = "AssertionError";
 /// decision on review run 2 of part 2), or it is vitest's snapshot message
 /// with no comparison after it ([`VITEST_SNAPSHOT`], ADR-104 D2); a failure
 /// that holds one of [`SYSTEM_ERROR_CODES`] or [`SYSTEM_ERROR_PHRASES`],
-/// or [`NODE_CHILD_FAILED`] where Node's message starts, never gets here
-/// (ADR-109 D2 and D3).
+/// or [`NODE_CHILD_FAILED`] where Node's message starts, or execa's own
+/// sentence for a failed child, never gets here (ADR-109 D2 and D3,
+/// ADR-118 D2).
 pub const VITEST_ERROR: &str = "Error";
 
 /// The start and the end of vitest's message for a snapshot that did not
@@ -316,6 +318,19 @@ pub const NODE_CHILD_FAILED: &str = "Command failed: ";
 /// before `Error` ([`child_failed`]).
 pub const NODE_CHILD_FAILED_AFTER: [&str; 5] = ["Error: ", "'", "\"", ": ", "\n"];
 
+/// The start of every sentence execa writes for a child that failed, in
+/// its message, whatever ended the child (ADR-118, D2).
+const EXECA_COMMAND: &str = "Command ";
+
+/// The names execa 9 and 10 give their errors, before the start of their
+/// own message (ADR-118, D2): as a whole word on its left either one is
+/// execa's failure with no more read, which also takes what vitest's cut
+/// leaves of one inside a value (`ExecaError: Command failed with exit
+/// code…`). execa 2 to 8 throw a plain `Error`, whose message is read by
+/// its grammar ([`execa_failed`]); execa 0 and 1 write Node's
+/// [`NODE_CHILD_FAILED`].
+pub const EXECA_ERRORS: [&str; 2] = ["ExecaError: Command ", "ExecaSyncError: Command "];
+
 /// How the runner says a failure inside a case ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ended {
@@ -341,12 +356,11 @@ pub enum Ended {
 /// holds one of [`SYSTEM_ERROR_CODES`] or [`SYSTEM_ERROR_PHRASES`] as a
 /// whole word ([`system_error`], ADR-109 D2 and D3), or Node's prefix for
 /// a child that failed where Node's message starts ([`child_failed`], D3),
+/// or execa's own sentence for one anywhere ([`execa_failed`], ADR-118 D2),
 /// under any runner and before its type is read, the error a matcher or an
 /// `assert` caught included: the fix would only have to add, remove or
-/// replace a file. A
-/// failure with neither a type
-/// nor a message is jest-junit's, read by jest's text ([`jest_ended`],
-/// ADR-096 D2).
+/// replace a file. A failure with neither a type nor a message is
+/// jest-junit's, read by jest's text ([`jest_ended`], ADR-096 D2).
 pub fn failure_ended(failure: &CaseFailure) -> Ended {
     if failure.kind != FailureKind::Failure {
         return Ended::Other;
@@ -363,6 +377,9 @@ pub fn failure_ended(failure: &CaseFailure) -> Ended {
         return Ended::Other;
     }
     if child_failed(message) || child_failed(text) {
+        return Ended::Other;
+    }
+    if execa_failed(message) || execa_failed(text) {
         return Ended::Other;
     }
     match failure.type_name.as_deref() {
@@ -489,6 +506,123 @@ fn child_failed(text: &str) -> bool {
                 .any(|after| ends_with(at, after)))
             && !other_name
     })
+}
+
+/// Whether a text holds a failure of execa's in its own words (ADR-118,
+/// D2): one of [`EXECA_ERRORS`], or [`EXECA_COMMAND`] and the rest of one of
+/// execa's sentences ([`execa_sentence`]), each with no word byte (an ASCII
+/// letter, an ASCII digit or `_`) before it. A `Command` right after the two
+/// characters `\n` counts too: so Node's `inspect` writes a line break
+/// inside a value. Anywhere in the text, right after another error's name
+/// included: execa 9 and 10 write their own there, and no sentence but
+/// execa's has the whole form.
+fn execa_failed(text: &str) -> bool {
+    let whole = |before: &str| {
+        !before
+            .bytes()
+            .next_back()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    let before = |at: usize| text.get(..at).unwrap_or("");
+    EXECA_ERRORS
+        .iter()
+        .any(|name| text.match_indices(name).any(|(at, _)| whole(before(at))))
+        || text.match_indices(EXECA_COMMAND).any(|(at, start)| {
+            (whole(before(at)) || before(at).ends_with("\\n"))
+                && text.get(at + start.len()..).is_some_and(execa_sentence)
+        })
+}
+
+/// Whether what follows `Command ` is the rest of a sentence of execa 2 to
+/// 10's (ADR-118, D1): how the child ended ([`execa_end`]), from execa 9.3
+/// on perhaps that it was forced to, then a colon and the space before the
+/// command, or the `…` of vitest's cut in the space's place.
+fn execa_sentence(rest: &str) -> bool {
+    execa_end(rest).is_some_and(|rest| {
+        rest.strip_prefix(" and was forcefully terminated after ")
+            .and_then(execa_millis)
+            .unwrap_or(rest)
+            .strip_prefix(':')
+            .is_some_and(|rest| rest.starts_with([' ', '\u{2026}']))
+    })
+}
+
+/// What follows how the child ended, in execa's words: an exit code with
+/// perhaps its name, an error's code, a signal with perhaps its
+/// description, a timeout, a cancellation, or a graceful one with perhaps
+/// the exit code or the signal that ended it. `None` for anything else.
+fn execa_end(rest: &str) -> Option<&str> {
+    let digit = |c: char| c.is_ascii_digit();
+    if let Some(rest) = rest.strip_prefix("failed with exit code ") {
+        let rest = run_of(rest, digit)?;
+        return Some(execa_name(rest).unwrap_or(rest));
+    }
+    if let Some(rest) = rest.strip_prefix("failed with ") {
+        let rest = rest.strip_prefix(|c: char| c.is_ascii_uppercase())?;
+        return run_of(rest, |c| {
+            c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'
+        });
+    }
+    if let Some(rest) = rest.strip_prefix("was killed with ") {
+        let rest = execa_signal(rest)?;
+        return Some(execa_name(rest).unwrap_or(rest));
+    }
+    if let Some(rest) = rest.strip_prefix("timed out after ") {
+        return execa_millis(rest);
+    }
+    if let Some(rest) = rest.strip_prefix("was canceled") {
+        return Some(rest);
+    }
+    let rest = rest.strip_prefix("was gracefully canceled")?;
+    let code = rest
+        .strip_prefix(" with exit code ")
+        .and_then(|rest| run_of(rest, digit));
+    let signal = || {
+        rest.strip_prefix(" with ")
+            .and_then(execa_signal)
+            .and_then(execa_name)
+    };
+    Some(code.or_else(signal).unwrap_or(rest))
+}
+
+/// What follows one or more characters that `of` takes.
+fn run_of(text: &str, of: impl Fn(char) -> bool) -> Option<&str> {
+    let rest = text.trim_start_matches(of);
+    (rest.len() < text.len()).then_some(rest)
+}
+
+/// What follows a signal's name: `SIG` and one or more capitals or digits.
+fn execa_signal(rest: &str) -> Option<&str> {
+    run_of(rest.strip_prefix("SIG")?, |c| {
+        c.is_ascii_uppercase() || c.is_ascii_digit()
+    })
+}
+
+/// What follows a number as execa prints an option of milliseconds, digits
+/// and points with one digit at least, and ` milliseconds`.
+fn execa_millis(rest: &str) -> Option<&str> {
+    let after = run_of(rest, |c| c.is_ascii_digit() || c == '.')?;
+    let number = rest.get(..rest.len() - after.len())?;
+    if !number.contains(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    after.strip_prefix(" milliseconds")
+}
+
+/// The most bytes execa's parentheses may hold (ADR-118, D2).
+const EXECA_NAME_MAX: usize = 100;
+
+/// What follows ` (<name>)`, an errno's name or a signal's description: 1
+/// to [`EXECA_NAME_MAX`] bytes without a parenthesis or a line break. The
+/// search ends at the next parenthesis of either kind, so no text makes the
+/// rule read more than twice through it.
+fn execa_name(rest: &str) -> Option<&str> {
+    let rest = rest.strip_prefix(" (")?;
+    let end = rest.find(['(', ')', '\n', '\r'])?;
+    if !(1..=EXECA_NAME_MAX).contains(&end) {
+        return None;
+    }
+    rest.get(end..)?.strip_prefix(')')
 }
 
 /// Whether `text` holds `word` as a whole word: at some occurrence, the

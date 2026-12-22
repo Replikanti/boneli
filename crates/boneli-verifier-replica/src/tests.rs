@@ -6704,9 +6704,9 @@ fn execa_jest() -> Vec<(&'static str, CaseFailure)> {
                 None,
                 None,
                 "Error: expect(received).resolves.toBe()\n\nReceived promise rejected \
-                 instead of resolved\nRejected to value: [Error: Command timed \
-                 out after 300 milliseconds: sh -c until [ -f boneli-absent.txt \
-                 ]; do sleep 0.05; done\nTimed out]\n    at Object.expect (/workspace/scratch/execa.test.\
+                 instead of resolved\nRejected to value: [Error: Command was killed \
+                 with SIGTERM (Termination): sh -c until [ -f boneli-absent.txt \
+                 ]; do sleep 0.05; done]\n    at Object.expect (/workspace/scratch/execa.test.\
                  js:110:9)",
             ),
         ),
@@ -7170,6 +7170,8 @@ fn execa_grammar_is_exact() {
         String::from("Command failed with exit code 1"),
         String::from("Command failed with exit code 1:"),
         String::from("Command failed with exit code: 3"),
+        String::from("Command failed with exit code : x"),
+        String::from("Command failed with exit code  (n): x"),
         String::from("Command failed with exit code 1:x"),
         String::from("Command failed with exit code 1:\tx"),
         String::from("Command failed with exit code 1 : x"),
@@ -7206,6 +7208,7 @@ fn execa_grammar_is_exact() {
         String::from("Command timed out after . milliseconds: x"),
         String::from("Command timed out after 300milliseconds: x"),
         String::from("Command was gracefully canceled with exit code: x"),
+        String::from("Command was gracefully canceled with exit code : x"),
         String::from("Command was gracefully canceled with SIGTERM: x"),
         String::from("Command was gracefully stopped: x"),
         String::from("Command was canceled and was forcefully terminated: x"),

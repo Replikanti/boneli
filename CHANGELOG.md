@@ -5197,3 +5197,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ref folder removed while it is read is taken as gone.
   `info/alternates` stays allowed: a push through it changes nothing in
   this repository (pinned by a test).
+- `boneli-verifier-replica` (#396, ADR-118): a failure that holds execa's own
+  sentence for a child that failed is no assertion any more, under every
+  runner and before its type is read: `Command failed with exit code N: `,
+  `Command failed with <CODE>: `, killed by a signal, timed out, canceled
+  and gracefully canceled, in execa's exact grammar as a whole word, or
+  `ExecaError: Command ` and `ExecaSyncError: Command `. A reproduction
+  that ran a missing script or fixture through execa with the child's
+  standard error inherited was read as an assertion, so the reproduction
+  gate took it and a fix that only added the script passed the fix gate. A
+  product that writes execa's exact form reads the same, so an honest
+  reproduction of it is refused (0 on the 767 merged human fixes of
+  ADR-081 D4). The scratch pods of `replica::cal_diy` and
+  `replica::documenso` run the forms on every execa they install, the jest
+  fixture under jest and Node's runner, and `replica::documenso` runs the
+  gates G5, G6, R5 and C5. tinyexec, nano-spawn's killed form and Node's
+  prefix after another error's name stay open (#427).
