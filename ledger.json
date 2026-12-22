@@ -3036,7 +3036,7 @@
    "title": "Twenty replica: services, data and an integration baseline",
    "epic": null,
    "order": 119,
-   "state": "claimed",
+   "state": "stopped",
    "owner": "d1d8b99a",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3044,8 +3044,8 @@
    "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-22T16:12:35+00:00",
+   "note": "scout RESCOPE: too big for one implementation; deps closed, no duplicate. Proposed: plan with measurement + ADR first, then services/data/baseline",
+   "updated_at": "2026-12-22T16:13:57+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T02:22:12+00:00",
-   "issue": 339,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "006c63bc",
-   "note": null
-  },
-  {
    "at": "2026-12-22T02:42:10+00:00",
    "issue": 409,
    "from": "pr-review",
@@ -4804,6 +4796,14 @@
    "to": "claimed",
    "by": "d1d8b99a",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-22T16:13:57+00:00",
+   "issue": 292,
+   "from": "claimed",
+   "to": "stopped",
+   "by": "d1d8b99a",
+   "note": "scout RESCOPE: too big for one implementation; deps closed, no duplicate. Proposed: plan with measurement + ADR first, then services/data/baseline"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T16:13:09+00:00",
+ "updated_at": "2026-12-22T16:13:57+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
