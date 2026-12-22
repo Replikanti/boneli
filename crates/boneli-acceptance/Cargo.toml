@@ -25,7 +25,8 @@ boneli-domain.workspace = true
 # The `Git` and `Forge` ports, and the pull-request request.
 boneli-app.workspace = true
 # The git adapter that fetches the private test repository and pushes the
-# fix branch with the App's token (ADR-014, D1 and D3).
+# fix branch with the App's token (ADR-014, D1 and D3), and its case
+# repository rule for the by-hand case build (ADR-113).
 boneli-git-cli.workspace = true
 # The adapter under test (ADR-014).
 boneli-forge-github.workspace = true
@@ -71,7 +72,8 @@ boneli-sys.workspace = true
 boneli-workspace.workspace = true
 # The onboarding benchmark's private inputs (#15, ADR-078 D4): the run
 # file and the list are TOML, read with the repository's own reader, and
-# one row at a time holds the out directory's lock (ADR-030). Support
+# the out directory is opened under the shared rules of a private
+# directory, whose lock one row at a time holds (ADR-030). Support
 # crates, no new external edge.
 boneli-toml.workspace = true
 boneli-private-dir.workspace = true

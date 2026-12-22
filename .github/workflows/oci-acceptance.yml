@@ -194,7 +194,9 @@ name: oci-acceptance
 # `boneli-app` and `boneli-domain` (ADR-100, D11): `BuildCase` and
 # `RunBench` meet the real adapters, the pod rigs and the case set on disk
 # only in `case::fixture_end_to_end` and `case::files::`; their own tests
-# use the in-memory adapters.
+# use the in-memory adapters. And for the two rules that wiring takes from
+# library crates (#359), the case repository rule and the private
+# directory rule: the first one's bind-mount tests are `case::files::` too.
 # And for `crates/boneli-tally-socket/**` (ADR-112, D1): the env builder's
 # counted pods write to the production tally only here.
 # Every other code path runs only weekly, so such an outage cannot block
@@ -225,6 +227,8 @@ on:
       - crates/boneli-domain/src/case_text.rs
       - crates/boneli-domain/src/bench.rs
       - crates/boneli-tally-socket/**
+      - crates/boneli-git-cli/src/case_repository.rs
+      - crates/boneli-private-dir/src/existing.rs
 
 concurrency:
   group: oci-acceptance-${{ github.ref }}

@@ -34,9 +34,9 @@ use crate::support::bench::classify::{
     suite_timed_out,
 };
 use crate::support::bench::inputs::{
-    At, DirFacts, InputError, LIST_VAR, List, OUT_VAR, OutDir, ROW_VAR, RUN_VAR, VarError,
-    check_playbook, github_repository, out_dir_problem, parse_list, parse_row, parse_run_file,
-    preflight_inputs, read_list, read_run_file, row_inputs,
+    At, InputError, LIST_VAR, List, OUT_VAR, OutDir, ROW_VAR, RUN_VAR, VarError, check_playbook,
+    github_repository, parse_list, parse_row, parse_run_file, preflight_inputs, read_list,
+    read_run_file, row_inputs,
 };
 use crate::support::bench::record::{
     BANDS, Band, Class, JOB_ENDS, JobEnd, LastRefusal, Record, RowId, VOIDS, Verdict, VoidKind,
@@ -1120,15 +1120,6 @@ fn out_dir_is_private_and_outside_the_checkout() {
         rule(OutDir::open(&inside, &c, &base.path(""))),
         "lies inside the target directory"
     );
-    // Another owner, by the facts alone (no root here to make one).
-    let facts = DirFacts {
-        symlink: false,
-        directory: true,
-        uid: 1,
-        mode: 0o40700,
-    };
-    assert_eq!(out_dir_problem(facts, 1), None);
-    assert_eq!(out_dir_problem(facts, 2), Some("is owned by another user"));
     // A symlink planted where rows.tsv belongs.
     let planted = private_dir(&base, "planted", 0o700);
     symlink("/dev/null", planted.join("rows.tsv")).expect("symlink");

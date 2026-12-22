@@ -35,8 +35,13 @@
 //!   creates a branch with it, never moving one that exists; with
 //!   [`Credentials`] every network call gets an `Authorization` header
 //!   scoped to the repository URL, in its environment only (D3).
+//! - [`case_repository`] judges which local repositories a build of
+//!   benchmark cases may push into (ADR-100 D11, ADR-113, ADR-117). It is
+//!   no part of the port: a composition root asks it before a case's
+//!   first fetch.
 #![doc(test(attr(forbid(unsafe_code))))]
 
+pub mod case_repository;
 mod cli;
 mod credentials;
 mod lookalike;
