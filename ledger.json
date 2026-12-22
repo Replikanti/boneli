@@ -3569,16 +3569,16 @@
    "title": "boneli debug: wire DebugTicket, the gates and the GitHub forge into the CLI",
    "epic": 25,
    "order": 140,
-   "state": "pr-review",
-   "owner": "827ff39a",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 422,
-   "note": "PR #422 open",
-   "updated_at": "2026-12-22T06:01:12+00:00",
+   "note": "4 PRs (#406, #413, #416, #422), ADR-114 accepted after the live run",
+   "updated_at": "2026-12-22T11:54:16+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3850,7 +3850,7 @@
    "title": "`boneli case build` and `boneli bench`: benchmark rounds in the CLI",
    "epic": 25,
    "order": 151,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3859,7 +3859,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-18T14:46:26+00:00",
+   "updated_at": "2026-12-22T11:54:20+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4382,22 +4382,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-21T18:01:09+00:00",
-   "issue": 15,
-   "from": "accepting",
-   "to": "implementing",
-   "by": "0080c58f",
-   "note": "Rows 1-2 on 12-21 both void with 0 model cost: cal-diy void.host (other tabs' heavy runs mid-row), documenso void.port (agent pod has the fixture's 64 MiB workspace, harness bug). Fix PR in progress, then rerun rows 1-2 with open tabs holding heavy work."
-  },
-  {
-   "at": "2026-12-21T18:01:37+00:00",
-   "issue": 338,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "827ff39a",
-   "note": "part 2 PR #413 in review"
-  },
-  {
    "at": "2026-12-21T19:03:25+00:00",
    "issue": 408,
    "from": "pr-review",
@@ -4780,6 +4764,22 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #426 open"
+  },
+  {
+   "at": "2026-12-22T11:54:16+00:00",
+   "issue": 338,
+   "from": "pr-review",
+   "to": "done",
+   "by": "827ff39a",
+   "note": "4 PRs (#406, #413, #416, #422), ADR-114 accepted after the live run"
+  },
+  {
+   "at": "2026-12-22T11:54:20+00:00",
+   "issue": 359,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4798,7 +4798,6 @@
   321,
   325,
   326,
-  338,
   339,
   359,
   360,
@@ -4814,7 +4813,7 @@
   418
  ],
  "xopen": [],
- "updated_at": "2026-12-22T10:55:32+00:00",
+ "updated_at": "2026-12-22T11:54:20+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
