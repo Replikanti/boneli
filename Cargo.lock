@@ -29,7 +29,6 @@ dependencies = [
  "boneli-http",
  "boneli-https",
  "boneli-json",
- "boneli-memory",
  "boneli-oci",
  "boneli-private-dir",
  "boneli-replica-toml",
