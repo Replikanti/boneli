@@ -42,13 +42,14 @@ use boneli_domain::{
     Transcript, TriageVerdict, Unscorable,
 };
 use boneli_git_cli::GitCli;
+use boneli_git_cli::case_repository::RepoRule;
 use boneli_memory::{AgentScript, MemoryEventStore, MemoryEvidence, Response, ScriptedFailure};
 use boneli_workspace::{DEFAULT_MAX_NODES, Workspace};
 
 use crate::support::bench::inputs::checkout_and_target;
 use crate::support::case::{
-    BuildSummary, CASES_VAR, CaseRoot, Ended, Leftovers, Measured, PodCaseRigs, RepoRule, RigEntry,
-    Step, WORK_VAR, build_cases_with, leak, rig_lines,
+    BuildSummary, CASES_VAR, CaseRoot, Ended, Leftovers, Measured, PodCaseRigs, RigEntry, Step,
+    WORK_VAR, build_cases_with, leak, rig_lines,
 };
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR};
 use crate::support::env_builder::repository_files;

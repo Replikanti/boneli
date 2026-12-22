@@ -20,6 +20,7 @@ workspace = true
 boneli-domain.workspace = true
 # `RelativePath` and its repository-metadata rule (ADR-010, D1), and the
 # `Git` port `GitCli` implements; its tests run the port's contract suite.
+# `RepoUrl`, the case repository the rule of `case_repository` judges.
 boneli-app.workspace = true
 # The root rules of ADR-024: the adapter's root is created under a
 # resolved parent whose ancestors no one else can rename. A support crate,

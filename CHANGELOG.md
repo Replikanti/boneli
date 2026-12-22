@@ -3839,6 +3839,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Two rules of the by-hand case build move from `boneli-acceptance`'s test
+  code into library crates, so that a command can use them (#359 part 1);
+  nothing they accept, refuse or print changes. The case repository rule
+  (ADR-100 D11, ADR-113, ADR-117) is `boneli_git_cli::case_repository`,
+  which takes the git program's path, and its 19 tests run in
+  `boneli-git-cli`. The rules of a private directory the operator names
+  and its lock (ADR-078 D8) are `boneli_private_dir::existing`; the
+  onboarding benchmark's out directory is opened through it too.
 - `boneli` log lines write DEL, the C1 controls (U+0080 to U+009F), the
   line and paragraph separators and the bidirectional marks, embeddings,
   overrides and isolates as JSON escapes, which JSON leaves as they are,

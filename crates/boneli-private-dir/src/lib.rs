@@ -19,6 +19,9 @@
 //! directory of a file the caller trusts in place (the sandbox's shim,
 //! ADR-050).
 //!
+//! [`existing`] opens a private directory the operator made, which must
+//! exist, under the out-directory rules of ADR-078 D8, and takes its lock.
+//!
 //! [`remove_tree`] removes a tree of any depth while it holds one directory
 //! descriptor, for the stores' own trees and the sandbox's sealed layers
 //! (ADR-042, D6); [`remove_tree_where`] asks a check of the caller's
@@ -38,6 +41,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+pub mod existing;
 pub mod lock;
 mod remove;
 pub mod secret;

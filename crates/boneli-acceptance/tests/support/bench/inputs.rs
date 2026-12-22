@@ -10,10 +10,12 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use boneli_private_dir::lock::{FileLock, Kind, TakeError};
+use boneli_git_cli::case_repository::working_trees;
+use boneli_private_dir::existing::{Existing, ExistingError, open_existing};
+use boneli_private_dir::lock::FileLock;
 use boneli_toml::{Limits, Table, Value};
 
 use super::record::{Record, RecordError, RowId, parse_records};
@@ -931,29 +933,41 @@ pub fn check_playbook(run: &RunFile, playbook_version: &str) -> Result<(), Input
     }
 }
 
-/// What the out directory's rules read of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DirFacts {
-    pub symlink: bool,
-    pub directory: bool,
-    pub uid: u32,
-    pub mode: u32,
+/// The private directory at `path` (`boneli_private_dir::existing`),
+/// outside `target` and outside every working tree of `checkout`'s
+/// repository ([`working_trees`]). The directory's own rules are judged
+/// before a checkout whose working trees cannot be told.
+pub fn open_outside(path: &Path, checkout: &Path, target: &Path) -> Result<Existing, InputError> {
+    let trees = match working_trees(checkout) {
+        Ok(trees) => trees,
+        Err(why) => {
+            open_existing(path, &[]).map_err(|e| existing_error(e, 0))?;
+            return Err(InputError::OutDir { why });
+        }
+    };
+    let mut outside: Vec<&Path> = trees.iter().map(PathBuf::as_path).collect();
+    outside.push(target);
+    open_existing(path, &outside).map_err(|e| existing_error(e, trees.len()))
 }
 
-/// The rule the facts break, if any: a directory, not a symlink, owned by
-/// `uid`, of mode 0700.
-pub fn out_dir_problem(facts: DirFacts, uid: u32) -> Option<&'static str> {
-    if facts.symlink {
-        Some("is a symlink")
-    } else if !facts.directory {
-        Some("is not a directory")
-    } else if facts.uid != uid {
-        Some("is owned by another user")
-    } else if facts.mode & 0o7777 != 0o700 {
-        Some("is not of mode 0700")
-    } else {
-        None
-    }
+/// The input error of a refused directory, whose list of places to lie
+/// outside of begins with `trees` working trees and ends with the target
+/// directory.
+fn existing_error(error: ExistingError, trees: usize) -> InputError {
+    let why = match error {
+        ExistingError::NotAbsolute => "is not an absolute path",
+        ExistingError::Rule(why) => why,
+        ExistingError::Inside(n) if n < trees => "lies inside a working tree of the repository",
+        ExistingError::Inside(_) => "lies inside the target directory",
+        ExistingError::LockIsSymlink => LINKED,
+        ExistingError::Locked => return InputError::Locked,
+        // What the kernel answers for a path this long.
+        ExistingError::TooLong => {
+            return InputError::Io(std::io::ErrorKind::InvalidFilename);
+        }
+        ExistingError::Io(kind) => return InputError::Io(kind),
+    };
+    InputError::OutDir { why }
 }
 
 /// The out directory, its lock held: one row at a time.
@@ -973,52 +987,10 @@ impl OutDir {
     /// worktree, so a `git add -A` in none of them can stage a record);
     /// then takes the exclusive lock on `<path>/lock`.
     pub fn open(path: &Path, checkout: &Path, target: &Path) -> Result<OutDir, InputError> {
-        let rule = |why| InputError::OutDir { why };
-        if !path.is_absolute() {
-            return Err(rule("is not an absolute path"));
-        }
-        let meta = fs::symlink_metadata(path).map_err(|e| InputError::Io(e.kind()))?;
-        let facts = DirFacts {
-            symlink: meta.file_type().is_symlink(),
-            directory: meta.is_dir(),
-            uid: meta.uid(),
-            mode: meta.mode(),
-        };
-        let uid = fs::metadata("/proc/self")
-            .map_err(|e| InputError::Io(e.kind()))?
-            .uid();
-        if let Some(why) = out_dir_problem(facts, uid) {
-            return Err(rule(why));
-        }
-        let resolved = path.canonicalize().map_err(|e| InputError::Io(e.kind()))?;
-        let mut outside: Vec<(PathBuf, &'static str)> = working_trees(checkout)?
-            .into_iter()
-            .map(|tree| (tree, "lies inside a working tree of the repository"))
-            .collect();
-        outside.push((target.to_path_buf(), "lies inside the target directory"));
-        for (outside, why) in outside {
-            if let Ok(outside) = outside.canonicalize()
-                && resolved.starts_with(&outside)
-            {
-                return Err(rule(why));
-            }
-        }
-        not_a_link(&resolved.join("lock"))?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(resolved.join("lock"))
-            .map_err(|e| InputError::Io(e.kind()))?;
-        let lock = match FileLock::try_take(file, Kind::Exclusive) {
-            Ok(lock) => lock,
-            Err(TakeError::Busy) => return Err(InputError::Locked),
-            Err(TakeError::Io(e)) => return Err(InputError::Io(e.kind())),
-        };
+        let dir = open_outside(path, checkout, target)?;
+        let lock = dir.take_lock().map_err(|e| existing_error(e, 0))?;
         Ok(OutDir {
-            path: resolved,
+            path: dir.path().to_path_buf(),
             _lock: lock,
         })
     }
@@ -1110,84 +1082,16 @@ pub fn checkout_and_target() -> (PathBuf, PathBuf) {
     (checkout, target)
 }
 
-/// Every working tree of the repository `checkout` is a working tree of:
-/// `checkout` itself; through its `.git` (a directory, or in a linked
-/// worktree a file naming its git directory) the common git directory
-/// (`commondir`), the main working tree beside a common directory named
-/// `.git`, and every linked worktree the common directory lists under
-/// `worktrees/<name>/gitdir`. A `.git` that cannot be read is refused; a
-/// listed worktree that no longer exists is skipped by the caller's
-/// `canonicalize`. A checkout without `.git` (a source archive) is a
-/// working tree of its own only.
-pub fn working_trees(checkout: &Path) -> Result<Vec<PathBuf>, InputError> {
-    let unreadable = |_| InputError::OutDir {
-        why: "cannot tell the repository's working trees: its .git is unreadable",
-    };
-    let mut trees = vec![checkout.to_path_buf()];
-    let dot_git = checkout.join(".git");
-    let meta = match fs::metadata(&dot_git) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(trees),
-        Err(e) => return Err(unreadable(e)),
-    };
-    let relative = |base: &Path, text: &str| -> PathBuf {
-        let named = Path::new(text.trim_end_matches(['\n', '\r']));
-        if named.is_absolute() {
-            named.to_path_buf()
-        } else {
-            base.join(named)
-        }
-    };
-    let git_dir = if meta.is_dir() {
-        dot_git.clone()
-    } else {
-        let text = fs::read_to_string(&dot_git).map_err(unreadable)?;
-        let named = text.strip_prefix("gitdir: ").ok_or(InputError::OutDir {
-            why: "cannot tell the repository's working trees: its .git file names no gitdir",
-        })?;
-        relative(checkout, named)
-    };
-    let common = match fs::read_to_string(git_dir.join("commondir")) {
-        Ok(text) => relative(&git_dir, &text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir,
-        Err(e) => return Err(unreadable(e)),
-    };
-    let common = common.canonicalize().map_err(unreadable)?;
-    if common.file_name().is_some_and(|n| n == ".git")
-        && let Some(main) = common.parent()
-    {
-        trees.push(main.to_path_buf());
-    }
-    match fs::read_dir(common.join("worktrees")) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry.map_err(unreadable)?;
-                match fs::read_to_string(entry.path().join("gitdir")) {
-                    Ok(text) => {
-                        let linked = relative(&entry.path(), &text);
-                        if let Some(tree) = linked.parent() {
-                            trees.push(tree.to_path_buf());
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(unreadable(e)),
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(unreadable(e)),
-    }
-    Ok(trees)
-}
+/// Why a directory with a symlink at its lock or its records file is
+/// refused.
+const LINKED: &str = "holds a symlink where its lock or rows.tsv belongs";
 
-/// Refuses a symlink at `path`: the lock and the records file are never
+/// Refuses a symlink at `path`: the records file, as the lock, is never
 /// reached through one (the directory is the user's alone, mode 0700, so
 /// only the user can plant one).
 fn not_a_link(path: &Path) -> Result<(), InputError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(InputError::OutDir {
-            why: "holds a symlink where its lock or rows.tsv belongs",
-        }),
+        Ok(meta) if meta.file_type().is_symlink() => Err(InputError::OutDir { why: LINKED }),
         _ => Ok(()),
     }
 }
