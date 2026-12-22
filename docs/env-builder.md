@@ -561,7 +561,9 @@ draw date. It needs no prepared host and starts no pod. Its variables:
   out directory's rules and lock.
 
 It writes, each at mode 0600: `pool-0.tsv` to `pool-2.tsv`, the draw
-date, each step's query and its listing with the search's `total_count`,
+date, each step's query and its listing with the search's `total_count`
+(the one read in the round its slices agreed with; the count is read
+again while they do not, since the pool moves while it is listed),
 written once on the draw date and read back on later runs; `screen.tsv`,
 the draw date and then one line per screened candidate (step, position,
 owner, name, the listed name of a repository renamed since, commit,

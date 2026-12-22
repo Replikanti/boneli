@@ -1239,9 +1239,19 @@ fn union(leaves: &[(Slice, Vec<PoolItem>)]) -> Vec<PoolItem> {
 
 /// Lists step `step`'s pool through the search: its `total_count` first,
 /// then slices of at most 1,000, cut by stars and then by push date. The
-/// union must hold `total_count` candidates; while it does not, every
-/// slice whose count changed against what was read of it is read again
-/// (at most [`MAX_RELISTS`] times).
+/// union must hold `total_count` candidates; while it does not, the
+/// whole query's `total_count` is read again, then every slice whose
+/// count changed against what was read of it is read again (at most
+/// [`MAX_RELISTS`] times), and the union is held against that round's
+/// count.
+///
+/// The count is read again because the pool moves while it is listed (a
+/// repository is pushed or crosses the stars floor during the minutes the
+/// slices take): slices read after the first count follow the pool, and
+/// their union would never equal a count read before the move. A pool is
+/// taken only where one reading agrees: the whole count of a round, then
+/// every slice's count of the same round, each slice read again where its
+/// count moved, and the union equal to that whole count.
 pub fn list_pool(s: &mut Screener<'_>, step: u8) -> Result<Pool, Stop> {
     let (stars, days) = step_floor(step);
     let to = days_from_civil(&s.date);
@@ -1253,7 +1263,7 @@ pub fn list_pool(s: &mut Screener<'_>, step: u8) -> Result<Pool, Stop> {
         whole_window: true,
     };
     debug_assert_eq!(whole.query(), pool_query(step, &s.date));
-    let total = s.search_count(&whole.query())?;
+    let mut total = s.search_count(&whole.query())?;
     let mut leaves = Vec::new();
     collect(s, whole, total, &mut leaves)?;
     for _ in 0..MAX_RELISTS {
@@ -1261,6 +1271,7 @@ pub fn list_pool(s: &mut Screener<'_>, step: u8) -> Result<Pool, Stop> {
         if items.len() as u64 == total {
             return Ok(Pool { total, items });
         }
+        total = s.search_count(&whole.query())?;
         for leaf in &mut leaves {
             let n = s.search_count(&leaf.0.query())?;
             let read = union(std::slice::from_ref(leaf)).len() as u64;

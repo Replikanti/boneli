@@ -1827,7 +1827,9 @@ fn screen_slices_the_pool() {
     // A slice whose union falls one short of the total is read again.
     let mut answers = vec![search_page(3, &[])];
     answers.push(search_page(3, &[("o", "a"), ("o", "b")]));
-    // Recount: still 3, so read again.
+    // The whole count read again: still 3. The slice's recount: 3, not
+    // the 2 read, so read again.
+    answers.push(search_page(3, &[]));
     answers.push(search_page(3, &[]));
     answers.push(search_page(3, &[("o", "a"), ("o", "b"), ("o", "c")]));
     let api = Fake::new(answers);
@@ -1844,6 +1846,152 @@ fn screen_slices_the_pool() {
         "language:TypeScript stars:>=200 pushed:>=2025-12-20 archived:false fork:false"
     );
     assert_eq!(days_before("2024-03-01", 1), "2024-02-29");
+}
+
+/// A fake search over a pool that moves while it is read: repositories
+/// by star count, answered by the query's star range and page; after the
+/// k-th answer to the whole query, `drift[k]` repositories join the pool
+/// (`[1000, ∞)` slice) or, when negative, leave it.
+struct Drifting {
+    repos: RefCell<Vec<(u64, String)>>,
+    drift: Vec<i64>,
+    whole_reads: Cell<usize>,
+    joined: Cell<usize>,
+    calls: RefCell<Vec<Call>>,
+}
+
+impl Drifting {
+    /// 900 repositories in `[500, 999]` and 600 in `[1000, ∞)`: step 0's
+    /// pool is cut once by stars.
+    fn new(drift: Vec<i64>) -> Drifting {
+        let mut repos = Vec::new();
+        for k in 0..900 {
+            repos.push((500 + k % 500, format!("a{k}")));
+        }
+        for k in 0..600 {
+            repos.push((1_000 + k, format!("b{k}")));
+        }
+        Drifting {
+            repos: RefCell::new(repos),
+            drift,
+            whole_reads: Cell::new(0),
+            joined: Cell::new(0),
+            calls: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn param<'t>(target: &'t str, key: &str) -> &'t str {
+        let query = target.split_once('?').expect("a query").1;
+        query
+            .split('&')
+            .find_map(|p| p.strip_prefix(key)?.strip_prefix('='))
+            .expect("a parameter")
+    }
+}
+
+impl Api for Drifting {
+    fn call(&self, call: &Call) -> Result<Reply, Failure> {
+        self.calls.borrow_mut().push(call.clone());
+        let q = Drifting::param(&call.target, "q");
+        let stars = q
+            .split('+')
+            .find_map(|t| t.strip_prefix("stars%3A"))
+            .expect("a star range");
+        let whole = stars == "%3E%3D500";
+        let (lo, hi) = if let Some(lo) = stars.strip_prefix("%3E%3D") {
+            (lo.parse::<u64>().expect("stars"), u64::MAX)
+        } else if let Some((lo, hi)) = stars.split_once("..") {
+            (lo.parse().expect("stars"), hi.parse().expect("stars"))
+        } else {
+            let n = stars.parse().expect("stars");
+            (n, n)
+        };
+        let per_page: usize = Drifting::param(&call.target, "per_page")
+            .parse()
+            .expect("n");
+        let page: usize = Drifting::param(&call.target, "page").parse().expect("n");
+        let mut hits: Vec<(u64, String)> = self
+            .repos
+            .borrow()
+            .iter()
+            .filter(|(s, _)| (lo..=hi).contains(s))
+            .cloned()
+            .collect();
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let names: Vec<(&str, &str)> = hits
+            .iter()
+            .skip((page - 1) * per_page)
+            .take(per_page)
+            .map(|(_, n)| ("o", n.as_str()))
+            .collect();
+        let answer = search_page(hits.len() as u64, &names);
+        if whole {
+            let k = self.whole_reads.get();
+            self.whole_reads.set(k + 1);
+            let delta = self.drift.get(k).copied().unwrap_or(0);
+            let mut repos = self.repos.borrow_mut();
+            for _ in 0..delta.max(0) {
+                let j = self.joined.get();
+                self.joined.set(j + 1);
+                repos.push((5_000 + j as u64, format!("new{j}")));
+            }
+            for _ in 0..(-delta).max(0) {
+                let at = repos.iter().position(|(s, _)| *s >= 1_000).expect("one");
+                repos.remove(at);
+            }
+        }
+        answer
+    }
+}
+
+fn whole_counts(api: &Drifting) -> usize {
+    api.calls
+        .borrow()
+        .iter()
+        .filter(|c| c.target.contains("stars%3A%3E%3D500+") && c.target.contains("per_page=1&"))
+        .count()
+}
+
+#[test]
+fn screen_lists_a_pool_that_moved_once() {
+    let clock = FakeClock(Cell::new(0));
+    // A repository joins, or leaves, the pool after its count is read and
+    // before its slices are: the slices hold one more, or one fewer, than
+    // that count. The count read again agrees with them, so that pool is
+    // listed, with the count of the reading it agrees with.
+    for (delta, total) in [(1, 1_501), (-1, 1_499)] {
+        let api = Drifting::new(vec![delta]);
+        let pool = list_pool(&mut Screener::new(&api, &clock, DATE.to_owned()), 0).expect("listed");
+        assert_eq!(pool.total, total, "{delta}");
+        assert_eq!(pool.items.len() as u64, total, "{delta}");
+        assert_eq!(whole_counts(&api), 2, "{delta}");
+    }
+    // An unmoved pool is listed at its first count, which is read once.
+    let api = Drifting::new(Vec::new());
+    let pool = list_pool(&mut Screener::new(&api, &clock, DATE.to_owned()), 0).expect("listed");
+    assert_eq!(pool.total, 1_500);
+    assert_eq!(pool.items.len(), 1_500);
+    assert_eq!(whole_counts(&api), 1);
+}
+
+#[test]
+fn screen_refuses_a_pool_that_keeps_moving() {
+    let clock = FakeClock(Cell::new(0));
+    // A repository joins after every count of the whole query: no reading
+    // of the count agrees with the slices read after it, so the listing
+    // stops after its rereads.
+    let api = Drifting::new(vec![1; 8]);
+    let stop =
+        list_pool(&mut Screener::new(&api, &clock, DATE.to_owned()), 0).expect_err("refused");
+    assert!(stop.to_string().contains("after 3 rereads"), "{stop}");
+    assert_eq!(whole_counts(&api), 4);
+    // A slice that grows over 1,000 while the pool is read again stops it
+    // at once: 401 join `[1000, ∞)`, which held 601, before its count is
+    // read again.
+    let api = Drifting::new(vec![1, 401]);
+    let stop =
+        list_pool(&mut Screener::new(&api, &clock, DATE.to_owned()), 0).expect_err("refused");
+    assert!(stop.to_string().contains("grew over 1,000"), "{stop}");
 }
 
 #[test]
