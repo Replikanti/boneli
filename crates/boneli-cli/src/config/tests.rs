@@ -11,7 +11,7 @@ use boneli_app::{CatalogueImage, PodLimits};
 use boneli_domain::BuildBudget;
 
 /// The least a file holds.
-const LEAST: &str = "\
+pub(crate) const LEAST: &str = "\
 work = \"/w\"
 [store]
 root = \"/s\"
@@ -1675,7 +1675,7 @@ fn digest(c: char) -> String {
 
 /// `[replica.agent]` with node and postgres, two egress hosts and the
 /// acceptance's largest limits.
-fn agent_table() -> String {
+pub(crate) fn agent_table() -> String {
     format!(
         "[replica.agent]\negress = [\"registry.npmjs.org:443\", \"registry.yarnpkg.com:443\"]\n\
          [[replica.agent.images]]\nimage = \"library/node\"\ndigest = \"{}\"\n\
@@ -1690,7 +1690,7 @@ fn agent_table() -> String {
 }
 
 /// `[env_builder]` with the live acceptance's budget and a pod on node.
-fn env_table() -> String {
+pub(crate) fn env_table() -> String {
     format!(
         "[env_builder]\nattempts = 16\ncost_micro_usd = 32000000\nduration_ms = 30000000\n\
          [env_builder.job]\nmodel = \"sonnet\"\nmax_turns = 40\n\

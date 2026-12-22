@@ -1,14 +1,16 @@
 # The command line: operator guide
 
 `boneli` runs Boneli by hand on one host (`boneli-cli`, ADR-093). This
-version has four commands: `check`, which shows whether a configuration
+version has five commands: `check`, which shows whether a configuration
 and a host can carry a run, `run`, the M0 run of the agent's triage job on
 a replica (ADR-106), `debug`, one ticket end to end on a replica, ending
-in a pull request or in triage questions (ADR-114), and `trust refresh`,
-which keeps the trusted roots of image signatures current (ADR-095). The
-reasons behind the rules are in
+in a pull request or in triage questions (ADR-114), `onboard`, which
+builds a repository's replica configuration (ADR-112), and `trust
+refresh`, which keeps the trusted roots of image signatures current
+(ADR-095). The reasons behind the rules are in
 `docs/adr/093-boneli-cli-and-its-configuration.md`,
 `docs/adr/106-the-m0-run.md`, `docs/adr/114-the-debug-command.md`,
+`docs/adr/112-the-onboarding-command.md`,
 `docs/adr/095-the-trust-refresh-command.md` and
 `docs/adr/110-image-policy-configuration.md`.
 
@@ -19,6 +21,7 @@ boneli check --config <file>
 boneli run --config <file> --replica <file> --ticket <file>
 boneli debug --config <file> --replica <file> --ticket <file> --base <sha>
              [--previous <run>] [--dry-run]
+boneli onboard --config <file> --repository <url> --commit <sha> [--replica <file>]
 boneli trust refresh --config <file> [--root sigstore|github]
 boneli --help
 ```
@@ -54,7 +57,8 @@ may refuse a root a run opens, never pass one a run refuses. Give the
 root back its mode 0700.
 
 `run` is described in [The run](#the-run) below, `debug` in
-[The debug run](#the-debug-run).
+[The debug run](#the-debug-run), `onboard` in [The
+onboarding](#the-onboarding).
 
 `trust refresh` refreshes `trusted_root.json` of each root `[trust]`
 configures, below; it needs no cgroup of its own and builds no sandbox.
@@ -66,7 +70,7 @@ takes no value (ADR-114 D8).
 | Exit code | Meaning |
 |---|---|
 | 0 | done |
-| 1 | a check or a run did not hold: a root that `trust refresh` did not refresh, a stage of `run` that failed or a cleanup after it; a `debug` run that did not deliver or ask questions, failed a stage or a cleanup, or whose summary was not stored |
+| 1 | a check or a run did not hold: a root that `trust refresh` did not refresh, a stage of `run` that failed or a cleanup after it; a `debug` run that did not deliver or ask questions, failed a stage or a cleanup, or whose summary was not stored; a build of `onboard` that did not end `Ready` with its record stored and nothing left |
 | 2 | the command line, the configuration, a file of `run` or `debug`, the forge's repository rule, the App key, `--previous` or the host was refused, or for `debug` an adapter did not open or the forge's branch does not contain `--base` or GitHub could not be asked (a 5xx, a rate limit, a failed connection during the comparison): nothing was run, and `debug` stored no summary |
 
 ## Starting it
@@ -499,7 +503,13 @@ Standard error gets one JSON object per line; a command's result goes to
 standard output. Every line has `t` (Unix time in milliseconds), `level`
 (`info`, `warn`, `error`) and `event`, in this order, then the event's own
 members. A path that is no UTF-8 is written with `\xHH` for each byte that
-is not, and a backslash in a path as two.
+is not, and a backslash in a path as two. A line holds no character a
+terminal acts on: besides the C0 controls JSON escapes, DEL, the C1
+controls (U+0080 to U+009F), the line and paragraph separators and the
+bidirectional marks, embeddings, overrides and isolates (U+061C,
+U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069) are written as
+`\uXXXX`, so a member that holds a workload's or an agent's text reads
+back the same and shows nothing a terminal would act on.
 
 | Event | Members | When |
 |---|---|---|
@@ -530,6 +540,14 @@ is not, and a backslash in a path as two.
 | `debug.outcome` | `outcome` | `DebugTicket` ended the run |
 | `debug.failed` | `stage`, `origin`, `error` | A stage of `debug` failed |
 | `debug.summary` | `run`, `held`, `outcome`, `summary`, `store` | The summary's reference, or `null` when it was not stored |
+| `onboard.stage` | `stage` (`seal`, `build`, `sweep`, `release`, `record`) | A stage of `onboard` starts |
+| `onboard.failed` | `stage` (`seal`, `egress`, `agent`, `build`), `error` | `onboard` ended without an outcome; the error is the runner's port error |
+| `onboard.record` | `build`, `outcome` (`ready`, `question`, `exhausted`, `failed`, `over_budget`), `record` | The build's outcome and its record's reference, `null` when it could not be stored |
+| `onboard.record_lost` | `error` | The record could not be stored |
+| `onboard.left_open` | `handle` | The builder never ended a pod, prepared layer or session; the sweep ends it |
+| `onboard.swept` | `handle` | The sweep ended it |
+| `onboard.cleanup_failed` | `error` | Something could not be ended or removed; it is named in the record's `left` |
+| `onboard.retried` | `what` (`binary`, `host`), `error` | The binary's layer or the git directory is tried once more |
 
 ## The run
 
@@ -764,6 +782,82 @@ repository the operator owns and can clean up after.
 `[forge.github]` it takes any public or `file://` repository, so the
 whole line can be tried before an App exists. Its pull request
 reference is `pull-1`, and nothing is pushed or posted.
+## The onboarding
+
+```sh
+boneli onboard --config <file> --repository <url> --commit <sha> [--replica <file>]
+```
+
+builds the replica configuration of one repository at one commit with
+the env builder ([`env-builder.md`](env-builder.md), ADR-072), on the
+adapters of `run` and the production tally, under the onboarding policy
+above (ADR-112, D4). `--repository` is an `https://` address of visible
+ASCII, at most 2,048 bytes, and `--commit` 40 lower-case hexadecimal
+digits, the pair a `[repository]` holds; a problem names the flag, never
+the value. Without `--replica` an agent builds: the file
+needs `[agent.claude_code]` with its token file and playbook directory,
+whose `environment` playbook ([`playbooks.md`](playbooks.md)) is the
+job's instructions, `[replica.agent]` and `[env_builder]`. With
+`--replica <file>` the operator's own configuration is judged as the
+env builder judges an operator's (no agent, no API session); a
+`[repository]` in it must name the same repository and commit. In both
+modes a configuration the build adopts names `--repository` and
+`--commit` as its `[repository]`, and an agent's proposal whose
+`[repository]` names another is refused at the check, so no trial runs
+on it; the request the agent reads names both (`repository`, `commit`).
+Every missing key or file is named at once and ends the command with 2
+before any port opens. It needs Linux 6.16 in both modes
+([`sandbox-linux.md`](sandbox-linux.md) for the rest of the host).
+
+Then, in this order: the `[env_builder.pod]` image is pulled and the
+Claude Code binary sealed on it (agent only); an egress session that
+allows `api.anthropic.com:443` alone opens for the environment job; the
+build runs to its outcome (`Ready`, `Question`, `Exhausted`, `Failed`,
+`OverBudget`); every pod, prepared layer and egress or tally session the
+build still holds is ended; the binary's layer is released and the git
+directory `git-<build>` removed, each tried twice; the record is stored
+last, so that it names whatever stayed.
+
+Standard output gets one line: `ok` or `failed`, `build <id>`, the
+outcome's kind and `record <reference>` (`record not stored` when it
+could not be). The exit code is 0 only for `Ready` with the record
+stored and nothing left behind; any other outcome, a cleanup that failed
+and anything the build left open end it with 1, the record stored all
+the same. Neither standard output nor the log holds a question, a
+failure's detail or a command the agent declared: they are in the
+record, which is JSON in the evidence store,
+`<store.root>/evidence/sha256/<hex>` for `record sha256:<hex>`:
+
+| Member | What |
+|---|---|
+| `format` | 1 |
+| `build` | the build's id, as printed |
+| `outcome` | `kind` and its fields: `config`, `agent`, `passed`, `checks` for `ready`; `text` for `question`; `attempts` for `exhausted`; `detail` for `failed`; `dimension`, `spent`, `budget` for `over_budget` |
+| `config` | `ref` and `origin` (`agent`, `operator`) of the adopted configuration, or `null` |
+| `passed` | per suite the lowest and highest passes of the build's runs |
+| `checks` | each code check the agent declared, its command and its verdict |
+| `cleanup` | what the build could not end, in its own words |
+| `left_open` | what the build held at its end without having tried to end it (a builder bug); the command then ended it or named it in `left` |
+| `left` | what stayed after a second try: a pod, layer or session the build held, the binary's layer, the git directory |
+| `environment_egress` | the reference of the API session's egress log, `null` for an operator's build |
+| `budget` | the `[env_builder]` budget the build ran under |
+
+A question or a detail is the agent's text: read it as data, not in a
+terminal that interprets escape sequences. `jq -r .outcome.text` prints it
+raw; `jq .outcome.text` escapes the C0 controls (U+0000 to U+001F) but
+prints the C1 controls (such as U+009B, a terminal's escape introducer)
+and the bidirectional overrides (such as U+202E) as they are; only
+`jq -a .outcome.text` writes every character outside ASCII as `\uXXXX`.
+The record is the
+operator's report and decides nothing: a later command that takes a
+replica from a build replays the build's own log
+(`builds/<SHA-256 of the build id>.log`) and takes the configuration only
+from a `Ready` there (`boneli_app::ready_config`), since the evidence
+store also holds what an agent wrote. A build that ended without an
+outcome (`onboard.failed`) stores no record; its build log stays.
+
+The command holds the run store, as `run` and `debug` do, so one of
+them uses a store at a time.
 
 ## Refreshing the trusted roots
 

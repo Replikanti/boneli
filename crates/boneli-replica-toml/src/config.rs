@@ -263,13 +263,15 @@ impl Arch {
 /// ADR-072 D2): the egress entries, the images and the most each limit
 /// may be. The default is empty and zero, so it refuses every
 /// configuration an agent wrote (fail closed). An `Operator`
-/// configuration is not held to it.
+/// configuration is not held to it, except to the repository of
+/// [`LoadPolicy::for_repository`] at adoption.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadPolicy {
     agent_egress: Vec<String>,
     images: Vec<CatalogueImage>,
     max_pod: PodLimits,
     max_command: Limits,
+    repository: Option<Repository>,
 }
 
 impl Default for LoadPolicy {
@@ -290,6 +292,7 @@ impl Default for LoadPolicy {
                 wall_ms: 0,
                 output_bytes: 0,
             },
+            repository: None,
         }
     }
 }
@@ -327,7 +330,29 @@ impl LoadPolicy {
             images: catalogue,
             max_pod,
             max_command,
+            repository: None,
         })
+    }
+
+    /// This policy for a build of the repository `url` at `commit`
+    /// (ADR-112, D4): an `Agent`-origin configuration whose
+    /// `[repository]` names another URL or commit is refused at load, any
+    /// configuration whose `[repository]` does at adoption, and the
+    /// adoption writes this pair as the `[repository]` of the
+    /// configuration it gives, so a configuration a build adopted names
+    /// the repository and commit the build ran on. A pair the format
+    /// cannot write is refused by [`Repository::new`]'s rule, so a build
+    /// never adopts a configuration without it.
+    pub fn for_repository(self, url: &str, commit: &str) -> Result<LoadPolicy, RepositoryProblem> {
+        Ok(LoadPolicy {
+            repository: Some(Repository::new(url, commit)?),
+            ..self
+        })
+    }
+
+    /// The repository of [`LoadPolicy::for_repository`], if any.
+    pub fn repository(&self) -> Option<&Repository> {
+        self.repository.as_ref()
     }
 
     /// The entries an `Agent`-origin configuration may name.
@@ -359,6 +384,47 @@ pub struct Repository {
     pub url: String,
     /// 40 lowercase hexadecimal digits.
     pub commit: String,
+}
+
+/// Which half of a pair a `[repository]` cannot hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepositoryProblem {
+    /// The URL is not `https://`, visible ASCII, at most 2,048 bytes.
+    Url,
+    /// The commit is not 40 lowercase hexadecimal digits.
+    Commit,
+}
+
+impl std::fmt::Display for RepositoryProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RepositoryProblem::Url => {
+                "a replica's [repository] holds only an https:// URL of visible ASCII, at most \
+                 2,048 bytes"
+            }
+            RepositoryProblem::Commit => {
+                "a replica's [repository] holds only a commit of 40 lowercase hexadecimal digits"
+            }
+        })
+    }
+}
+
+impl Repository {
+    /// The pair as a `[repository]` holds it, by the rules its parse
+    /// applies; the one rule for a build's repository and commit (ADR-112,
+    /// D4). The problem names the half, never a value.
+    pub fn new(url: &str, commit: &str) -> Result<Repository, RepositoryProblem> {
+        if !repository_url(url) {
+            return Err(RepositoryProblem::Url);
+        }
+        if !lower_hex(commit, 40) {
+            return Err(RepositoryProblem::Commit);
+        }
+        Ok(Repository {
+            url: String::from(url),
+            commit: String::from(commit),
+        })
+    }
 }
 
 /// One `[[container]]`.
@@ -2411,12 +2477,7 @@ fn repository(value: &Value) -> Res<Repository> {
         &["url", "commit"],
     )?;
     let url = k.string("url")?;
-    let ok = url.len() <= MAX_URL_BYTES
-        && url
-            .strip_prefix("https://")
-            .is_some_and(|rest| !rest.is_empty())
-        && url.bytes().all(|b| b.is_ascii_graphic());
-    if !ok {
+    if !repository_url(url) {
         return Err(refuse(
             &k.path("url"),
             "an https:// URL of visible ASCII, at most 2,048 bytes",
@@ -2430,6 +2491,29 @@ fn repository(value: &Value) -> Res<Repository> {
         url: String::from(url),
         commit: String::from(commit),
     })
+}
+
+/// Whether `url` is a `[repository]` URL: `https://`, visible ASCII, at
+/// most [`MAX_URL_BYTES`].
+fn repository_url(url: &str) -> bool {
+    url.len() <= MAX_URL_BYTES
+        && url
+            .strip_prefix("https://")
+            .is_some_and(|rest| !rest.is_empty())
+        && url.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// `[repository]` of `config` against the policy's (ADR-112, D4): none,
+/// or the same URL and commit. The refusal names neither value.
+pub(crate) fn same_repository(config: &Config, policy: &LoadPolicy) -> Res<()> {
+    match (&config.repository, &policy.repository) {
+        (Some(named), Some(built)) if named != built => Err(refuse(
+            "repository",
+            "names another repository or commit than the one the build runs on, the request's \
+             `repository` and `commit`: name those or leave [repository] out (ADR-112, D4)",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Every place a placeholder that needs `[data]` stands, as a path.
@@ -2692,11 +2776,13 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
 /// command's wall time or health wait above `max_command.wall_ms`, a
 /// code check's included (ADR-080, D7: `[checks]` loads, and the build's
 /// probe decides which checks the adoption keeps); no output or report
-/// bound above `max_command.output_bytes`. The prepare
+/// bound above `max_command.output_bytes`; no `[repository]` other than
+/// the policy's, when it has one (ADR-112, D4). The prepare
 /// egress and the artifacts are checked where they are read (ADR-058 D3,
 /// ADR-070 D2).
 fn agent_rules(config: &Config, policy: &LoadPolicy) -> Res<()> {
     let why = "for configurations an agent wrote (ADR-072, D2)";
+    same_repository(config, policy)?;
     for (n, c) in config.containers.iter().enumerate() {
         let named = CatalogueImage {
             image: c.image.clone(),
