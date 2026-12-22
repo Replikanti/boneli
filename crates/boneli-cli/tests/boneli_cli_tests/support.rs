@@ -168,8 +168,8 @@ pub fn stub_egress(scratch: &Scratch) -> PathBuf {
 }
 
 /// Held by each host test that runs the fixture replica's whole line
-/// (`boneli run`, and `boneli debug` twice): one at a time, so the stage
-/// times each prints are its own and not three runs' sharing the host's
+/// (`boneli run`, `boneli debug` twice and `boneli onboard`): one at a time, so the stage
+/// times each prints are its own and not four runs' sharing the host's
 /// cores, and so at most one line's pods are up at once.
 pub fn one_fixture_line() -> MutexGuard<'static, ()> {
     static LINE: Mutex<()> = Mutex::new(());

@@ -180,7 +180,8 @@ name: oci-acceptance
 # node:22 and postgres:17 into a store of its own (index and manifest of
 # each), 12 Docker Hub requests per architecture per run, read from the
 # tests' code as for the jest fixture, and runs one `npm ci` through
-# registry.npmjs.org. `boneli trust refresh` against both TUF
+# registry.npmjs.org; `boneli onboard` end to end on the fixture project
+# (ADR-112, D4). `boneli trust refresh` against both TUF
 # repositories (ADR-095, `trust::trust_refresh_live`) runs in the TUF step
 # instead, next to boneli-tuf's own refreshes, with the same requests per
 # architecture per run as those: 9 to tuf-repo-cdn.sigstore.dev and 15 to
@@ -386,8 +387,16 @@ jobs:
       # which the real fix gate must refuse): each pulls the two images into
       # a store of its own, prepares through the real egress, runs four
       # claude jobs on fake Messages APIs and the real gates' pods, and
-      # prints its stage times; 134 to 347 s each on the dev host. The three
-      # fixture runs hold one lock, so they run one after another.
+      # prints its stage times; 134 to 347 s each on the dev host. The four
+      # fixture runs, `boneli onboard` below among them, hold one lock, so
+      # they run one after another.
+      # ADR-112 D4: `boneli onboard` end to end on the fixture project with the
+      # pinned claude proposing the fixture's hand configuration on the fake
+      # API (`onboard::onboard_end_to_end_on_the_fake_api`), counted pods on
+      # the production tally, then a proposal naming another commit refused
+      # at the check, 60 to 95 s on the dev host. The live
+      # onboarding on the real API (`onboard::onboard_live_on_the_fixture`)
+      # is run by hand only, so it is skipped here.
       - name: Run the CLI and its egress adapter
         if: ${{ !cancelled() }}
         run: |
@@ -396,7 +405,7 @@ jobs:
             BONELI_EGRESS_BINARY=target/release/boneli-egress \
             BONELI_CLAUDE_CODE_BINARY="$BONELI_CLAUDE_CODE_BINARY" \
             cargo test -p boneli-cli -p boneli-egress-process -- --ignored --nocapture \
-              --skip trust::trust_refresh_live
+              --skip trust::trust_refresh_live --skip onboard::onboard_live_on_the_fixture
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times
       # and the targets' SHA-256 are printed. They need no host preparation.

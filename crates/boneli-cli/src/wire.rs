@@ -17,6 +17,9 @@
 //!   operator's configuration only.
 //! - The Claude Code adapter is built for each run, with the replica's
 //!   `[repository] url` as its repository.
+//!
+//! [`onboard`] wires `boneli onboard` the same way, plus the production
+//! tally and the onboarding policy (ADR-112).
 
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -226,6 +229,22 @@ pub fn inputs(files: &Files<'_>, platform: &str) -> Result<Inputs, Refused> {
     let ticket =
         ticket::load(files.ticket).map_err(|e| refused("ticket.error", files.ticket, e))?;
     let (replica, repo, commit, first) = replica_inputs(files.replica, platform)?;
+    let access = access(&claude)?;
+    Ok(Inputs {
+        config,
+        claude,
+        playbooks,
+        ticket,
+        replica,
+        repo,
+        commit,
+        first,
+        access,
+    })
+}
+
+/// The credential `[agent.claude_code] token_file` holds.
+pub fn access(claude: &ClaudeCode) -> Result<Access, Refused> {
     let token = read_secret_file(&claude.token_file, MIN_TOKEN_BYTES, MAX_TOKEN_BYTES)
         .map_err(|e| e.to_string())
         .and_then(|secret| {
@@ -239,17 +258,7 @@ pub fn inputs(files: &Files<'_>, platform: &str) -> Result<Inputs, Refused> {
                 vec![format!("agent.claude_code.token_file: {e}")],
             )
         })?;
-    Ok(Inputs {
-        config,
-        claude,
-        playbooks,
-        ticket,
-        replica,
-        repo,
-        commit,
-        first,
-        access: Access::Subscription(token),
-    })
+    Ok(Access::Subscription(token))
 }
 
 /// The replica's configuration, its repository, commit and first
@@ -761,6 +770,8 @@ pub fn exit_code(summary: &run::Summary, stored: Option<&boneli_domain::Evidence
         EXIT_FAILED
     }
 }
+
+pub mod onboard;
 
 #[cfg(test)]
 mod tests;

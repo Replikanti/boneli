@@ -9,7 +9,10 @@ use boneli_app::{
     ReplicaConfig, ReplicaError,
 };
 
-use crate::config::{Config, LoadPolicy, MAX_CONFIG_BYTES, ServerAuth, ServiceRun, load};
+use crate::config::{
+    Config, LoadPolicy, MAX_CONFIG_BYTES, Repository, RepositoryProblem, ServerAuth, ServiceRun,
+    load,
+};
 use crate::render::{adopt, render, suite_infos};
 use crate::template::Piece;
 
@@ -631,4 +634,126 @@ fn adopt_fails_closed_on_a_writer_fault() {
         );
     }
     assert!(adopt(&input, &values, &LoadPolicy::default()).is_ok());
+}
+
+const BUILT_URL: &str = "https://example.org/acme/app";
+const BUILT_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// The node fixture as an agent's, with `repository` as its
+/// `[repository]` table (none for `None`).
+fn fixture_naming(repository: Option<(&str, &str)>) -> ReplicaConfig {
+    let text = read("crates/boneli-acceptance/fixtures/replica-node/replica.toml");
+    match repository {
+        None => agent(&text),
+        Some((url, commit)) => agent(&format!(
+            "{text}\n[repository]\nurl = \"{url}\"\ncommit = \"{commit}\"\n"
+        )),
+    }
+}
+
+/// A build's policy (ADR-112, D4; review run 1 of #421): the adopted
+/// configuration names the repository and commit the build ran on, a
+/// configuration that names another is refused (an agent's at load, any
+/// at adoption), and the refusal names neither value.
+#[test]
+fn adopt_writes_the_builds_repository() {
+    let policy = acceptance_policy()
+        .for_repository(BUILT_URL, BUILT_COMMIT)
+        .expect("a pair the format holds");
+    let built = Some(Repository {
+        url: String::from(BUILT_URL),
+        commit: String::from(BUILT_COMMIT),
+    });
+    let keep = adoption(&[("node", 4)], &["registry.npmjs.org:443"]);
+    for named in [None, Some((BUILT_URL, BUILT_COMMIT))] {
+        let got = adopt(&fixture_naming(named), &keep, &policy).expect("adopted");
+        assert_eq!(got.origin, ImageOrigin::Agent);
+        assert_eq!(load(&got, &policy).expect("loads").repository, built);
+    }
+    let other_commit = "f".repeat(40);
+    let refused = [
+        ("https://example.org/acme/other", BUILT_COMMIT),
+        (BUILT_URL, other_commit.as_str()),
+        ("https://example.org/acme/app/", BUILT_COMMIT),
+    ];
+    for (url, commit) in refused {
+        let input = fixture_naming(Some((url, commit)));
+        for got in [
+            load(&input, &policy).map(|_| ()),
+            adopt(&input, &keep, &policy).map(|_| ()),
+        ] {
+            let Err(ReplicaError::Config { detail }) = got else {
+                panic!("{url} {commit}: {got:?}");
+            };
+            assert!(detail.starts_with("repository: "), "{detail}");
+            assert!(!detail.contains("example.org"), "{detail}");
+            assert!(
+                !detail.contains("ffff") && !detail.contains("0123"),
+                "{detail}"
+            );
+        }
+        // Without the build's repository the policy takes any.
+        assert!(load(&input, &acceptance_policy()).is_ok(), "{url} {commit}");
+    }
+    // An operator's configuration is not held to it at load, but its
+    // adoption is (`--replica` is checked before, by the command).
+    let cal = operator(&read("replicas/cal-diy.toml"));
+    let built_here = LoadPolicy::default()
+        .for_repository(BUILT_URL, BUILT_COMMIT)
+        .expect("a pair the format holds");
+    assert!(load(&cal, &built_here).is_ok());
+    let cal_keep = adoption(
+        &[("unit", 1), ("timezone", 1), ("integration", 1)],
+        &["binaries.prisma.sh:443"],
+    );
+    assert!(matches!(
+        adopt(&cal, &cal_keep, &built_here),
+        Err(ReplicaError::Config { detail }) if detail.starts_with("repository: ")
+    ));
+    let cal_policy = LoadPolicy::default()
+        .for_repository(
+            "https://github.com/calcom/cal.diy",
+            "ae027bb70e694e2d2c44569f398d6cbcee0389b1",
+        )
+        .expect("Cal.diy's pair");
+    let got = adopt(&cal, &cal_keep, &cal_policy).expect("the same repository");
+    assert_eq!(
+        load(&got, &cal_policy).expect("loads").repository,
+        load(&cal, &cal_policy).expect("loads").repository
+    );
+}
+
+/// A pair a `[repository]` cannot hold is no build's (review run 2 of
+/// #421): a commit of 64 digits, a URL with a byte outside visible ASCII
+/// and one over 2,048 bytes are refused, naming the half and no value, so
+/// an adoption never gives a configuration without the build's pair.
+#[test]
+fn a_pair_the_format_cannot_hold_is_refused() {
+    let long_url = format!("https://example.org/{}", "a".repeat(2_048));
+    let exact_url = format!("https://example.org/{}", "a".repeat(2_048 - 20));
+    assert_eq!(exact_url.len(), 2_048);
+    let sixty_four = "a".repeat(64);
+    for (url, commit, want) in [
+        (BUILT_URL, sixty_four.as_str(), RepositoryProblem::Commit),
+        (
+            "https://example.org/\u{17e}lu\u{165}",
+            BUILT_COMMIT,
+            RepositoryProblem::Url,
+        ),
+        (long_url.as_str(), BUILT_COMMIT, RepositoryProblem::Url),
+        (
+            "http://example.org/app",
+            BUILT_COMMIT,
+            RepositoryProblem::Url,
+        ),
+    ] {
+        assert_eq!(
+            acceptance_policy().for_repository(url, commit),
+            Err(want),
+            "{url} {commit}"
+        );
+        assert_eq!(Repository::new(url, commit), Err(want));
+        assert!(!want.to_string().contains("example.org"));
+    }
+    assert!(Repository::new(&exact_url, BUILT_COMMIT).is_ok());
 }

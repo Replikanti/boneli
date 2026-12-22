@@ -61,7 +61,7 @@ pub enum Stage {
     RootCause,
     /// `fix`.
     Fix,
-    /// `environment`, at most once; nothing in this version runs it.
+    /// `environment`, at most once; `boneli onboard` runs it (ADR-112, D4).
     Environment,
 }
 

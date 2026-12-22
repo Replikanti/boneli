@@ -86,20 +86,29 @@ pub(crate) fn git(cwd: &Path, args: &[&str]) -> String {
 /// The fixture, but its `replica.toml`, committed in a scratch
 /// repository; the commit.
 pub(crate) fn fixture_repository(dir: &Path) -> String {
-    fn copy(from: &Path, to: &Path) {
+    fixture_repository_without(dir, &["replica.toml"])
+}
+
+/// The fixture without the entries `skip` names at its top level,
+/// committed in a scratch repository; the commit.
+pub(crate) fn fixture_repository_without(dir: &Path, skip: &[&str]) -> String {
+    fn copy(from: &Path, to: &Path, skip: &[&str]) {
         fs::create_dir_all(to).expect("mkdir");
         for entry in fs::read_dir(from).expect("the fixture") {
             let entry = entry.expect("an entry");
             let path = entry.path();
             let name = entry.file_name();
+            if skip.iter().any(|s| name == *s) {
+                continue;
+            }
             if path.is_dir() {
-                copy(&path, &to.join(&name));
-            } else if name != "replica.toml" {
+                copy(&path, &to.join(&name), &[]);
+            } else {
                 fs::copy(&path, to.join(&name)).expect("copy");
             }
         }
     }
-    copy(&fixture_dir(), dir);
+    copy(&fixture_dir(), dir, skip);
     git(dir, &["init", "-q", "-b", "main"]);
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", "fixture"]);
@@ -369,9 +378,9 @@ impl Sessions for Three<'_> {
 }
 
 /// The git port with the fixture's URL taken as the scratch repository.
-struct Mapped<'a> {
-    inner: &'a dyn Git,
-    to: RepoUrl,
+pub(crate) struct Mapped<'a> {
+    pub(crate) inner: &'a dyn Git,
+    pub(crate) to: RepoUrl,
 }
 
 impl Git for Mapped<'_> {

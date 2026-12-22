@@ -11,6 +11,7 @@ mod cli;
 mod debug;
 mod fake_api;
 mod host;
+mod onboard;
 mod playbooks;
 mod run;
 mod support;

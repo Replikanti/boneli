@@ -211,7 +211,8 @@ One playbook for each of `triage`, `reproduction`, `root_cause` and `fix`;
 `environment` at most once. A missing stage, or one two files give, is
 refused, naming the stage and the files. The environment job's playbook
 takes the same format so that it needs no second one; this version loads
-and checks it and runs nothing with it (the job's command is #339).
+and checks it and runs nothing with it (the job's command is #339; since
+ADR-112 D4, `boneli onboard` runs it).
 
 ### D7. Only the id and the version leave memory
 

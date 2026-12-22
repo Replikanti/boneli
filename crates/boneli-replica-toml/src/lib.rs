@@ -48,7 +48,7 @@ pub mod server_start;
 pub mod template;
 pub mod verdict;
 
-pub use config::{Arch, Config, LoadPolicy, load};
+pub use config::{Arch, Config, LoadPolicy, Repository, RepositoryProblem, load};
 pub use pod::{
     AgentExtra, ArtifactFetch, DataAdapter, DataFactory, DataPlan, EGRESS_BROKER, Parts,
     PartsProblem, ReplicaPods, overlay_environment,
