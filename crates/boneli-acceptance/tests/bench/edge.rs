@@ -45,11 +45,11 @@ use crate::support::bench::record::{
 use boneli_workspace::{DEFAULT_MAX_NODES, Kind};
 
 use crate::support::bench::pod::{
-    AgentPod, FIXTURE_AGENT_POD, Footprint, INODE_XATTR_ALLOWANCE, Listed, Oversized, PROBE_FILES,
-    ROW_SCOPE_BYTES, RUNNER_COPIES, RUNNER_MARGIN, SNAPSHOT_MAX, TMPFS_INODE_UNIT,
-    agent_mount_points, agent_pod_limits, charges_base_pages, copy_in_nodes, inodes_with_xattrs,
-    listed_bounds, listed_bounds_under, listing_workspace, nodes_over_cap, pod_nodes,
-    snapshot_ceiling, snapshot_nodes, store_of,
+    AgentPod, COPIES_BESIDE_A_POD, FIXTURE_AGENT_POD, Footprint, INODE_XATTR_ALLOWANCE, Listed,
+    Oversized, POLICY_POD_MEMORY, PROBE_FILES, ROW_SCOPE_BYTES, RUNNER_COPIES, RUNNER_MARGIN,
+    SNAPSHOT_MAX, TMPFS_INODE_UNIT, agent_mount_points, agent_pod_limits, charges_base_pages,
+    copy_in_nodes, inodes_with_xattrs, listed_bounds, listed_bounds_under, listing_workspace,
+    nodes_over_cap, pod_nodes, snapshot_ceiling, snapshot_nodes, store_of,
 };
 use crate::support::bench::row::RowRun;
 use crate::support::bench::{
@@ -3598,6 +3598,7 @@ fn public_rows_size_under_their_policy() {
         assert_eq!(max.workspace_bytes, 6_442_450_944, "{id}");
         assert_eq!(max.workspace_inodes, 1_000_000, "{id}");
         assert_eq!(max.memory_bytes, 12_884_901_888, "{id}");
+        assert_eq!(max.memory_bytes, POLICY_POD_MEMORY, "{id}");
     }
 }
 
@@ -3607,10 +3608,24 @@ fn public_rows_size_under_their_policy() {
 /// wrap.
 #[test]
 fn agent_pod_ceiling() {
-    // The row's scope holds the runner's five copies and the margin.
+    // The row's scope holds a builder pod at the policy's maximum beside
+    // the two copies that stay while it runs, and the runner's five
+    // copies of a Prepare create, each with the margin; the first binds.
     assert_eq!(RUNNER_COPIES, 5);
-    assert_eq!(SNAPSHOT_MAX, 3 << 30);
+    assert_eq!(COPIES_BESIDE_A_POD, 2);
+    assert_eq!(SNAPSHOT_MAX, 1_610_612_736);
+    const {
+        assert!(
+            POLICY_POD_MEMORY + COPIES_BESIDE_A_POD * SNAPSHOT_MAX + RUNNER_MARGIN
+                <= ROW_SCOPE_BYTES
+        )
+    };
     const { assert!(RUNNER_COPIES * SNAPSHOT_MAX + RUNNER_MARGIN <= ROW_SCOPE_BYTES) };
+    assert_eq!(
+        POLICY_POD_MEMORY + COPIES_BESIDE_A_POD * SNAPSHOT_MAX + RUNNER_MARGIN,
+        ROW_SCOPE_BYTES,
+        "the builder pod's bound is the one that binds"
+    );
     let max = row_policy(RowId::Drawn(1)).max_pod();
     let at = Footprint {
         charge: SNAPSHOT_MAX,

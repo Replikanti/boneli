@@ -655,38 +655,47 @@ settings.
   its own snapshot, the decoded copy, the pages), the sizing two
   (`Git::snapshot` holds `cat-file`'s output and the blobs, then the
   workspace and its encoding; measured at review run 2: a
-  1,074,622,377-byte snapshot grew the peak RSS 2.0 times). With 1 GiB
-  left to the runner the ceiling is `SNAPSHOT_MAX` = (16 GiB − 1 GiB) / 5
-  = 3 GiB (3,221,225,472 bytes): a row at it peaks at 15 GiB at a
-  Prepare create. The margin is an assumption with a measured floor:
-  the scripted fixture row (`bench_row_scripted`, dev host, 2026-12-22,
-  snapshot 49,152 bytes, so the copies are nil) peaked at 37,816 kB of
-  resident memory in the test process and 593,043,456 bytes of
-  `memory.peak` in its cgroup, the egress proxy and the page cache it
-  wrote included; the paid row also seals claude's binary before the
-  build, which this does not measure. The 5 GiB of review run 2 would
-  have needed 26 GiB, the 6 GiB of the first sizing 31 GiB.
-  What the ceiling does not bound is a pod's own memory beside the
-  copies that stay while it runs: the cached base and its workspace's
-  pages, two copies. A configuration pod may ask the policy's 12 GiB,
-  so 12 GiB + 2 S + 1 GiB passes the scope once S is over 1.5 GiB; at
-  the ceiling, a pod beside the copies has 9 GiB. The public rows'
-  snapshots leave a pod 14.3 GiB (Cal.diy) and 14.7 GiB (Documenso).
-  A drawn row whose snapshot is over 1.5 GiB and whose configuration
-  uses more than 15 GiB − 2 S can be ended by the scope's OOM killer
-  (known limit; the copies are product code, `Session::base` and the
-  spec's clone, out of this benchmark's scope). The agent's own pod
-  asks 4 GiB + the charge, under the 12 GiB the policy allows (at the
-  ceiling 7 GiB). The row policy's maxima (`max_pod()`, equal in
+  1,074,622,377-byte snapshot grew the peak RSS 2.0 times). Two of the
+  copies stay while a pod of the build runs: the cached base and the
+  pages `copy_in` wrote into that pod's tmpfs (`COPIES_BESIDE_A_POD`).
+  A configuration pod may ask the row policy's pod maximum of 12 GiB of
+  memory (`POLICY_POD_MEMORY`), so with 1 GiB left to the runner the
+  ceiling is the smaller of two bounds of the scope:
+  1. a builder pod at the maximum beside its two copies,
+     (16 GiB − 1 GiB − 12 GiB) / 2 = 1.5 GiB;
+  2. the five copies of a Prepare create, (16 GiB − 1 GiB) / 5 = 3 GiB.
+  The first binds: `SNAPSHOT_MAX` = 1.5 GiB (1,610,612,736 bytes). A
+  row at it peaks at exactly 16 GiB with a 12 GiB configuration pod
+  running, and at 8.5 GiB at a Prepare create; an agent job (its pod
+  asks 4 GiB + the charge, 5.5 GiB at the ceiling, beside four copies)
+  peaks at 12.5 GiB. `agent_pod_ceiling` checks both bounds at compile
+  time and pins the policy's maximum to `POLICY_POD_MEMORY`. The margin
+  is an assumption with a measured floor: the scripted fixture row
+  (`bench_row_scripted`, dev host, 2026-12-22, snapshot 49,152 bytes, so
+  the copies are nil) peaked at 37,816 kB of resident memory in the test
+  process and 593,043,456 bytes of `memory.peak` in its cgroup, the
+  egress proxy and the page cache it wrote included; the paid row also
+  seals claude's binary before the build, which this does not measure.
+  The ceiling is this low because of copies the product keeps:
+  removing the cached base (`Session::base`, held for the whole build)
+  and the Prepare spec's clone in product code would leave only the
+  pages beside a pod and three copies at a create, which would raise
+  the ceiling to 3 GiB (16 GiB − 1 GiB − 12 GiB over one copy). That is
+  product work outside this benchmark, whose rows take the ceiling the
+  product has today. The 3 GiB of review run 3 would have needed
+  19 GiB with a 12 GiB configuration pod, the 5 GiB of review run 2
+  26 GiB at a create, the 6 GiB of the first sizing 31 GiB.
+  The row policy's maxima (`max_pod()`, equal in
   `acceptance_policy()` and `bench_policy()`: 6,442,450,944 bytes of
   workspace, 1,000,000 inodes and 12,884,901,888 bytes of memory) stay a
-  second check, so the agent's pod never asks the host for more than a
-  `Verify` pod of the row may. None of them can bind first: at the
-  snapshot ceiling the workspace is 3 GiB + 64 MiB and the memory
-  7 GiB, and a snapshot under the node cap asks at most 10,000 + 2 ×
-  200,000 = 410,000 inodes. A snapshot over the ceiling or the cap is
-  not shrunk to fit: the row is `too-large` (D7). The public rows sit
-  at 11.2 % (Cal.diy, 359,591,936 bytes of charge) and 5.0 % of it.
+  second check on the agent's own pod, so it never asks the host for
+  more than a `Verify` pod of the row may. None of them can bind first:
+  at the snapshot ceiling the workspace is 1.5 GiB + 64 MiB and the
+  memory 5.5 GiB, and a snapshot under the node cap asks at most
+  10,000 + 2 × 200,000 = 410,000 inodes. A snapshot over the ceiling or the
+  cap is not shrunk to fit: the row is `too-large` (D7). The public rows
+  sit at 22.3 % (Cal.diy, 359,591,936 bytes of charge) and 9.9 %
+  (Documenso, 159,956,992) of it.
 - **Huge pages.** The charge assumes base pages, and the adapter mounts
   the workspace tmpfs without `huge=`. A host whose shmem huge pages are
   forced on every tmpfs (`shmem_enabled` `force`) or whose tmpfs mounts
@@ -1312,7 +1321,7 @@ JSON goes through `boneli-json`.
   limit after the job's first answered turn is `agent-job.other`, not
   void, since only the job's text could tell (D7).
 - **Negative:** a drawn repository whose snapshot passes the ceiling
-  (3 GiB of files and pack in tmpfs pages, or encoded) is `too-large`
+  (1.5 GiB of files and pack in tmpfs pages, or encoded) is `too-large`
   and can never be green on this harness, though the product might
   onboard it with a larger pod or a runner with more memory; the class
   counts it, so the headline does not hide it. The listing's bounds sit

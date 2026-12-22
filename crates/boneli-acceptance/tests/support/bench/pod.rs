@@ -86,10 +86,30 @@ pub const RUNNER_MARGIN: u64 = 1 << 30;
 /// cached base holds four; sizing alone two.
 pub const RUNNER_COPIES: u64 = 5;
 
-/// The largest snapshot a row takes, in encoded bytes and in tmpfs pages:
-/// (16 GiB − 1 GiB) / 5 = 3 GiB, so [`RUNNER_COPIES`] copies and the
-/// margin fit the row's scope.
-pub const SNAPSHOT_MAX: u64 = (ROW_SCOPE_BYTES - RUNNER_MARGIN) / RUNNER_COPIES;
+/// The most memory a pod of a row may ask: the row policy's pod maximum
+/// (`max_pod()`, equal in `acceptance_policy()` and `bench_policy()`),
+/// which a configuration pod of the env builder may take.
+pub const POLICY_POD_MEMORY: u64 = 12 << 30;
+
+/// The copies of the snapshot the runner still holds while a builder pod
+/// runs: the build's cached base and the pages `copy_in` wrote into that
+/// pod's tmpfs, which the runner's cgroup is charged for.
+pub const COPIES_BESIDE_A_POD: u64 = 2;
+
+/// The largest snapshot a row takes, in encoded bytes and in tmpfs pages,
+/// the smaller of two bounds of the row's scope: a builder pod at the
+/// policy's maximum beside [`COPIES_BESIDE_A_POD`] copies, (16 GiB − 1 GiB
+/// − 12 GiB) / 2 = 1.5 GiB, and the [`RUNNER_COPIES`] copies of a Prepare
+/// create, (16 GiB − 1 GiB) / 5 = 3 GiB. The first binds.
+pub const SNAPSHOT_MAX: u64 = {
+    let beside_a_pod = (ROW_SCOPE_BYTES - RUNNER_MARGIN - POLICY_POD_MEMORY) / COPIES_BESIDE_A_POD;
+    let at_a_create = (ROW_SCOPE_BYTES - RUNNER_MARGIN) / RUNNER_COPIES;
+    if beside_a_pod < at_a_create {
+        beside_a_pod
+    } else {
+        at_a_create
+    }
+};
 
 /// What tmpfs charges per inode against `nr_inodes`: `nr_inodes` is
 /// turned into `nr_inodes` × 1,024 bytes of inode space (the kernel's
