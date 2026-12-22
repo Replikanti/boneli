@@ -638,63 +638,73 @@ settings.
   the operator runs rows on a laptop, so the scope is not raised), and
   its pods are cgroups inside it. The runner holds copies of the
   snapshot, S bytes (the larger of its encoded size and its tmpfs
-  charge), and the most it holds at once is five, at a trial's Prepare
-  create (`RUNNER_COPIES`, read in the code at review run 3):
-  1. the build's cached base, `Session::base` in `build_environment`,
-     fetched once and kept for the whole build;
-  2. the trial's workspace, the base or its copy with the counted cases;
-  3. the Prepare spec's `workspace.clone()` in `boneli-replica-toml`'s
-     `prepare`, alive through the create (its `open` makes the same
-     clone);
-  4. `Sandbox::create`'s decoded copy (`Workspace::decode` copies every
+  charge), and the most it holds at once is six, at the create of a
+  pod that a function of `build_environment` opens from a workspace it
+  took from the cached base (`RUNNER_COPIES`; counted at review run 3
+  and, for the sixth, at QA of the head after it):
+  1. the build's cached base, `Session::base`, fetched once and kept for
+     the whole build;
+  2. the `workspace` that `pod_run`'s counted branch, `plants` and
+     `probe` take from it with `let (base, workspace) = self.base(..)`,
+     a clone bound to the end of the function (the counted run shadows
+     the name with the extended snapshot, which does not drop it);
+  3. the workspace the pod opens from, the extended snapshot or a clone
+     of it (`WorkspaceBytes::new(workspace.clone())`);
+  4. the spec's `workspace.clone()` in `boneli-replica-toml`'s `prepare`
+     and `open`, alive through the create;
+  5. `Sandbox::create`'s decoded copy (`Workspace::decode` copies every
      blob);
-  5. the pages `copy_in` writes into the pod's tmpfs, from the runner
+  6. the pages `copy_in` writes into the pod's tmpfs, from the runner
      process through `/proc/self/fd`, so they are charged to the
      runner's cgroup in the scope, not to the pod.
-  An environment job after the first trial holds four (the cached base,
-  its own snapshot, the decoded copy, the pages), the sizing two
+  A trial's Prepare create holds five (no second clone of the base), an
+  environment job after the first trial four (the cached base, its own
+  snapshot, the decoded copy, the pages), the sizing two
   (`Git::snapshot` holds `cat-file`'s output and the blobs, then the
   workspace and its encoding; measured at review run 2: a
-  1,074,622,377-byte snapshot grew the peak RSS 2.0 times). Two of the
-  copies stay while a pod of the build runs: the cached base and the
-  pages `copy_in` wrote into that pod's tmpfs (`COPIES_BESIDE_A_POD`).
-  A configuration pod may ask the row policy's pod maximum of 12 GiB of
+  1,074,622,377-byte snapshot grew the peak RSS 2.0 times). Three of the
+  copies stay while a pod of the build runs: the cached base, the
+  function's clone and the pages `copy_in` wrote into that pod's tmpfs
+  (`COPIES_BESIDE_A_POD`; `pod_run`'s non-counted branch moves its clone
+  into the open and holds two, the bound is the largest). A
+  configuration pod may ask the row policy's pod maximum of 12 GiB of
   memory (`POLICY_POD_MEMORY`), so with 1 GiB left to the runner the
   ceiling is the smaller of two bounds of the scope:
-  1. a builder pod at the maximum beside its two copies,
-     (16 GiB − 1 GiB − 12 GiB) / 2 = 1.5 GiB;
-  2. the five copies of a Prepare create, (16 GiB − 1 GiB) / 5 = 3 GiB.
-  The first binds: `SNAPSHOT_MAX` = 1.5 GiB (1,610,612,736 bytes). A
+  1. a builder pod at the maximum beside its three copies,
+     (16 GiB − 1 GiB − 12 GiB) / 3 = 1 GiB;
+  2. the six copies of a create, (16 GiB − 1 GiB) / 6 = 2.5 GiB.
+  The first binds: `SNAPSHOT_MAX` = 1 GiB (1,073,741,824 bytes). A
   row at it peaks at exactly 16 GiB with a 12 GiB configuration pod
-  running, and at 8.5 GiB at a Prepare create; an agent job (its pod
-  asks 4 GiB + the charge, 5.5 GiB at the ceiling, beside four copies)
-  peaks at 12.5 GiB. `agent_pod_ceiling` checks both bounds at compile
-  time and pins the policy's maximum to `POLICY_POD_MEMORY`. The margin
-  is an assumption with a measured floor: the scripted fixture row
-  (`bench_row_scripted`, dev host, 2026-12-22, snapshot 49,152 bytes, so
-  the copies are nil) peaked at 37,816 kB of resident memory in the test
-  process and 593,043,456 bytes of `memory.peak` in its cgroup, the
-  egress proxy and the page cache it wrote included; the paid row also
-  seals claude's binary before the build, which this does not measure.
+  running, and at 7 GiB at a create; an agent job (its pod asks 4 GiB +
+  the charge, 5 GiB at the ceiling, beside four copies) peaks at 10 GiB.
+  `agent_pod_ceiling` checks both bounds at compile time and pins the
+  policy's maximum to `POLICY_POD_MEMORY`. The margin is an assumption
+  with a measured floor: the scripted fixture row (`bench_row_scripted`,
+  dev host, 2026-12-22, snapshot 49,152 bytes, so the copies are nil)
+  peaked at 37,816 kB of resident memory in the test process and
+  593,043,456 bytes of `memory.peak` in its cgroup, the egress proxy and
+  the page cache it wrote included; the paid row also seals claude's
+  binary before the build, which this does not measure.
   The ceiling is this low because of copies the product keeps:
-  removing the cached base (`Session::base`, held for the whole build)
-  and the Prepare spec's clone in product code would leave only the
-  pages beside a pod and three copies at a create, which would raise
-  the ceiling to 3 GiB (16 GiB − 1 GiB − 12 GiB over one copy). That is
-  product work outside this benchmark, whose rows take the ceiling the
-  product has today. The 3 GiB of review run 3 would have needed
-  19 GiB with a 12 GiB configuration pod, the 5 GiB of review run 2
-  26 GiB at a create, the 6 GiB of the first sizing 31 GiB.
+  removing the cached base (`Session::base`, held for the whole build),
+  the Prepare and `open` spec clones and the functions' unused clone in
+  product code would leave only the pages beside a pod and three copies
+  at a create, which would raise the ceiling to 3 GiB (16 GiB − 1 GiB −
+  12 GiB over one copy). That is product work outside this benchmark,
+  whose rows take the ceiling the product has today. The 1.5 GiB of
+  the head before QA would have needed 17.5 GiB beside a 12 GiB
+  configuration pod, the 3 GiB of review run 3 19 GiB, the 5 GiB of
+  review run 2 26 GiB at a create, the 6 GiB of the first sizing 31 GiB.
   The row policy's maxima (`max_pod()`, equal in
   `acceptance_policy()` and `bench_policy()`: 6,442,450,944 bytes of
   workspace, 1,000,000 inodes and 12,884,901,888 bytes of memory) stay a
   second check on the agent's own pod, so it never asks the host for
   more than a `Verify` pod of the row may. None of them can bind first:
-  at the snapshot ceiling the workspace is 1.5 GiB + 64 MiB and the
-  memory 5.5 GiB, and a snapshot under the node cap asks at most
+  at the snapshot ceiling the workspace is 1 GiB + 64 MiB and the
+  memory 5 GiB, and a snapshot under the node cap asks at most
   10,000 + 2 × 200,000 = 410,000 inodes. A snapshot over the ceiling or the
   cap is not shrunk to fit: the row is `too-large` (D7). The public rows
-  sit at 22.3 % (Cal.diy, 359,591,936 bytes of charge) and 9.9 %
+  sit at 33.5 % (Cal.diy, 359,591,936 bytes of charge) and 14.9 %
   (Documenso, 159,956,992) of it.
 - **Huge pages.** The charge assumes base pages, and the adapter mounts
   the workspace tmpfs without `huge=`. A host whose shmem huge pages are
@@ -1321,7 +1331,7 @@ JSON goes through `boneli-json`.
   limit after the job's first answered turn is `agent-job.other`, not
   void, since only the job's text could tell (D7).
 - **Negative:** a drawn repository whose snapshot passes the ceiling
-  (1.5 GiB of files and pack in tmpfs pages, or encoded) is `too-large`
+  (1 GiB of files and pack in tmpfs pages, or encoded) is `too-large`
   and can never be green on this harness, though the product might
   onboard it with a larger pod or a runner with more memory; the class
   counts it, so the headline does not hide it. The listing's bounds sit

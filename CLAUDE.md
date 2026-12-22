@@ -1228,9 +1228,8 @@ its commit's snapshot (ADR-078 D6: the fixture's pod plus the snapshot's
 tmpfs charge and twice its inodes, room for the security xattrs tmpfs
 charges against `nr_inodes`, under the row policy's pod maxima; over
 them, over the workspace's node cap as the pod's copy-in counts it, or
-over a snapshot of 1.5 GiB, which the row's 16 GiB scope holds twice
-beside a 12 GiB configuration pod and five times at a trial's Prepare
-create, and which the listing's blob sizes and
+over a snapshot of 1 GiB, which the row's 16 GiB scope holds three times
+beside a 12 GiB configuration pod and six times at a pod's create, and which the listing's blob sizes and
 pack bound before any snapshot (no pack once the blobs alone pass it),
 the row is `too-large`; a host whose
 workspace tmpfs takes more than base pages is `void.host`, probed first),

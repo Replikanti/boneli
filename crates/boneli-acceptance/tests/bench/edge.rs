@@ -3609,11 +3609,11 @@ fn public_rows_size_under_their_policy() {
 #[test]
 fn agent_pod_ceiling() {
     // The row's scope holds a builder pod at the policy's maximum beside
-    // the two copies that stay while it runs, and the runner's five
-    // copies of a Prepare create, each with the margin; the first binds.
-    assert_eq!(RUNNER_COPIES, 5);
-    assert_eq!(COPIES_BESIDE_A_POD, 2);
-    assert_eq!(SNAPSHOT_MAX, 1_610_612_736);
+    // the three copies that stay while it runs, and the runner's six
+    // copies of a create, each with the margin; the first binds.
+    assert_eq!(RUNNER_COPIES, 6);
+    assert_eq!(COPIES_BESIDE_A_POD, 3);
+    assert_eq!(SNAPSHOT_MAX, 1_073_741_824);
     const {
         assert!(
             POLICY_POD_MEMORY + COPIES_BESIDE_A_POD * SNAPSHOT_MAX + RUNNER_MARGIN

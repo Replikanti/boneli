@@ -4378,11 +4378,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   snapshot counts them (entries, implied directories, the generated
   `.git`), is the new class `too-large`, counted and not void, and no
   build runs. The node count includes the pod's `.boneli-claude-code`
-  mount point, as the copy-in counts it. The snapshot ceiling is 1.5 GiB,
+  mount point, as the copy-in counts it. The snapshot ceiling is 1 GiB,
   derived from the row's 16 GiB scope, which must hold a configuration
-  pod at the policy's 12 GiB beside the two copies of the snapshot the
-  runner keeps while it runs, and the five copies of a trial's Prepare
-  create; the listing's
+  pod at the policy's 12 GiB beside the three copies of the snapshot the
+  runner keeps while it runs, and the six copies of a pod's create; the listing's
   blob sizes and the commit's pack bound the snapshot before it is
   taken, so a commit over it is never held, and no pack is written for
   one whose blobs alone pass it. A host whose workspace tmpfs takes more than base

@@ -76,15 +76,19 @@ pub const ROW_SCOPE_BYTES: u64 = 16 << 30;
 pub const RUNNER_MARGIN: u64 = 1 << 30;
 
 /// The most copies of the snapshot the runner holds at once in a row's
-/// scope: at a trial's Prepare create, the build's cached base
-/// (`build_environment`'s `Session::base`, kept for the whole build), the
-/// trial's workspace (the base or its extended copy), the Prepare spec's
-/// clone (`boneli-replica-toml`'s `prepare`, alive through the create),
-/// `Sandbox::create`'s decoded copy and the pages `copy_in` writes into
-/// the pod's tmpfs from the runner, which the runner's cgroup is charged
-/// for. A replica pod's `open` holds the same; an agent job beside the
-/// cached base holds four; sizing alone two.
-pub const RUNNER_COPIES: u64 = 5;
+/// scope: at a pod's create from `pod_run`'s counted branch or the plant
+/// and guard pods, the build's cached base (`build_environment`'s
+/// `Session::base`, kept for the whole build), the `workspace` the
+/// function took from it (a clone that stays bound to the end of the
+/// function, also where a counted run shadows it with the extended
+/// snapshot), the workspace the pod opens from (the extended snapshot or
+/// a clone), the spec's clone (`boneli-replica-toml`'s `prepare` and
+/// `open`, alive through the create), `Sandbox::create`'s decoded copy
+/// and the pages `copy_in` writes into the pod's tmpfs from the runner,
+/// which the runner's cgroup is charged for. A trial's Prepare create
+/// holds five of them (no shadowed clone); an agent job beside the cached
+/// base holds four; sizing alone two.
+pub const RUNNER_COPIES: u64 = 6;
 
 /// The most memory a pod of a row may ask: the row policy's pod maximum
 /// (`max_pod()`, equal in `acceptance_policy()` and `bench_policy()`),
@@ -92,15 +96,17 @@ pub const RUNNER_COPIES: u64 = 5;
 pub const POLICY_POD_MEMORY: u64 = 12 << 30;
 
 /// The copies of the snapshot the runner still holds while a builder pod
-/// runs: the build's cached base and the pages `copy_in` wrote into that
-/// pod's tmpfs, which the runner's cgroup is charged for.
-pub const COPIES_BESIDE_A_POD: u64 = 2;
+/// runs: the build's cached base, the `workspace` its function keeps
+/// bound to the end (`pod_run`'s counted branch, `plants`, `probe`) and
+/// the pages `copy_in` wrote into that pod's tmpfs, which the runner's
+/// cgroup is charged for.
+pub const COPIES_BESIDE_A_POD: u64 = 3;
 
 /// The largest snapshot a row takes, in encoded bytes and in tmpfs pages,
 /// the smaller of two bounds of the row's scope: a builder pod at the
 /// policy's maximum beside [`COPIES_BESIDE_A_POD`] copies, (16 GiB − 1 GiB
-/// − 12 GiB) / 2 = 1.5 GiB, and the [`RUNNER_COPIES`] copies of a Prepare
-/// create, (16 GiB − 1 GiB) / 5 = 3 GiB. The first binds.
+/// − 12 GiB) / 3 = 1 GiB, and the [`RUNNER_COPIES`] copies of a create,
+/// (16 GiB − 1 GiB) / 6 = 2.5 GiB. The first binds.
 pub const SNAPSHOT_MAX: u64 = {
     let beside_a_pod = (ROW_SCOPE_BYTES - RUNNER_MARGIN - POLICY_POD_MEMORY) / COPIES_BESIDE_A_POD;
     let at_a_create = (ROW_SCOPE_BYTES - RUNNER_MARGIN) / RUNNER_COPIES;
