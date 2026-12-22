@@ -3371,16 +3371,16 @@
    "title": "Flaky host-load test: witness_records_units_and_stops_on_drop needs 10 units in 1 s",
    "epic": null,
    "order": 132,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "3c5926bd",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-16T18:06:47+00:00",
+   "note": "",
+   "updated_at": "2026-12-22T16:15:39+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [],
@@ -4406,14 +4406,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T03:41:53+00:00",
-   "issue": 339,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "006c63bc",
-   "note": "PR 2 #419 merged 49f07bb; PR 3 (boneli onboard, closes) next"
-  },
-  {
    "at": "2026-12-22T04:35:13+00:00",
    "issue": 403,
    "from": "plan-review",
@@ -4804,6 +4796,14 @@
    "to": "stopped",
    "by": "6a2379c6",
    "note": "scout RESCOPE: LARGE, two sub-cases (links in sealed dependency layers; links the open adds); operator decides: one issue with the planner choosing the PR split, or two issues"
+  },
+  {
+   "at": "2026-12-22T16:15:39+00:00",
+   "issue": 326,
+   "from": "ready",
+   "to": "claimed",
+   "by": "3c5926bd",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T16:15:31+00:00",
+ "updated_at": "2026-12-22T16:15:39+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
