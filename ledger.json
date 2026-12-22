@@ -4309,7 +4309,7 @@
    "title": "Case repository rule: refuse single files shared with this repository outside objects/",
    "epic": null,
    "order": 170,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "dfb0dc65",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4318,7 +4318,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-22T09:37:06+00:00",
+   "updated_at": "2026-12-22T09:47:49+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -4380,14 +4380,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-21T10:20:26+00:00",
-   "issue": 409,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "a9e0ed52",
-   "note": null
-  },
   {
    "at": "2026-12-21T10:21:24+00:00",
    "issue": 407,
@@ -4779,6 +4771,14 @@
    "to": "plan-review",
    "by": "75e0ffa0",
    "note": null
+  },
+  {
+   "at": "2026-12-22T09:47:49+00:00",
+   "issue": 418,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "dfb0dc65",
+   "note": null
   }
  ],
  "open": [
@@ -4814,7 +4814,7 @@
   424
  ],
  "xopen": [],
- "updated_at": "2026-12-22T09:45:26+00:00",
+ "updated_at": "2026-12-22T09:47:49+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
