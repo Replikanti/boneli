@@ -784,4 +784,85 @@ mod tests {
         assert_eq!(judge_guess(&owned_paths(&["a.js"]), &[], None), Ok(false));
         assert_eq!(judge_guess(&[], &[], None), Err(GuessRefusal::NoPaths));
     }
+
+    // QA round 3: pins for forms the round-2 tests left unchecked.
+    #[test]
+    fn qa_diff_urls_and_names_beyond_the_listed_forms() {
+        // Either side of a `diff --git` line, cut at its first space.
+        assert_eq!(
+            judge_in("diff --git a/lib/sum.js b/lib/other.js", "owner/repo"),
+            Ok(true)
+        );
+        assert_eq!(
+            judge_in("diff --git a/lib/sum.js b/lib/other file.js", "owner/repo"),
+            Ok(true)
+        );
+        // A fragment that is no line reference is left out of a URL path.
+        assert_eq!(
+            judge_in(
+                "https://github.com/owner/repo/blob/main/lib/sum.js#readme",
+                "owner/repo"
+            ),
+            Ok(true)
+        );
+        // GitLab's first `/-/` ends the project, a later one is in the path.
+        assert_eq!(
+            judge(
+                &["gitlab.com/group/repo/-/blob/main/lib/-/sum.js"],
+                &["lib/-/sum.js"]
+            ),
+            Ok(true)
+        );
+        // A URL that runs out of components names no path, a bare ref
+        // being no file; `/-/` straight after the host has no project.
+        for guess in [
+            "github.com/owner/repo/blob/main",
+            "raw.githubusercontent.com/owner/repo/main",
+        ] {
+            assert_eq!(judge(&[guess], &["main"]), Ok(false), "{guess}");
+        }
+        assert_eq!(
+            judge_in("gitlab.com/-/blob/main/lib/sum.js", "owner/repo"),
+            Ok(false)
+        );
+        // The upstream name is a whole leading component, at the start.
+        assert_eq!(judge_in("owner/repolib/sum.js", "owner/repo"), Ok(false));
+        assert_eq!(
+            judge_guess(&owned_paths(&["xyz/a/b"]), &truth(&["a/b"]), Some("a/b")),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn qa_recorded_paths_keep_the_name_of_a_refused_hit() {
+        // Refused for its length, still naming the truth once its
+        // trailing dots are left out (the dots are path characters, so
+        // holding the path does not name it), and with the upstream
+        // through its prefix.
+        let dots = ".".repeat(MAX_GUESSED_PATH_BYTES);
+        let plain = alloc::format!("lib/sum.js{dots}");
+        let named = alloc::format!("owner/repo/lib/sum.js{dots}");
+        let keep = |guess: &str, upstream: Option<&str>| {
+            recorded_paths(&owned_paths(&[guess]), &truth(&["lib/sum.js"]), upstream)
+        };
+        assert_eq!(keep(&plain, None), ["lib/sum.js"]);
+        assert_eq!(keep(&named, Some("owner/repo")), ["lib/sum.js"]);
+        assert_eq!(keep(&named, None), Vec::<String>::new());
+    }
+
+    #[test]
+    fn qa_recorded_paths_name_the_first_truth_path_it_holds() {
+        // Two truth paths in a refused path: the first in path order. One
+        // of them: that one, whatever its place in the truth.
+        let keep = |guess: &str| {
+            recorded_paths(
+                &owned_paths(&[guess]),
+                &truth(&["lib/b.js", "lib/a.js", "lib/b.js"]),
+                None,
+            )
+        };
+        assert_eq!(keep(" lib/b.js lib/a.js"), ["lib/a.js"]);
+        assert_eq!(keep(" lib/b.js"), ["lib/b.js"]);
+        assert_eq!(keep(" lib/a.js"), ["lib/a.js"]);
+    }
 }

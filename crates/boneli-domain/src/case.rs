@@ -1061,5 +1061,13 @@ mod tests {
                 problem: CitationProblem::EmptyComponent
             })
         );
+        // Several paths that fail: the first is reported.
+        assert_eq!(
+            Probe::new("model-x", day, paths(&["a//b", "//etc/x"]), false),
+            Err(CaseError::ProbePath {
+                index: 0,
+                problem: CitationProblem::EmptyComponent
+            })
+        );
     }
 }
