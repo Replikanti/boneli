@@ -159,6 +159,22 @@ pub(super) fn cal_diy() {
                 replaced: &[],
                 evidence: None,
             }),
+            // The versions Cal.diy's lockfile resolves (#396), each where
+            // the install may have put it: the driver's listing of the
+            // first run says which of these are there.
+            execa: &[
+                ("node_modules/execa", "5.1.1"),
+                (
+                    "node_modules/jest-changed-files/node_modules/execa",
+                    "5.1.1",
+                ),
+                ("node_modules/lint-staged/node_modules/execa", "5.1.1"),
+                ("node_modules/execa", "8.0.1"),
+                ("node_modules/clipboardy/node_modules/execa", "8.0.1"),
+                ("node_modules/@trigger.dev/core/node_modules/execa", "8.0.1"),
+                ("node_modules/execa", "9.3.0"),
+                ("packages/ui/node_modules/execa", "9.3.0"),
+            ],
             gates: None,
             // Every run loads the configuration.
         },
