@@ -86,6 +86,8 @@ pub enum CaseCall {
     WriteBuilt,
     /// `CaseRigs::check`.
     RigCheck,
+    /// `CaseRigs::check_inputs`.
+    CheckInputs,
     /// `CaseRigs::open`.
     RigOpen,
     /// `CaseRig::close`.
@@ -200,7 +202,10 @@ impl CaseCall {
                 CaseFaultKind::Rig(FaultOrigin::Host),
                 CaseFaultKind::Rig(FaultOrigin::Workload),
             ],
-            CaseCall::CheckReproduction | CaseCall::VerifyCitations | CaseCall::VerifyFix => vec![
+            CaseCall::CheckInputs
+            | CaseCall::CheckReproduction
+            | CaseCall::VerifyCitations
+            | CaseCall::VerifyFix => vec![
                 CaseFaultKind::Fails(None),
                 CaseFaultKind::Fails(Some(FaultOrigin::Workload)),
                 CaseFaultKind::Fails(Some(FaultOrigin::Host)),
@@ -672,6 +677,23 @@ impl CaseRigs for Rigs<'_> {
         }
     }
 
+    /// The verifier's pod-less rules on `B0`: the scenario's fault, else
+    /// a pass (the scenarios' cases are sound by those rules).
+    fn check_inputs(
+        &self,
+        _view: &CaseView,
+        _git: &dyn Git,
+        _base: &CheckoutId,
+        _test: &[u8],
+        _fix: &[u8],
+    ) -> Result<(), JobFailure> {
+        match self.recorder.record(CaseCall::CheckInputs) {
+            Some(CaseFaultKind::Fails(origin)) => Err(injected_failure(origin)),
+            Some(_) => Err(injected_failure(None)),
+            None => Ok(()),
+        }
+    }
+
     fn open(
         &self,
         view: &CaseView,
@@ -1033,6 +1055,20 @@ pub fn every_build_case_error() -> Vec<BuildCaseError> {
             }
             BuildCaseError::Git { .. } => None,
             BuildCaseError::Rig { .. } => {
+                // The pod-less rules before the pushes (#403): an origin
+                // of each kind, and none.
+                for origin in [FaultOrigin::Workload, FaultOrigin::Host] {
+                    all.push(BuildCaseError::Verifier {
+                        call: VerifierCall::Inputs,
+                        failure: Withheld::new(
+                            JobFailure::new(&hidden_detail, "", 0).with_origin(origin),
+                        ),
+                    });
+                }
+                all.push(BuildCaseError::Verifier {
+                    call: VerifierCall::Inputs,
+                    failure: Withheld::new(JobFailure::new(&hidden_detail, "", 0)),
+                });
                 for origin in [FaultOrigin::Workload, FaultOrigin::Host] {
                     all.push(BuildCaseError::Verifier {
                         call: VerifierCall::FirstFix,
@@ -1224,10 +1260,32 @@ pub fn hand_written() -> Vec<CaseScenario> {
         Response::Answer(TestStatus::Passed),
         Response::Answer(TestStatus::FailedOnAssertion),
     ];
-    // A rule of the verifier that needs no pod refuses the case after
-    // both pushes (a runner path the fix touches, say): the author's
-    // failure, both branches stay, and the next run stops at the base
-    // push.
+    // A rule of the verifier that needs no pod refuses the case on `B0`,
+    // before the pushes (a runner path the fix touches, say, #403): the
+    // author's failure, nothing pushed, and the next run, the case
+    // corrected (the fault gone), builds it.
+    let mut refused_before_the_push =
+        scenario("refused-before-the-push", validating(), &[REAL, REAL]);
+    refused_before_the_push.fault = Some(CaseFault {
+        call: CaseCall::CheckInputs,
+        occurrence: 1,
+        kind: CaseFaultKind::Fails(Some(FaultOrigin::Workload)),
+    });
+    // The same refusal over branches an earlier build left: the rules'
+    // refusal, not `AlreadyPushed`, since nothing is pushed before them.
+    let mut over_branches = scenario(
+        "refused-before-the-push-over-branches",
+        validating(),
+        &[REAL],
+    );
+    let (base, fixed) = branch_names(&case_id(REAL)).expect("the real case's branch names");
+    over_branches.existing = vec![String::from(base.as_str()), String::from(fixed.as_str())];
+    over_branches.fault = refused_before_the_push.fault.clone();
+    // A refusal after both pushes, which a pushed base that differs from
+    // `B0` alone could give now that the pod-less rules run on `B0`
+    // first (the `Git` contract's `push-keeps-the-tree` rules that out):
+    // the author's failure, both branches stay, and the next run stops at
+    // the base push.
     let mut refused_by_the_verifier =
         scenario("refused-by-the-verifier", validating(), &[REAL, REAL]);
     refused_by_the_verifier.fault = Some(CaseFault {
@@ -1240,6 +1298,8 @@ pub fn hand_written() -> Vec<CaseScenario> {
         scenario("injected-built", validating(), &[INJECTED]),
         scenario("refused-in-pods", no_reproduction, &[REAL, REAL]),
         leak,
+        refused_before_the_push,
+        over_branches,
         refused_by_the_verifier,
     ]
 }

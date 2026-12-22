@@ -7,8 +7,10 @@
 //! bench rig's forge is the in-memory one, so a round reaches nothing
 //! outside the runner. [`CaseView`] holds what the root may see of a case:
 //! the visible part, the repository and the replica configuration, never
-//! the hidden part. `BuildCase` calls [`CaseRig::verifier`] alone, so
-//! building a case reaches no agent, no model and no forge.
+//! the hidden part. `BuildCase` calls [`CaseRigs::check`],
+//! [`CaseRigs::check_inputs`] and, in an open rig, [`CaseRig::verifier`],
+//! and nothing else, so building a case reaches no agent, no model and no
+//! forge.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -20,7 +22,8 @@ use boneli_domain::{Citation, Visible};
 use crate::agent::Agent;
 use crate::cases::Case;
 use crate::forge::Forge;
-use crate::git::RepoUrl;
+use crate::git::{CheckoutId, Git, RepoUrl};
+use crate::job::JobFailure;
 use crate::replica::ReplicaConfig;
 use crate::sandbox::FaultOrigin;
 use crate::verifier::Verifier;
@@ -145,6 +148,30 @@ pub trait CaseRigs {
     /// format that needs no pod (`Replica::check`), so `BuildCase` refuses
     /// a broken configuration before its first push.
     fn check(&self, view: &CaseView) -> Result<(), RigFailure>;
+
+    /// Runs the verifier's own rules that need no pod on `base`, a
+    /// checkout of `git`, with `test` as the reproduction test and `fix`
+    /// as the fix diff, as the pre-check and the fix gate would judge them
+    /// on a layer prepared from the view's replica configuration (#403,
+    /// ADR-116): `BuildCase` calls it on `B0` before its first push, so a
+    /// case those rules refuse leaves no branch behind.
+    ///
+    /// - `git` is `BuildCase`'s own port, which made `base`; the root
+    ///   judges through it and no other.
+    /// - It opens no pod and prepares nothing: the rule values come from
+    ///   the replica configuration alone (`Replica::gate_inputs`).
+    /// - Whose a refusal is follows ADR-087: a refusal by a rule is
+    ///   `Workload`; a port error carries no origin.
+    /// - `test` and `fix` are hidden values, as in the verifier's calls of
+    ///   step 10; the root hands them to the verifier's rules alone.
+    fn check_inputs(
+        &self,
+        view: &CaseView,
+        git: &dyn Git,
+        base: &CheckoutId,
+        test: &[u8],
+        fix: &[u8],
+    ) -> Result<(), JobFailure>;
 
     /// Opens the rig of one case on `base`: prepares the replica from the
     /// base's snapshot and builds the verifier, the agent and the forge.

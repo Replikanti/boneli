@@ -3030,6 +3030,58 @@ fn runner_paths_of_a_prepared_layer() {
     );
 }
 
+/// `gate_inputs` reads the configuration alone (#403, ADR-116): on each
+/// platform it gives what the prepared layer's three readings give, with
+/// no pod, no pull and no prepared layer; a configuration `check` refuses
+/// is refused the same way.
+#[test]
+fn gate_inputs_read_the_configuration_alone() {
+    for platform in ["linux/amd64", "linux/arm64"] {
+        for config in [green(), excluding(), with_checks()] {
+            let rig = Rig::with(knobs(), FakeImages::default(), platform);
+            let got = rig.pods.gate_inputs(&config).expect("gate_inputs");
+            assert_eq!(rig.sandbox.creates(), 0, "{platform}");
+            assert!(rig.sandbox.calls().is_empty(), "{platform}");
+            assert!(rig.images.pulls().is_empty(), "{platform}");
+            assert_eq!(rig.sandbox.live_layers(), 0, "{platform}");
+            let prepared = rig.prepare(&config).expect("prepare");
+            assert_eq!(
+                got,
+                boneli_app::GateInputs {
+                    runner_paths: rig.pods.runner_paths(&prepared).expect("runner paths"),
+                    code_checks: rig.pods.code_checks(&prepared).expect("checks"),
+                    excluded_files: rig.pods.excluded_files(&prepared).expect("excluded"),
+                },
+                "{platform}"
+            );
+        }
+    }
+    // Not vacuous: the three configurations differ in what they give.
+    let rig = Rig::new();
+    let plain = rig.pods.gate_inputs(&green()).expect("plain");
+    assert_ne!(
+        plain,
+        rig.pods.gate_inputs(&excluding()).expect("excluding")
+    );
+    assert_ne!(plain, rig.pods.gate_inputs(&with_checks()).expect("checks"));
+    let broken = ReplicaConfig {
+        bytes: b"[replica\n".to_vec(),
+        origin: ImageOrigin::Operator,
+    };
+    assert!(
+        matches!(
+            rig.pods.gate_inputs(&broken),
+            Err(ReplicaError::Config { .. })
+        ),
+        "{:?}",
+        rig.pods.gate_inputs(&broken)
+    );
+    assert!(matches!(
+        rig.pods.check(&broken),
+        Err(ReplicaError::Config { .. })
+    ));
+}
+
 /// `excluded_files` of a prepared layer: the lists of the platform the
 /// adapter prepared it for, by suite; none for a configuration that
 /// excludes nothing; unknown for a handle never issued and once released

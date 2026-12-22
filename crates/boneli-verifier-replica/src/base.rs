@@ -2,7 +2,8 @@
 //! of a run, so a base on which no fix can pass the gate stops the run
 //! before the agent spends anything.
 //!
-//! It runs [`fix::pod_b`], the code the fix gate runs for pod B, so it
+//! It runs [`fix::base_rules`] and [`fix::pod_b`], the code the fix gate
+//! runs for pod B, so it
 //! reads the same inputs, opens the same pod (through `open_checked` when
 //! a check is declared), judges what the open wrote by the same rules
 //! (ADR-079) and runs the same baseline and excluded files. Before the
@@ -75,7 +76,8 @@ use boneli_app::{
 };
 use boneli_domain::{BaseLinkRefusals, PatchViolation, ProtectedEverywhere, base_link_refusals};
 
-use crate::fix::{Inputs, PodB, pod_b};
+use crate::fix::{Inputs, PodB, base_rules, pod_b};
+use crate::inputs::Prepared;
 use crate::previously_green::{Side, clean, reference};
 use crate::{failure, git_failure};
 
@@ -257,7 +259,13 @@ pub(crate) fn check<G: Git + ?Sized, R: Replica + ?Sized>(
         .map_or_else(BaseLinkRefusals::default, |links| {
             base_link_refusals(&links.base_links)
         });
-    let mut pod = pod_b(git, replica, prepared, base, Inputs::Base(links.as_ref()))?;
+    let read = base_rules(
+        git,
+        &Prepared { replica, prepared },
+        base,
+        Inputs::Base(links.as_ref()),
+    )?;
+    let mut pod = pod_b(git, replica, prepared, base, read)?;
     pod.refused.splice(0..0, unreadable);
     Ok(judge(&pod, policy))
 }

@@ -1,7 +1,7 @@
 //! `BuildCase`: a benchmark case's sources turned into a built case
 //! (ADR-100, D6 and D7).
 //!
-//! [`BuildCase::run`] reads one case and takes ten steps, each only after
+//! [`BuildCase::run`] reads one case and takes eleven steps, each only after
 //! the one before it passed:
 //!
 //! 1. [`Cases::read`]. A case with a build record is
@@ -26,7 +26,7 @@
 //!    pass, the fix must not touch the oracle's path, and the patch policy
 //!    at [`PatchLimits::DEFAULT`] must pass the fix alone, every rule of
 //!    it. Then the validation patch, the fix with the oracle added at its
-//!    path, the diff the fix gates of step 9 take (`with_files`,
+//!    path, the diff the fix gates of step 10 take (`with_files`,
 //!    `snapshot`, `diff`, `patch_between` on the fixed tree), is held to
 //!    the policy's three size limits only: a debugger's fix and its test
 //!    are judged together, so a fix that leaves its test no room cannot be
@@ -38,32 +38,39 @@
 //!    its last line, starting on a line that is not blank, overlapping a
 //!    line the fix touches ([`touched_lines`]); no two spans alike, and at
 //!    least one span.
-//! 8. The pushes, the first write anywhere: `B0` to
+//! 8. The verifier's own rules that need no pod, on `B0`
+//!    ([`CaseRigs::check_inputs`], #403, ADR-116), with the inputs step 10
+//!    hands the verifier: the oracle's diff and the validation patch. The
+//!    oracle's shape, its runner paths, the base-link rule and the
+//!    snapshot-file rule of the pre-check, then a fix path that is not
+//!    UTF-8, the fix's runner paths, the configuration's excluded files
+//!    and, with code checks declared, the configuration names a fix may
+//!    not touch, of the fix gate. No pod opens and nothing is prepared:
+//!    the rule values come from the replica configuration alone. A
+//!    refusal is the author's ([`JobFailure::origin`] is `Workload`).
+//! 9. The pushes, the first write anywhere: `B0` to
 //!    `boneli/case-<id>-base`, then the original fix alone on that base to
 //!    `boneli/case-<id>-fixed`.
-//! 9. Validation in the case's rig: the oracle must fail on an assertion on
-//!    the base, then pass two fix gates with the validation patch. Only
-//!    [`CaseRig::verifier`] is called, and the rig is closed on every path
-//!    once it opened.
-//! 10. [`Cases::write_built`].
+//! 10. Validation in the case's rig: the oracle must fail on an assertion
+//!     on the base, then pass two fix gates with the validation patch. Only
+//!     [`CaseRig::verifier`] is called, and the rig is closed on every path
+//!     once it opened. Each verifier call runs every rule again, the
+//!     pod-less ones included, on the pushed base: verifier calls are
+//!     stateless and never trust an earlier one.
+//! 11. [`Cases::write_built`].
 //!
-//! The rules of steps 1 to 7 run before the first push: the core's own and
-//! the rig's check of the replica configuration. A case refused by one
-//! leaves nothing behind and builds on the next run once it is corrected.
-//! The verifier's own rules that need no pod (ADR-100, D6) run only in
-//! step 9, each in the first call that holds what it judges: the oracle's
-//! shape, its runner paths, the base-link rule and the snapshot-file rule
-//! in `check_reproduction`, after both pushes and before any pod; a fix
-//! path that is not UTF-8, the fix's runner paths, the configuration's
-//! excluded files and, with code checks declared, the configuration
-//! names a fix may not touch in the first `verify_fix`, after the
-//! pre-check's one pod. Their refusal is the author's
-//! ([`JobFailure::origin`] is `Workload`). A failure from step 8 on leaves
-//! what was pushed: the base branch alone when the base push succeeded and
-//! a later call of step 8 failed, both branches from the fixed push on,
-//! and no build record. Its next run ends at the base push with
-//! [`BuildCaseError::AlreadyPushed`] until the author takes a new id or the
-//! operator removes the branches (`docs/cases.md`).
+//! The rules of steps 1 to 8 run before the first push: the core's own,
+//! the rig's check of the replica configuration and the verifier's rules
+//! that need no pod. A case refused by one leaves nothing behind and
+//! builds on the next run once it is corrected. A failure from step 9 on
+//! leaves what was pushed: the base branch alone when the base push
+//! succeeded and a later call of step 9 failed, both branches from the
+//! fixed push on, and no build record. Its next run ends at the base push
+//! with [`BuildCaseError::AlreadyPushed`] until the author takes a new id
+//! or the operator removes the branches (`docs/cases.md`). A verifier
+//! rule that refuses in step 10 what step 8 passed is reachable only when
+//! the pushed base differs from `B0`, which the `Git` contract's
+//! `push-keeps-the-tree` rules out.
 //!
 //! An error names what failed and whose it is ([`BuildCaseError::side`]),
 //! and never shows a hidden value in its `Display` or `Debug`: a value that
@@ -197,19 +204,21 @@ pub enum GitCall {
     DiffValidation,
     /// `patch_between` `B0` and the fixed tree with the oracle (step 5).
     PatchValidation,
-    /// `push` of `B0` to the base branch (step 8).
+    /// `push` of `B0` to the base branch (step 9).
     PushBase,
-    /// `fetch_base` of the pushed base (step 8).
+    /// `fetch_base` of the pushed base (step 9).
     FetchBase,
-    /// `apply` of the fix on the pushed base (step 8).
+    /// `apply` of the fix on the pushed base (step 9).
     ApplyFixOnBase,
-    /// `push` of the fixed tree to the fixed branch (step 8).
+    /// `push` of the fixed tree to the fixed branch (step 9).
     PushFixed,
 }
 
-/// The verifier call that failed (step 9).
+/// The verifier call that failed (steps 8 and 10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifierCall {
+    /// [`CaseRigs::check_inputs`] on `B0`, before the pushes (step 8).
+    Inputs,
     /// `check_reproduction` of the oracle on the base.
     Reproduction,
     /// The first `verify_fix`.
@@ -223,7 +232,7 @@ pub enum VerifierCall {
 pub enum RigCall {
     /// [`CaseRigs::check`] (step 2).
     Check,
-    /// [`CaseRigs::open`] (step 9).
+    /// [`CaseRigs::open`] (step 10).
     Open,
 }
 
@@ -430,7 +439,7 @@ pub enum BuildCaseError {
         /// The root's detail.
         detail: Withheld<String>,
     },
-    /// A verifier call failed (step 9). Its side comes from
+    /// A verifier call failed (steps 8 and 10). Its side comes from
     /// [`JobFailure::origin`]: `Workload` is a rule of the gate refusing
     /// the case's inputs before any pod of that call, the author's.
     Verifier {
@@ -581,7 +590,7 @@ fn refused(refusal: CaseRefusal) -> BuildCaseError {
 }
 
 impl BuildCase<'_> {
-    /// Builds the case `id` (module doc, steps 1 to 10).
+    /// Builds the case `id` (module doc, steps 1 to 11).
     pub fn run(&self, id: &CaseId) -> Result<BuildOutcome, BuildCaseError> {
         // 1.
         let case = self.cases.read(id).map_err(BuildCaseError::Cases)?;
@@ -605,7 +614,21 @@ impl BuildCase<'_> {
             .map_err(|refusal| BuildCaseError::Leak(Withheld(refusal)))?;
         // 7.
         self.truth(&case.hidden, &trees.b0, &trees.fix)?;
-        // 8.
+        // 8. The verifier's rules that need no pod, on `B0`, with the
+        // inputs step 10 hands the verifier.
+        self.rigs
+            .check_inputs(
+                &view,
+                self.git,
+                &trees.b0,
+                &trees.oracle_diff,
+                &trees.validation_diff,
+            )
+            .map_err(|failure| BuildCaseError::Verifier {
+                call: VerifierCall::Inputs,
+                failure: Withheld(failure),
+            })?;
+        // 9.
         let base = match self.git.push(&trees.b0, &base_branch, &info) {
             Ok(base) => base,
             Err(GitError::BranchExists) => {
@@ -631,7 +654,7 @@ impl BuildCase<'_> {
             }
             Err(error) => return Err(git(GitCall::PushFixed)(error)),
         };
-        // 9.
+        // 10.
         let before = self.clock.now_ms();
         let rig = self
             .rigs
@@ -645,7 +668,7 @@ impl BuildCase<'_> {
         rig.close();
         let validation = validation?;
         let rig_ms = self.clock.now_ms().checked_sub(before);
-        // 10.
+        // 11.
         let built = Built {
             base,
             fixed,
@@ -950,7 +973,7 @@ fn apply(
     }
 }
 
-/// Step 9 in an open rig: the pre-check, then two fix gates.
+/// Step 10 in an open rig: the pre-check, then two fix gates.
 fn validate(
     rig: &dyn CaseRig,
     base: &CommitSha,

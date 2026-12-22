@@ -13,9 +13,9 @@ use boneli_agent_claude_code::{BINARY_PROGRAM, BinaryLayer, JobKind, JobPod, Job
 use boneli_app::{
     Adoption, Agent, AgentPolicy, BranchName, Broker, BrokerName, CaseOutcome, CheckCommand,
     CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, CommitInfo, EgressError, EgressSession,
-    EgressSessionId, EvidenceError, ExcludedFiles, FixRequest, ForgeRef, GitError, ImageOrigin,
-    LayerRef, Limits, Phase, PodLimits, PrepareReport, ProbeFile, ProbedChecks, PullRequest,
-    Refusals, RelativePath, Replica, ReplicaError, ReplicaPodId, ReproductionRequest,
+    EgressSessionId, EvidenceError, ExcludedFiles, FixRequest, ForgeRef, GateInputs, GitError,
+    ImageOrigin, LayerRef, Limits, Phase, PodLimits, PrepareReport, ProbeFile, ProbedChecks,
+    PullRequest, Refusals, RelativePath, Replica, ReplicaError, ReplicaPodId, ReproductionRequest,
     RootCauseReport, RootCauseRequest, RunData, RunLog, RunStart, SandboxError, SandboxId,
     SandboxSpec, Selection, ServiceRefusals, StoreError, SuiteInfo, SuiteRun, TestCase, TestReport,
     TreeFiles, TreePath, TriageReport, TriageRequest, WorkspaceBytes, WorkspaceChanges,
@@ -247,6 +247,10 @@ impl Replica for FReplica {
         self.call("replica.excluded_files", || {
             self.inner.excluded_files(prepared)
         })
+    }
+
+    fn gate_inputs(&self, config: &ReplicaConfig) -> Result<GateInputs, ReplicaError> {
+        self.call("replica.gate_inputs", || self.inner.gate_inputs(config))
     }
 
     fn open(

@@ -1742,7 +1742,8 @@ test with private inputs named by variables, run by no workflow.
   build never deletes a branch or a `built.toml`. A refusal by the
   verifier's rules that need no pod costs two pushed branches, and for
   the fix's rules one pod; running them before the first push needs an
-  entry into the verifier that opens no pod (#403).
+  entry into the verifier that opens no pod (#403). ADR-116 runs them
+  before the first push, so such a case pushes nothing.
 - **Nothing left open.** The rig closes on every path (D6), the verifier
   closes its pods (ADR-065), the egress proxy lives for one prepare, a
   case's git root goes when the case ends and the run directory when the

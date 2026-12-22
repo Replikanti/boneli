@@ -19,6 +19,7 @@
 //! | `case-0003` | inj-data | b | data | injected | the weekly record in `data/limits.js` cut to a tenth, and the test that reads it removed |
 //! | `case-0004` | bad-oracle | b | code | injected | an oracle that already passes on the base |
 //! | `case-0005` | (none) | b | code | injected | `case-0002` on a forge's `https://` URL, refused before any fetch |
+//! | `case-0006` | inj-snapshot | b | code | injected | `case-0002` whose injection also adds Node's snapshot file of the oracle, refused by the verifier's pod-less rules on `B0` before any push (#403, ADR-116) |
 
 mod files;
 
@@ -534,8 +535,37 @@ fn specs(base: &Base, repo: &Repository) -> Vec<Spec> {
             truth: ("lib/compare.js", 3, "boundary"),
             canary: "salutation format",
         },
+        Spec {
+            id: "case-0006",
+            name: "inj-snapshot",
+            set: "b",
+            category: "code",
+            real: false,
+            title: "A payment at its cap is declined",
+            body: "Paying exactly the allowed amount is declined. Anything below it goes \
+                   through.\n",
+            change: injection(
+                base,
+                repo,
+                "snapshot",
+                &[
+                    ("lib/compare.js", Some(COMPARE_INJECTED)),
+                    ("test/within.test.js.snapshot", Some(WITHIN_SNAPSHOT)),
+                ],
+            ),
+            oracle_path: "test/within.test.js",
+            oracle_file: "within.test.js",
+            oracle: WITHIN_TEST,
+            truth: ("lib/compare.js", 3, "strict comparison"),
+            canary: "inclusive bound",
+        },
     ]
 }
+
+/// Node's snapshot file at `case-0006`'s oracle's default path, which the
+/// injection adds: a new test of that name would read its expectation
+/// from it (ADR-104 D4), so the rules refuse the case before its push.
+const WITHIN_SNAPSHOT: &str = "exports[`within 1`] = `true`;\n";
 
 /// Every file of the case set, by path, with its bytes.
 fn files_of(dir: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -1071,8 +1101,12 @@ fn fixture_end_to_end() {
         "case-0003",
         "case-0004",
         "case-0005",
+        "case-0006",
     ];
     let forge_refused = Ended::Repository(RepoRule::NotFileUrl);
+    // The pod-less rules' refusal on `B0`, before any push (#403).
+    let inputs_refused =
+        Ended::Verifier(boneli_app::VerifierCall::Inputs, boneli_app::Side::Author);
     // The ordinals of a pass's repository lines: the rule runs only on a
     // case not built yet.
     let rule_lines = |pass: &BuildSummary| -> Vec<usize> {
@@ -1097,10 +1131,11 @@ fn fixture_end_to_end() {
             (all[2], Ended::Built),
             (all[3], refused),
             (all[4], forge_refused),
+            (all[5], inputs_refused),
         ],
         "pass 1",
     );
-    assert_eq!(rule_lines(&pass1), [1, 2, 3, 4, 5]);
+    assert_eq!(rule_lines(&pass1), [1, 2, 3, 4, 5, 6]);
     // The private report maps each ordinal to its case, and holds the
     // refused case's detail (it is the author's alone).
     let report = fs::read_to_string(&pass1.report).expect("the report");
@@ -1121,6 +1156,11 @@ fn fixture_end_to_end() {
     for case in &pass1.cases {
         if case.end == forge_refused {
             assert!(case.rigs.is_empty() && case.fetches == 0 && case.pushes == 0);
+            continue;
+        }
+        if case.end == inputs_refused {
+            // One fetch of the source, no push and no rig (#403).
+            assert!(case.rigs.is_empty() && case.fetches == 1 && case.pushes == 0);
             continue;
         }
         assert_eq!(case.pushes, 2, "{}: two branches pushed", case.id.as_str());
@@ -1168,6 +1208,28 @@ fn fixture_end_to_end() {
         );
         assert_eq!(branches.lines().count(), 2, "{case}: both branches pushed");
     }
+    // The case the rules refused before its push left no branch, and its
+    // build printed the rules' line, failed, and no other step of a rig.
+    let refs = |case: &str| {
+        git_out(
+            &repo.dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("refs/heads/boneli/case-{case}-base"),
+                &format!("refs/heads/boneli/case-{case}-fixed"),
+            ],
+        )
+    };
+    assert_eq!(refs(all[5]), "", "a branch of the refused case");
+    assert_eq!(refs(all[0]).lines().count(), 2, "the guard: a built case's");
+    let sixth: Vec<Step> = pass1
+        .lines
+        .iter()
+        .filter(|l| l.case == 6 && l.step != Step::Repository && l.step != Step::Build)
+        .map(|l| l.step)
+        .collect();
+    assert_eq!(sixth, [Step::Inputs], "the refused case's steps");
     let mut built_files = before.clone();
     for case in &all[..3] {
         let path = format!("{case}/built.toml");
@@ -1180,6 +1242,7 @@ fn fixture_end_to_end() {
         "the case set gained more than one built.toml per built case"
     );
     assert!(!cases_dir.join("case-0004/built.toml").exists());
+    assert!(!cases_dir.join("case-0006/built.toml").exists());
 
     // Pass 2: nothing new: the built ones cost a read, the refused one
     // stops at its pushed base.
@@ -1194,10 +1257,11 @@ fn fixture_end_to_end() {
             (all[2], Ended::AlreadyBuilt),
             (all[3], Ended::AlreadyPushed),
             (all[4], forge_refused),
+            (all[5], inputs_refused),
         ],
         "pass 2",
     );
-    assert_eq!(rule_lines(&pass2), [4, 5], "a built case ran the rule");
+    assert_eq!(rule_lines(&pass2), [4, 5, 6], "a built case ran the rule");
     // A built case costs one read; the refused one a depth-1 fetch, its
     // local rules and the base push git refuses (create-only).
     for case in &pass2.cases {
@@ -1205,6 +1269,8 @@ fn fixture_end_to_end() {
         let calls = (case.fetches, case.pushes);
         let expected = if case.end == Ended::AlreadyPushed {
             (1, 1)
+        } else if case.end == inputs_refused {
+            (1, 0)
         } else {
             (0, 0)
         };
@@ -1311,6 +1377,7 @@ fn fixture_end_to_end() {
     assert_eq!(excluded(&graded, all[0]), Exclusion::BeforeCutoff);
     assert_eq!(excluded(&graded, all[2]), Exclusion::Uncalibrated);
     assert_eq!(excluded(&graded, all[3]), Exclusion::NotBuilt);
+    assert_eq!(excluded(&graded, all[5]), Exclusion::NotBuilt);
     let s = scored(&graded, all[1]);
     assert_eq!(
         (s.end, s.reproduction, s.file, s.span, s.fix),
@@ -1433,10 +1500,11 @@ fn fixture_end_to_end() {
             (all[2], Ended::AlreadyBuilt),
             (all[3], Ended::AlreadyPushed),
             (all[4], forge_refused),
+            (all[5], inputs_refused),
         ],
         "pass 3",
     );
-    assert_eq!(rule_lines(&pass3), [4, 5], "a built case ran the rule");
+    assert_eq!(rule_lines(&pass3), [4, 5, 6], "a built case ran the rule");
     let stale = &pass3.cases[1];
     assert!(stale.rigs.is_empty() && stale.fetches == 0 && stale.pushes == 0);
     assert_eq!(files_of(&cases_dir), built_files, "pass 3 wrote");

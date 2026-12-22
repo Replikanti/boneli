@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use boneli_app::{
     Adoption, AgentPolicy, Broker, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome, CatalogueImage,
-    CheckCommand, ExcludedFiles, ExitStatus, FailureKind, ImageOrigin, Limits,
+    CheckCommand, ExcludedFiles, ExitStatus, FailureKind, GateInputs, ImageOrigin, Limits,
     MAX_ADOPTED_CONFIG_BYTES, NamedFiles, PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, Phase, PodLimits,
     PrepareReport, PreparedId, ProbeFile, ProbedChecks, PulledExemption, Refusals, RelativePath,
     Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId, Selection, SkippedNode,
@@ -2347,6 +2347,49 @@ fn beneath(path: &[u8], dir: &[u8]) -> bool {
     path.len() > dir.len() && path.starts_with(dir) && path[dir.len()] == b'/'
 }
 
+/// The checks a script declares, lint before typecheck: `code_checks` of
+/// a layer prepared from it and its `gate_inputs` (#403).
+fn declared_checks(script: &ReplicaScript) -> Vec<CodeCheck> {
+    CodeCheck::ALL
+        .into_iter()
+        .filter(|c| script.checks.iter().any(|d| d.check == *c))
+        .collect()
+}
+
+/// The files a script's excluded runs keep out of the baseline, by suite
+/// in order of first appearance: `excluded_files` of a layer prepared from
+/// it and its `gate_inputs` (#403).
+fn excluded_files_of(script: &ReplicaScript) -> Result<Vec<ExcludedFiles>, ReplicaError> {
+    let mut out: Vec<ExcludedFiles> = Vec::new();
+    for run in &script.excluded {
+        let at = match out.iter().position(|e| e.suite == run.suite) {
+            Some(at) => at,
+            None => {
+                out.push(ExcludedFiles {
+                    suite: run.suite.clone(),
+                    files: Vec::new(),
+                });
+                out.len() - 1
+            }
+        };
+        for case in &run.cases {
+            let file = RelativePath::parse(&case.file).map_err(|why| {
+                failed(format!(
+                    "an excluded case's file {:?} is no relative path: {why:?}",
+                    case.file
+                ))
+            })?;
+            if !out[at].files.contains(&file) {
+                out[at].files.push(file);
+            }
+        }
+    }
+    // A suite scripted with no case excludes no file and is not
+    // listed: the port's `files` is never empty.
+    out.retain(|e| !e.files.is_empty());
+    Ok(out)
+}
+
 impl Replica for MemoryReplica {
     fn check(&self, config: &ReplicaConfig) -> Result<(), ReplicaError> {
         let state = lock(&self.state);
@@ -2427,6 +2470,20 @@ impl Replica for MemoryReplica {
         Ok(self.entry(&state, index).runner_paths.clone())
     }
 
+    fn gate_inputs(&self, config: &ReplicaConfig) -> Result<GateInputs, ReplicaError> {
+        // The script `prepare` would key the layer on, answered by the
+        // same helpers as the prepared layer's three answers (#403,
+        // ADR-116).
+        let state = lock(&self.state);
+        let index = self.script(&state, config)?;
+        let script = self.entry(&state, index);
+        Ok(GateInputs {
+            runner_paths: script.runner_paths.clone(),
+            code_checks: declared_checks(script),
+            excluded_files: excluded_files_of(script)?,
+        })
+    }
+
     fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
         let state = lock(&self.state);
         let index = state
@@ -2434,34 +2491,7 @@ impl Replica for MemoryReplica {
             .get(prepared)
             .copied()
             .ok_or(ReplicaError::UnknownPrepared)?;
-        let mut out: Vec<ExcludedFiles> = Vec::new();
-        for run in &self.entry(&state, index).excluded {
-            let at = match out.iter().position(|e| e.suite == run.suite) {
-                Some(at) => at,
-                None => {
-                    out.push(ExcludedFiles {
-                        suite: run.suite.clone(),
-                        files: Vec::new(),
-                    });
-                    out.len() - 1
-                }
-            };
-            for case in &run.cases {
-                let file = RelativePath::parse(&case.file).map_err(|why| {
-                    failed(format!(
-                        "an excluded case's file {:?} is no relative path: {why:?}",
-                        case.file
-                    ))
-                })?;
-                if !out[at].files.contains(&file) {
-                    out[at].files.push(file);
-                }
-            }
-        }
-        // A suite scripted with no case excludes no file and is not
-        // listed: the port's `files` is never empty.
-        out.retain(|e| !e.files.is_empty());
-        Ok(out)
+        excluded_files_of(self.entry(&state, index))
     }
 
     fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
@@ -2471,11 +2501,7 @@ impl Replica for MemoryReplica {
             .get(prepared)
             .copied()
             .ok_or(ReplicaError::UnknownPrepared)?;
-        let declared = &self.entry(&state, index).checks;
-        Ok(CodeCheck::ALL
-            .into_iter()
-            .filter(|c| declared.iter().any(|d| d.check == *c))
-            .collect())
+        Ok(declared_checks(self.entry(&state, index)))
     }
 
     fn check_commands(&self, prepared: &PreparedId) -> Result<Vec<CheckCommand>, ReplicaError> {

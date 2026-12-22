@@ -37,9 +37,10 @@ use std::time::Instant;
 
 use boneli_app::{
     Agent, BuildCase, BuildCaseError, BuildOutcome, Built, Case, CaseRig, CaseRigs, CaseView,
-    Cases, CasesError, Clock, ControlAnswers, Egress as EgressPort, EgressSession, Forge, Git,
-    GitCall, JobFailure, PreparedId, Replica, RepoUrl, RigCall, RigFailure, RootCauseReport, Side,
-    SourceStamp, TriageReport, Verifier, VerifierCall, WorkspaceBytes, Written,
+    Cases, CasesError, CheckoutId, Clock, ControlAnswers, Egress as EgressPort, EgressSession,
+    Forge, Git, GitCall, JobFailure, PreparedId, Replica, RepoUrl, RigCall, RigFailure,
+    RootCauseReport, Side, SourceStamp, TriageReport, Verifier, VerifierCall, WorkspaceBytes,
+    Written,
 };
 use boneli_cases_toml::TomlCases;
 use boneli_domain::{
@@ -1009,6 +1010,7 @@ impl CaseRoot {
             git,
             measured,
             log: Mutex::new(Vec::new()),
+            inputs: Mutex::new(Vec::new()),
         }
     }
 }
@@ -1232,9 +1234,20 @@ pub struct PodCaseRigs<'r> {
     git: Arc<GitCli>,
     measured: Option<&'r Measured<'r>>,
     log: Mutex<Vec<RigEntry>>,
+    /// Each `check_inputs` call: whether it passed and its milliseconds.
+    inputs: Mutex<Vec<(bool, u64)>>,
 }
 
 impl PodCaseRigs<'_> {
+    /// Every `check_inputs` call so far: whether it passed and its
+    /// milliseconds (#403).
+    pub fn inputs(&self) -> Vec<(bool, u64)> {
+        self.inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Every rig opened so far, the failed ones included.
     pub fn entries(&self) -> Vec<RigEntry> {
         self.log
@@ -1467,6 +1480,33 @@ impl CaseRigs for PodCaseRigs<'_> {
             })
     }
 
+    /// The verifier's pod-less rules on `B0` through BuildCase's own git,
+    /// with the rule values from the configuration (#403, ADR-116): no
+    /// pod, no prepare. Timed for its build line.
+    fn check_inputs(
+        &self,
+        view: &CaseView,
+        git: &dyn Git,
+        base: &CheckoutId,
+        test: &[u8],
+        fix: &[u8],
+    ) -> Result<(), JobFailure> {
+        let started = Instant::now();
+        let out = boneli_verifier_replica::check_inputs(
+            git,
+            &*self.root.pods,
+            view.replica(),
+            base,
+            test,
+            fix,
+        );
+        self.inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((out.is_ok(), millis(started)));
+        out
+    }
+
     fn open(
         &self,
         view: &CaseView,
@@ -1639,6 +1679,8 @@ impl fmt::Display for Ended {
 pub enum Step {
     /// The case repository's rules.
     Repository,
+    /// The verifier's pod-less rules on `B0`, before the pushes (#403).
+    Inputs,
     /// The rig's open: fetch, snapshot, egress session, prepare.
     Prepare,
     /// The pre-check.
@@ -1657,6 +1699,7 @@ impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Step::Repository => f.write_str("repository"),
+            Step::Inputs => f.write_str("inputs"),
             Step::Prepare => f.write_str("prepare"),
             Step::Reproduction => f.write_str("reproduction"),
             Step::FixGate(n) => write!(f, "fix gate {n}"),
@@ -2150,12 +2193,29 @@ pub fn build_cases(inputs: &Inputs, root: &CaseRoot, outside: &Outside) -> Build
         };
         let result = store.build(&counted, &case_rigs, &root.clock);
         let entries = case_rigs.entries();
+        let inputs = case_rigs.inputs();
         let (fetches, pushes) = *counted.calls.lock().unwrap_or_else(PoisonError::into_inner);
         drop(counted);
         drop(case_rigs);
         drop(git);
         let _ = fs::remove_dir_all(&git_root);
         let end = Ended::of(&result);
+        for (passed, ms) in inputs {
+            emit(
+                BuildLine {
+                    case: k,
+                    of,
+                    step: Step::Inputs,
+                    outcome: if passed {
+                        LineOutcome::Ok
+                    } else {
+                        LineOutcome::Failed
+                    },
+                    ms,
+                },
+                &mut lines,
+            );
+        }
         for line in case_lines(k, of, &entries, end, millis(case_started)) {
             emit(line, &mut lines);
         }

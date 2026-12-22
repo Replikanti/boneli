@@ -79,6 +79,7 @@ fn mutant_table_covers_every_clause() {
             contract::git::CLAUSES,
             &[
                 ("workspace-metadata-inert", contract::git::METADATA_CHECKS),
+                ("push-keeps-the-tree", contract::git::PUSH_TREE_CHECKS),
                 ("uncitable-paths-carried", contract::git::UNCITABLE_CHECKS),
                 (
                     "patch-uncitable-paths",
@@ -146,6 +147,10 @@ fn mutant_table_covers_every_clause() {
                 (
                     "probe-checks-names-what-its-output-names",
                     contract::replica::PROBE_NAMED_CHECKS,
+                ),
+                (
+                    "gate-inputs-are-the-prepared-layers",
+                    contract::replica::GATE_INPUTS_CHECKS,
                 ),
                 (
                     "agent-checks-within-policy",

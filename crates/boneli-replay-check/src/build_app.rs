@@ -507,6 +507,9 @@ impl Replica for Recording<'_, MemoryReplica> {
     fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
         self.inner.code_checks(prepared)
     }
+    fn gate_inputs(&self, config: &ReplicaConfig) -> Result<boneli_app::GateInputs, ReplicaError> {
+        self.inner.gate_inputs(config)
+    }
     fn check_commands(
         &self,
         prepared: &PreparedId,

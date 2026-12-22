@@ -249,35 +249,33 @@ naming the key or the index and never a hidden value:
    the file's last line, a first line that is not UTF-8 or is blank, a
    span on no line the fix touches; and no span at all. A fix that only
    adds files touches none; one that deletes a file touches every line
-   of it.
+   of it;
+7. the verifier's own rules that need no pod, on the base the case's
+   branch will carry, with the oracle and the fix with the oracle
+   (ADR-116), with no pod and no prepare: first the pre-check's (the
+   oracle's shape, the runner paths the oracle may not touch, the
+   base-link rule and the snapshot-file rule), then the fix gate's (a
+   fix path that is not UTF-8, the runner paths the fix may not touch,
+   the replica configuration's excluded files, each a regular file at
+   the base, and when the configuration declares code checks the
+   configuration names a fix may not touch: a `tsconfig.json`, a macro
+   name, a code check's configuration). A refusal by one of them is the
+   author's (`verifier Inputs failed (Author)` in the build's lines).
 
-These are the core's rules and the rig's check of the replica
-configuration; a refusal by one of them leaves nothing behind, so
-correct the case and build it again. Then it pushes
-`boneli/case-<id>-base` (the base) and `boneli/case-<id>-fixed` (the
-base with the original fix alone) to the case repository and opens the
-case's rig. There the verifier's own rules that need no pod run, each
-in the first verifier call that holds what it judges:
+These are the core's rules, the rig's check of the replica
+configuration and the verifier's rules that need no pod; a refusal by
+one of them leaves nothing behind, so correct the case and build it
+again. Then it pushes `boneli/case-<id>-base` (the base) and
+`boneli/case-<id>-fixed` (the base with the original fix alone) to the
+case repository and opens the case's rig. The verifier runs every rule
+of item 7 again there, on the pushed base, which the git adapter keeps
+as it was judged (ADR-116, D4). The oracle runs on the base in the
+pre-check, which must fail on an assertion, then the fix gate twice, on
+the fix with the oracle, which must pass both times, and `built.toml` is
+written.
 
-- in the pre-check, after both pushes and before any pod: the oracle's
-  shape, the runner paths the oracle may not touch, the base-link rule
-  and the snapshot-file rule;
-- in the first fix gate, after the pre-check's pod (one pod has run)
-  and before the gate's own: a fix path that is not UTF-8, the runner
-  paths the fix may not touch, the replica configuration's excluded
-  files (each must be a regular file at the base), and when the
-  configuration declares code checks the configuration names a fix may
-  not touch (a `tsconfig.json`, a macro name, a code check's
-  configuration). The first gate also repeats the pre-check's rules,
-  which passed there.
-
-A refusal by one of them is the author's. The oracle runs on the base
-in the pre-check, which must fail on an assertion, then the fix gate
-twice, on the fix with the oracle, which must pass both times, and
-`built.toml` is written.
-
-Any failure after the base push, a refusal by those verifier rules
-included, leaves the branches pushed so far and no record, and every
+Any failure after the base push leaves the branches pushed so far and
+no record, and every
 later build of the case stops at the base push ("already pushed")
 until the author gives the corrected case a new id or the operator
 deletes the branches. A failure between the two pushes leaves the base
@@ -434,6 +432,7 @@ text. The terminal gets one line per case and step, then the counts:
 
 ```
 case build: case 1 of 2: repository: ok, 0.0 s
+case build: case 1 of 2: inputs: ok, 0.0 s
 case build: case 1 of 2: prepare: ok, 55.5 s
 case build: case 1 of 2: reproduction: ok, 1.1 s
 case build: case 1 of 2: fix gate 1: ok, 5.9 s
@@ -441,6 +440,7 @@ case build: case 1 of 2: fix gate 2: ok, 6.0 s
 case build: case 1 of 2: close: ok, 0.0 s
 case build: case 1 of 2: build: built, 68.8 s
 case build: case 2 of 2: repository: ok, 0.0 s
+case build: case 2 of 2: inputs: ok, 0.0 s
 case build: case 2 of 2: prepare: ok, 0.4 s
 case build: case 2 of 2: reproduction: ok, 1.1 s
 case build: case 2 of 2: fix gate 1: ok, 6.0 s
@@ -475,21 +475,14 @@ other than built or already built.
 A built case whose sources are unchanged is `already built` and costs
 one read: no fetch, no pod. A case edited after its build is `stale` and
 runs nothing; remove its `built.toml` and both its branches to build it
-again. A case refused by the core's rules has pushed nothing and builds
-on the next run once corrected. A case refused after the pushes (the
-oracle passes on the base, a fix gate fails, or one of the verifier's
-own rules that need no pod refuses it) keeps its branches and gets no
-`built.toml`; its next run is `already pushed` and goes no further
+again. A case refused by the core's rules or by the verifier's rules that need
+no pod has pushed nothing and builds on the next run once corrected. A
+case refused after the pushes (the oracle passes on the base or a fix
+gate fails) keeps its branches and gets no `built.toml`; its next run is `already pushed` and goes no further
 until the branches are deleted with the `file://` commands of "Building
 a case" above (`git -C <repository path> update-ref -d ...`, which run
 from any directory) or the case gets a new id. The build never deletes a branch or a
 `built.toml`.
-
-The verifier's rules that need no pod run after both pushes, so a case
-they refuse costs two pushed branches, and a refusal by the fix's rules
-(its paths, the excluded files, the configuration names) also the
-pre-check's pod. Running them before the first push needs an entry into
-the verifier that opens no pod: #403.
 
 ### Nothing left open
 

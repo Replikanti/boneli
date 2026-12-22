@@ -29,16 +29,16 @@ use boneli_app::{
     Command as SandboxCommand, CommitInfo, ContainerName, ContainerSpec, DataError, DataSnapshot,
     DatabaseCopy, Egress, EgressError, EgressRecord, EgressSession, EgressSessionId,
     EnvironmentAgent, EnvironmentRequest, EventStore, Evidence, EvidenceError, ExcludedFiles,
-    ExecResult, ExitStatus, FailureKind, FixRequest, Forge, ForgeRef, Git, GitError, Ids,
-    ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef, Limits,
-    MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
-    ProposalReport, PullRequest, Pulled, PulledExemption, Refusal, Refusals, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest, RootCauseReport,
-    RootCauseRequest, RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError, SandboxId,
-    SandboxSpec, Selection, ServiceRefusals, SkippedKind, SkippedNode, SnapshotId, SnapshotSource,
-    SourceStamp, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession,
-    TallySessionId, TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier,
-    WorkspaceBytes, WorkspaceChanges, WorkspaceExport, Written, output_names,
+    ExecResult, ExitStatus, FailureKind, FixRequest, Forge, ForgeRef, GateInputs, Git, GitError,
+    Ids, ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef,
+    Limits, MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile,
+    ProbedChecks, ProposalReport, PullRequest, Pulled, PulledExemption, Refusal, Refusals,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest,
+    RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError,
+    SandboxId, SandboxSpec, Selection, ServiceRefusals, SkippedKind, SkippedNode, SnapshotId,
+    SnapshotSource, SourceStamp, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord,
+    TallySession, TallySessionId, TestCase, TestReport, TreePath, TriageReport, TriageRequest,
+    Verifier, WorkspaceBytes, WorkspaceChanges, WorkspaceExport, Written, output_names,
 };
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, CaseId, Change, Citation, CitationStatus,
@@ -3908,6 +3908,14 @@ enum GitBug {
     Overwrites,
     /// `push` from an unknown checkout is `Failed`.
     UnknownCheckoutFails,
+    /// `push` commits the checkout's tree without its uncitable paths, as
+    /// an adapter that commits the paths `files` lists would (#403).
+    PushDropsUncitable,
+    /// `push` commits every uncitable path with its last byte dropped, as
+    /// an adapter that rewrites the entries the diff did not touch would
+    /// (#403; the stand-in for a lost symlink or executable bit, which
+    /// `MemoryGit` cannot hold).
+    PushRewritesUntouched,
     /// `snapshot` leaves out the paths the citation rule refuses, and
     /// `diff` keeps the base's file where the workspace has none there:
     /// the design that drops such files (ADR-018, alternatives).
@@ -4584,6 +4592,23 @@ impl Git for GitMutant {
                 }
                 other => other,
             },
+            GitBug::PushDropsUncitable | GitBug::PushRewritesUntouched => {
+                let snapshot = self.inner.snapshot(&from)?;
+                let mut tree =
+                    unpack_tree(&snapshot).map_err(|detail| GitError::Failed { detail })?;
+                match self.bug {
+                    GitBug::PushDropsUncitable => tree.retain(|path, _| !is_uncitable(path)),
+                    _ => {
+                        for (_, bytes) in tree.iter_mut().filter(|(path, _)| is_uncitable(path)) {
+                            bytes.pop();
+                        }
+                    }
+                }
+                let workspace = pack_tree(&tree);
+                let diff = self.inner.diff(&from, &workspace)?;
+                let altered = self.inner.apply(&from, &diff)?;
+                self.inner.push(&altered, branch, commit)
+            }
             GitBug::UnknownCheckoutFails => match self.inner.push(&from, branch, commit) {
                 Err(GitError::UnknownCheckout) => Err(GitError::Failed {
                     detail: String::from("no such checkout"),
@@ -5154,6 +5179,15 @@ enum ReplicaBug {
     SkipsExclusions,
     /// `runner_paths` drops the last path.
     RunnerPathsDropLast,
+    /// `gate_inputs` drops the last runner path (#403).
+    GateInputsDropLastRunnerPath,
+    /// `gate_inputs` gives no code check (#403).
+    GateInputsDropChecks,
+    /// `gate_inputs` gives no excluded file (#403).
+    GateInputsDropExclusions,
+    /// `gate_inputs` of a configuration `check` refuses is values with
+    /// nothing in them (#403).
+    GateInputsOfRefusedIsOk,
     /// `excluded_files` drops the last file of the last suite.
     ExcludedFilesDropLast,
     /// `excluded_files` answers from the last prepared layer, not from the
@@ -5600,6 +5634,31 @@ impl Replica for ReplicaMutant {
             (ReplicaBug::CheckPathsDropped, Ok(mut paths)) => {
                 paths.truncate(replica_runner_paths().len());
                 Ok(paths)
+            }
+            (_, got) => got,
+        }
+    }
+
+    fn gate_inputs(&self, config: &ReplicaConfig) -> Result<GateInputs, ReplicaError> {
+        match (self.bug, self.inner.gate_inputs(config)) {
+            (ReplicaBug::GateInputsDropLastRunnerPath, Ok(mut inputs)) => {
+                inputs.runner_paths.pop();
+                Ok(inputs)
+            }
+            (ReplicaBug::GateInputsDropChecks, Ok(mut inputs)) => {
+                inputs.code_checks.clear();
+                Ok(inputs)
+            }
+            (ReplicaBug::GateInputsDropExclusions, Ok(mut inputs)) => {
+                inputs.excluded_files.clear();
+                Ok(inputs)
+            }
+            (ReplicaBug::GateInputsOfRefusedIsOk, Err(ReplicaError::Config { .. })) => {
+                Ok(GateInputs {
+                    runner_paths: Vec::new(),
+                    code_checks: Vec::new(),
+                    excluded_files: Vec::new(),
+                })
             }
             (_, got) => got,
         }
@@ -7758,6 +7817,8 @@ pub fn mutants() -> Vec<Mutant> {
             git_suite(bug)
         })
     };
+    let git_push_tree =
+        |sub, bug| sub_mutant("Git", "push-keeps-the-tree", sub, move || git_suite(bug));
     let git_uncitable = |sub, bug| {
         sub_mutant("Git", "uncitable-paths-carried", sub, move || {
             git_suite(bug)
@@ -7784,6 +7845,14 @@ pub fn mutants() -> Vec<Mutant> {
         mutant("Replica", clause, move || {
             contract::replica::run(|| replicas(bug), &ReplicaPods)
         })
+    };
+    let replica_gate_inputs = |sub, bug| {
+        sub_mutant(
+            "Replica",
+            "gate-inputs-are-the-prepared-layers",
+            sub,
+            move || contract::replica::run(|| replicas(bug), &ReplicaPods),
+        )
     };
     let replica_policy_check = |sub, bug| {
         sub_mutant("Replica", "agent-policy-bounds-check", sub, move || {
@@ -7937,6 +8006,8 @@ pub fn mutants() -> Vec<Mutant> {
         git("push-parent-is-base", GitBug::PushesOrphan),
         git("push-never-overwrites", GitBug::Overwrites),
         git("push-unknown-checkout", GitBug::UnknownCheckoutFails),
+        git_push_tree("paths", GitBug::PushDropsUncitable),
+        git_push_tree("entries", GitBug::PushRewritesUntouched),
         git_uncitable("snapshot-carries", GitBug::HidesUncitable),
         git_uncitable("edit-round-trip", GitBug::IgnoresUncitableEdits),
         git_uncitable("remove-round-trip", GitBug::KeepsUncitableRemovals),
@@ -8020,6 +8091,13 @@ pub fn mutants() -> Vec<Mutant> {
         replica(
             "code-check-paths-are-runner-paths",
             ReplicaBug::CheckPathsDropped,
+        ),
+        replica_gate_inputs("runner-paths", ReplicaBug::GateInputsDropLastRunnerPath),
+        replica_gate_inputs("code-checks", ReplicaBug::GateInputsDropChecks),
+        replica_gate_inputs("excluded-files", ReplicaBug::GateInputsDropExclusions),
+        replica(
+            "gate-inputs-of-refused-is-config",
+            ReplicaBug::GateInputsOfRefusedIsOk,
         ),
         replica(
             "open-checked-runs-the-declared-checks",
