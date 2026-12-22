@@ -37,9 +37,9 @@ use boneli_app::contract::cases::every_built;
 use boneli_app::{Cases, CasesError, RepoUrl};
 use boneli_cases_toml::TomlCases;
 use boneli_domain::CaseId;
+use boneli_git_cli::case_repository::{Outside, RepoRule, repository_rule};
 
-use crate::support::Scratch;
-use crate::support::case::{Outside, RepoRule, repository_rule};
+use crate::support::{Scratch, host_git};
 
 /// Set when this binary is re-run in a root of its own.
 const OWN_ROOT_VAR: &str = "BONELI_ACCEPTANCE_TEST_OWN_ROOT";
@@ -362,7 +362,13 @@ fn a_bind_mount_of_the_git_directory_is_refused() {
         cases: Path::new("/cases").to_path_buf(),
         work: Path::new("/work").to_path_buf(),
     };
-    let rule = |dir: &str| repository_rule(&RepoUrl::new(format!("file://{dir}")), &outside);
+    let rule = |dir: &str| {
+        repository_rule(
+            &host_git(),
+            &RepoUrl::new(format!("file://{dir}")),
+            &outside,
+        )
+    };
     assert_eq!(rule("/alias.git"), Err(RepoRule::ThisRepository));
     assert_eq!(rule("/repo.git"), Err(RepoRule::ThisRepository));
     assert!(rule("/other.git").is_ok());
@@ -399,7 +405,13 @@ fn a_bind_mounted_refs_or_packed_refs_is_refused() {
         cases: Path::new("/cases").to_path_buf(),
         work: Path::new("/work").to_path_buf(),
     };
-    let rule = || repository_rule(&RepoUrl::new(String::from("file:///case.git")), &outside);
+    let rule = || {
+        repository_rule(
+            &host_git(),
+            &RepoUrl::new(String::from("file:///case.git")),
+            &outside,
+        )
+    };
     assert!(rule().is_ok(), "the case alone");
     run("mount", &["--bind", "/repo.git/refs", "/case.git/refs"]);
     assert_eq!(rule(), Err(RepoRule::ThisRepository), "refs bound");

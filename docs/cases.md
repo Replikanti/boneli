@@ -339,7 +339,8 @@ it, before anything is read: the shim's and the proxy's first, then the
 case set's, the work directory's and the case id's form, then the
 directories' rules, the lock, that neither lies inside the other, the
 set's listing and the id. A refusal
-names the variable and the rule, never the value.
+names the variable and the rule, never the value. The rules both
+directories share are `boneli_private_dir::existing`'s.
 
 The case set's root must exist, be owned by the user and have no group
 or other permission bit, and sit on a file system with hard links, which
@@ -349,7 +350,8 @@ temporary file and its removal) is never read; the author removes it.
 
 ### Case repositories
 
-Each case's `[base] repository` must be `file:///<absolute path>`, else
+The rule of this section is `boneli_git_cli::case_repository`. Each
+case's `[base] repository` must be `file:///<absolute path>`, else
 the case is refused before any fetch, so no case touches a forge. There
 must be a git repository there, bare or with a working tree, owned by
 the user and resolved outside the target directory, every working tree

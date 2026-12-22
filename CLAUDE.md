@@ -1292,7 +1292,11 @@ adapter, with no model. It needs the pod tests' host and
 workflow and runs by hand; it prints one line per case and step from
 numbers and enums only, and the private report in the work directory
 maps each case's number to its id. Its input and output rules
-(`bench::cases::`) run in every `cargo test`. The same code,
+(`bench::cases::`) run in every `cargo test`, and so do the two rules it
+takes from the library crates: which repository a case may live in
+(`boneli_git_cli::case_repository`, tested in `boneli-git-cli`'s
+`case_repository::`) and what a private directory the operator names
+must be (`boneli_private_dir::existing`). The same code,
 `support::case::build_cases_with`, builds six synthetic cases three
 times (the sixth refused by the verifier's rules that need no pod
 before its first push, ADR-116) and runs two oracle rounds, the decoy and questions controls and
