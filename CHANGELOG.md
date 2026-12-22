@@ -3726,6 +3726,26 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `refuse_descriptors`, `listen_refusing_descriptors` and
   `receive_no_control`, and `send_out_of_band`
   and `send_with_descriptor` behind `test-seam`.
+- `boneli-cli`: `[replica.agent]` and `[env_builder]` (ADR-112 D2,
+  proposed; #339 part 2), every key required and every problem named by
+  its key. `[[replica.agent.images]]` is both the loader's catalogue
+  (`Config::load_policy`, `LoadPolicy::default()` without the table) and
+  the image store's agent pins, made by the store's own reading of each
+  reference: an entry of an unlisted registry, two spellings of one pin,
+  the same pair twice and an empty list are refused at load, and an
+  entry no `Required` rule or exemption covers is refused at the start.
+  `egress` follows the CLI's allowlist rule and the format's port 443,
+  duplicates refused in any case; the nine maxima, `attempts` (1 to 32),
+  the build's cost and duration and the job's limits from 1, one job
+  within the build, the job pod's image one of the list as written and
+  its limits held to `PodLimits::check`. `boneli check` logs both
+  tables; the `images.policy` line gains `agent_pins` and
+  `pinned_agent_images_only`. `docs/cli.md`, "The onboarding policy",
+  with the live acceptance's values as its example.
+- `boneli-oci`: `SignaturePolicy::with_pinned_agent_images_only` (ADR-112
+  D3): an agent's reference that is not exactly a pin is refused before
+  any request, cold or warm, whatever rule or exemption covers it; the
+  CLI turns it on with `[replica.agent]`.
 
 ### Changed
 
@@ -4440,6 +4460,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   on both public rows' snapshots on the real adapter, checks its `df -k`
   and `df -i` against the sizes and shows the fixture's pod refused
   (Cal.diy by inodes, Documenso by the copy-in).
+
+- `boneli-shim` unit test `output::tests::output_mirrors_a_closed_reader`
+  (#409) no longer fails beside the tests that start `/bin/sh`. It
+  expects the program's next write to fail with `BrokenPipe` once the
+  relay has met the runner's closed pipe and dropped the shim's end of
+  the program's socket, but a child that another test thread forked
+  holds a copy of that end until its `exec`, so the write succeeded
+  (forced with four threads forking `/bin/true`: 25 to 28 of 300
+  rounds failed, each at that write). Every `Command` of the crate's
+  unit tests now starts through one helper that holds a process-wide
+  lock across `spawn`, and the test holds the lock for its whole body.
+  `closed_reader_survives_sibling_forks` runs it 300 times beside four
+  forking threads, and `unit_tests_fork_only_through_spawn_sh` requires
+  the constructor call exactly once under `src/`, inside the helper.
+  Test-only.
+
 - `boneli-acceptance` pod test
   `agent::replica_pod::no_process_reaches_the_writers` (#373) no longer
   fails on a read that lands while a plant rewrites its round count. The

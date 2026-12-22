@@ -37,7 +37,9 @@
 //! the document it names from its own repository on every pull (ADR-032,
 //! S6), unless the operator pinned exactly its registry, repository and
 //! digest in [`StoreConfig::signatures`] (ADR-072, D15): a pinned agent
-//! reference is served as the operator's is.
+//! reference is served as the operator's is. A policy that pulls only
+//! pinned agent images refuses every other agent reference before any
+//! request (ADR-112, D3).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -167,7 +169,9 @@ pub struct StoreConfig {
     /// agent pins (ADR-072, D15) let a warm pull of an agent's reference
     /// to a pinned registry, repository and digest be served from the
     /// kept documents with no request, as the operator's reference is;
-    /// they admit nothing. `open` refuses a rule, an exemption or a pin
+    /// they admit nothing, and in the mode that pulls only pinned agent
+    /// images (ADR-112, D3) an agent reference outside them is refused
+    /// before any request. `open` refuses a rule, an exemption or a pin
     /// for a registry that is not among `registries` or
     /// `default_registry`.
     pub signatures: SignaturePolicy,
@@ -648,6 +652,27 @@ impl OciImageStore {
             &self.config.default_registry,
             &reference,
         )?;
+        // A pin is read only for an agent's reference (ADR-072, D15).
+        let pinned = image.origin == ImageOrigin::Agent
+            && self.config.signatures.pinned(
+                registry.name(),
+                reference.repository(),
+                reference.digest(),
+            );
+        // In the mode that pulls only pinned agent images, an agent's
+        // reference outside the pins is refused first, before any request
+        // and before any rule or exemption is read (ADR-112, D3).
+        if image.origin == ImageOrigin::Agent
+            && self.config.signatures.pinned_agent_images_only()
+            && !pinned
+        {
+            return Err(failed(format!(
+                "signature policy: {}/{} at this digest was chosen by the agent and is not one \
+                 of the operator's agent pins, and only pinned agent images are pulled",
+                registry.name(),
+                reference.repository()
+            )));
+        }
         // Who chose the reference decides before any request (ADR-032): a
         // refused agent reference tells the registry nothing, and the
         // cache, which knows images by digest only, is never asked.
@@ -670,14 +695,8 @@ impl OciImageStore {
             }),
             Decision::Unchecked | Decision::Required(_) => None,
         };
-        // A pin is read only once the reference is admitted, and admits
-        // nothing itself (ADR-072, D15).
-        let pinned = image.origin == ImageOrigin::Agent
-            && self.config.signatures.pinned(
-                registry.name(),
-                reference.repository(),
-                reference.digest(),
-            );
+        // A pin admits nothing itself (ADR-072, D15): it only lets an
+        // admitted reference be served from the kept documents below.
         let mut client = Client::new(
             registry,
             &*self.config.dial,

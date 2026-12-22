@@ -219,6 +219,25 @@ user = 999
 | `agent.claude_code.limits.<job>.wall_ms` | integer | required for each job | The wall time of the claude exec of `<job>` (`triage`, `reproduction`, `root_cause`, `fix`), above 0 |
 | `agent.claude_code.limits.<job>.output_bytes` | integer | required for each job | The most bytes of each of its two output streams, above 0 |
 | `replica.user` | uid | 999 | The user every process of every replica pod runs as (ADR-058 D9). 0 is refused: PostgreSQL's `initdb` refuses root. 999 is the `postgres` images' user |
+| `replica.agent.egress` | array of `host:443` | required in `[replica.agent]` | The hosts a prepare of a replica configuration an agent wrote may reach. This key and the ones below are in [The onboarding policy](#the-onboarding-policy) |
+| `replica.agent.images` | array of tables | required in `[replica.agent]` | The images such a configuration may run, and the image store's agent pins |
+| `replica.agent.images[].image` | repository | required | As a `[[container]]` writes it, without a tag |
+| `replica.agent.images[].digest` | `sha256:<hex>` | required | Its manifest digest |
+| `replica.agent.max_pod.<limit>` | integer | required | The largest pod limit such a configuration may ask for, from 1: `memory_bytes`, `processes`, `cpu_millis`, `workspace_bytes`, `workspace_inodes`, `tmp_bytes`, `shm_bytes` |
+| `replica.agent.max_command.wall_ms` | integer | required | The largest `wall_ms` (and `health_ms`) of one of its commands, from 1 |
+| `replica.agent.max_command.output_bytes` | integer | required | The largest `output_bytes` (and `report_bytes`), from 1 |
+| `env_builder.attempts` | integer | required in `[env_builder]` | The most attempts of one build, 1 to 32 |
+| `env_builder.cost_micro_usd` | integer | required in `[env_builder]` | The most one build may spend on its jobs, in micro-USD, from 1 |
+| `env_builder.duration_ms` | integer | required in `[env_builder]` | The most time one build may take, from 1 |
+| `env_builder.job.model` | text | required | The model of the environment job, as `agent.claude_code.model` |
+| `env_builder.job.max_turns` | integer | required | claude's `--max-turns` for it, from 1 |
+| `env_builder.job.max_job_cost_micro_usd` | integer | required | The most one job may cost, from 1 and at most `env_builder.cost_micro_usd` |
+| `env_builder.job.wall_ms` | integer | required | The job's wall time, from 1 and at most `env_builder.duration_ms` |
+| `env_builder.job.output_bytes` | integer | required | The most bytes of each of its output streams, from 1 |
+| `env_builder.pod.image` | repository | required | The image of the job's own pod: with `env_builder.pod.digest`, one entry of `replica.agent.images` as written |
+| `env_builder.pod.digest` | `sha256:<hex>` | required | Its digest |
+| `env_builder.pod.user` | uid | required | The user of the job's pod, 0 to 4294967294 |
+| `env_builder.pod.<limit>` | integer | required | The job pod's limits, the seven of `replica.agent.max_pod`, from 1, for a pod the sandbox takes |
 | `debug.budget.cost_micro_usd` | integer | required in `[debug]` | The most a debug run may spend on its agent jobs, in micro-USD, 1 or more. A run stops at the first job that crosses it, so it may spend one job's `max_job_cost_micro_usd` more (ADR-114 D6) |
 | `debug.budget.duration_ms` | integer | required in `[debug]` | The most the run's jobs may take together, in milliseconds, 1 or more. It must fit the four agent jobs' `wall_ms`, their pods' opens and both gates; ADR-114 D6 gives the sum and worked values. No default: only the operator knows the job limits it has to fit |
 | `debug.patch.max_changed_files` | integer | 25 | The most paths a fix may change (ADR-013), 1 to 324: a verdict on more files does not fit one line of the run log (ADR-114 D5) |
@@ -384,6 +403,90 @@ not read them, so it can make the trusted root the first time.
 
 There is no key for registry credentials yet.
 
+## The onboarding policy
+
+Two tables say what the env builder (`docs/env-builder.md`) may do: what
+a replica configuration an agent wrote may name, `[replica.agent]`, and
+what one build may spend, `[env_builder]` (ADR-112, D2). Every key of
+both is required and none has a default: only the operator knows which
+images, hosts and limits fit its repositories. Without `[replica.agent]`
+every configuration an agent wrote is refused, and `[env_builder]` needs
+it, since its pod runs a listed image.
+
+`[[replica.agent.images]]` is one list for two readers. The loader takes
+an agent's `[[container]]` only when its `image` and `digest` are an
+entry byte for byte, and the image store pins every entry (ADR-072 D15)
+and pulls nothing else for the agent: an agent's reference that is not
+exactly a pinned registry, repository and digest is refused before any
+request, also where a rule or the Docker Official Images exemption
+would admit it (ADR-112, D3). A pinned image still needs a `Required`
+rule or an exemption ([The image policy](#the-image-policy)); an entry
+nothing covers is refused at the start, naming it. An entry's registry
+must be in `images.registries`, and two entries that are one image
+written two ways (`library/node` and `docker.io/library/node`) are
+refused. Each `egress` entry follows `egress`'s rules (a name, no
+address, not GitHub or beneath it) and the format's (port 443). One job
+must fit the build: `max_job_cost_micro_usd` at most `cost_micro_usd`,
+`wall_ms` at most `duration_ms`.
+
+The values of the env builder's live acceptance (`docs/env-builder.md`,
+"The policy" and the live run's budget), for the first stack; the
+digests are the ones the acceptance fixture pins, and a configuration of
+your own pins its images by the digests you pulled and checked:
+
+```toml
+[replica.agent]
+egress = ["registry.npmjs.org:443", "registry.yarnpkg.com:443", "binaries.prisma.sh:443"]
+
+[[replica.agent.images]]
+image = "library/node"
+digest = "sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb"
+
+[[replica.agent.images]]
+image = "library/postgres"
+digest = "sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac"
+
+[replica.agent.max_pod]
+memory_bytes = 12884901888      # 12 GiB
+processes = 1024
+cpu_millis = 4000
+workspace_bytes = 6442450944    # 6 GiB
+workspace_inodes = 1000000
+tmp_bytes = 5368709120          # 5 GiB
+shm_bytes = 67108864            # 64 MiB
+
+[replica.agent.max_command]
+wall_ms = 2400000
+output_bytes = 33554432
+
+[env_builder]
+attempts = 16
+cost_micro_usd = 32000000       # 32 USD
+duration_ms = 30000000
+
+[env_builder.job]
+model = "sonnet"
+max_turns = 40
+max_job_cost_micro_usd = 2000000  # 2 USD
+wall_ms = 1800000               # 30 min
+output_bytes = 16777216
+
+[env_builder.pod]
+image = "library/node"
+digest = "sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb"
+user = 1000
+memory_bytes = 4294967296
+processes = 256
+cpu_millis = 2000
+workspace_bytes = 67108864
+workspace_inodes = 10000
+tmp_bytes = 268435456
+shm_bytes = 67108864
+```
+
+`boneli check` logs both tables as read, and every start's
+`images.policy` line names the pins.
+
 ## The log
 
 Standard error gets one JSON object per line; a command's result goes to
@@ -399,7 +502,9 @@ is not, and a backslash in a path as two.
 | `playbook.loaded` | `stage`, `id`, `version` | One per playbook loaded, never a text ([`playbooks.md`](playbooks.md)) |
 | `playbooks.error` | `dir`, `error` | One per problem of the playbook directory |
 | `sandbox.selected` | `adapter` | Before any work |
-| `images.policy` | `registries`, `default_registry`, `default` (`off`, `required`), `required_rules`, `off_rules`, `agent_exemptions` | The image policy this start pulls under, its keys and trusted roots read |
+| `replica.agent` | `images`, `egress`, the nine `max_*` | `[replica.agent]` as read, by `check` |
+| `env_builder` | `attempts`, `cost_micro_usd`, `duration_ms`, `model`, `max_turns`, `max_job_cost_micro_usd`, `job_wall_ms`, `job_output_bytes`, `pod_image`, `pod_user` | `[env_builder]` as read, by `check` |
+| `images.policy` | `registries`, `default_registry`, `default` (`off`, `required`), `required_rules`, `off_rules`, `agent_exemptions`, `agent_pins`, `pinned_agent_images_only` | The image policy this start pulls under, its keys and trusted roots read |
 | `sandbox.overridden` | `adapter`, `detail` | One per host check that did not hold and an override let through |
 | `sandbox.layer_disk` | `at` (`start`, `seal`, `end`), `bytes` (`budget`, `kept`, `sealing`, `removing`) | The disk of the sealed layers (ADR-073) |
 | `work.stale_removed` | `path` | A dead process's directory is gone, its pods ended first |

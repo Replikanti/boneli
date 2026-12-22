@@ -97,6 +97,9 @@ does trust the pair as the operator's own reference is trusted, so a
 wrong digest in the catalogue or a takedown goes unnoticed while the
 image is in the store. A catalogue pair without a pin only costs
 requests, and a pin without a catalogue pair is refused by the loader.
+`boneli` builds both from one list, `[replica.agent]` (`docs/cli.md`,
+"The onboarding policy"), and then pulls only pinned images for the
+agent (ADR-112, D2 and D3).
 
 An agent's configuration declares no exclusion (`exclude_amd64`,
 `exclude_arm64`) and no artifact (ADR-070, D2); a repository that needs

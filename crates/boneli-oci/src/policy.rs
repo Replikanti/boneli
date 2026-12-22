@@ -26,6 +26,12 @@
 //! is served from the kept documents as the operator's own reference is,
 //! so its warm pull makes no request. A pin decides nothing:
 //! [`SignaturePolicy::decide`] does not read it.
+//!
+//! In the mode of [`SignaturePolicy::with_pinned_agent_images_only`]
+//! (ADR-112, D3) the pins are also the whole list of agent images: the
+//! store refuses an agent's reference outside them before any request,
+//! so no exemption admits an image the operator did not list, and a
+//! pinned one is still admitted only by `decide`.
 
 use std::sync::Arc;
 
@@ -211,6 +217,7 @@ pub struct SignaturePolicy {
     rules: Vec<PolicyRule>,
     exemptions: Vec<AgentExemption>,
     pins: Vec<Pin>,
+    pinned_only: bool,
 }
 
 impl SignaturePolicy {
@@ -221,6 +228,7 @@ impl SignaturePolicy {
             rules: Vec::new(),
             exemptions: Vec::new(),
             pins: Vec::new(),
+            pinned_only: false,
         }
     }
 
@@ -256,6 +264,7 @@ impl SignaturePolicy {
             rules,
             exemptions: Vec::new(),
             pins: Vec::new(),
+            pinned_only: false,
         })
     }
 
@@ -326,6 +335,25 @@ impl SignaturePolicy {
         }
         self.pins = checked;
         Ok(self)
+    }
+
+    /// The same policy in the mode that pulls only pinned agent images
+    /// (ADR-112, D3): an agent's reference whose registry, repository and
+    /// digest are not exactly one of the pins is refused before any
+    /// request, whatever rule or exemption covers it, so the Docker
+    /// Official Images exemption admits no unlisted image. A pinned
+    /// reference is still admitted only by [`SignaturePolicy::decide`],
+    /// and the operator's references are not read. With no pin every
+    /// agent reference is refused. The mode stays on through later
+    /// `with_*` calls.
+    pub fn with_pinned_agent_images_only(mut self) -> SignaturePolicy {
+        self.pinned_only = true;
+        self
+    }
+
+    /// Whether the policy pulls only pinned agent images (ADR-112, D3).
+    pub fn pinned_agent_images_only(&self) -> bool {
+        self.pinned_only
     }
 
     /// Whether the operator pinned exactly this registry, repository and
