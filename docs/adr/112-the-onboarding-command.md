@@ -501,3 +501,17 @@ and D3 (`docs/cli.md`, "The onboarding").
   refusal at the check, one claude exec and no configuration.
   `onboard::onboard_live_on_the_fixture`, on the real API, is the
   by-hand run of #339's acceptance criterion 5.
+- 2026-12-22, #339's acceptance criterion 5, by hand on the dev host
+  (x86_64, Linux 7.3.6, Yama 1): `onboard::onboard_live_on_the_fixture`
+  on the real API at the PR's head ended `Ready` on the first attempt
+  with origin `Agent` and the build's `[repository]`, 0 refused
+  attempts, the fixture's suite at 5 of 5 passed, held, 73,596 µUSD for
+  223.7 s of build and 448.6 s in all. Three earlier runs did not end
+  `Ready`: one stopped at the test's own playbook setup before any
+  request, and two ended `question` after two attempts each refused at
+  the check (157,450 and 103,038 µUSD), the second naming
+  `data.max_live_copies` and `service[0].start`. The private env-builder
+  playbook still taught a server started by its own command and two
+  live copies, which ADR-097 and the fix gate's minimum of 3 refuse; it
+  was brought up to date before the passing run. No playbook text is
+  part of this repository.
