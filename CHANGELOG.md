@@ -5242,24 +5242,34 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ref folder removed while it is read is taken as gone.
   `info/alternates` stays allowed: a push through it changes nothing in
   this repository (pinned by a test).
-- `boneli-verifier-replica` (#396, ADR-118): a failure that holds execa's own
-  sentence for a child that failed is no assertion any more, under every
+- `boneli-verifier-replica` (#396, ADR-118): a failure that holds execa's
+  own sentence for a child that failed is no assertion any more, under every
   runner and before its type is read: `Command failed with exit code N: `,
   `Command failed with <CODE>: `, killed by a signal, timed out, canceled
   and gracefully canceled, in execa's exact grammar as a whole word, or
   `ExecaError: Command ` and `ExecaSyncError: Command `, or after `Error: `
-  the start of such a sentence that vitest cut before its colon (the
-  result object of a timed out child under `toMatchObject`, the error's
-  string under chai's `include`). A reproduction
-  that ran a missing script or fixture through execa with the child's
-  standard error inherited was read as an assertion, so the reproduction
-  gate took it and a fix that only added the script passed the fix gate. A
-  product that writes execa's exact form reads the same, so an honest
-  reproduction of it is refused (0 on the 767 merged human fixes of
-  ADR-081 D4). The scratch pods of `replica::cal_diy` and
-  `replica::documenso` run the forms on each version of execa they install, the jest
-  fixture under jest and Node's runner, and `replica::documenso` runs the
-  gates G5, G6, R5 and C5. tinyexec, nano-spawn's killed form and Node's
-  prefix after another error's name stay open (#427); a killed or timed
-  out child's `e.message` under chai's `include` or `match` does too
-  (ADR-118 D4).
+  the start of such a sentence that vitest cut before its colon (the result
+  object of a timed out child under `toMatchObject`, the error's string
+  under chai's `include`). A reproduction that ran a missing script or
+  fixture through execa with the child's standard error inherited was read
+  as an assertion, so the reproduction gate took it and a fix that only
+  added the script passed the fix gate. A product that writes execa's exact
+  form reads the same, so an honest reproduction of it is refused (0 on the
+  767 merged human fixes of ADR-081 D4). The scratch pods of
+  `replica::cal_diy` and `replica::documenso` run the forms on each version
+  of execa they install, the jest fixture under jest and Node's runner, and
+  `replica::documenso` runs the gates G5, G6, R5 and C5. tinyexec,
+  nano-spawn's killed form and Node's prefix after another error's name stay
+  open (#427); a killed or timed out child's `e.message` under chai's
+  `include` or `match` does too (ADR-118 D4).
+- The case repository rule reads this repository and walks the case again
+  from its roots when an entry of the case vanishes under the walk
+  (ADR-117, amends ADR-113 D4, #417), at most 50 times 100 ms apart: the case repository's own background gc,
+  which a push starts, made it refuse a legitimate case as
+  `GitDirUnreadable` (68 of 27,529 rule calls in the 20 s after a push,
+  none of 6,617 now). A vanished entry is never taken as gone, since a
+  push writes through a dangling link and a renamed folder lives on; a
+  link that stays dangling is refused after all 50 walks, 4.9 s of pauses
+  plus the walks. A folder the case links to is now judged by its
+  ancestors against every directory of this repository, so one made here
+  during the rule, in a store its `refs` or `logs` link to, is refused.

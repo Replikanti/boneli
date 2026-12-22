@@ -8,8 +8,9 @@
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use boneli_app::{
     BuildCaseError, BuildOutcome, Built, Case, CaseRefusal, CaseRig, CaseRigs, CaseView, Cases,
@@ -24,10 +25,11 @@ use boneli_memory::{AgentRequest, MemoryGit, StepClock};
 use crate::support::bench::inputs::{DirFacts, OutDir, checkout_and_target, out_dir_problem};
 use crate::support::case::{
     BuildLine, CASE_VAR, CASES_VAR, CaseInputError, Ended, LineOutcome, MAX_PATH_BYTES,
-    MAX_WALKED_DIRS, Outside, RepoRule, Request, RigEntry, Rule, RunDir, Step, WORK_VAR,
-    WritePaths, Wrote, build_cases_with, case_git_dirs, case_lines, case_set_dir, check_case,
-    counts_line, directory_ids, end_lines, git_dirs, git_open_failure, leak, next_report,
-    open_inputs, path_var, repository_rule, request, scrub, work_names, write_report,
+    MAX_WALKED_DIRS, Outside, RepoRule, Request, RigEntry, Rule, RunDir, Step, WALK_ATTEMPTS,
+    WORK_VAR, WalkStep, WritePaths, Wrote, build_cases_with, case_git_dirs, case_lines,
+    case_set_dir, check_case, counts_line, directory_ids, end_lines, git_dirs, git_open_failure,
+    leak, next_report, open_inputs, path_var, repository_rule, repository_rule_watched, request,
+    scrub, work_names, write_report,
 };
 use crate::support::egress::EGRESS_VAR;
 use crate::support::{SHIM_VAR, Scratch, fixture_git};
@@ -1121,11 +1123,18 @@ impl ThisRepo {
     /// resolves a git directory there, so the layout is one a push takes
     /// and a refusal is the new rule's, not `GitDirUnresolved`.
     fn rule(&self, rel: &str) -> Result<PathBuf, RepoRule> {
+        self.watched(rel, &mut |_, _| {})
+    }
+
+    /// [`ThisRepo::rule`], with `at` told each step of the case-side walk
+    /// just before its system call (#417).
+    fn watched(&self, rel: &str, at: &mut dyn FnMut(WalkStep, &Path)) -> Result<PathBuf, RepoRule> {
         let dir = self.path(rel);
         assert!(case_git_dirs(&dir).is_some(), "git resolves {rel}");
-        repository_rule(
+        repository_rule_watched(
             &RepoUrl::new(format!("file://{}", dir.display())),
             &self.outside,
+            at,
         )
     }
 
@@ -1426,6 +1435,350 @@ fn case_repository_unreadable_write_paths_are_refused() {
     let back = this.bare("back.git");
     symlink("../refs", back.join("refs/a")).expect("link");
     assert!(this.rule("back.git").is_ok(), "a loop into its own tree");
+}
+
+/// Removes `path`: a folder with nothing in it, a file or a link.
+fn remove(path: &Path) {
+    if path.symlink_metadata().expect("lstat").is_dir() {
+        fs::remove_dir(path).expect("rmdir");
+    } else {
+        fs::remove_file(path).expect("rm");
+    }
+}
+
+/// An entry of the case's git directory that vanishes while the rule
+/// reads it refuses no case (#417, ADR-117 D1): the case is walked again
+/// from its roots, and passes. One row per step of the walk, each on a
+/// case of its own; the hook removes the entry just before that step's
+/// system call, once, as the case's own gc does after a push.
+#[test]
+fn case_repository_entry_vanishing_during_the_walk_refuses_no_case() {
+    let this = ThisRepo::new("vanish");
+    let case = |n: usize| {
+        let dir = this.bare(&format!("v{n}.git"));
+        dir.canonicalize().expect("resolve")
+    };
+    let empty = |n: usize| {
+        let gone = case(n).join("refs/heads/gone");
+        fs::create_dir(&gone).expect("mkdir");
+        (gone.clone(), vec![gone])
+    };
+    let link = |n: usize| {
+        let gone = case(n).join("refs/heads/gone");
+        symlink("../tags", &gone).expect("link");
+        (gone.clone(), vec![gone])
+    };
+    // A reflog linked to a file of the case's own: the step reads the file.
+    let reflog = |n: usize| {
+        let dir = case(n);
+        fs::create_dir_all(dir.join("logs/refs/heads")).expect("mkdir");
+        let own = dir.join("logs/own");
+        fs::write(&own, b"").expect("a reflog");
+        let log = dir.join("logs/refs/heads/main");
+        symlink(&own, &log).expect("link");
+        (own.clone(), vec![log, own])
+    };
+    let packed = |n: usize| {
+        let file = case(n).join("packed-refs");
+        fs::write(&file, b"# pack-refs with: peeled fully-peeled sorted\n").expect("packed-refs");
+        (file.clone(), vec![file])
+    };
+    let rows = [
+        ("a folder, listed", WalkStep::List, empty(0)),
+        ("a folder, stat", WalkStep::Entry, empty(1)),
+        ("a link, stat", WalkStep::Entry, link(2)),
+        ("a link, resolved", WalkStep::Target, link(3)),
+        ("a linked file", WalkStep::Linked, reflog(4)),
+        ("packed-refs", WalkStep::PackedRefs, packed(5)),
+    ];
+    for (n, (what, step, (path, gone))) in rows.into_iter().enumerate() {
+        let (mut fired, mut pauses, mut again) = (0, 0, 0);
+        let rule = this.watched(&format!("v{n}.git"), &mut |at, read| {
+            if at == step && read == path {
+                gone.iter().for_each(|p| remove(p));
+                fired += 1;
+            } else if at == WalkStep::Pause {
+                pauses += 1;
+            } else if at == WalkStep::Root && pauses > 0 {
+                again += 1;
+            }
+        });
+        assert_eq!(fired, 1, "{what}: the entry vanished at its step");
+        assert!(rule.is_ok(), "{what}: {rule:?}");
+        assert_eq!(pauses, 1, "{what}: one more walk");
+        // A bare case's git directory is its common directory too: two roots.
+        assert_eq!(again, 2, "{what}: walked again from the roots");
+    }
+}
+
+/// A linked worktree of a repository of the case's own at `rel`, whose
+/// git directory is not its common directory; gives the git directory.
+fn linked_worktree(this: &ThisRepo, rel: &str) -> PathBuf {
+    let main = format!("{rel}-main");
+    fixture_git(&this.root, &["init", "-q", &main]);
+    let main = this.path(&main);
+    fixture_git(&main, &["commit", "-q", "--allow-empty", "-m", "own"]);
+    let tree = this.path(rel).display().to_string();
+    fixture_git(&main, &["worktree", "add", "-q", "--detach", &tree]);
+    let dirs = case_git_dirs(&this.path(rel)).expect("git directories");
+    assert_ne!(dirs[0], dirs[1], "a git directory of its own");
+    dirs[0].clone()
+}
+
+/// A folder renamed between its listing and its read is judged under its
+/// new name (#417, ADR-117 D1): `refs/heads/a` holds a link to this
+/// repository's `refs/heads` and becomes `refs/heads/b` as the walk
+/// reads it. Taking `a` as gone would accept the case with the link
+/// unread.
+#[test]
+fn case_repository_renamed_while_walked_is_still_judged() {
+    let this = ThisRepo::new("renamed");
+    let heads = this.bare("case.git").canonicalize().expect("resolve");
+    let (a, b) = (heads.join("refs/heads/a"), heads.join("refs/heads/b"));
+    fs::create_dir(&a).expect("mkdir");
+    symlink(this.git("refs/heads"), a.join("shared")).expect("link");
+    let mut renamed = 0;
+    let rule = this.watched("case.git", &mut |at, read| {
+        if at == WalkStep::Entry && read == a {
+            fs::rename(&a, &b).expect("mv");
+            renamed += 1;
+        }
+    });
+    assert_eq!(renamed, 1, "renamed at its step");
+    assert_eq!(rule, Err(RepoRule::ThisRepository));
+}
+
+/// A case reflog linked to a file this repository does not have yet is
+/// refused, after every walk found the link dangling (#417, ADR-117 D2),
+/// and never taken as gone. The premise is measured: a push to the case
+/// creates that file in this repository's git directory.
+#[test]
+fn case_repository_dangling_link_into_this_repository_is_refused() {
+    let this = ThisRepo::new("dangling-in");
+    let case = this.bare("case.git");
+    fixture_git(&case, &["config", "core.logAllRefUpdates", "always"]);
+    let leaked = this.git("logs/refs/heads/leaked");
+    assert!(!leaked.exists(), "not there yet");
+    let logs = case.join("logs/refs/heads/boneli");
+    fs::create_dir_all(&logs).expect("mkdir");
+    symlink(&leaked, logs.join("case-c1-base")).expect("link");
+    assert_eq!(this.rule("case.git"), Err(RepoRule::GitDirUnreadable));
+    assert!(!leaked.exists(), "the rule wrote nothing");
+    this.push("case.git", "boneli/case-c1-base");
+    assert!(
+        leaked.is_file(),
+        "the push created the reflog in this repository through the link"
+    );
+}
+
+/// Moves `name` of this repository's git directory to `store`, outside of
+/// it, and links it back.
+fn move_out(this: &ThisRepo, name: &str, store: &Path) {
+    fs::create_dir_all(store).expect("mkdir");
+    fs::rename(this.git(name), store.join(name)).expect("mv");
+    symlink(store.join(name), this.git(name)).expect("link");
+}
+
+/// A dangling link of the case into a store outside this repository's git
+/// directory that its `refs` or `logs` is a link to, whose folder another
+/// session makes while the rule waits to walk again, is refused as this
+/// repository's (#417, ADR-117 D1; review run 1 of PR #426, finding 1).
+/// The premise is measured: the push then writes into this repository.
+/// Either half of the rule is enough here, reading this repository again
+/// or judging a folder by its ancestors; the next two tests pin each.
+#[test]
+fn case_repository_link_into_a_folder_made_here_between_walks_is_refused() {
+    for (name, folder) in [("refs", "refs/heads"), ("logs", "logs/refs/heads")] {
+        let this = ThisRepo::new(&format!("made-{name}"));
+        let store = this.path("store");
+        move_out(&this, name, &store);
+        let case = this.bare("case.git");
+        fixture_git(&case, &["config", "core.logAllRefUpdates", "always"]);
+        // The branch made here is read through the case's `refs` link.
+        fs::write(
+            case.join("objects/info/alternates"),
+            format!("{}\n", this.git("objects").display()),
+        )
+        .expect("alternates");
+        let feature = store.join(folder).join("feature");
+        fs::create_dir_all(case.join(folder)).expect("mkdir");
+        symlink(&feature, case.join(folder).join("boneli")).expect("link");
+        assert!(!feature.exists(), "{name}: dangling at the first walk");
+        let mut pauses = 0;
+        let rule = this.watched("case.git", &mut |at, _| {
+            if at == WalkStep::Pause {
+                pauses += 1;
+                if pauses == 1 {
+                    fixture_git(&this.path("this"), &["branch", "feature/x"]);
+                    assert!(feature.is_dir(), "{name}: the branch made the folder");
+                }
+            }
+        });
+        assert_eq!(rule, Err(RepoRule::ThisRepository), "{name}");
+        assert_eq!(pauses, 1, "{name}: judged by the second walk");
+        this.push("case.git", "boneli/case-c1-base");
+        assert!(
+            this.git(folder).join("feature/case-c1-base").is_file(),
+            "{name}: the push wrote into this repository"
+        );
+    }
+}
+
+/// A folder made in this repository's outside store after the rule read
+/// this repository, before the one walk of the case, is refused by its
+/// ancestors: its own identity was not there to read (#417, ADR-117 D1).
+/// Reading this repository again per walk does not help here.
+#[test]
+fn case_repository_link_into_a_folder_made_here_during_the_walk_is_refused() {
+    let this = ThisRepo::new("made-during");
+    let store = this.path("store");
+    move_out(&this, "refs", &store);
+    let case = this.bare("case.git");
+    let feature = store.join("refs/heads/feature");
+    symlink(&feature, case.join("refs/heads/boneli")).expect("link");
+    let (mut made, mut pauses) = (0, 0);
+    let rule = this.watched("case.git", &mut |at, _| {
+        if at == WalkStep::Root && made == 0 {
+            fs::create_dir(&feature).expect("mkdir");
+            made += 1;
+        } else if at == WalkStep::Pause {
+            pauses += 1;
+        }
+    });
+    assert_eq!(rule, Err(RepoRule::ThisRepository));
+    assert_eq!((made, pauses), (1, 0), "judged by the first walk");
+}
+
+/// This repository is read again for every walk of the case (#417,
+/// ADR-117 D1): what changed here between two walks and shows in no
+/// ancestor read before is refused too. A new link here to a store no
+/// earlier read saw, which the case links into, and a `packed-refs`
+/// written anew here (a new inode) that the case's is, by a hard link as
+/// it would be by a bind mount.
+#[test]
+fn case_repository_is_judged_against_this_repository_as_it_is_now() {
+    let this = ThisRepo::new("read-again");
+    let case = this.bare("store.git");
+    let store = this.path("new-store");
+    let link = case.join("refs/heads/boneli");
+    symlink(store.join("heads"), &link).expect("link");
+    let mut pauses = 0;
+    let rule = this.watched("store.git", &mut |at, _| {
+        if at == WalkStep::Pause {
+            pauses += 1;
+            if pauses == 1 {
+                fs::create_dir_all(store.join("heads")).expect("mkdir");
+                symlink(&store, this.git("refs/moved")).expect("link");
+            }
+        }
+    });
+    assert_eq!(rule, Err(RepoRule::ThisRepository), "a new store");
+    assert_eq!(pauses, 1, "a new store: judged by the second walk");
+
+    let case = this.bare("packed.git").canonicalize().expect("resolve");
+    let gone = case.join("refs/heads/gone");
+    fs::create_dir(&gone).expect("mkdir");
+    let before = fs::metadata(this.git("packed-refs")).expect("stat").ino();
+    let mut pauses = 0;
+    let rule = this.watched("packed.git", &mut |at, read| {
+        if at == WalkStep::List && read == gone {
+            remove(&gone);
+        } else if at == WalkStep::Pause {
+            pauses += 1;
+            let new = this.git("packed-refs.new");
+            fs::copy(this.git("packed-refs"), &new).expect("cp");
+            fs::rename(&new, this.git("packed-refs")).expect("mv");
+            fs::hard_link(this.git("packed-refs"), case.join("packed-refs")).expect("ln");
+        }
+    });
+    let after = fs::metadata(this.git("packed-refs")).expect("stat").ino();
+    assert_ne!(before, after, "packed-refs: a new inode");
+    assert_eq!(rule, Err(RepoRule::ThisRepository), "packed-refs");
+    assert_eq!(pauses, 1, "packed-refs: judged by the second walk");
+}
+
+/// What keeps vanishing, and what stays gone, is refused after exactly
+/// [`WALK_ATTEMPTS`] walks (#417, ADR-117 D3): a folder made again before
+/// every walk and removed as it is listed, and a git directory moved
+/// away. A common directory moved away lacks its `refs` at the second
+/// walk, which refuses at once. The first two take at least the 49 pauses
+/// of 100 ms: without them the walks are over in milliseconds, before a gc
+/// is.
+#[test]
+fn case_repository_vanishing_for_good_stays_refused() {
+    let this = ThisRepo::new("for-good");
+    let count = |walks: &mut u32| {
+        *walks += 1;
+        assert!(*walks <= WALK_ATTEMPTS, "walked past the bound");
+    };
+    let churned = this.bare("churned.git").canonicalize().expect("resolve");
+    let gone = churned.join("refs/heads/gone");
+    let pauses = Duration::from_millis(4_900);
+    let mut walks = 0;
+    let start = Instant::now();
+    let rule = this.watched("churned.git", &mut |at, read| {
+        if at == WalkStep::Root {
+            count(&mut walks);
+            fs::create_dir(&gone).expect("mkdir");
+        } else if at == WalkStep::List && read == gone {
+            remove(&gone);
+        }
+    });
+    assert_eq!(rule, Err(RepoRule::GitDirUnreadable), "a churned folder");
+    assert_eq!(walks, WALK_ATTEMPTS, "a churned folder");
+    assert!(start.elapsed() >= pauses, "a churned folder: no pauses");
+
+    let git_dir = linked_worktree(&this, "tree");
+    let mut walks = 0;
+    let start = Instant::now();
+    let rule = this.watched("tree", &mut |at, read| {
+        if at == WalkStep::Root {
+            assert_eq!(read, git_dir, "the git directory is read first");
+            count(&mut walks);
+            if walks == 1 {
+                fs::rename(&git_dir, this.path("away")).expect("mv");
+            }
+        }
+    });
+    assert_eq!(rule, Err(RepoRule::GitDirUnreadable), "no git directory");
+    assert_eq!(walks, WALK_ATTEMPTS, "no git directory");
+    assert!(start.elapsed() >= pauses, "no git directory: no pauses");
+
+    let common = this.bare("common.git").canonicalize().expect("resolve");
+    let mut walks = 0;
+    let rule = this.watched("common.git", &mut |at, _| {
+        if at == WalkStep::Root {
+            count(&mut walks);
+            fs::rename(&common, this.path("common-away")).expect("mv");
+        }
+    });
+    assert_eq!(rule, Err(RepoRule::GitDirUnreadable), "no common directory");
+    assert_eq!(walks, 1, "its refs are missing before the second walk");
+    assert_eq!(WALK_ATTEMPTS, 50, "docs/cases.md and ADR-117 D3 name it");
+}
+
+/// Only a vanished entry is walked again (#417, ADR-117 D2): a folder
+/// that became a file as it is listed (`ENOTDIR`, which root gets too)
+/// refuses the case after the one walk.
+#[test]
+fn case_repository_other_errors_are_not_retried() {
+    let this = ThisRepo::new("not-retried");
+    let case = this.bare("case.git").canonicalize().expect("resolve");
+    let folder = case.join("refs/heads/folder");
+    fs::create_dir(&folder).expect("mkdir");
+    let (mut walks, mut fired) = (0, 0);
+    let rule = this.watched("case.git", &mut |at, read| {
+        if at == WalkStep::Root {
+            walks += 1;
+        } else if at == WalkStep::List && read == folder {
+            remove(&folder);
+            fs::write(&folder, b"").expect("a file");
+            fired += 1;
+        }
+    });
+    assert_eq!(fired, 1, "replaced at its step");
+    assert_eq!(rule, Err(RepoRule::GitDirUnreadable));
+    assert_eq!(walks, 1, "walked once");
 }
 
 /// A case whose configuration names where git keeps its refs is refused
