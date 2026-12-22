@@ -670,7 +670,7 @@ fn walk(
     seen.resolved
         .push(root.canonicalize().map_err(|_| Unreadable)?);
     let objects = reading.objects_last.then(|| root.join("objects"));
-    let mut put_aside = None;
+    let mut put_aside: Option<(PathBuf, fs::FileType)> = None;
     let mut stack = Vec::new();
     enter(root, &meta, seen, budget, &mut stack)?;
     loop {
