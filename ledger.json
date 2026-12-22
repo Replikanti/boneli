@@ -3351,9 +3351,9 @@
    "machine": "df82df",
    "session": false,
    "dispatched": true,
-   "parked": true,
+   "parked": null,
    "pr": null,
-   "note": "parked: one large task too many for its holder's profile; opens again when there is a place",
+   "note": "",
    "updated_at": "2026-12-22T16:49:31+00:00",
    "priority": "P3",
    "size": "?",
@@ -4834,7 +4834,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T22:30:27+00:00",
+ "updated_at": "2026-12-22T22:30:33+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
