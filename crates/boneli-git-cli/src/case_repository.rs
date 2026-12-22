@@ -7,7 +7,9 @@
 //!
 //! [`repository_rule`] judges a case's URL against [`Outside`], the
 //! directories a case must lie outside of; [`working_trees`] gives the
-//! checkouts among them. Every function that asks git takes the program's
+//! checkouts among them. [`working_tree_root`] and [`holds_commit`] are
+//! what a caller needs to know another clone of a project (ADR-119, D3).
+//! Every function that asks git takes the program's
 //! absolute path, as [`crate::GitCliConfig::git`] is given; none searches
 //! `PATH`.
 
@@ -22,6 +24,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use boneli_app::RepoUrl;
+use boneli_domain::CommitSha;
 
 /// Why a case repository is refused before any fetch (ADR-100, D11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -106,7 +109,10 @@ pub struct Outside {
 impl Outside {
     /// The directories of a build from `checkout`, resolved where they
     /// exist; the case set `cases` and the work directory `work` are given
-    /// resolved. Fails as [`git_dirs`] does.
+    /// resolved. Fails as [`working_trees`] and [`git_dirs`] do, so a
+    /// checkout that exists but cannot be told is never taken as one
+    /// without a repository. A `checkout` that does not exist is the
+    /// caller's to rule out.
     pub fn of(
         git: &Path,
         checkout: &Path,
@@ -115,31 +121,74 @@ impl Outside {
         work: &Path,
     ) -> Result<Outside, &'static str> {
         let resolve = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let trees = working_trees(git, checkout)?;
         Ok(Outside {
             uid: fs::metadata("/proc/self").ok().map(|m| m.uid()),
             git_dirs: git_dirs(git, checkout, &[])?,
             target: resolve(target),
-            trees: working_trees(checkout)
-                .unwrap_or_else(|_| vec![checkout.to_path_buf()])
-                .iter()
-                .map(|t| resolve(t))
-                .collect(),
+            trees: trees.iter().map(|t| resolve(t)).collect(),
             cases: cases.to_path_buf(),
             work: work.to_path_buf(),
         })
     }
 }
 
-/// Every working tree of the repository `checkout` is a working tree of:
-/// `checkout` itself; through its `.git` (a directory, or in a linked
-/// worktree a file naming its git directory) the common git directory
-/// (`commondir`), the main working tree beside a common directory named
-/// `.git`, and every linked worktree the common directory lists under
-/// `worktrees/<name>/gitdir`. A `.git` that cannot be read is refused; a
-/// listed worktree that no longer exists is skipped by the caller's
-/// `canonicalize`. A checkout without `.git` (a source archive) is a
-/// working tree of its own only.
-pub fn working_trees(checkout: &Path) -> Result<Vec<PathBuf>, &'static str> {
+/// Why the working tree a directory lies in cannot be told.
+const NO_ROOT: &str = "cannot tell the repository's working trees: git cannot read it";
+
+/// The root of the working tree `dir` lies in, resolved, as git finds it
+/// from there (`rev-parse --show-toplevel`) in a plain environment (no
+/// inherited `GIT_*`, no user or system configuration); `None` where
+/// there is no working tree: git finds no repository, or only a bare
+/// one's own directory. Anything else is an error: git says why it found
+/// none and only those two answers count, and a `.git` at `dir` or above
+/// it that git passed over is a repository that cannot be read, not none.
+pub fn working_tree_root(git: &Path, dir: &Path) -> Result<Option<PathBuf>, &'static str> {
+    let resolved = dir.canonicalize().map_err(|_| NO_ROOT)?;
+    let out = plain_git(git, &resolved)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|_| NO_ROOT)?;
+    if out.status.success() {
+        let root = out
+            .stdout
+            .strip_suffix(b"\n")
+            .filter(|r| !r.is_empty())
+            .ok_or(NO_ROOT)?;
+        return Path::new(OsStr::from_bytes(root))
+            .canonicalize()
+            .map(Some)
+            .map_err(|_| NO_ROOT);
+    }
+    let none = [
+        &b"fatal: not a git repository"[..],
+        b"fatal: this operation must be run in a work tree",
+    ];
+    if !none.iter().any(|n| out.stderr.starts_with(n)) {
+        return Err(NO_ROOT);
+    }
+    for above in resolved.ancestors() {
+        match fs::symlink_metadata(above.join(".git")) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            _ => return Err(NO_ROOT),
+        }
+    }
+    Ok(None)
+}
+
+/// Every working tree of the repository `checkout` lies in a working tree
+/// of, `checkout` itself or a directory beneath one: that tree's root, as
+/// git finds it ([`working_tree_root`]); through its `.git` (a directory,
+/// or in a linked worktree a file naming its git directory) the common
+/// git directory (`commondir`), the main working tree beside a common
+/// directory named `.git`, and every linked worktree the common directory
+/// lists under `worktrees/<name>/gitdir`. A repository that cannot be read
+/// is refused; a listed worktree that no longer exists is skipped by the
+/// caller's `canonicalize`. A checkout in no working tree (a source
+/// archive) is one of its own only.
+pub fn working_trees(git: &Path, checkout: &Path) -> Result<Vec<PathBuf>, &'static str> {
+    let root = working_tree_root(git, checkout)?;
+    let checkout = root.as_deref().unwrap_or(checkout);
     let unreadable = |_| "cannot tell the repository's working trees: its .git is unreadable";
     let mut trees = vec![checkout.to_path_buf()];
     let dot_git = checkout.join(".git");
@@ -282,6 +331,14 @@ pub fn case_git_dirs(git: &Path, dir: &Path) -> Option<Vec<PathBuf>> {
 /// `GIT_*`, no user or system configuration), with `dir`'s parent as the
 /// ceiling, so git looks at `dir` alone.
 fn case_git(git: &Path, dir: &Path) -> Command {
+    let mut git = plain_git(git, dir);
+    git.env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir));
+    git
+}
+
+/// git at `dir` in a plain environment: no inherited `GIT_*`, no user or
+/// system configuration, messages in English.
+fn plain_git(git: &Path, dir: &Path) -> Command {
     let mut git = Command::new(git);
     git.arg("-C")
         .arg(dir)
@@ -289,12 +346,41 @@ fn case_git(git: &Path, dir: &Path) -> Command {
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir))
         .env("LC_ALL", "C")
         // Inherited, not `/dev/null`, which a root of its own may lack;
         // the commands run here read no input.
         .stdin(std::process::Stdio::inherit());
     git
+}
+
+/// Whether a ref of the repository at `dir` holds `commit` in its history
+/// (`for-each-ref --count=1 --contains`), asked of `dir` alone in the
+/// plain environment of [`case_git_dirs`] and with no lazy fetch, so a
+/// partial clone reaches no remote. A repository without the commit's
+/// object does not hold it, a shallow one cut below it included; every
+/// other failure of git, a warning beside that answer among them, is
+/// [`Unreadable`].
+pub fn holds_commit(git: &Path, dir: &Path, commit: &CommitSha) -> Result<bool, Unreadable> {
+    let out = case_git(git, dir)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(["for-each-ref", "--count=1", "--contains", commit.as_str()])
+        .output()
+        .map_err(|_| Unreadable)?;
+    if out.status.success() {
+        // No ref listed, but a warning (a broken ref git left out): no
+        // answer.
+        return match (out.stdout.is_empty(), out.stderr.is_empty()) {
+            (false, _) => Ok(true),
+            (true, true) => Ok(false),
+            (true, false) => Err(Unreadable),
+        };
+    }
+    let absent = format!("error: no such commit {}\n", commit.as_str());
+    if out.stderr == absent.as_bytes() {
+        Ok(false)
+    } else {
+        Err(Unreadable)
+    }
 }
 
 /// Whether the case's configuration names where git keeps its refs:

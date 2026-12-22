@@ -317,6 +317,7 @@ fn case_dirs_outside_checkout_target_and_each_other() {
     // A linked worktree of the checkout's repository.
     let linked = Scratch::private("case-dirs-linked");
     let main = private_dir(base, "main", 0o700);
+    fixture_git(&main, &["init", "-q", "."]);
     let admin = main.join(".git").join("worktrees").join("wt");
     fs::create_dir_all(&admin).expect("admin dir");
     fs::write(

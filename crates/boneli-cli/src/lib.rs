@@ -33,17 +33,27 @@
 //! - [`onboard`]: the stages, the sweep and the record of `boneli onboard`
 //!   over the ports (ADR-112, D4), and [`wire::onboard`]: the adapters it
 //!   runs on.
+//! - [`case_build`]: the loop of `boneli case build` over the ports
+//!   (ADR-119), and `case_build::wire`: the adapters it runs on. [`rigs`]
+//!   opens each case's replica, [`case_dirs`] says where a case set, its
+//!   out directory and its repositories may lie, [`bench_lines`] holds the
+//!   lines that may be published and [`private_report`] what may not.
 //!
 //! `docs/cli.md` is the operator's side of it.
 #![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod args;
+pub mod bench_lines;
+pub mod case_build;
+pub mod case_dirs;
 pub mod cgroup;
 pub mod check;
 pub mod clock;
 pub mod config;
 pub mod debug;
 pub mod egress;
+#[cfg(test)]
+mod faults;
 pub mod forge;
 pub mod ids;
 pub mod images;
@@ -52,6 +62,8 @@ pub mod onboard;
 mod places;
 pub mod playbooks;
 pub mod pods;
+pub mod private_report;
+pub mod rigs;
 pub mod run;
 pub mod sandbox;
 pub mod stages;
@@ -71,7 +83,7 @@ use crate::log::{Level, Log};
 /// The exit code of a command that did what it was asked.
 pub const EXIT_OK: u8 = 0;
 /// The exit code of a check or a run that did not hold: a TUF root that
-/// did not refresh.
+/// did not refresh, a benchmark case that was not built.
 pub const EXIT_FAILED: u8 = 1;
 /// The exit code of a usage or configuration error, a host the selected
 /// sandbox adapter refuses included: nothing was run.
@@ -143,6 +155,20 @@ pub fn run(args: impl IntoIterator<Item = OsString>, out: &mut dyn Write, log: &
                 replica: replica.as_deref(),
             };
             wire::onboard::command(&files, out, log)
+        }
+        Invocation::CaseBuild {
+            config,
+            cases,
+            out: out_dir,
+            case,
+        } => {
+            let args = case_build::wire::CaseBuildArgs {
+                config: &config,
+                cases: &cases,
+                out: &out_dir,
+                case: case.as_ref(),
+            };
+            case_build::wire::command(&args, out, log)
         }
         Invocation::TrustRefresh { config, root } => trust::command(&config, root, out, log),
     }

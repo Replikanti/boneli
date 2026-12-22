@@ -87,6 +87,7 @@ version = "0.0.0"
 dependencies = [
  "boneli-agent-claude-code",
  "boneli-app",
+ "boneli-cases-toml",
  "boneli-data-postgres",
  "boneli-domain",
  "boneli-egress-process",

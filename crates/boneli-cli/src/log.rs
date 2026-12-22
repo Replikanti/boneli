@@ -108,7 +108,7 @@ fn render<'a>(
 /// the bidirectional marks, embeddings, overrides and isolates, which
 /// reorder what a reader sees. A field can hold text a workload or an
 /// agent wrote (a port error with a command's output).
-fn acts_on_a_terminal(c: char) -> bool {
+pub(crate) fn acts_on_a_terminal(c: char) -> bool {
     matches!(
         c,
         '\u{7f}'..='\u{9f}'

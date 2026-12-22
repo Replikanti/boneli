@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use boneli_app::RepoUrl;
+use boneli_domain::CommitSha;
 use boneli_git_cli::case_repository::{
-    self, MAX_WALKED_DIRS, Outside, RepoRule, WALK_ATTEMPTS, WalkStep, WritePaths, directory_ids,
-    working_trees,
+    self, MAX_WALKED_DIRS, Outside, RepoRule, Unreadable, WALK_ATTEMPTS, WalkStep, WritePaths,
+    directory_ids,
 };
 
 use crate::support::{fgit as fixture_git, host_git};
@@ -109,6 +110,14 @@ fn repository_rule_watched(
 
 fn git_dirs(checkout: &Path, env: &[(&str, &OsStr)]) -> Result<Vec<PathBuf>, &'static str> {
     case_repository::git_dirs(&host_git(), checkout, env)
+}
+
+fn working_trees(checkout: &Path) -> Result<Vec<PathBuf>, &'static str> {
+    case_repository::working_trees(&host_git(), checkout)
+}
+
+fn working_tree_root(dir: &Path) -> Result<Option<PathBuf>, &'static str> {
+    case_repository::working_tree_root(&host_git(), dir)
 }
 
 fn case_git_dirs(dir: &Path) -> Option<Vec<PathBuf>> {
@@ -1199,7 +1208,15 @@ fn working_trees_are_the_repositorys_from_any_checkout() {
     let (main, linked) = (root.join("main"), root.join("linked"));
     fixture_git(&main, &["commit", "-q", "--allow-empty", "-m", "base"]);
     fixture_git(&main, &["worktree", "add", "-q", "../linked"]);
-    for checkout in [&main, &linked] {
+    // A directory beneath a checkout is one of the same repository
+    // (`CARGO_MANIFEST_DIR` is such a one): its root and every other tree,
+    // never the directory alone.
+    let beneath = |tree: &Path| {
+        let dir = tree.join("crates").join("one");
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    };
+    for checkout in [&main, &linked, &beneath(&main), &beneath(&linked)] {
         let trees = working_trees(checkout).expect("the working trees");
         for tree in [&main, &linked] {
             assert!(trees.contains(tree), "{checkout:?}: {trees:?}");
@@ -1210,4 +1227,121 @@ fn working_trees_are_the_repositorys_from_any_checkout() {
     assert_eq!(working_trees(&plain), Ok(vec![plain.clone()]));
     fs::write(plain.join(".git"), "not a gitdir line\n").expect(".git");
     assert!(working_trees(&plain).is_err());
+}
+
+/// `Outside::of` hands on what `working_trees` cannot tell: a checkout git
+/// resolves, but whose list of linked worktrees cannot be read, is
+/// refused, not taken with itself as its only tree.
+#[test]
+fn outside_refuses_a_checkout_whose_trees_cannot_be_told() {
+    let dirs = Dirs::new("untold");
+    let checkout = dirs.base.path("checkout");
+    fs::create_dir(&checkout).expect("mkdir");
+    fixture_git(&checkout, &["init", "-q", "."]);
+    let of = || {
+        Outside::of(
+            &host_git(),
+            &checkout,
+            &dirs.target.path(""),
+            &dirs.cases,
+            &dirs.work,
+        )
+    };
+    let trees = of().expect("a plain checkout").trees;
+    assert!(trees.contains(&checkout.canonicalize().expect("resolve")));
+    // A worktree's `gitdir` that is a directory cannot be read as a file.
+    let admin = checkout.join(".git").join("worktrees").join("one");
+    fs::create_dir_all(admin.join("gitdir")).expect("mkdir");
+    assert!(
+        git_dirs(&checkout, &[]).is_ok(),
+        "git itself reads the checkout"
+    );
+    assert!(of().is_err());
+}
+
+/// The root of the tree a directory lies in: from the root, from beneath
+/// it and through a link; none outside every repository and in a bare
+/// one; an error where a `.git` is there but git cannot read it, also
+/// from a directory beneath it, and where the directory does not exist.
+#[test]
+fn working_tree_root_fails_closed() {
+    let base = Scratch::private("root");
+    let root = base.path("").canonicalize().expect("resolve");
+    let main = root.join("main");
+    let deep = main.join("a").join("b");
+    fs::create_dir_all(&deep).expect("mkdir");
+    fixture_git(&main, &["init", "-q", "."]);
+    symlink(&deep, root.join("link")).expect("a link");
+    for dir in [&main, &deep, &root.join("link")] {
+        assert_eq!(
+            working_tree_root(dir),
+            Ok(Some(main.clone())),
+            "{}",
+            dir.display()
+        );
+    }
+    let plain = root.join("plain");
+    fs::create_dir(&plain).expect("mkdir");
+    assert_eq!(working_tree_root(&plain), Ok(None));
+    fixture_git(&root, &["init", "-q", "--bare", "bare.git"]);
+    assert_eq!(working_tree_root(&root.join("bare.git")), Ok(None));
+    // In a checkout's git directory there is no working tree, but a
+    // repository.
+    assert!(working_tree_root(&main.join(".git")).is_err());
+    let broken = root.join("broken");
+    fs::create_dir_all(broken.join("sub")).expect("mkdir");
+    fs::write(broken.join(".git"), "gitdir: /nonexistent/gone\n").expect(".git");
+    assert!(working_tree_root(&broken).is_err());
+    assert!(working_tree_root(&broken.join("sub")).is_err());
+    // An empty `.git`, which git passes over as no repository.
+    let hollow = root.join("hollow");
+    fs::create_dir_all(hollow.join(".git")).expect("mkdir");
+    assert!(working_tree_root(&hollow).is_err());
+    assert!(working_tree_root(&root.join("gone")).is_err());
+    assert!(
+        case_repository::working_tree_root(Path::new("/nonexistent/git"), &plain).is_err(),
+        "a git that cannot run"
+    );
+}
+
+/// `holds_commit` tells a repository whose refs hold a commit, in any form
+/// of clone, from one that lacks it, and refuses what git cannot answer.
+#[test]
+fn holds_commit_reads_the_refs_history() {
+    let base = Scratch::private("holds");
+    let root = base.path("").canonicalize().expect("resolve");
+    let made = |name: &str| {
+        let dir = root.join(name);
+        fs::create_dir(&dir).expect("mkdir");
+        fixture_git(&dir, &["init", "-q", "."]);
+        fixture_git(&dir, &["commit", "-q", "--allow-empty", "-m", name]);
+        dir
+    };
+    let project = made("project");
+    let first = fixture_git(&project, &["rev-parse", "HEAD"]);
+    fixture_git(&project, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let first = CommitSha::parse(first.trim()).expect("a commit");
+    let holds = |dir: &Path| case_repository::holds_commit(&host_git(), dir, &first);
+    let other = made("other");
+    fixture_git(&root, &["clone", "-q", "project", "clone"]);
+    fixture_git(&root, &["clone", "-q", "--bare", "project", "bare.git"]);
+    for dir in ["project", "clone", "bare.git"] {
+        assert_eq!(holds(&root.join(dir)), Ok(true), "{dir}");
+    }
+    assert_eq!(holds(&other), Ok(false));
+    // The object alone, in no ref's history, is no clone of the project.
+    fixture_git(&other, &["fetch", "-q", "../project"]);
+    assert_eq!(holds(&other), Ok(false));
+    // A ref git leaves out with a warning: its history is not known.
+    let broken = other.join(".git/refs/heads/broken");
+    fs::write(&broken, "not a commit id\n").expect("a broken ref");
+    assert_eq!(holds(&other), Err(Unreadable));
+    fs::remove_file(&broken).expect("rm");
+    fixture_git(&other, &["branch", "taken", "FETCH_HEAD"]);
+    assert_eq!(holds(&other), Ok(true));
+    // Only `dir` itself is asked, never a repository above it.
+    let beneath = project.join("beneath");
+    fs::create_dir(&beneath).expect("mkdir");
+    assert_eq!(holds(&beneath), Err(Unreadable));
+    assert_eq!(holds(&root.join("gone")), Err(Unreadable));
 }
