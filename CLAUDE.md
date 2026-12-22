@@ -418,8 +418,8 @@ declared), the second a comment only and needs `gate_failed` on
 in the store, every transcript of the replayed run log, the sessions'
 host lists, four claude execs, nothing pushed (`git for-each-ref`) and
 nothing left in `work`, and print each stage's time (134 to 347 s each
-on the dev host). The four fixture runs, `boneli onboard` below among them, hold one lock, so they run one
-after another.
+on the dev host). The five fixture runs, `boneli onboard` and `boneli
+case build` below among them, hold one lock, so they run one after another.
 `onboard::onboard_end_to_end_on_the_fake_api` (`tests/boneli_cli_tests/onboard.rs`,
 ADR-112 D4) does the same for `boneli onboard` (`onboard::onboards_the_fixture`
 in its own process): the fixture project without its `replica.toml` and
@@ -430,6 +430,11 @@ origin `Agent`, the stored record and `ready_config` on the store, one API
 session, one claude exec and nothing left in `work`, then a build of one
 attempt whose proposal names another commit and ends `exhausted` at the
 check (60 to 95 s together on the dev host).
+`case_build::builds_the_synthetic_set`
+(`tests/boneli_cli_tests/case_build.rs`, ADR-119) builds a synthetic case
+set with `boneli case build`, three passes and one run of the program
+itself, and runs `RunBench` rounds over it, each stage in a process of its
+own (`case_build::runs_a_stage`); "The benchmark cases (#16)" below.
 `boneli-egress-process` has one ignored test, the `Egress` contract suite on
 the real proxy. They need the host and the `BONELI_SYS_TEST_CGROUP` of
 boneli-sys's, and fail, naming the variable, when a binary is not named.
@@ -1281,35 +1286,31 @@ Formats and commands:
 
 ### The benchmark cases (#16)
 
-`boneli-acceptance`'s `bench::build_cases` (target
-`boneli_acceptance_claude_code`, `tests/bench/`) builds an operator's
-private case set by hand (ADR-100 D11): every case of
-`BONELI_BENCH_CASES` in ascending id order, or the one
-`BONELI_BENCH_CASE` names, into the work directory `BONELI_BENCH_WORK`
-(locked per build), each from a `file://` case repository on the pod
-adapter, with no model. It needs the pod tests' host and
-`BONELI_SHIM_BINARY` and `BONELI_EGRESS_BINARY`, is `#[ignore]`d, in no
-workflow and runs by hand; it prints one line per case and step from
-numbers and enums only, and the private report in the work directory
-maps each case's number to its id. Its input and output rules
-(`bench::cases::`) run in every `cargo test`, and so do the two rules it
-takes from the library crates: which repository a case may live in
-(`boneli_git_cli::case_repository`, tested in `boneli-git-cli`'s
-`case_repository::`) and what a private directory the operator names
-must be (`boneli_private_dir::existing`). The same code,
-`support::case::build_cases_with`, builds six synthetic cases three
-times (the sixth refused by the verifier's rules that need no pod
-before its first push, ADR-116) and runs two oracle rounds, the decoy and questions controls and
-three scripted measured rounds over them in the sandbox target's
-`case::fixture_end_to_end` (270.3 s in a run of its own on the dev
-host on 2026-12-21), and `case::files::` run the case set's file
+`boneli case build` (#359, ADR-119) builds an operator's private case set:
+every case of `--cases` in ascending id order, or the one `--case` names,
+each from a `file://` case repository on the program's own adapters, with
+no model. Its lines on standard output come from numbers and enums only;
+the private report in `--out` maps each case's number to its id. The code
+is `boneli-cli`'s `case_build` (the loop, and `case_build::wire`), `rigs`
+(the one `CaseRigs` on real adapters), `case_dirs` (which directories and
+repositories a case may live in: none in this repository, told by the
+checkout the program was built from and by the root commit),
+`bench_lines` and `private_report`; the rules it takes from library crates
+are `boneli_git_cli::case_repository` and `boneli_private_dir::existing`.
+All of it runs on in-memory adapters in every `cargo test`, with a fault
+at every port call. `case_build::builds_the_synthetic_set`, one of
+`boneli-cli`'s host tests, builds six synthetic cases three times (the
+sixth refused by the verifier's rules that need no pod before its first
+push, ADR-116), builds one by the program itself with `--case`, and runs
+two oracle rounds, the decoy and questions controls and three scripted
+measured rounds over them on the same wiring. The sandbox target's
+`case::files::` run the case set's file
 adapter in a root of their own under `unshare -Urm` (a mount swapped
 over the root between its checks, mounts inside a set, a record written
 on a full tmpfs) and the case repository rule on a bind mount of the
 git directory and of its `refs` and `packed-refs` (ADR-113);
-`oci-acceptance` runs both. Variables, case
-repositories, repeat runs and the command: `docs/cases.md`, "Building a
-case set by hand".
+`oci-acceptance` runs both. Flags, case repositories, repeat runs and
+exit codes: `docs/cases.md`, "Building a case set".
 
 ### Interop and live test (boneli-https)
 

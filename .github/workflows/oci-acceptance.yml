@@ -119,18 +119,9 @@ name: oci-acceptance
 # The test runs `npm ci` through registry.npmjs.org: of jest four times
 # (its prepare, the prepare with a low worker memory limit and two that
 # fail at the tools step) and of the reporter twice.
-# And of ADR-100 (#16, part 6): the benchmark cases end to end
-# (`case::fixture_end_to_end`) build five synthetic cases from a
-# `file://` repository with the by-hand build's own code, three passes,
-# then run two oracle rounds, the decoy and questions controls and three
-# scripted measured rounds over them: one more pull of node:22 and
-# postgres:17 into a store of its own (index and manifest of each), 4 more
-# Docker Hub requests, so at most 43 per architecture per run in the main
-# job, read from the test's code as for the jest fixture; `npm ci` through
-# registry.npmjs.org once per prepare, 12 times (4 builds, the fifth case
-# refused before any prepare, and 8 round runs). Its `case::files::` tests run
-# the case set's file adapter in a user and mount namespace of their own
-# (`unshare -Urm`), with no request.
+# And of ADR-100 (#16, part 6): the `case::files::` tests run the case
+# set's file adapter and the case repository rule in a user and mount
+# namespace of their own (`unshare -Urm`), with no request.
 # The 1 GiB at-size test (`postgres_data_registered_dump_at_size`,
 # ADR-056) runs alone, in the job `at-size` of its own per architecture
 # beside `acceptance` (#271). ADR-056 D3 sets its `transfer_ms` of 360 s
@@ -149,8 +140,8 @@ name: oci-acceptance
 # passed only through the scaled repeat of #221. The main job loses about 2 minutes, and this job takes
 # about 4, so the run's wall time does not grow.
 # The job pulls postgres:17 into a store of its own (index and
-# manifest), 2 more Docker Hub requests, so at most 45 per architecture
-# per run in all.
+# manifest), 2 more Docker Hub requests, so at most 41 per architecture
+# per run in all, the CLI step's below not counted.
 # The benchmark's screen (#15, ADR-078 D10) is checked on its known
 # answers in the job `screen known answers`: both public rows through
 # GitHub's REST and GraphQL APIs with the workflow's token, about 10
@@ -181,7 +172,13 @@ name: oci-acceptance
 # each), 12 Docker Hub requests per architecture per run, read from the
 # tests' code as for the jest fixture, and runs one `npm ci` through
 # registry.npmjs.org; `boneli onboard` end to end on the fixture project
-# (ADR-112, D4). `boneli trust refresh` against both TUF
+# (ADR-112, D4); and `boneli case build` (ADR-119), which builds six
+# synthetic cases from a `file://` repository in three passes and runs two
+# oracle rounds, the decoy and questions controls and three scripted
+# measured rounds over them: one more pull of the same two images into a
+# store of its own, 4 more Docker Hub requests, read from the test's code,
+# and `npm ci` once per prepare, 12 times (4 builds, two cases refused
+# before any prepare, and 8 round runs). `boneli trust refresh` against both TUF
 # repositories (ADR-095, `trust::trust_refresh_live`) runs in the TUF step
 # instead, next to boneli-tuf's own refreshes, with the same requests per
 # architecture per run as those: 9 to tuf-repo-cdn.sigstore.dev and 15 to
@@ -193,7 +190,8 @@ name: oci-acceptance
 # And for `crates/boneli-cases-toml/**` and the case and bench files of
 # `boneli-app` and `boneli-domain` (ADR-100, D11): `BuildCase` and
 # `RunBench` meet the real adapters, the pod rigs and the case set on disk
-# only in `case::fixture_end_to_end` and `case::files::`; their own tests
+# only in `case_build::builds_the_synthetic_set` (the CLI step) and
+# `case::files::`; their own tests
 # use the in-memory adapters. And for the two rules that wiring takes from
 # library crates (#359), the case repository rule and the private
 # directory rule: the first one's bind-mount tests are `case::files::` too.
@@ -392,8 +390,8 @@ jobs:
       # a store of its own, prepares through the real egress, runs four
       # claude jobs on fake Messages APIs and the real gates' pods, and
       # prints its stage times; 134 to 347 s each on the dev host. The four
-      # fixture runs, `boneli onboard` below among them, hold one lock, so
-      # they run one after another.
+      # fixture runs, `boneli onboard` and `boneli case build` below among
+      # them, hold one lock, so they run one after another.
       # ADR-112 D4: `boneli onboard` end to end on the fixture project with the
       # pinned claude proposing the fixture's hand configuration on the fake
       # API (`onboard::onboard_end_to_end_on_the_fake_api`), counted pods on
@@ -401,6 +399,8 @@ jobs:
       # at the check, 60 to 95 s on the dev host. The live
       # onboarding on the real API (`onboard::onboard_live_on_the_fixture`)
       # is run by hand only, so it is skipped here.
+      # ADR-119: `boneli case build` on a synthetic case set and the rounds
+      # over it (`case_build::builds_the_synthetic_set`), with no model.
       - name: Run the CLI and its egress adapter
         if: ${{ !cancelled() }}
         run: |

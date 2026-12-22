@@ -2,7 +2,8 @@
 //! on a prepared host (CLAUDE.md, "Host tests (boneli-cli)"), the Linux
 //! adapter, the sweep of a killed process's pod, the real egress proxy and
 //! `boneli run` end to end on a fake Messages API, and `boneli debug --dry-run`
-//! end to end with one fake per job.
+//! end to end with one fake per job, and `boneli case build` on a synthetic
+//! case set with the rounds over it (ADR-119).
 //! `trust refresh` against the real TUF repositories runs by hand and in
 //! `oci-acceptance`.
 

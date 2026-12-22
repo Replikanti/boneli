@@ -1638,6 +1638,8 @@ Building a case needs no model: `BuildCase` calls only the rig's
 verifier (D6, `build_case_asks_no_agent_or_forge`). So the operator
 builds private cases now, as ADR-078's onboarding rows run: an ignored
 test with private inputs named by variables, run by no workflow.
+ADR-119 replaces this entry, its variables and its work directory with
+the command `boneli case build`.
 
 - **Entry and CI.** `bench::build_cases` in the
   `boneli_acceptance_claude_code` target, which no workflow runs with

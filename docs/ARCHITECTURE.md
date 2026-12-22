@@ -365,7 +365,7 @@ First one demo of the whole chain, then automation. We do not build a case facto
 3. **Env builder as an agent:** it proposes the configuration itself. Metric: how many of 20 open-source TypeScript repositories reach a green baseline on their own. The builder is ADR-072: the agent proposes within the operator's policy (digest catalogue, egress list, maxima), the runner tries each proposal in pods and a judge plants known-answer tests that must surface through the proposal's own commands, and the runner writes the minimums and the egress of the configuration it adopts. Its live acceptance onboards the node fixture without its configuration (`docs/env-builder.md`); the 20-repository metric is #15's.
 4. **Five to ten hand-injected bugs**, half in code, half in data.
 5. **Debugger v0** through Claude Code and the gates. Demo: an injected data bug; the line finds it and opens a pull request with evidence.
-6. **Automated case builder and benchmark**, calibrated against real bugs. The case format, `BuildCase`, `RunBench` and the by-hand build of a case set are ADR-100 (#16).
+6. **Automated case builder and benchmark**, calibrated against real bugs. The case format, `BuildCase`, `RunBench` are ADR-100 (#16), and the command that builds a case set, `boneli case build`, is ADR-119.
 7. **Control plane** and the first hosted runner.
 
 ## Sources

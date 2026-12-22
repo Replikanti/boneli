@@ -3836,6 +3836,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for the pair (https URL of visible ASCII up to 2,048 bytes, a commit of
   40 digits), which `boneli onboard` also applies to `--repository` and
   `--commit`, so a 64-digit commit is refused at the flags.
+- `boneli case build --config <file> --cases <dir> --out <dir> [--case
+  <id>]` (#359 part 2, ADR-119 proposed): builds the benchmark cases of a
+  directory on the program's own configuration, with no model. Standard
+  output holds enums and numbers only; ids and failure texts go to the
+  private report `build-<n>.txt` in `--out`. Exit 0 when every case is
+  built, the report stored and nothing left, 1 for any other end of a
+  case, 2 when nothing ran. `--cases`, `--out` and every case repository
+  must lie outside the checkout the program was built from and outside any
+  clone of this project, told by its root commit; what git cannot answer
+  refuses. The end-to-end test on real pods is
+  `case_build::builds_the_synthetic_set`. `docs/cases.md`, "Building a
+  case set".
 
 ### Changed
 
@@ -3847,6 +3859,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `boneli-git-cli`. The rules of a private directory the operator names
   and its lock (ADR-078 D8) are `boneli_private_dir::existing`; the
   onboarding benchmark's out directory is opened through it too.
+- `boneli_git_cli::case_repository::working_trees` takes any directory of
+  a checkout and finds its root through git, where a subdirectory was
+  taken for the whole checkout before, and `Outside::of` fails when the
+  working trees cannot be listed instead of keeping the checkout alone
+  (#359 part 2). `boneli_private_dir::lock::FileLock` is `#[must_use]`,
+  since a lock that is not bound is released at once.
+- The by-hand case build of `boneli-acceptance` (`bench::build_cases`, its
+  variables `BONELI_BENCH_CASES`, `BONELI_BENCH_WORK` and
+  `BONELI_BENCH_CASE`) and `case::fixture_end_to_end` are gone; `boneli
+  case build` and its host test replace them (#359 part 2).
 - `boneli` log lines write DEL, the C1 controls (U+0080 to U+009F), the
   line and paragraph separators and the bidirectional marks, embeddings,
   overrides and isolates as JSON escapes, which JSON leaves as they are,

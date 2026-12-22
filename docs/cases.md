@@ -291,7 +291,7 @@ git ls-remote --heads <case repository> \
 ```
 
 then delete each branch the list shows. For a `file://` case repository
-(the by-hand build takes no other), from any directory, with the path the
+(`case build` takes no other), from any directory, with the path the
 URL names:
 
 ```sh
@@ -311,36 +311,50 @@ git -C <scratch> push <case repository> --delete boneli/case-<id>-base
 git -C <scratch> push <case repository> --delete boneli/case-<id>-fixed
 ```
 
-## Building a case set by hand
+## Building a case set
 
-Building a case calls no model: `BuildCase` asks only the rig's verifier
-(ADR-100, D6). So the operator builds a private case set now with
-`boneli-acceptance`'s `bench::build_cases` (ADR-100, D11), an ignored
-test that no workflow runs, as ADR-078's onboarding rows run. It builds
-every case of the set in ascending id order, or the one case
-`BONELI_BENCH_CASE` names, each on the pod adapter with the fixture
-host's needs (the host tests in `CLAUDE.md`). The same code,
-`support::case::build_cases_with`, builds a synthetic set in
-`case::fixture_end_to_end`, which `oci-acceptance` runs on both
-architectures with its own variables.
+```sh
+boneli case build --config <file> --cases <dir> --out <dir> [--case <id>]
+```
+
+builds every case of the set in ascending id order, or the one `--case`
+names (ADR-119). Building a case calls no model: `BuildCase` asks only the
+rig's verifier (ADR-100, D6), so the command needs no agent, no token and
+no forge. It runs on the program's own configuration
+([`cli.md`](cli.md)): its image store and policy, its shim, egress, limits
+and host overrides, in a scope of its own like every command that starts
+pods ("Starting it" there):
+
+```sh
+systemd-run --user --scope -q -p Delegate=yes \
+  boneli case build --config /etc/boneli/boneli.toml \
+  --cases /srv/boneli-cases/set --out /srv/boneli-cases/out
+```
 
 ### Inputs
 
-| Variable | What | Rules |
-|----------|------|-------|
-| `BONELI_BENCH_CASES` | the case set's root | absolute, at most 4,095 bytes; a directory of mode 0700 owned by the user, not a symbolic link; resolved, outside the target directory and every working tree of this repository; then the root rules above |
-| `BONELI_BENCH_WORK` | the work directory | ADR-078 D8's out-directory rules (absolute, at most 4,095 bytes, a directory of mode 0700 owned by the user, not a symbolic link, resolved outside the target directory and every working tree), and a lock on `<work>/lock` that one build holds at a time |
-| `BONELI_BENCH_CASE` | one case (optional) | a case id the set holds; unset or empty for every case |
-| `BONELI_SHIM_BINARY`, `BONELI_EGRESS_BINARY` | the static shim and the egress proxy | absolute, at most 4,095 bytes, readable. Unlike the pod tests, which take a relative path from the workspace root, the build reads every path variable through one rule, absolute only: cargo runs the test in the package's directory, not the one the command is typed in, so a relative path would name another file than the operator means |
+| Flag | What | Rules |
+|------|------|-------|
+| `--config` | the program's configuration | as for every command |
+| `--cases` | the case set's root | absolute, at most 4,095 bytes; a directory of mode 0700 owned by the user, not a symbolic link; resolved, outside this project's repository (below) and the program's `work`, `store.root` and `images.root`; then the root rules above |
+| `--out` | where the private reports go | the same rules but the root rules, and a lock on `<out>/lock` that one command holds at a time |
+| `--case` | one case (optional) | a case id the set holds |
 
-Neither directory may lie inside the other. `BONELI_SYS_TEST_CGROUP=self`
-comes from the command below. A missing variable fails the test, naming
-it, before anything is read: the shim's and the proxy's first, then the
-case set's, the work directory's and the case id's form, then the
-directories' rules, the lock, that neither lies inside the other, the
-set's listing and the id. A refusal
-names the variable and the rule, never the value. The rules both
-directories share are `boneli_private_dir::existing`'s.
+Neither directory may lie inside the other, and nothing is expanded: a
+relative path, one with `~` and a `file://` URL are refused. A refusal
+names the flag and the rule, never the value, and ends the command with 2
+before a pod or a fetch. The rules both directories share are
+`boneli_private_dir::existing`'s.
+
+**This project's repository** is two things (ADR-119, D3): the checkout
+the program was built from, when it still exists, with all its working
+trees, its git directories and the build's output; and any clone of this
+project, told by the project's root commit in the history of one of its
+refs. So no `git add -A` in a clone can stage a case. A case set in a
+private repository of your own is fine, and so is standing in it: the
+working directory is never read. A shallow clone of this project whose
+history does not reach the root commit is not recognised as one; keep
+private cases out of those yourself.
 
 The case set's root must exist, be owned by the user and have no group
 or other permission bit, and sit on a file system with hard links, which
@@ -354,9 +368,14 @@ The rule of this section is `boneli_git_cli::case_repository`. Each
 case's `[base] repository` must be `file:///<absolute path>`, else
 the case is refused before any fetch, so no case touches a forge. There
 must be a git repository there, bare or with a working tree, owned by
-the user and resolved outside the target directory, every working tree
-of this repository, the case set and the work directory. It must not be
-this repository's git directory: neither the path, a directory
+the user and resolved outside the case set, the out directory and the
+program's work directory. No ref of it may hold this project's root
+commit ("a clone of this project"), and git must be able to tell ("its
+history cannot be read"). The rest of the rule guards the checkout the
+program was built from, "this repository" below; a program whose build
+path is gone has none. The case repository must lie outside that
+checkout's build directory and every working tree of it, and must not be
+its git directory: neither the path, a directory
 above it, nor the git and common directories git resolves there (run in
 a plain environment, looking at that directory alone; none resolved is
 a refusal) may be one of the git and common directories `git rev-parse`
@@ -420,22 +439,22 @@ data files as for an injected one, so such bugs are not in the
 benchmark. An injected data bug therefore goes into records held in a
 module (a file ADR-108 counts as code, such as a seed program the data
 steps run or a module the code loads), never into a data file a data
-step loads from (`sql:`, `dump:`). `case::fixture_end_to_end`'s data
-case puts its record in `data/limits.js`, a module the code `require`s
+step loads from (`sql:`, `dump:`). `case_build::builds_the_synthetic_set`'s
+data case puts its record in `data/limits.js`, a module the code `require`s
 and no data step loads: it covers a data case's format and its fix
 gate, not a record a data step loads.
 
 ### What it writes and prints
 
-Into the case set only `<id>/built.toml` of each built case. Into the
-work directory: `store/`, the image cache, kept between builds under its
-budget (ADR-025); `run-<pid>/`, the run's sandbox root, a copy of the
-shim and one git root per case, each git root removed when its case
-ends and the directory when the run ends, a panic included (the next
-run removes one whose process is gone); and the private report
-`build-<n>.txt`, a new file of mode 0600 numbered one above the highest
-there, which maps each case's number to its id and holds each failure's
-text. The terminal gets one line per case and step, then the counts:
+Into the case set only `<id>/built.toml` of each built case. Into the out
+directory the private report `build-<n>.txt`, a new file of mode 0600
+numbered one above the highest there, which maps each case's number to
+its id and holds each failure's text, one line each, control characters
+escaped. The program's own directories get what every command puts there:
+images in `images.root`, each prepare's egress log in `store.root`, and
+in `work` one process directory with the pods and a git root per case,
+the root removed when its case ends and the directory when the command
+ends. Standard output gets one line per case and step, then the counts:
 
 ```
 case build: case 1 of 2: repository: ok, 0.0 s
@@ -455,27 +474,26 @@ case build: case 2 of 2: fix gate 2: ok, 6.1 s
 case build: case 2 of 2: close: ok, 0.0 s
 case build: case 2 of 2: build: built, 14.0 s
 case build: cases 2: built: 2
-case build: the private report is build-1.txt in the work directory
+case build: the private report is build-1.txt in the out directory
 ```
 
 A step's `ok` says that the call returned, not what it found; the
 `build` line gives the case's end, and most ends other than built name
 in brackets whose they are to act on (`(author)`, `(operator)`,
-`(host)`). The `case build:` lines come from a type of numbers and enums
-only, so they hold no id, path, commit or text and may be pasted into a
-public pull request. On a failure two other kinds of line can print.
-The test's own panic: an error before the first case names the variable
-and the rule, and one from opening the adapters or a case's git root
-names each path beneath a named directory or binary as `<VARIABLE>`
-(`root_errors_name_no_path`, `git_open_failure_names_no_path`). And the
-sandbox runtime's own warnings on standard error when it cannot tear a
-pod or a cgroup down (`boneli-sandbox-linux: ...`, `boneli-sys: ...`):
-these name the pod's generated id, its directory beneath
-`<work>/run-<pid>/sandbox/` with the work directory's full path, and
-cgroup paths beneath the test's scope; by reading, the runtime is given
-no case id, file or text, so they hold none, but they hold local paths. Paste the `case build:` lines only.
-The test fails at the end, after every case ran, when a case ended
-other than built or already built.
+`(host)`). When a layer, an egress session or a git root could not be
+ended, `case build: left behind: <n>` follows the counts.
+
+| Where | What | May be published |
+|-------|------|------------------|
+| standard output | the `case build:` lines, from a type of numbers and enums only | yes: they hold no id, path, commit or text |
+| standard error | the program's log ([`cli.md`](cli.md), "The log") and the sandbox runtime's warnings | no: no case's id, but host paths and pod ids |
+| `--out` | case ids and failure texts | no |
+
+| Exit code | Meaning |
+|---|---|
+| 0 | every case asked for is built or already was, the report is stored and nothing is left; an empty set included |
+| 1 | a case ended any other way, or the report was not stored, or something was left behind. The other cases were still built |
+| 2 | nothing ran: the command line, the configuration, a directory rule, the case set's listing, a `--case` the set does not hold, or the host |
 
 ### Repeat runs
 
@@ -494,45 +512,21 @@ from any directory) or the case gets a new id. The build never deletes a branch 
 ### Nothing left open
 
 The rig closes on every path, the verifier closes its pods, the egress
-proxy lives for one prepare. A killed test can leave pods, whose anchors
-outlive it; the command runs in the named scope `boneli-case-build`, so
-`systemctl --user stop boneli-case-build.scope` ends them, and the next
-run removes the dead run's directory.
+proxy lives for one prepare. A killed command leaves its process
+directory and perhaps pods; the next start of any command ends those pods
+and removes the directory ([`cli.md`](cli.md), "What lies in `work`").
 
-A calibration round over the set (an oracle round, ADR-100 D9) runs on
-the same wiring, `support::case`'s root; it has no by-hand entry yet.
-Running it on the host of the measured round, and before that round,
-is the operator's duty (D9).
-
-### The command
-
-Run from the workspace root. The two binaries are named as
-`$PWD/target/...`, which is where the two `cargo build` lines put them
-when neither `CARGO_TARGET_DIR` nor `build.target-dir` is set; with
-either set, name the binaries under that directory instead (a path
-that names no file is refused when the build reads it).
-`bench::cases::documented_command_takes_absolute_paths` reads this block
-and holds its variables to the build's path rule:
-
-```sh
-cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl
-cargo build --release --locked -p boneli-egress
-systemd-run --user --scope -q -p Delegate=yes --unit=boneli-case-build \
-  env BONELI_SYS_TEST_CGROUP=self \
-  BONELI_BENCH_CASES=<case set, absolute> \
-  BONELI_BENCH_WORK=<work directory, absolute> \
-  BONELI_SHIM_BINARY="$PWD/target/x86_64-unknown-linux-musl/release/boneli-shim" \
-  BONELI_EGRESS_BINARY="$PWD/target/release/boneli-egress" \
-  cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
-  -- --ignored --nocapture --exact bench::build_cases
-```
+A calibration round over the set (an oracle round, ADR-100 D9) has no
+command yet. Running it on the host of the measured round, and before
+that round, is the operator's duty (D9).
 
 ### Time
 
 On the x86_64 dev host, a synthetic set of two fixture cases (one real,
 one injected) built in 82.9 s with an empty image store, 55.5 s of it the
 first prepare with the two image pulls; the run again, both `already
-built`, took 0.04 s. A case on a Cal.diy-sized replica takes, derived and
+built`, took 0.04 s (measured on the by-hand test this command replaces).
+A case on a Cal.diy-sized replica takes, derived and
 not measured, the replica's prepare plus one pre-check pod and two fix
 gates of up to 2,425.5 s each (ADR-100, D6), about 82 minutes beyond the
 prepare. No step has a deadline of its own: every pod command is bounded
