@@ -3852,16 +3852,16 @@
    "title": "`boneli case build` and `boneli bench`: benchmark rounds in the CLI",
    "epic": 25,
    "order": 151,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "43009c1c",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 432,
-   "note": "PR 1, 2 of 3 merged (#431, #432); PR 3 bench in work, then one approved live round",
-   "updated_at": "2026-12-23T09:08:57+00:00",
+   "pr": 444,
+   "note": "PR #444 open",
+   "updated_at": "2026-12-23T10:47:33+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4508,16 +4508,16 @@
    "title": "fix(release): keep the GitHub Release body under its size limit before the first tag",
    "epic": null,
    "order": 178,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "e0ff4e5e",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-23T06:42:14+00:00",
+   "note": "",
+   "updated_at": "2026-12-23T10:47:33+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -4550,41 +4550,35 @@
    "xdeps": [],
    "areas": [],
    "manual": false
+  },
+  {
+   "issue": 445,
+   "title": "Case repository rule: refuse links from a case's git directories into this repository's working trees",
+   "epic": null,
+   "order": 180,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-23T10:47:33+00:00",
+   "priority": "P3",
+   "size": "medium",
+   "deps": [
+    418
+   ],
+   "xdeps": [],
+   "areas": [
+    "bench"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T17:47:21+00:00",
-   "issue": 326,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #430 open"
-  },
-  {
-   "at": "2026-12-22T18:21:20+00:00",
-   "issue": 15,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "0080c58f",
-   "note": "draw done 12-22 (18 rows, preflight ok, boneli-cloud#22); 18 drawn rows running with v1"
-  },
-  {
-   "at": "2026-12-22T18:58:18+00:00",
-   "issue": 417,
-   "from": "pr-review",
-   "to": "done",
-   "by": "917d9f67",
-   "note": null
-  },
-  {
-   "at": "2026-12-22T18:58:23+00:00",
-   "issue": 418,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-22T19:59:05+00:00",
    "issue": 326,
@@ -4952,6 +4946,38 @@
    "to": "pr-review",
    "by": "3199736c",
    "note": "STOP 2 answered: working-tree limit → follow-up issue; mutants, probe, cost table, QA wait for #15's 'bench done'"
+  },
+  {
+   "at": "2026-12-23T10:47:33+00:00",
+   "issue": 445,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-23T10:47:33+00:00",
+   "issue": 359,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #444 open"
+  },
+  {
+   "at": "2026-12-23T10:47:33+00:00",
+   "issue": 445,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-23T10:47:33+00:00",
+   "issue": 441,
+   "from": "ready",
+   "to": "claimed",
+   "by": "e0ff4e5e",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4982,10 +5008,11 @@
   436,
   438,
   441,
-  442
+  442,
+  445
  ],
  "xopen": [],
- "updated_at": "2026-12-23T10:23:39+00:00",
+ "updated_at": "2026-12-23T10:47:33+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
