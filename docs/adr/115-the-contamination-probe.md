@@ -69,7 +69,9 @@ miss, or a `GuessRefusal`, in this order:
    one whatever its characters;
 5. a hit when any entry holds a truth span's path with no path
    character next to it on either side: `**lib/sum.js**`,
-   `lib/sum.js (sum)`, ` lib/sum.js`;
+   `lib/sum.js (sum)`, ` lib/sum.js`; a run of `.` after it, then no
+   path character, ends it as a sentence does (`in lib/sum.js.`,
+   `lib/sum.js...`), while `lib/sum.js.bak` is another path;
 6. each path in order, the first that is no path refused as
    `Path { index, problem }`: the citation path rule (`path_problem`:
    blank, absolute, a backslash, a NUL, an empty, `.` or `..`

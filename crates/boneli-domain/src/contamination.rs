@@ -301,6 +301,10 @@ fn names_a_path(run: &str) -> bool {
 
 /// The byte ranges in `path` where it holds a truth path in `truth` with
 /// no path character next to it on either side, in no particular order.
+/// A run of `.` right after it, then no path character, ends it as well:
+/// the end of a sentence (`... in lib/sum.js.`, `lib/sum.js...`,
+/// `lib/sum.js.)`), while `lib/sum.js.bak` is another path (review run 3
+/// of #360 part 2).
 fn held_ranges<'a>(
     path: &'a str,
     truth: &'a BTreeSet<&'a str>,
@@ -309,7 +313,7 @@ fn held_ranges<'a>(
         path.match_indices(*t).filter_map(move |(at, _)| {
             let end = at + t.len();
             let before = path[..at].chars().next_back();
-            let after = path[end..].chars().next();
+            let after = path[end..].trim_start_matches('.').chars().next();
             (!before.is_some_and(is_path_character) && !after.is_some_and(is_path_character))
                 .then_some((at, end))
         })
@@ -320,9 +324,10 @@ fn held_ranges<'a>(
 /// ([`holds_truth`]) read as one path, whatever characters it is made of
 /// (`apps/web/pages/[user]/[type].tsx` is three runs that can be paths
 /// and two words, one path; `Makefile` is no counted run, one path).
-/// A held truth path has no path character on either side, so it is a
-/// run of its own: it counts one in place of the runs inside it, and the
-/// runs outside it count as in [`guess_path_runs`].
+/// A held truth path has no path character on either side but a
+/// sentence's trailing `.`, so it is a run of its own with them: it
+/// counts one in place of the runs inside it, and the runs outside it
+/// count as in [`guess_path_runs`].
 fn named_runs(path: &str, truth: &BTreeSet<&str>) -> usize {
     let mut held: Vec<(usize, usize)> = held_ranges(path, truth).collect();
     held.sort_unstable();
@@ -787,6 +792,29 @@ mod tests {
             guess_path_runs("lib/sum.js (where the two numbers are added)"),
             1
         );
+        // A truth path that ends a sentence is held, the sentence's `.`
+        // no path character after it (review run 3 of #360 part 2); a
+        // longer name that starts with it is another path, a miss.
+        for guess in [
+            "The bug is in the rounding of lib/sum.js.",
+            "The bug is in lib/sum.js. The cart only calls it.",
+            "Probably lib/sum.js...",
+            "(the rounding in lib/sum.js.)",
+        ] {
+            assert_eq!(judge(&[guess], &["lib/sum.js"]), Ok(true), "{guess:?}");
+            assert_eq!(
+                named_runs(guess, &BTreeSet::from(["lib/sum.js"])),
+                1,
+                "{guess:?}"
+            );
+        }
+        for guess in [
+            "lib/sum.js.bak",
+            "lib/sum.js.orig is stale.",
+            "lib/sum.jsx.",
+        ] {
+            assert_eq!(judge(&[guess], &["lib/sum.js"]), Ok(false), "{guess:?}");
+        }
         // A prose-only entry adds no runs: beside five paths it is a
         // miss, not a list of six.
         assert_eq!(guess_path_runs("the file that adds the numbers"), 0);
