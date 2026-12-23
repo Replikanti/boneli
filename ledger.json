@@ -4556,7 +4556,7 @@
    "title": "Case repository rule: refuse links from a case's git directories into this repository's working trees",
    "epic": null,
    "order": 180,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "4bb96855",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4565,7 +4565,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-23T19:00:18+00:00",
+   "updated_at": "2026-12-23T19:24:51+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4631,14 +4631,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T06:47:03+00:00",
-   "issue": 442,
-   "from": "stopped",
-   "to": "ready",
-   "by": "5655387f",
-   "note": "waits for #360 (PR #435)"
-  },
   {
    "at": "2026-12-23T06:47:11+00:00",
    "issue": 442,
@@ -5030,6 +5022,14 @@
    "to": "claimed",
    "by": "4bb96855",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-23T19:24:51+00:00",
+   "issue": 445,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "4bb96855",
+   "note": null
   }
  ],
  "open": [
@@ -5060,7 +5060,7 @@
   449
  ],
  "xopen": [],
- "updated_at": "2026-12-23T19:00:45+00:00",
+ "updated_at": "2026-12-23T19:24:51+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
