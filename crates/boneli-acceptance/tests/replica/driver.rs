@@ -71,6 +71,7 @@ use boneli_sandbox_linux::{
 use boneli_verifier_replica::open_writes::OpenAdded;
 
 use super::code_checks::{self, CodeCheckProbes, LintTool};
+use super::execa_shapes;
 use super::open_check::{self, Judge};
 use super::redact::{Marked, Out};
 use super::snapshot_shapes;
@@ -273,6 +274,10 @@ pub(super) struct Checks {
     /// What the code checks' pods plant and replace (#233, ADR-075):
     /// `Some` exactly when the configuration declares a check.
     pub code_checks: Option<CodeCheckProbes>,
+    /// The copies of execa whose failures the scratch pod measures (#396,
+    /// ADR-118): each one's directory from the workspace root, and its
+    /// version. Empty on a replica whose runner cannot load them.
+    pub execa: &'static [(&'static str, &'static str)],
     /// Gate calls of the replica's own (#290): Twenty's reproduction gate
     /// on planted files of ours.
     pub gates: Option<Gates>,
@@ -1976,6 +1981,39 @@ fn versions(out: &Out, pods: &Pods, pod: &ReplicaPodId, packages: &[&str]) -> St
         .join(", ")
 }
 
+/// Prints one line per installed copy of execa: its directory from the
+/// workspace root and its version. Links are not followed, so a copy
+/// counts once, where the install put it.
+const EXECA_COPIES: &str = "PATH=/usr/bin:/bin; cd /workspace && \
+     find . -path '*/node_modules/execa/package.json' -type f | sort | \
+     while read -r p; do \
+     v=$(/usr/local/bin/node -p 'require(process.argv[1]).version' \"$p\") || exit 1; \
+     p=${p#./}; printf '%s %s\\n' \"${p%/package.json}\" \"$v\"; done";
+
+/// Every copy of execa in the pod as (directory, version), printed; on a
+/// redacted replica the versions and how many copies each has.
+fn execa_copies(out: &Out, pods: &Pods, pod: &ReplicaPodId) -> Vec<(String, String)> {
+    let listed = exec_in(out, pods, pod, "app", "/bin/sh", &["-c", EXECA_COPIES]);
+    let copies: Vec<(String, String)> = listed
+        .lines()
+        .filter_map(|line| line.rsplit_once(' '))
+        .map(|(dir, version)| (dir.to_owned(), version.to_owned()))
+        .collect();
+    out.check(copies.len() == listed.lines().count(), || {
+        "the listing of execa's copies".to_owned()
+    });
+    if out.is_redacted() {
+        let mut versions: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, version) in &copies {
+            *versions.entry(version).or_default() += 1;
+        }
+        out.say(format!("copies of execa by version: {versions:?}"));
+    } else {
+        out.say(format!("copies of execa: {copies:?}"));
+    }
+    copies
+}
+
 /// This platform's exclusion arguments of a suite (ADR-058, D5).
 fn exclusions(suite: &Suite, arch: Arch) -> Vec<String> {
     suite.exclude[usize::from(arch == Arch::Arm64)]
@@ -3605,6 +3643,22 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             .collect(),
         Runner::Jest => Vec::new(),
     };
+    // The execa shapes (#396), one file per copy the replica names.
+    let execa_files: Vec<(String, &str, &str)> = checks
+        .execa
+        .iter()
+        .enumerate()
+        .map(|(n, (dir, version))| {
+            (
+                format!(
+                    "{}/execa-{n}-{version}{}",
+                    checks.scratch_dir, checks.scratch_suffix
+                ),
+                *dir,
+                *version,
+            )
+        })
+        .collect();
     let snapshot_files: Vec<(String, Vec<u8>)> = snapshot_shapes
         .iter()
         .chain(&system_shapes)
@@ -3619,6 +3673,12 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         } else {
             snapshot_shapes::support(checks.scratch_dir, checks.scratch_suffix)
         })
+        .chain(execa_files.iter().map(|(path, dir, version)| {
+            (
+                path.clone(),
+                execa_shapes::vitest_file(dir, version).into_bytes(),
+            )
+        }))
         .collect();
     let scratch_workspace = workspace_plus(
         workspace,
@@ -3833,6 +3893,50 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             &report,
         ));
     }
+    // The execa shapes (#396): the copies the pod holds, then each named
+    // copy's file, every case judged by the gate's own rule.
+    let mut execa_wrong: Vec<String> = Vec::new();
+    let copies = execa_copies(out, pods, &spod);
+    for (path, dir, version) in &execa_files {
+        let label = format!("execa {version}");
+        if !copies.iter().any(|(d, v)| d == dir && v == version) {
+            execa_wrong.push(format!("{label}: not at {dir}, the pod holds {copies:?}"));
+            continue;
+        }
+        out.say(format!("execa shapes on {version} at {dir}"));
+        let got = out.timed(&format!("file {path}"), || {
+            pods.test(&spod, &run("s"), &whole(path))
+        });
+        let xml = exec_in(
+            out,
+            pods,
+            &spod,
+            "app",
+            "/bin/sh",
+            &["-c", "cat /tmp/junit.xml 2>&1 || true"],
+        );
+        let report = match got {
+            Ok(report) => report,
+            Err(e) => {
+                execa_wrong.push(format!("{label}: {}", out.error(&e)));
+                continue;
+            }
+        };
+        out.say(format!(
+            "file {path}: {}\nits report:\n{xml}",
+            summary(out, &report)
+        ));
+        if !report.runs.iter().all(|r| r.status == ExitStatus::Code(1)) || report.green {
+            execa_wrong.push(format!("{label}: not one run that exits 1"));
+        }
+        let cases: Vec<&TestCase> = report.runs.iter().flat_map(|r| &r.cases).collect();
+        execa_wrong.extend(execa_shapes::judge(
+            out,
+            &label,
+            execa_shapes::Runner::Vitest,
+            &cases,
+        ));
+    }
     out.must_replica(
         out.timed("close (the scratch files' pod)", || pods.close(&spod)),
         "close",
@@ -3855,6 +3959,9 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     });
     out.check(system_wrong.is_empty(), || {
         format!("system error shapes (#374): {}", system_wrong.join("\n"))
+    });
+    out.check(execa_wrong.is_empty(), || {
+        format!("execa shapes (#396): {}", execa_wrong.join("\n"))
     });
     out.must_replica(out.timed("release", || pods.release(prepared)), "release");
     held.prepared.clear();

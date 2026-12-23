@@ -159,6 +159,16 @@ pub(super) fn cal_diy() {
                 replaced: &[],
                 evidence: None,
             }),
+            // One copy of each version Cal.diy's lockfile resolves (#396),
+            // as the driver's listing on both legs shows them.
+            execa: &[
+                (
+                    "node_modules/jest-changed-files/node_modules/execa",
+                    "5.1.1",
+                ),
+                ("node_modules/clipboardy/node_modules/execa", "8.0.1"),
+                ("node_modules/execa", "9.3.0"),
+            ],
             gates: None,
             // Every run loads the configuration.
         },

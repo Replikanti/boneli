@@ -826,7 +826,10 @@ replica its scratch pod also runs twenty snapshot shapes
 failure's raw form pinned (a snapshot vitest does not have and one that
 differs, ADR-104 D1) and forty-six file-system error shapes
 (`system_error_shapes.rs`, #374, ADR-109 D1, twenty-eight of them about a
-child process), each judged the same way;
+child process), each judged the same way, and one test file of twenty-seven
+rows for each version of execa the replica names (`execa_shapes.rs`, #396,
+ADR-118), run with that copy after the driver has printed every copy it
+found, each failure judged by the same map;
 the driver fails on them after the replica's gate calls, so one run
 shows both. It runs the gates' base-link rule on the
 replica's base links with no change, which must pass
@@ -872,7 +875,12 @@ of #374 (ADR-109): G3, a test reading a fixture beside it the base lacks
 and a fix that adds the fixture with the current output, must fail the
 fix gate with `reproduction_test` `Unknown`, R3, that test alone, must
 be `Errored` in the reproduction gate, and C2, a test reading a file the
-base has and failing a `toBe`, must reproduce; then the planted
+base has and failing a `toBe`, must reproduce; then the execa gates of
+#396 (ADR-118): G5, a test that runs a script through execa and a fix
+that adds the script printing the current output, and G6, the same with
+`cat` and a data file, must fail the fix gate with `reproduction_test`
+`Unknown`, R5, G5's test alone, must be `Errored`, and C5, an execa child
+that ends well with another output, must reproduce; then the planted
 expectations of #375 (ADR-108): F2, a file snapshot of the base's
 `SIGNING.md` and a fix that rewrites it, and F4, a test that writes its
 own `.snap` when none is there and a fix that adds it with the received
@@ -890,7 +898,9 @@ that are not green, whole files, the File shapes (jest's failure shapes
 of #290 among them and the missing fixture of #374, read and run
 through `cat` with the child's errors captured and inherited, each
 report judged
-by the gate's own map, ADR-096, ADR-109),
+by the gate's own map, ADR-096, ADR-109), the execa rows of #396 on the
+fixture's execa 5.1.1 under jest and, in the same pod, twenty
+`node:assert` rows of their own under Node's runner (ADR-118),
 todos, a worker that exits, a worker force-exited at the end, which
 fails the run, a case name with control characters, jest-worker's
 memory restarts, each judged

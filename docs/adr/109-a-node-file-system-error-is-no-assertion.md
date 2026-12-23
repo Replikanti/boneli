@@ -526,7 +526,8 @@ diff line holding `command failed` in any case, so they cost 0 as well.
    a child run through execa whose words do not reach the error stays an
    assertion as Node's did before. Not measured in a pod; Twenty's CLI
    runs its children through execa 5 in its product code, with its own
-   messages around them. Follow-up: #396.
+   messages around them. Follow-up: #396. Closed by ADR-118, which reads
+   execa's own sentences.
 
 ## Record
 

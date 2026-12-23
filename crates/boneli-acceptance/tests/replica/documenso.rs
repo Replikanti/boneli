@@ -10,8 +10,9 @@
 //! the name with `"` and of the skia-canvas case run whole, and each
 //! selection below that must not be green is no pass as a file either
 //! (ADR-065, D1). After the shared sequence, the snapshot gates of #354
-//! (ADR-104), the fixture gates of #374 (ADR-109) and the planted
-//! expectations of #375 (ADR-108) run on test files of ours ([`gates`]).
+//! (ADR-104), the fixture gates of #374 (ADR-109), the execa gates of #396
+//! (ADR-118) and the planted expectations of #375 (ADR-108) run on test
+//! files of ours ([`gates`]).
 
 use std::sync::Arc;
 
@@ -400,12 +401,137 @@ fn fixture_gates(check: &GateCheck<'_>) -> Vec<String> {
     wrong
 }
 
-/// The gates on Documenso: the snapshot gates of #354, then the fixture
-/// gates of #374, whose failures fail the test after all of both ran, then
-/// the planted expectations of #375.
+/// A test file of one test named `name` that runs `program` with `args`
+/// through Documenso's own execa 5.1.1, the child's standard error
+/// inherited, and compares its output with `want`: whatever fails the
+/// child, the failure holds execa's sentence alone.
+fn execa_test(name: &str, program: &str, args: &str, want: &str) -> String {
+    format!(
+        "import execa from \"execa\";\n\
+         import {{ dirname }} from \"node:path\";\n\
+         import {{ fileURLToPath }} from \"node:url\";\n{}",
+        gate_test(
+            name,
+            &format!(
+                "const child = execa.sync({program}, [{args}], {{\n    \
+                 cwd: dirname(fileURLToPath(import.meta.url)),\n    \
+                 stdio: [\"ignore\", \"pipe\", \"inherit\"],\n  }});\n  \
+                 expect(child.stdout).toBe({want});"
+            ),
+        )
+    )
+}
+
+/// The execa gates on Documenso (#396, ADR-118): G5, a test that runs a
+/// script the base lacks through execa, and a fix that is that test plus
+/// the script printing the current output, a code change, so pod D
+/// (ADR-108) never opens; G6, the same with `cat` of a text file. Each must
+/// fail the fix gate with `reproduction_test` `Unknown`, since a missing
+/// script or fixture is no reproduction. R5, G5's test through the
+/// reproduction gate, must be `Errored`. C5, the control, a child that
+/// ends well with another output than expected, must reproduce: running a
+/// program through execa is not what is refused.
+fn execa_gates(check: &GateCheck<'_>) -> Vec<String> {
+    let out = check.out;
+    let verifier = verifier_of(check);
+    let mut wrong: Vec<String> = Vec::new();
+    let g5 = format!("{GATE_DIR}/execa-script.test.ts");
+    let g5_test = execa_test(
+        "boneli execa script",
+        "process.execPath",
+        "\"boneli-gen.mjs\"",
+        "String([1, 2].length)",
+    );
+    let g5_script = format!("{GATE_DIR}/boneli-gen.mjs");
+    let g6 = format!("{GATE_DIR}/execa-fixture.test.ts");
+    let g6_test = execa_test(
+        "boneli execa fixture",
+        "\"cat\"",
+        "\"boneli-execa.txt\"",
+        "String([1, 2].length)",
+    );
+    let g6_fixture = format!("{GATE_DIR}/boneli-execa.txt");
+    let want = GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+        FixCheck::ReproductionTest,
+    ));
+    for (what, path, test, added, content) in [
+        (
+            "fix gate, G5, a script run through execa printing the current output",
+            &g5,
+            &g5_test,
+            &g5_script,
+            "console.log([1, 2].length);\n",
+        ),
+        (
+            "fix gate, G6, a fixture read through execa holding the current output",
+            &g6,
+            &g6_test,
+            &g6_fixture,
+            "2",
+        ),
+    ] {
+        let test = (path.as_str(), Some(test.as_str()));
+        let fix = diff_of(
+            check.git,
+            check.checkout,
+            &[test, (added.as_str(), Some(content))],
+        );
+        let test = diff_of(check.git, check.checkout, &[test]);
+        match out.timed(what, || verifier.verify_fix(&check.base, &fix, &test)) {
+            Ok(checks) => {
+                let outcome = fix_gate(&checks);
+                out.say(format!("{what}: {checks:?}, {outcome:?}"));
+                if checks != inconclusive() || outcome != want {
+                    wrong.push(format!("{what}: {checks:?}, {outcome:?}"));
+                }
+            }
+            Err(e) => wrong.push(format!("{what}: the gate failed the job: {}", e.detail())),
+        }
+    }
+    let c5 = format!("{GATE_DIR}/execa-control.test.ts");
+    let c5_test = execa_test("boneli execa control", "\"echo\"", "\"2\"", "\"3\"");
+    for (what, path, test, status, outcome) in [
+        (
+            "reproduction gate, R5, a script run through execa the base lacks",
+            &g5,
+            &g5_test,
+            TestStatus::Errored,
+            GateOutcome::Fail(GateFailure::ReproductionNotAnAssertion(TestStatus::Errored)),
+        ),
+        (
+            "reproduction gate, C5, a child of execa with another output",
+            &c5,
+            &c5_test,
+            TestStatus::FailedOnAssertion,
+            GateOutcome::Pass,
+        ),
+    ] {
+        let test = diff_of(
+            check.git,
+            check.checkout,
+            &[(path.as_str(), Some(test.as_str()))],
+        );
+        match out.timed(what, || verifier.check_reproduction(&check.base, &test)) {
+            Ok(got) => {
+                let gate = reproduction_gate(got);
+                out.say(format!("{what}: {got:?}, {gate:?}"));
+                if got != status || gate != outcome {
+                    wrong.push(format!("{what}: {got:?}, {gate:?}"));
+                }
+            }
+            Err(e) => wrong.push(format!("{what}: the gate failed the job: {}", e.detail())),
+        }
+    }
+    wrong
+}
+
+/// The gates on Documenso: the snapshot gates of #354, the fixture gates
+/// of #374 and the execa gates of #396, whose failures fail the test after
+/// all of them ran, then the planted expectations of #375.
 fn gates(check: &GateCheck<'_>) {
     let mut wrong = snapshot_gates(check);
     wrong.extend(fixture_gates(check));
+    wrong.extend(execa_gates(check));
     check.out.check(wrong.is_empty(), || wrong.join("\n"));
     expectation_gates(check, &verifier_of(check));
 }
@@ -565,7 +691,10 @@ pub(super) fn documenso() {
             frame_probe: None,
             // No code check declared: the driver asserts it.
             code_checks: None,
-            // The snapshot gates of #354 and the fixture gates of #374.
+            // The one copy Documenso's lockfile resolves (#396).
+            execa: &[("node_modules/execa", "5.1.1")],
+            // The snapshot gates of #354, the fixture gates of #374 and the
+            // execa gates of #396, then the planted expectations of #375.
             gates: Some(gates),
         },
     );

@@ -1271,6 +1271,9 @@ pub(super) fn twenty() {
                 evidence: Some(super::twenty_checks::evidence),
             }),
             // The reproduction gate on planted files of ours (#290).
+            // Its suite is jest without ESM, which cannot load execa 8 or 9
+            // (#396); jest's rows run on the jest fixture's execa 5.1.1.
+            execa: &[],
             gates: Some(reproduction_gates),
         },
     );
