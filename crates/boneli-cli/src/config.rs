@@ -262,7 +262,7 @@ pub struct ConfigError {
 }
 
 impl ConfigError {
-    fn one(problem: impl Into<String>) -> ConfigError {
+    pub(crate) fn one(problem: impl Into<String>) -> ConfigError {
         ConfigError {
             problems: vec![problem.into()],
         }
@@ -538,20 +538,42 @@ fn debug(top: &mut Keys<'_>) -> Option<Option<DebugKeys>> {
         keys.done();
         return Some(None);
     }
-    let mut budget = keys.section("budget");
-    // No default: a debug run spends money, and only the operator knows
-    // the jobs' wall limits the duration must fit (ADR-114, D6).
-    let mut limit = |key: &'static str| {
-        budget.required(Keys::integer, key).and_then(|n| {
-            let n = u64::try_from(n).ok().filter(|&n| n > 0);
-            if n.is_none() {
-                budget.problem(key, "must be an integer from 1 to 9223372036854775807");
-            }
-            n
-        })
-    };
-    let (cost, duration) = (limit("cost_micro_usd"), limit("duration_ms"));
-    budget.done();
+    let mut section = keys.section("budget");
+    let budget = run_budget(&mut section);
+    section.done();
+    let patch_limits = patch_limits(&mut keys);
+    keys.done();
+    Some(Some(DebugKeys {
+        budget: budget?,
+        patch_limits: patch_limits?,
+    }))
+}
+
+/// A required integer of 1 to the largest TOML has: a limit on money or
+/// time. No default: only the operator knows what a run may cost and the
+/// jobs' wall limits its duration must fit (ADR-114, D6).
+pub(crate) fn positive(keys: &mut Keys<'_>, key: &'static str) -> Option<u64> {
+    let n = keys.required(Keys::integer, key)?;
+    let n = u64::try_from(n).ok().filter(|&n| n > 0);
+    if n.is_none() {
+        keys.problem(key, "must be an integer from 1 to 9223372036854775807");
+    }
+    n
+}
+
+/// The two keys of one run's budget, in `[debug.budget]` and in a round
+/// file's `[budget]` (ADR-119, D4).
+pub(crate) fn run_budget(budget: &mut Keys<'_>) -> Option<Budget> {
+    let cost = positive(budget, "cost_micro_usd");
+    let duration = positive(budget, "duration_ms");
+    Some(Budget {
+        cost_micro_usd: cost?,
+        duration_ms: duration?,
+    })
+}
+
+/// The table `patch` of `keys`, in `[debug]` and in a round file.
+pub(crate) fn patch_limits(keys: &mut Keys<'_>) -> Option<PatchLimits> {
     let mut patch = keys.section("patch");
     let mut size = |key: &'static str, max: u32, default: NonZeroU32| match patch.integer(key) {
         None if patch.has(key) => None,
@@ -576,18 +598,11 @@ fn debug(top: &mut Keys<'_>) -> Option<Option<DebugKeys>> {
     let lines = size("max_changed_lines", u32::MAX, max_changed_lines);
     let bytes = size("max_changed_bytes", u32::MAX, max_changed_bytes);
     patch.done();
-    keys.done();
-    Some(Some(DebugKeys {
-        budget: Budget {
-            cost_micro_usd: cost?,
-            duration_ms: duration?,
-        },
-        patch_limits: PatchLimits {
-            max_changed_files: files?,
-            max_changed_lines: lines?,
-            max_changed_bytes: bytes?,
-        },
-    }))
+    Some(PatchLimits {
+        max_changed_files: files?,
+        max_changed_lines: lines?,
+        max_changed_bytes: bytes?,
+    })
 }
 
 /// `[forge]`: `None` when a key of `[forge.github]` has a problem, and
@@ -1325,7 +1340,7 @@ impl<'a> Keys<'a> {
     }
 
     /// The array's strings, each with its place for a problem.
-    fn texts(&mut self, key: &'static str) -> Vec<(String, &'a str)> {
+    pub(crate) fn texts(&mut self, key: &'static str) -> Vec<(String, &'a str)> {
         let Some(value) = self.get(key) else {
             return Vec::new();
         };

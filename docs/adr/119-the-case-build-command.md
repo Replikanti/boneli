@@ -1,13 +1,15 @@
-# ADR-119: The case build command
+# ADR-119: The benchmark commands: case build and bench
 
-- Status: proposed
-- Date: 2026-12-22
+- Status: accepted
+- Date: 2026-12-23
 
-#359, part 2 of 3. `boneli case build` builds the benchmark cases of a
-directory with the installed program. Until now the only way was
+#359. `boneli case build` builds the benchmark cases of a directory with
+the installed program (D1 to D3), and `boneli bench` runs a round over
+them (D4 to D8). Until now the only way to build was
 `bench::build_cases`, an ignored test of `boneli-acceptance` (ADR-100
-D11). Part 1 moved the two rules both roots need into library crates;
-part 3 adds the round command and its decisions to this ADR.
+D11), and no way ran a round over a private set. Part 1 moved the two
+rules both roots need into library crates, part 2 added the build and
+part 3 the round.
 
 Replaces the entry of ADR-100 D11 (the test, its variables and its work
 directory); what a build does to a case (ADR-100 D6) and the rule on case
@@ -122,10 +124,13 @@ object stays. Both are clones that a `git push` would publish from.
 
 git is asked three questions, in this order, each in the plain environment
 of the case repository rule (no inherited `GIT_*`, no user or system
-configuration, and a home, `/dev/null/home`, that cannot exist: without
+configuration, and a home, `/proc/no-home`, that cannot exist: without
 one git dies on a `~/` path in the repository's own configuration, such as
 `core.hooksPath` or `include.path`, and the user's own would be read
-through it):
+through it. A home beneath a file, such as `/dev/null/home`, is not
+enough: `includeIf "gitdir:~/..."` resolves the path, and git ends on the
+"Not a directory" it gets there, where a missing name in `/proc`, in which
+nobody can make one, is only a condition that does not hold):
 
 1. `rev-parse --is-shallow-repository`. Anything but `false` refuses: a
    shallow repository may lack the roots because its history was cut, and
@@ -187,6 +192,203 @@ root added to `ROOT_COMMITS`. Neither is one whose store is damaged so
 that git misses objects and says nothing (a pack whose index is gone). A directory in a bare clone's own directory lies in no working
 tree, so it is not asked either; no `git add` stages from there.
 
+### D4. `bench`: its form and the round file
+
+`boneli bench --config <file> --cases <dir> --round <file> --out <dir>
+[--dry-run]` runs one round of ADR-100 D8 to D10 over a built case set on
+the wiring of D1. The rules on directories and case repositories are
+D3's, asked again: a set may have moved since its build.
+
+What a round is lies in a file and not in flags, since two rounds are
+comparable only when all of it is the same, and the file is copied beside
+the round's results. It is TOML, read under the operator file rules
+(`config::read_operator_file`). A refusal names every wrong key at once
+and no value.
+
+| Key | Rule | Why, and where a number comes from |
+| --- | --- | --- |
+| the file | at most 4,096 B | the file with every key at its widest is 438 B, so 3,658 B are left for comments; the same cap as the run file of the onboarding benchmark (ADR-078). `round_file_bounds_match_the_adr` measures it. A smaller cap costs comments first; a larger one only lets a wrong file be read further before it is refused |
+| `format` | 1 | |
+| `label` | 1 to 64 bytes, printable ASCII without `\` | `MAX_ROUND_NAME` is 64: the aggregate cuts a longer name and escapes other bytes, so two labels could print alike |
+| `model` | a full id, at most 64 bytes, not `none` | D8. The model id rule allows 128 bytes, the aggregate prints 64; `none` is what a control prints as its model |
+| `cutoff` | `"YYYY-MM-DD"` or `"none"` | a string, since the TOML subset has no dates (ADR-011). Without a default: without a cutoff every real case of set A is excluded (ADR-100 D8), and the operator should have said so |
+| `controls` | optional; `decoy`, `questions`, each at most once | there are two; the oracle always runs, since a measured round needs its calibration |
+| `[budget] cost_micro_usd`, `duration_ms` | 1 to 9,223,372,036,854,775,807 | one case, as in ADR-114 D6. The largest is the largest TOML integer. 0 is refused here because `Run::new` would refuse it in the middle of a round |
+| `[budget] max_round_cost_micro_usd` | 1 to 9,223,372,036,854,775,807, and not below one case's cost cap and one job's cap together | the whole round, D5. Without a default: only the operator knows what a round may cost. Below that sum not even one case could start |
+| `[patch] max_changed_files`, `max_changed_lines`, `max_changed_bytes` | optional; 1 to 324, 4,294,967,295 and 4,294,967,295; 25, 1,000 and 42,000 when left out | the bounds and defaults of `[debug.patch]`, read by the same function |
+
+### D5. The order of a round, and its limit
+
+Each step refuses before the next one costs anything:
+
+1. everything that can be read: the configuration, the round file, the
+   case set, `--out`; for a round that pays, also `[agent.claude_code]`,
+   the claude binary, the playbooks and the token. Exit 2.
+2. the line that says what the listed cases could cost at most;
+3. the oracle round, whose calibration says which cases count (ADR-100
+   D9);
+4. the worst case of the calibrated cases against the round's limit;
+5. the controls the file asks for;
+6. the measured round.
+
+With `c` calibrated cases the worst case is `c x (cost_micro_usd +
+max_job_cost_micro_usd)`. The round starts when that is at most
+`max_round_cost_micro_usd`; equal starts. The product is computed in 128
+bits: 10,000 cases, the most a set holds, with both caps at their largest
+give 184,467,440,737,095,516,140,000, which 64 bits do not hold, and a
+product that wrapped would pass the check. The bound holds because a run
+starts a job only while it has spent less than its cost cap (ADR-114 D6),
+so it spends less than that plus its last job, and because each case is
+paid for once: a case is tried again only when its rig did not open, which
+is before any job.
+
+- **One model turn per case can go beyond it.** claude checks its own cap
+  between turns, so a job can pass `max_job_cost_micro_usd` by the turn it
+  is in. The printed line, `--help` and `docs/bench.md` say so. Nothing on
+  our side can end a turn that is already being answered.
+- **A round that runs is never cut.** Half a round compares with nothing,
+  so a limit checked on the way would spend money for no result.
+- **The number of listed cases refuses nothing.** Some of them may be
+  unbuilt, stale, over the round's patch limits or not held by the oracle,
+  so a refusal there would turn away rounds the limit allows. It is
+  printed before the oracle round, which costs no money but time, so the
+  operator can end the command there.
+- `c` counts a case the cutoff or a probe record excludes later as well.
+  That errs on the high side: such a round may be refused although it
+  would cost less.
+
+The measured round does not start, and the command ends with 1, when no
+case is calibrated, when the worst case is above the limit, or when a
+control did not hold: the decoy's fix hit, the questions control hit
+anything, or a control scored no case. Then the scoring is wrong, or shown
+by nothing, and a paid number would mean nothing. It does not start either
+after an earlier round that ended with an error, left something behind or
+met a refused repository (D7).
+
+A measured round that scored no case (every one excluded, by the cutoff or
+because no rig opened) measured nothing: a line says so and the command
+ends with 1. One that ends early prints no aggregate and ends with 1; the
+cases it finished were paid for, so `scores.txt` holds them (D6).
+
+`--dry-run` ends after step 5. It reads no token, needs no
+`[agent.claude_code]` and opens no session to the model's API; where that
+table is present, only its job cap is used, for step 4. Above the limit it
+still runs the controls, since it costs no money and is there to find
+everything, and ends with 1. A built case the oracle does not hold gives 1
+as well: the dry run is what checks a set. In a paid round it is one
+excluded case.
+
+Exit codes: 0 every round asked for ran to its end, every private file is
+stored and nothing is left behind, and the measured round scored a case
+and is a measurement (D7, D8), whatever was excluded or missed; 1 one of
+these did not hold; 2 nothing ran. A failure on the runner's side after a
+model answered (the evidence store, a verifier) is a miss of that case and
+gives 0, as ADR-100 D8 has it: the `end` and `unscorable` lines of
+`scores.txt` show it. `bench_fault_at_every_port_call_leaves_nothing` pins
+the code for a fault at each port call of a round of two cases.
+
+### D6. What is public and what is private
+
+Standard output holds enums, numbers, the round's label and the model:
+the aggregates (`RoundAggregate::render`) and the lines of `bench_lines`,
+with a case by its ordinal. Everything else goes to a new directory
+`<out>/round-<n>` (mode 0700, `n` one above the highest there): the copy
+of the round file, `scores.txt` (mode 0600), which maps each ordinal to
+its case and holds its end, marks, run, failure text and playbooks, and
+for each job its charge and every model id claude reported, and one run
+store per agent. The ordinal is the case's place in the listing at the
+start, in every line of the run; a case that turns up later has 0. A round
+that ends early still writes the cases it finished, and the jobs of the
+one it did not.
+
+One store per agent, because the log and the evidence of a control hold
+the hidden answers. In one store they would lie beside the measured runs
+that an operator opens to read what the agent did. The run store of
+`boneli debug` (`store.root`) is never touched, so no benchmark run can
+be taken for a customer's.
+
+### D7. git
+
+A round reads case repositories and nothing else: its git port refuses
+every URL that is not `file:///` and every push. `DebugTicket` pushes only
+through a delivery, and a round's forge is the in-memory one, so a push
+that arrives here is a mistake in the wiring.
+
+The rule on a case's repository (D3) is asked before the start, where a
+refusal ends the command with 2, and again before each fetch, since a
+repository can change while a round runs. A refusal there is told with the
+case's number and the rule, no later round starts and the command ends
+with 1. The round it falls in may still print its aggregate, with that case
+excluded or missed; a line beside it says that it is no measurement.
+
+Each case has a git root of its own, removed when its rig closes. A
+measured case makes 13 fetches of depth 1 (3 by `RunBench`, 1 for the
+prepare, 4 for the jobs, 5 by the verifier and the scoring; counted by
+reading the code). One such store takes 131,097,784 B for Cal.diy,
+184,518,797 B for Twenty and 52,067,388 B for Documenso at the commits in
+`replicas/` (measured on 2026-12-23), so a case of Cal.diy leaves 13 x
+131,097,784 = 1,704,271,192 B, and 100 of them kept to the end would hold
+170 GB. The root of a case that waits for `RunBench`'s one more try stays,
+since that try uses the checkouts made before the first.
+
+### D8. The model of a round
+
+The round file names a full id, never an alias such as `haiku`: an alias
+moves, and the cutoff belongs to one model. It takes the place of the
+configuration's `model`. The id goes to `--model`, to the aggregate and to
+a check of every job: `modelUsage` must hold exactly this one id and no
+other, the rule of the contamination probe (`only_model`; ADR-115, D6).
+
+claude can go on under another model by itself, after a refusal or when
+the model is not available, and then both ids stand in `modelUsage`. So the
+jobs of a round run, as the probe job does and an ordinary run's do not,
+with `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` and
+`CLAUDE_CODE_NO_MODEL_FALLBACK=1` (`ClaudeCodeConfig::one_model`), both
+found by a string search in the pinned 2.1.332; no fallback was provoked.
+An ordinary run keeps claude's own behaviour: there an answer from another
+model is worth more than none. That a job on one model reports that model
+alone was seen once on the real API: the probe job of #360 on 2026-12-23,
+the pinned claude 2.1.332 with `--model claude-haiku-5-5` and both
+switches, three turns, `modelUsage` with that one id.
+
+At the first job that reports another id, or that succeeds and reports
+none, every later job fails before its pod opens, no measured aggregate is
+printed and the command ends with 1, since a number under a wrong model's
+name is worse than none. When no job of that case names the round's id,
+as under an alias, `RunBench` ends the round there as well
+(`RunBenchError::UnreportedModel`; ADR-115, D6): no rig is opened for a
+later case, and `scores.txt` has the case as not finished, with its jobs.
+When the round's id stands beside another, the later cases are walked with
+no paid job. A job that failed may report none: claude gives
+`modelUsage` with its result, and a job ended at its `wall_ms` has no
+result. The ids of every job are in `scores.txt`, so a mismatch is read
+there and not paid for twice.
+
+A job the API did not serve (an outage, a usage limit) is a miss under
+ADR-100 D8 and would read as a weak agent. The command counts the runs with
+such a job, says so in a line of its own and ends with 1; the aggregate is
+printed, and that line says why it is no measurement. A failed job counts
+as one when
+
+- no model answered it: its transcript holds no message of a model and its
+  result no usage, or claude never started; or
+- its result names an HTTP status in `api_error_status` other than 400 and
+  413. Those two refuse the request itself, above all a conversation that
+  outgrew the model's context, which ADR-053 T10 measured as a 400, and
+  that is how the agent ended.
+
+Every other failed job is the agent's own result, a miss with exit 0: a job
+that ran into its `wall_ms`, its turns, its cost cap or its output cap
+after a model had answered. An empty usage alone shows nothing, since every
+job without a result has one.
+
+**Known limit.** After a model's first answer these cannot be told from a
+job that failed by itself, and count as misses: an API failure whose result
+names no HTTP status, such as a lost connection; an API that stays silent
+until `wall_ms`; and a 400 for a reason other than the request's size. That
+claude 2.1.332 names the status of an outage or a usage limit after its
+first turns is read from its strings and was not provoked.
+
 ## Consequences
 
 - Private cases are built on the configuration a debug run uses, image
@@ -206,6 +408,11 @@ tree, so it is not asked either; no `git add` stages from there.
 - An operator who keeps a case set inside a full clone of this project,
   ignored by git, is refused. That is meant: an ignore rule is one edit
   away from a stage.
+- A round takes the time of its oracle round and controls before the first
+  paid job, every time. A calibration is not kept between rounds: it holds
+  for one host and one state of the set (`docs/bench.md`).
+- A private run directory per round is never removed by the program: the
+  operator deletes it.
 - `boneli-cli` depends on `boneli-cases-toml`, a workspace member; no
   external crate is added.
 
@@ -225,10 +432,17 @@ tree, so it is not asked either; no `git add` stages from there.
   where a case set belongs.
 - **Judge the process's working directory.** It says where the operator
   stands and not where a case goes.
+- **A limit that refuses on the listed cases** or that ends a running
+  round: see D5.
+- **Take the measured agent's job caps from the round file too.** They are
+  the configuration's in every command; two places for one cap would let a
+  round measure an agent no `debug` run uses.
+- **One run store per command**, with the agent's name in each run: see D6.
 - **Keep the by-hand test beside the command.** Two wirings of one job
   drift, and the tested one would not be the one used.
 
 ## Accept when
 
-`case_build::builds_the_synthetic_set` passes in `oci-acceptance` on x86_64
-and arm64, and part 3 adds its decisions.
+`case_build::builds_the_synthetic_set`, `bench::dry_run_scores_and_controls`
+and `bench::measured_round_on_the_fake_api` pass in `oci-acceptance` on
+x86_64 and arm64.

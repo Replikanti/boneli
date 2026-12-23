@@ -110,6 +110,7 @@ impl<'a> ClaudeCodeBuilder<'a> {
                 proxy_port: config.proxy_port,
                 shim_path: &config.shim_path,
                 model: &config.model,
+                one_model: false,
                 max_turns: config.max_turns,
                 max_job_cost_micro_usd: config.max_job_cost_micro_usd,
             },

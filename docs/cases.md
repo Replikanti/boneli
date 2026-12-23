@@ -426,15 +426,17 @@ the same:
 
   ```
   plain() {
-    env -i PATH="$PATH" HOME=/dev/null/home LC_ALL=C GIT_CONFIG_NOSYSTEM=1 \
+    env -i PATH="$PATH" HOME=/proc/no-home LC_ALL=C GIT_CONFIG_NOSYSTEM=1 \
       GIT_CONFIG_GLOBAL=/dev/null git -C <repository> "$@"
   }
   plain rev-parse --is-shallow-repository
-  echo ef1af3178e71d6be9ad78b7a17741188f19507cf | plain cat-file --batch-check
+  printf '%s\n' ef1af3178e71d6be9ad78b7a17741188f19507cf \
+    76ff5dd4d9e328918794193a1906ae32b03dbb01 | plain cat-file --batch-check
   ```
 
-  The first must print `false` and the second end in `missing`, both with
-  nothing else. Remove what git names (the deprecated key, say) or repair
+  The first must print `false` and the second two lines, one per root
+  commit of this project, each ending in `missing`, both with nothing
+  else. Remove what git names (the deprecated key, say) or repair
   the repository (`git fsck`), then start the command again.
 
 A copy of this project's files without its history is not recognised, nor

@@ -1,8 +1,7 @@
 //! `boneli case build` end to end on a prepared host (ADR-119; ADR-100 D10
 //! and D11): the command itself, on the real adapters, builds a synthetic
-//! case set from a `file://` case repository in three passes, and
-//! `RunBench` runs a round of every kind over what it built on the same
-//! wiring.
+//! case set from a `file://` case repository in three passes. The rounds
+//! over what it builds are in `bench.rs`.
 //!
 //! The case repository is the node fixture (`fixtures/replica-node`)
 //! plus `lib/sum.js`, `lib/compare.js`, `data/limits.js` read by
@@ -25,9 +24,7 @@
 //! `--case` is the program `boneli` itself. A pass's process leaves what
 //! it printed and what its ports saw in files, which the test here reads.
 
-mod agent;
-mod rounds;
-mod set;
+pub(crate) mod set;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -44,8 +41,7 @@ use boneli_app::{
     GitError, LayerRef, Limits, RelativePath, RepoUrl, Sandbox, SandboxError, SandboxId,
     SandboxSpec, ServiceRefusals, TreeFiles, WorkspaceChanges, WorkspaceExport,
 };
-use boneli_cli::case_build::wire::{self as case_wire, CaseAdapters, CaseBuildArgs};
-use boneli_cli::config;
+use boneli_cli::case_build::wire::{self as case_wire, CaseBuildArgs};
 use boneli_cli::egress::Sessions;
 use boneli_cli::log::Log;
 use boneli_cli::sandbox::{ADAPTERS, Adapter, DiskCell, Inputs, disk_now};
@@ -56,16 +52,15 @@ use boneli_egress_process::{Finished, SessionEnd};
 use crate::run::{file, git, install};
 use crate::support::{Cgroup, config_in, named_binary, one_fixture_line};
 
-use self::set::{Repository, hidden_values, specs};
+use self::set::{Repository, Spec, hidden_values, specs};
 
 /// Set to the test's directory when this binary runs one stage.
 const DIR_VAR: &str = "BONELI_CLI_TEST_CASE_BUILD";
-/// The stage: `pass-<n>` or [`ROUNDS`].
+/// The stage: `pass-<n>`.
 const STAGE_VAR: &str = "BONELI_CLI_TEST_CASE_BUILD_STAGE";
-const ROUNDS: &str = "rounds";
 
 /// The cases, in the order of a build.
-const ALL: [&str; 6] = [
+pub(crate) const ALL: [&str; 6] = [
     "case-0001",
     "case-0002",
     "case-0003",
@@ -80,10 +75,10 @@ const FORGE: &str = "https://git.example.org/acme/ledger.git";
 /// A directory under `std::env::temp_dir()`, mode 0700, removed on drop.
 /// Its name holds no run of hex digits: the case repository's path is in
 /// every `case.toml`, and nothing of it may look like a commit id.
-struct Base(PathBuf);
+pub(crate) struct Base(pub(crate) PathBuf);
 
 impl Base {
-    fn new() -> Base {
+    pub(crate) fn new() -> Base {
         let letters: String = std::process::id()
             .to_string()
             .bytes()
@@ -108,7 +103,7 @@ impl Drop for Base {
     }
 }
 
-fn private(dir: &Path) {
+pub(crate) fn private(dir: &Path) {
     fs::DirBuilder::new()
         .mode(0o700)
         .create(dir)
@@ -116,7 +111,7 @@ fn private(dir: &Path) {
 }
 
 /// Milliseconds as seconds: the span of `v`, or its one value.
-fn span(v: &[u64]) -> String {
+pub(crate) fn span(v: &[u64]) -> String {
     let s = |ms: u64| format!("{}.{}", ms / 1000, (ms % 1000) / 100);
     let least = v.iter().min().copied().unwrap_or(0);
     let most = v.iter().max().copied().unwrap_or(0);
@@ -128,7 +123,7 @@ fn span(v: &[u64]) -> String {
 }
 
 /// Every file of the case set, by path, with its bytes.
-fn files_of(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+pub(crate) fn files_of(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
         for entry in fs::read_dir(dir).expect("read").flatten() {
             let path = entry.path();
@@ -163,7 +158,7 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 /// The names in `dir`, sorted.
-fn names(dir: &Path) -> Vec<String> {
+pub(crate) fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .expect("list")
         .map(|e| {
@@ -200,9 +195,9 @@ fn processes_naming(dir: &Path) -> usize {
 /// The two ports a case's build calls and how often: `(fetch_base, push)`
 /// of each git adapter, in the order opened. The rig fetches through the
 /// same view; the verifier takes the adapter itself.
-type GitCalls = Arc<Mutex<Vec<(usize, usize)>>>;
+pub(crate) type GitCalls = Arc<Mutex<Vec<(usize, usize)>>>;
 
-struct Counted<'a> {
+pub(crate) struct Counted<'a> {
     inner: &'a dyn Git,
     calls: GitCalls,
     index: usize,
@@ -265,7 +260,7 @@ impl Git for Counted<'_> {
 
 /// The egress sessions, each one's log kept as a line of what it allowed
 /// and refused.
-struct Seen<'a> {
+pub(crate) struct Seen<'a> {
     inner: &'a dyn Sessions,
     lines: Arc<Mutex<Vec<String>>>,
 }
@@ -308,10 +303,10 @@ impl Sessions for Seen<'_> {
 /// cleans up after itself: `pods, layers, kept bytes, sealing bytes`, and
 /// the git roots beside its directory, which the process's directory would
 /// take with it unseen a moment later.
-static HELD: Mutex<Option<[u64; 5]>> = Mutex::new(None);
+pub(crate) static HELD: Mutex<Option<[u64; 5]>> = Mutex::new(None);
 
 /// The Linux adapter, which says in [`HELD`] what it held at its end.
-const WATCHED: &[Adapter] = &[("linux", watched)];
+pub(crate) const WATCHED: &[Adapter] = &[("linux", watched)];
 
 fn watched(inputs: Inputs<'_>) -> Result<Box<dyn Sandbox>, String> {
     let (root, disk) = (inputs.root.clone(), Arc::clone(&inputs.disk));
@@ -424,32 +419,17 @@ fn runs_a_stage() {
             })
         }));
     }
-    if stage == ROUNDS {
-        let repo = Repository::read(&dir);
-        let hidden = hidden_values(&specs(&dir, &repo), &repo);
-        let config = config::load(&dir.join("boneli.toml")).expect("the configuration");
-        let on = CaseAdapters::open(&config, WATCHED, seams, &log).expect("the adapters");
-        rounds::run_rounds(&on, &dir.join("cases"), &repo, &hidden);
-        assert_eq!(git_roots(&dir), 0, "the rounds left a git root");
-        drop(on);
-    } else {
-        let mut out = Vec::new();
-        let args = CaseBuildArgs {
-            config: &dir.join("boneli.toml"),
-            cases: &dir.join("cases"),
-            out: &dir.join("out"),
-            case: None,
-        };
-        let code = case_wire::with(&args, WATCHED, seams, &mut out, &log);
-        fs::write(dir.join(format!("{stage}.out")), out).expect("write");
-        fs::write(dir.join(format!("{stage}.code")), code.to_string()).expect("write");
-    }
-    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner).take();
-    assert_eq!(
-        held,
-        Some([0, 0, 0, 0, 0]),
-        "pods, layers, kept, sealing, git roots"
-    );
+    let mut out = Vec::new();
+    let args = CaseBuildArgs {
+        config: &dir.join("boneli.toml"),
+        cases: &dir.join("cases"),
+        out: &dir.join("out"),
+        case: None,
+    };
+    let code = case_wire::with(&args, WATCHED, seams, &mut out, &log);
+    fs::write(dir.join(format!("{stage}.out")), out).expect("write");
+    fs::write(dir.join(format!("{stage}.code")), code.to_string()).expect("write");
+    holds_nothing(&stage);
     let calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
     let calls: Vec<String> = calls.iter().map(|(f, p)| format!("{f} {p}")).collect();
     fs::write(dir.join(format!("{stage}.git")), calls.join("\n")).expect("write");
@@ -458,8 +438,18 @@ fn runs_a_stage() {
     println!("case e2e: {stage} held");
 }
 
+/// What the stage's own process left once its adapters are gone.
+pub(crate) fn holds_nothing(stage: &str) {
+    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner).take();
+    assert_eq!(
+        held,
+        Some([0, 0, 0, 0, 0]),
+        "{stage}: pods, layers, kept, sealing, git roots"
+    );
+}
+
 /// The git roots in the process directories below the work directory.
-fn git_roots(dir: &Path) -> usize {
+pub(crate) fn git_roots(dir: &Path) -> usize {
     names(&dir.join("w"))
         .iter()
         .filter(|name| name.starts_with("p-"))
@@ -469,7 +459,50 @@ fn git_roots(dir: &Path) -> usize {
 }
 
 /// Runs `command` and prints what it printed; its standard output.
-fn output_of(mut command: std::process::Command, cgroup: &Cgroup) -> (Option<i32>, String) {
+pub(crate) fn output_of(command: std::process::Command, cgroup: &Cgroup) -> (Option<i32>, String) {
+    let ended = ended(command, cgroup);
+    print!("{}", ended.stdout);
+    eprint!("{}", ended.stderr);
+    ended.left_no_process();
+    (ended.code, ended.stdout)
+}
+
+/// How a stage's process ended, nothing of it printed.
+pub(crate) struct Ended {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    /// The cgroups below its own, and whether each still holds a process.
+    left: BTreeMap<String, bool>,
+}
+
+impl Ended {
+    pub(crate) fn failed(&self) -> bool {
+        self.code != Some(0)
+    }
+
+    fn left_no_process(&self) {
+        let left = &self.left;
+        assert!(
+            left.iter()
+                .all(|(name, populated)| name == "leaf" || !populated),
+            "{left:?}"
+        );
+    }
+
+    /// Requires that the stage `name` held and left nothing.
+    pub(crate) fn held(&self, dir: &Path, name: &str) {
+        self.left_no_process();
+        assert_eq!(self.code, Some(0), "the stage {name} failed");
+        assert!(
+            self.stdout.contains(&format!("case e2e: {name} held")),
+            "{name}"
+        );
+        left_nothing(dir, name);
+    }
+}
+
+fn ended(mut command: std::process::Command, cgroup: &Cgroup) -> Ended {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -491,43 +524,86 @@ fn output_of(mut command: std::process::Command, cgroup: &Cgroup) -> (Option<i32
         .expect("read stdout");
     let status = child.wait().expect("wait");
     let stderr = printer.join().expect("the printer");
-    print!("{stdout}");
-    eprint!("{stderr}");
-    let left = cgroup.children();
-    assert!(
-        left.iter()
-            .all(|(name, populated)| name == "leaf" || !populated),
-        "{left:?}"
-    );
-    (status.code(), stdout)
+    Ended {
+        code: status.code(),
+        stdout,
+        stderr,
+        left: cgroup.children(),
+    }
 }
 
-/// Runs the stage `name` in a process of its own and checks what every
-/// stage must leave: no process directory and no egress proxy.
 fn stage(dir: &Path, name: &str) {
-    let cgroup = Cgroup::new();
-    let mut command = cgroup.command(
-        &std::env::current_exe().expect("current_exe"),
-        &[
-            "--exact",
-            "case_build::runs_a_stage",
-            "--ignored",
-            "--nocapture",
-        ],
-    );
-    command.env(DIR_VAR, dir).env(STAGE_VAR, name);
+    stage_in(dir, name, "case_build::runs_a_stage", DIR_VAR, STAGE_VAR);
+}
+
+/// Runs the stage `name` in a process of its own, the ignored test `test`
+/// on the variables it reads its directory and stage from, and checks what
+/// every stage must leave: no process directory and no egress proxy.
+pub(crate) fn stage_in(dir: &Path, name: &str, test: &str, dir_var: &str, stage_var: &str) {
     let started = Instant::now();
-    let (code, stdout) = output_of(command, &cgroup);
+    let ended = stage_output(dir, name, test, dir_var, stage_var);
+    print!("{}", ended.stdout);
+    eprint!("{}", ended.stderr);
     println!(
         "case e2e: {name} took {:.1} s",
         started.elapsed().as_secs_f64()
     );
-    assert_eq!(code, Some(0), "the stage {name} failed");
-    assert!(stdout.contains(&format!("case e2e: {name} held")), "{name}");
-    left_nothing(dir, name);
+    ended.held(dir, name);
 }
 
-fn left_nothing(dir: &Path, what: &str) {
+/// [`stage_in`], which prints nothing and requires nothing.
+pub(crate) fn stage_output(
+    dir: &Path,
+    name: &str,
+    test: &str,
+    dir_var: &str,
+    stage_var: &str,
+) -> Ended {
+    let cgroup = Cgroup::new();
+    let mut command = stage_command(&cgroup, test);
+    command.env(dir_var, dir).env(stage_var, name);
+    ended(command, &cgroup)
+}
+
+fn stage_command(cgroup: &Cgroup, test: &str) -> std::process::Command {
+    cgroup.command(
+        &std::env::current_exe().expect("current_exe"),
+        &["--exact", test, "--ignored", "--nocapture"],
+    )
+}
+
+/// [`stage_output`] whose process writes to `<name>.stdout` and
+/// `<name>.log` in `kept` itself, so that they are there even when this
+/// process is killed. `vars` is the stage's whole environment beside this
+/// process's.
+pub(crate) fn stage_kept(kept: &Path, name: &str, test: &str, vars: &[(&str, &Path)]) -> Ended {
+    let cgroup = Cgroup::new();
+    let (stdout, stderr) = (format!("{name}.stdout"), format!("{name}.log"));
+    let written = |name: &str| {
+        let path = file(kept, name, b"");
+        let opened = fs::OpenOptions::new().append(true).open(path);
+        opened.expect("open a stage's file")
+    };
+    let status = stage_command(&cgroup, test)
+        .envs(vars.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(written(&stdout))
+        .stderr(written(&stderr))
+        .status()
+        .expect("start the stage");
+    let read = |name: &str| {
+        let bytes = fs::read(kept.join(name)).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    Ended {
+        code: status.code(),
+        stdout: read(&stdout),
+        stderr: read(&stderr),
+        left: cgroup.children(),
+    }
+}
+
+pub(crate) fn left_nothing(dir: &Path, what: &str) {
     let left: Vec<String> = names(&dir.join("w"))
         .into_iter()
         .filter(|name| name.starts_with("p-"))
@@ -543,10 +619,10 @@ fn left_nothing(dir: &Path, what: &str) {
 // ------------------------------------------------------------ the passes
 
 /// What one pass printed and its ports saw.
-struct Pass {
-    code: u8,
+pub(crate) struct Pass {
+    pub(crate) code: u8,
     /// Every line, as printed.
-    lines: Vec<String>,
+    pub(crate) lines: Vec<String>,
     /// `(fetch_base, push)` of each git adapter.
     git: Vec<(usize, usize)>,
     /// What each egress session allowed and refused.
@@ -554,7 +630,7 @@ struct Pass {
 }
 
 impl Pass {
-    fn run(dir: &Path, name: &str) -> Pass {
+    pub(crate) fn run(dir: &Path, name: &str) -> Pass {
         stage(dir, name);
         let read = |kind: &str| {
             fs::read_to_string(dir.join(format!("{name}.{kind}"))).expect("the stage's file")
@@ -661,9 +737,9 @@ fn refused_every_time() -> Vec<(usize, &'static str)> {
 }
 
 /// The configuration, the two private directories, the repository and the
-/// cases, in `dir`; gives the repository and the values no printed line
-/// may hold.
-fn lay_out(dir: &Path) -> (Repository, Vec<String>) {
+/// cases `only`, in `dir`; gives the repository and the values no printed
+/// line may hold.
+pub(crate) fn lay_out(dir: &Path, only: &[&str]) -> (Repository, Vec<String>) {
     install(
         &named_binary("BONELI_SHIM_BINARY"),
         &dir.join("shim"),
@@ -680,7 +756,7 @@ fn lay_out(dir: &Path) -> (Repository, Vec<String>) {
     private(&dir.join("out"));
     let repo = Repository::make(dir);
     let specs = specs(dir, &repo);
-    for spec in &specs {
+    for spec in specs.iter().filter(|s| only.contains(&s.id)) {
         spec.write(&cases, &repo);
     }
     let hidden = hidden_values(&specs, &repo);
@@ -701,8 +777,16 @@ fn lay_out(dir: &Path) -> (Repository, Vec<String>) {
             );
         }
     }
-    // A fifth case, case-0002 on a forge's URL: refused by the repository
-    // rule before any fetch, in every pass.
+    if only.contains(&ALL[4]) {
+        on_a_forge(&cases);
+    }
+    let forbidden = forbidden_values(dir, &repo, &specs);
+    (repo, forbidden)
+}
+
+/// A fifth case, case-0002 on a forge's URL: refused by the repository
+/// rule before any fetch, in every pass.
+fn on_a_forge(cases: &Path) {
     copy_dir(&cases.join("case-0002"), &cases.join("case-0005"));
     let toml = cases.join("case-0005/case.toml");
     let text: String = fs::read_to_string(&toml)
@@ -720,7 +804,11 @@ fn lay_out(dir: &Path) -> (Repository, Vec<String>) {
         .collect();
     assert!(text.contains(FORGE) && text.contains("\"case-0005\""));
     fs::write(&toml, text).expect("case.toml");
-    // No line may name a case, the repository, a commit or a directory.
+}
+
+/// What no line on standard output may hold: a case's id or name, the
+/// repository, a commit or a directory.
+pub(crate) fn forbidden_values(dir: &Path, repo: &Repository, specs: &[Spec]) -> Vec<String> {
     let mut forbidden: Vec<String> = specs
         .iter()
         .flat_map(|s| [s.id.to_owned(), s.name.to_owned()])
@@ -732,7 +820,7 @@ fn lay_out(dir: &Path) -> (Repository, Vec<String>) {
         String::from("case-0005"),
         String::from("git.example.org"),
     ]);
-    (repo, forbidden)
+    forbidden
 }
 
 /// The case branches of `case` in the repository.
@@ -759,7 +847,7 @@ fn builds_the_synthetic_set() {
     let total = Instant::now();
     let base = Base::new();
     let dir = base.0.as_path();
-    let (repo, forbidden) = lay_out(dir);
+    let (repo, forbidden) = lay_out(dir, &ALL);
     let (cases, out) = (dir.join("cases"), dir.join("out"));
     let before = files_of(&cases);
 
@@ -893,15 +981,6 @@ fn builds_the_synthetic_set() {
     left_nothing(dir, "the program");
     assert_eq!(files_of(&cases), built_files, "the program wrote");
 
-    // The rounds, on the wiring of the command.
-    stage(dir, ROUNDS);
-    assert_eq!(files_of(&cases), built_files, "the rounds wrote");
-    assert_eq!(
-        git(&repo.dir, &["for-each-ref"]),
-        refs,
-        "a ref of the case repository changed after pass 1"
-    );
-
     // Pass 3: one byte of a ticket changed: that case is stale and runs
     // nothing, the rest as in pass 2.
     let ticket = cases.join("case-0002/ticket.md");
@@ -932,6 +1011,11 @@ fn builds_the_synthetic_set() {
     assert_eq!(pass3.git, [(0, 0), (0, 0), (0, 0), (1, 1), (1, 0)]);
     assert!(pass3.egress.is_empty(), "a pod opened");
     assert_eq!(files_of(&cases), built_files, "pass 3 wrote");
+    assert_eq!(
+        git(&repo.dir, &["for-each-ref"]),
+        refs,
+        "a ref of the case repository changed after pass 1"
+    );
     assert_eq!(
         names(&out),
         [

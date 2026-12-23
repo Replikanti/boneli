@@ -5,12 +5,134 @@ built cases (`docs/cases.md`) and scores each run against the case's
 hidden part. This document is what a round does, what it counts and what
 it prints, as `boneli_app::RunBench` (#16 part 5, ADR-100 D8 to D10)
 implements it. `RunBench` runs in the replay corpus
-(`boneli_replay_check::bench_app`) and, on the real verifier and pods
-over a synthetic case set, in `boneli-cli`'s host test
-`case_build::builds_the_synthetic_set` (ADR-119), which runs the
-three controls and scripted measured rounds. No command runs a
-round over a private set yet; the set itself is built by `boneli case
-build`, `docs/cases.md`, "Building a case set".
+(`boneli_replay_check::bench_app`) and behind `boneli bench` (ADR-119,
+"Running a round" below), which `boneli-cli`'s host tests run on the real
+verifier and pods over a synthetic case set
+(`bench::dry_run_scores_and_controls` with the three controls and scripted
+measured rounds, `bench::measured_round_on_the_fake_api` with the pinned
+claude). The set itself is built by `boneli case build`, `docs/cases.md`,
+"Building a case set".
+
+## Running a round
+
+```sh
+systemd-run --user --scope -q -p Delegate=yes \
+  boneli bench --config <file> --cases <dir> --round <file> --out <dir> [--dry-run]
+```
+
+`--config` is the configuration of `boneli debug` ([`cli.md`](cli.md)):
+`[store]`, `[images]`, `[sandbox]`, `[egress]` and, for a round that pays,
+`[agent.claude_code]` with its token, its playbooks and a limit per job.
+`--cases` is a set `boneli case build` built, and `--out` a private
+directory (mode 0700) under the same rules as there (`docs/cases.md`,
+"Building a case set"). `--round` is the round file, owned by you and
+writable by nobody else, in the operator file rules of the configuration:
+
+```toml
+format = 1
+label = "smoke"
+model = "<full model id>"
+cutoff = "none"
+controls = ["decoy", "questions"]
+
+[budget]
+cost_micro_usd = 100000              # one case
+duration_ms = 1800000                # one case
+max_round_cost_micro_usd = 450000    # the whole round
+
+[patch]                              # may be left out
+max_changed_files = 25
+max_changed_lines = 1000
+max_changed_bytes = 42000
+```
+
+| Key | Meaning |
+| --- | --- |
+| `label` | names the round in its results: 1 to 64 printable ASCII characters without `\`. It is printed, so it names no case |
+| `model` | the full id of the model under measurement, not an alias such as `haiku`; it wins over the configuration's model |
+| `cutoff` | the last day of the model's training data, `"YYYY-MM-DD"`, or `"none"`, which excludes every case of set A |
+| `controls` | which controls run beside the oracle, or none |
+| `[budget]` | the caps of one case, and of the whole round |
+| `[patch]` | the size limits of a fix; the values shown are the defaults |
+
+Bounds and reasons: ADR-119 D4. A wrong file ends the command with 2 and
+names every wrong key, never a value.
+
+The command runs, in this order, and each step may be the last:
+
+1. the oracle round, which gives the calibration;
+2. the cost check: the calibrated cases times (`cost_micro_usd` plus the
+   configuration's `max_job_cost_micro_usd`) against
+   `max_round_cost_micro_usd`. Equal starts;
+3. the controls of the file: the decoy's fix must hit nowhere and the
+   questions control nothing at all, else the scoring is wrong;
+4. the measured round, the only step that pays.
+
+**What a round can cost.** At most the worst case the command prints, plus
+up to one model turn per case, because claude checks its own cap between
+two turns and not within one. The limit is checked once, before the first
+paid job; a round that runs is never cut, since half a round compares with
+nothing. The first line gives the same product for every listed case, so
+you can stop there before the oracle round takes its time.
+
+```
+bench: 100 cases listed: at most 15000000 of 5000000 µUSD: too much unless at most 33 are calibrated
+bench: worst case: 3 calibrated cases, 450000 of 450000 µUSD, plus up to one model turn per case: within the limit
+```
+
+**`--dry-run`** ends before the measured round. It costs no money, needs
+no token, no playbooks and no `[agent.claude_code]`, and opens no session
+to the model's API. Run it after every build of a set and before every
+paid round: with the job cap in the configuration, a dry run that ends
+with 0 says that the same files on the same set pass the calibration, the
+cost check and the controls. Without a job cap the cost check is reported
+as not made.
+
+**Reading the output.** Standard output holds the aggregate of each round
+(below) and lines that begin with `bench:`. It names no case, path or
+commit, so it may be published; the log on standard error may not. The
+private files are in a new directory `round-<n>` in `--out`:
+
+- `round.toml`, the copy of the round file;
+- `scores.txt`: per agent and case, the case id, how the run ended, the
+  four marks, its run id, cost, duration and the text of a failure, and
+  for each paid job its charge and every model claude reported. The number
+  of a case is its place in the listing at the start; 0 is one that turned
+  up later. A round that ended early still has the cases it finished and
+  the jobs it paid for;
+- `oracle/`, `decoy/`, `questions/` and `measured/`, one run store each.
+  The first three hold the hidden answers. Read the agent's work in
+  `measured/` alone, and give nobody the others.
+
+Nothing removes such a directory but you.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | every round asked for ran to its end, every private file is stored and nothing is left behind. An excluded case or a miss is a result and no failure |
+| 1 | no case is calibrated; the worst case is above the limit; a control did not hold; a job was not answered by the round's model alone; no model answered a run, or its API failed; the measured round scored no case; a repository was refused while a round ran; a round ended early; a file was not stored or something was left behind; in a dry run also a built case the oracle does not hold |
+| 2 | nothing ran: the command line, the configuration, the round file, a directory, the case set, the token, the playbooks or the host was refused |
+
+Three things make an aggregate no measurement. The command says which, and
+ends with 1:
+
+- **Another model.** Every job must report exactly the round's model id. A
+  job that reports another one beside it, or that succeeds and reports
+  none, ends the paid work: no later job starts and no measured aggregate
+  is printed. A case that never ran under the round's id, as under an
+  alias, ends the round itself (`the round failed: the agent's model`).
+  `scores.txt` has the ids of every job.
+- **No model.** A run with a job no model answered, or whose API failed
+  with an HTTP status (an outage, a usage limit), scores as a miss and
+  makes the agent look weaker than it is. These runs are counted. A job
+  that ended at a cap of its own after a model answered (`wall_ms`, turns,
+  cost, output, the model's context) is a miss like any other and gives 0.
+  An API failure without a status after the first answer, such as a lost
+  connection or an API that is silent until `wall_ms`, cannot be told from
+  that and counts as such a miss: look at the `end` lines of a surprising
+  round.
+- **A refused repository.** One that was accepted at the start and turned
+  into a clone of this project, or an incomplete one, while a round ran.
+  The aggregate beside the refusal lacks that case.
 
 ## A round
 
@@ -41,7 +163,8 @@ comes only from an oracle round's own report, whose fields are private
 results it was made from. The host and the order in time are the root's
 duty: a calibration names neither, so the root runs the oracle round
 first, on the measured round's host, and hands its calibration to that
-round alone.
+round alone. `boneli bench` does so in every call and keeps none for the
+next one.
 
 ## Each case
 
@@ -75,6 +198,8 @@ For each case `RunBench`:
    (`neutral_key`), not the case id.
 7. scores the run from its stored run log (`EventStore::load`), then
    closes the rig. The rig is closed once on every path that opened it.
+   In a measured round, a rig whose agent reports models but not the
+   round's then ends the round (`UnreportedModel`, ADR-115 D6).
 
 The build record (`built.toml`) is a cache that is not authenticated
 (ADR-100 D5): the round trusts its commits. Step 3 makes every canary
@@ -89,7 +214,7 @@ other commits the rules pass is run as written.
 | `stale` | a source changed since the build |
 | `not-built` | no build record |
 | `before-cutoff` | set A, and the fix did not land after the measured model's cutoff (or the round names none) |
-| `contaminated` | a probe record of the round's model hit the case |
+| `contaminated` | a probe record of the round's model, by its exact id, hit the case (`docs/cases.md`, "Probing a case set by hand") |
 | `uncalibrated` | the oracle round did not score a hit on all four marks of the case at its current stamp, or the round has no calibration |
 | `over-limits` | the original fix is over the round's patch limits, or the fix with the oracle over their size limits |
 | `broken` | the rig failed to open on the case's side |
@@ -251,8 +376,9 @@ control answers' git calls again; its preparation is kept.
 ## What a failure leaves behind
 
 A read error, a leakage finding, a git failure while preparing or
-answering, and a `DebugTicket` error end the round with a
-`RunBenchError`, whose side (`Author` or `Host`) is fixed by its variant;
+answering, a `DebugTicket` error and an agent that does not report the
+round's model end the round with a `RunBenchError`, whose side (`Author`,
+`Host` or `Operator`) is fixed by its variant;
 a rig opened for that case is closed first. Run logs stored before it
 stay in the store. Nothing `RunBench` makes reaches a run log but what
 `DebugTicket` appends.
