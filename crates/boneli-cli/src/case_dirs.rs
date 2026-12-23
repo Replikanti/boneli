@@ -58,7 +58,8 @@ pub const OUT: &str = "--out";
 /// Why a case repository is refused before any fetch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CaseRepoRule {
-    /// A rule of `boneli_git_cli::case_repository` (ADR-100 D11, ADR-113).
+    /// A rule of `boneli_git_cli::case_repository` (ADR-100 D11, ADR-113,
+    /// ADR-120).
     Rule(RepoRule),
     /// Inside the out directory.
     InsideOut,
