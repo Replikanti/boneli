@@ -1351,7 +1351,7 @@ private report `probe-<n>.txt` into the work directory.
 playbook under `BONELI_LIVE_PROBE_MODEL` and caps of 100,000 µUSD and is
 the run ADR-115 is accepted on. Both are `#[ignore]`d, in no workflow
 and cost money; their rules (`bench::probe_inputs::`) run in every
-`cargo test`, and the sandbox target's `case::probe_on_the_fake_api`
+`cargo test`, and the sandbox target's `case::probe::probe_on_the_fake_api`
 runs the job on the fake Messages API over three cases (a hit, a miss,
 a refused guess), an alias run and a measured round in
 `oci-acceptance`. Variables and commands: `docs/cases.md`, "Probing a

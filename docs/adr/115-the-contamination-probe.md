@@ -399,9 +399,11 @@ port on Claude Code, a fourth job kind, `guess_paths`, beside the
   `modelUsage` has a key equal to the configured `--model`, byte for
   byte. An alias such as `haiku` is reported under the id claude resolved
   it to, so a run under an alias fails every job and writes nothing
-  (`case::probe_on_the_fake_api` runs one on the pinned binary). The guess also fails when
-  it holds the credential or a playbook text (the redactor's scans, as
-  the environment job's proposal).
+  (`case::probe::probe_on_the_fake_api` runs one on the pinned binary:
+  under `--model haiku` claude 2.1.332 asked the fake API for
+  `claude-haiku-5-5`, so the job failed on both `oci-acceptance` legs).
+  The guess also fails when it holds the credential or a playbook text
+  (the redactor's scans, as the environment job's proposal).
 
 **The round** (D5, review run 1 of #360 part 1). `CaseRig` gets
 `reported_models`, the model keys the rig's agent reported in its usage
@@ -414,7 +416,7 @@ counting every contaminated case. The case's run is spent first, since
 only the run tells the model; a control or a scripted agent reports
 none and passes.
 
-**The probes.** `case::probe_on_the_fake_api` (sandbox target, in
+**The probes.** `case::probe::probe_on_the_fake_api` (sandbox target, in
 `oci-acceptance`) runs `ProbeCases` with the guesser on the pinned
 claude and the fake Messages API over three built cases: a hit, a miss
 and a refused guess, the records read back with the stamps unchanged,

@@ -736,7 +736,7 @@ systemd-run --user --scope -q -p Delegate=yes \
 ```
 
 On the fake Messages API, with no model and no credential, the same job
-runs in the sandbox target's `case::probe_on_the_fake_api` in
+runs in the sandbox target's `case::probe::probe_on_the_fake_api` in
 `oci-acceptance`: three cases (a hit, a miss and a refused guess), an
 alias run that fails, and a measured round over the records.
 
