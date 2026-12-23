@@ -30,6 +30,7 @@ pub mod build_app;
 pub mod case_app;
 pub mod isolation;
 pub mod mutants;
+pub mod probe_app;
 
 use boneli_domain::patch_corpus::PatchCase;
 use boneli_domain::scenarios::{BuildScenario, Scenario, all, builds, fold, fold_build};
@@ -209,6 +210,7 @@ pub const RENDERED_APP_FMT_IMPLS: &[&str] = &[
     "image.rs: impl fmt::Display for ImageError {",
     "onboard_repo.rs: impl fmt::Display for ReadyError {",
     "path.rs: impl fmt::Debug for TreePath {",
+    "probe_cases.rs: impl fmt::Display for ProbeCasesError {",
     "replica.rs: impl fmt::Display for ReplicaError {",
     "run_bench.rs: impl fmt::Display for RunBenchError {",
     "sandbox.rs: impl fmt::Display for NameProblem {",
@@ -250,6 +252,7 @@ pub fn render() -> Result<String, DomainError> {
     out.push_str(&build_app::render(&build_app::scenarios()));
     out.push_str(&case_app::render(&case_app::scenarios()));
     out.push_str(&bench_app::render(&bench_app::scenarios()));
+    out.push_str(&probe_app::render(&probe_app::scenarios()));
     out.push_str(&mutants::render_violations());
     Ok(out)
 }

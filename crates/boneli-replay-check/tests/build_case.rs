@@ -474,7 +474,9 @@ fn the_matrix_covers_every_call_the_builder_makes() {
         [
             "backwards",
             "cases-alreadybuilt",
+            "cases-alreadyprobed",
             "cases-invalid",
+            "cases-notbuilt",
             "cases-stale",
             "cases-storage",
             "cases-unknownid",
@@ -493,15 +495,20 @@ fn the_matrix_covers_every_call_the_builder_makes() {
 
 /// The fault matrix's size: 197 since the validation patch (#16 part 4,
 /// review run 1) added four git calls per base and the verifier's faults
-/// three origins; 203 since the pod-less rules before the pushes (#403)
-/// added `CheckInputs`'s three kinds on each of the two bases.
-const MATRIX: usize = 203;
+/// three origins, 203 since the pod-less rules before the pushes (#403)
+/// added `CheckInputs`'s three kinds on each of the two bases, and 213
+/// since the two `CasesError` variants of `write_probe` (ADR-115:
+/// `NotBuilt`, `AlreadyProbed`) are injected as every other one is, at
+/// each of the five `Cases` calls of the bases.
+const MATRIX: usize = 213;
 
 /// The rigs the whole corpus opens: one per run that reaches step 10 (a
 /// fault before the pushes in `real-built`'s first run lets its second run
 /// build). 102 since #403: each of `real-built`'s three `CheckInputs`
-/// faults, and `refused-before-the-push`, lets a second run build.
-const OPENED: usize = 102;
+/// faults, and `refused-before-the-push`, lets a second run build; 110
+/// since ADR-115's two `CasesError` variants: each opens the four rigs
+/// every other kind of `Cases` fault opens.
+const OPENED: usize = 110;
 
 /// The Git call a base's `n`-th call of `call` in a run is, by the order
 /// `BuildCase` makes them.

@@ -207,7 +207,10 @@ fn case_set_rule(error: CasesError) -> Rule {
             Rule::CaseSet { key, detail }
         }
         CasesError::UnknownId(_) => Rule::UnknownId,
-        CasesError::Stale(_) | CasesError::AlreadyBuilt(_) => Rule::CaseSet {
+        CasesError::Stale(_)
+        | CasesError::AlreadyBuilt(_)
+        | CasesError::NotBuilt(_)
+        | CasesError::AlreadyProbed(_) => Rule::CaseSet {
             key: String::from("case"),
             detail: String::from("unexpected answer"),
         },
@@ -1083,7 +1086,10 @@ impl Ended {
                     CasesError::Stale(_) => Ended::Stale,
                     CasesError::UnknownId(_) | CasesError::Invalid { .. } => Ended::Invalid,
                     CasesError::AlreadyBuilt(_) => Ended::Raced,
-                    CasesError::Storage { .. } => Ended::Storage,
+                    // Answers of `write_probe`, which `BuildCase` never calls.
+                    CasesError::Storage { .. }
+                    | CasesError::NotBuilt(_)
+                    | CasesError::AlreadyProbed(_) => Ended::Storage,
                 },
                 BuildCaseError::Refused(r) => Ended::Refused(r.key()),
                 BuildCaseError::Leak(_) => Ended::Leak,
@@ -1532,6 +1538,15 @@ impl Cases for ReadOnce<'_> {
         built: &Built,
     ) -> Result<(), CasesError> {
         self.inner.write_built(id, stamp, built)
+    }
+
+    fn write_probe(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        probe: &boneli_domain::Probe,
+    ) -> Result<(), CasesError> {
+        self.inner.write_probe(id, stamp, probe)
     }
 }
 

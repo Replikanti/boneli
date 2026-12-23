@@ -927,11 +927,14 @@ fn dates_and_cutoff_ties() {
     assert_eq!(score(only(&played), REAL).fix, Mark::Hit);
 }
 
+/// An author's record of `model`: a hit names the truth path, a miss
+/// another file, so the read's judgement agrees (ADR-115, D3).
 fn probe(model: &str, hit: bool) -> boneli_app::ProbeText {
+    let path = if hit { "lib/sum.js" } else { "lib/cart.js" };
     boneli_app::ProbeText {
         model: String::from(model),
         probed_on: String::from("2026-02-01"),
-        paths: vec![String::from("lib/sum.js")],
+        paths: vec![String::from(path)],
         hit,
     }
 }
@@ -977,6 +980,125 @@ fn contamination_by_the_rounds_model() {
     let mut s = scenario("control-probes");
     s.cases[0].1.text.probes = vec![probe("model-x", true)];
     s.rounds = vec![RoundSpec::of(RoundAgent::Oracle)];
+    let played = play(&s);
+    assert_eq!(score(only(&played), REAL).fix, Mark::Hit);
+    let text = only(&played).aggregate().render();
+    assert!(
+        text.contains("contamination set A not measured\n"),
+        "{text}"
+    );
+}
+
+/// A record the program wrote (`Cases::write_probe`, ADR-115 D3) counts
+/// as the author's do: a hit of the round's model makes a measured
+/// round's case `Contaminated` whatever the author's records say, written
+/// after the oracle round without breaking its calibration; an oracle
+/// round reads no record.
+/// End to end through `ProbeCases` and `RunBench` (review run 2 of #360
+/// part 1): an answer that names the truth path in a written form, holds
+/// it in a form the rule does not read, or pads it, writes a hit, and the
+/// measured round excludes the case as contaminated; an answer naming
+/// another file writes a miss and the case counts.
+#[test]
+fn probe_answers_decide_the_round_end_to_end() {
+    use boneli_app::{Cases, ProbeCases, ProbeOutcome};
+    use boneli_memory::{MemoryCases, MemoryContaminationAgent};
+    use boneli_replay_check::bench_app::MODEL;
+    use boneli_replay_check::case_app::case_id;
+    use boneli_replay_check::probe_app::{build, guess, run_of};
+    for (answer, hit) in [
+        ("./lib/sum.js", true),
+        ("**lib/sum.js**", true),
+        (" lib/sum.js", true),
+        ("+++ b/lib/sum.js", true),
+        ("lib/cart.js", false),
+    ] {
+        let mut s = measured("probed-end-to-end");
+        let cases = MemoryCases::new();
+        cases.put(REAL, s.cases[0].1.clone());
+        build(&cases, REAL);
+        let agent = MemoryContaminationAgent::new(vec![guess(&[answer], 10)]);
+        let mut run = run_of(1_000, 10_000);
+        run.model = String::from(MODEL);
+        let report = ProbeCases {
+            cases: &cases,
+            agent: &agent,
+        }
+        .run(&run)
+        .expect("runs");
+        assert_eq!(
+            report.entries()[0].outcome,
+            ProbeOutcome::Probed { hit },
+            "{answer:?}"
+        );
+        let probes = cases.read(&case_id(REAL)).expect("reads").probes;
+        s.written = probes
+            .into_iter()
+            .map(|p| (String::from(REAL), p))
+            .collect();
+        let played = play(&s);
+        let round = only(&played);
+        if hit {
+            assert_eq!(excluded(round, REAL), Exclusion::Contaminated, "{answer:?}");
+        } else {
+            assert_eq!(score(round, REAL).fix, Mark::Hit, "{answer:?}");
+        }
+    }
+}
+
+#[test]
+fn contamination_reads_written_records() {
+    let written = |model: &str, hit: bool| {
+        let paths = if hit { "lib/sum.js" } else { "lib/cart.js" };
+        let day = boneli_domain::Date::parse("2027-04-01").expect("date");
+        let probe =
+            boneli_domain::Probe::new(model, day, vec![String::from(paths)], hit).expect("record");
+        (String::from(REAL), probe)
+    };
+    for (records, contaminated, line) in [
+        (
+            vec![],
+            false,
+            "contamination set A 0 hit of 1 probed of 1 cases\n",
+        ),
+        (
+            vec![written("model-x", true)],
+            true,
+            "contamination set A 1 hit of 1 probed of 1 cases\n",
+        ),
+        (
+            vec![written("other-model", true)],
+            false,
+            "contamination set A 0 hit of 1 probed of 1 cases\n",
+        ),
+        (
+            vec![written("Model-X", true)],
+            false,
+            "contamination set A 0 hit of 1 probed of 1 cases\n",
+        ),
+    ] {
+        let mut s = measured("written-probes");
+        // The author's record of the model says miss.
+        s.cases[0].1.text.probes = vec![probe("model-x", false)];
+        s.written = records.clone();
+        let played = play(&s);
+        let report = only(&played);
+        if contaminated {
+            assert_eq!(
+                excluded(report, REAL),
+                Exclusion::Contaminated,
+                "{records:?}"
+            );
+        } else {
+            assert_eq!(score(report, REAL).fix, Mark::Hit, "{records:?}");
+        }
+        let text = report.aggregate().render();
+        assert!(text.contains(line), "{records:?}: {text}");
+    }
+    // An oracle round runs no model: a written hit is not read.
+    let mut s = scenario("oracle-written-probes");
+    s.rounds = vec![RoundSpec::of(RoundAgent::Oracle)];
+    s.written = vec![written("model-x", true)];
     let played = play(&s);
     assert_eq!(score(only(&played), REAL).fix, Mark::Hit);
     let text = only(&played).aggregate().render();
@@ -1278,8 +1400,8 @@ fn errors_are_sided_by_variant_and_withhold_hidden_values() {
     all.extend(every_run_bench_error().into_iter().skip(1));
     assert_eq!(
         all.len(),
-        5 + 6,
-        "five case errors and the six other variants"
+        7 + 6,
+        "seven case errors and the six other variants"
     );
     for error in &all {
         let expected = match error {

@@ -211,9 +211,10 @@ fn a_root_swapped_by_a_mount_is_refused() {
     assert!(opened > 0, "no open of the case set itself");
 }
 
-/// A tmpfs mounted inside a case set: over a case's `oracle/` and over a
-/// whole case directory. Each read fails naming the part and "crosses a
-/// mount point", before any device compare.
+/// A tmpfs mounted inside a case set: over a case's `oracle/`, over a
+/// whole case directory and over a case's `probes/` (ADR-115, D3). Each
+/// read fails naming the part and "crosses a mount point", before any
+/// device compare.
 #[test]
 #[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
 fn a_mount_inside_a_case_set_is_refused() {
@@ -228,8 +229,10 @@ fn a_mount_inside_a_case_set_is_refused() {
     write_case(set, "case-0001");
     write_case(set, "case-0002");
     write_case(set, "case-0003");
+    write_case(set, "case-0004");
+    fs::create_dir("/cases/case-0004/probes").expect("probes");
     let cases = TomlCases::open(set).expect("the case set");
-    for case in ["case-0001", "case-0002", "case-0003"] {
+    for case in ["case-0001", "case-0002", "case-0003", "case-0004"] {
         cases.read(&id(case)).expect("reads before any mount");
     }
     run(
@@ -256,6 +259,17 @@ fn a_mount_inside_a_case_set_is_refused() {
         ],
     );
     write_case(set, "case-0002/inner");
+    run(
+        "mount",
+        &[
+            "-t",
+            "tmpfs",
+            "-o",
+            "size=64k",
+            "none",
+            "/cases/case-0004/probes",
+        ],
+    );
     let refused = |case: &str, key: &str| match cases.read(&id(case)) {
         Err(CasesError::Invalid { key: k, detail, .. }) => {
             assert_eq!(k, key, "{case}");
@@ -265,6 +279,7 @@ fn a_mount_inside_a_case_set_is_refused() {
     };
     refused("case-0001", "oracle.file");
     refused("case-0002", "directory");
+    refused("case-0004", "probes");
     cases
         .read(&id("case-0003"))
         .expect("a case beside the mounts");

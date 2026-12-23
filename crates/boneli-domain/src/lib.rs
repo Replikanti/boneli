@@ -25,6 +25,9 @@
 //! and what it may not, and [`case_text`] the leakage rules over the
 //! visible text (ADR-100, D2 to D4).
 //!
+//! [`contamination`] holds the probe rule that judges which paths a model
+//! guessed from a case's ticket alone (ADR-100 D8, ADR-115).
+//!
 //! [`patch_policy`] judges a fix diff before it is verified: size,
 //! forbidden paths, binaries, symlinks and disabled tests (ADR-013), and
 //! the suppression directives a fix adds or ends (ADR-081). The
@@ -54,6 +57,7 @@ pub mod build_judge;
 pub mod case;
 pub mod case_text;
 pub mod command;
+pub mod contamination;
 pub mod error;
 pub mod event;
 pub mod gate;
@@ -93,6 +97,10 @@ pub use case_text::{
     Scan, VisibleText, findings, leakage,
 };
 pub use command::RunCommand;
+pub use contamination::{
+    GuessPathProblem, GuessRefusal, MAX_GUESSED_PATH_BYTES, MAX_GUESSED_PATHS, judge_guess,
+    recorded_paths,
+};
 pub use error::DomainError;
 pub use event::{EventKind, RunEvent, TriageVerdict};
 pub use gate::{
