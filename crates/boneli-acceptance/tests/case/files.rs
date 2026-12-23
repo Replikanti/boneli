@@ -25,12 +25,21 @@
 //! - [`a_bind_mounted_refs_or_packed_refs_is_refused`]: the rule's write
 //!   paths (#407, ADR-113) on a bind mount of this repository's `refs`
 //!   and of its `packed-refs` file over a case's.
+//! - [`a_bind_mounted_single_file_is_refused`]: the rule's single files
+//!   (#418, ADR-120) on a bind mount of one reflog, loose ref or
+//!   `info/refs` of this repository over a case's, which no hard link
+//!   count and no listing shows.
+//! - [`vanishing_files_of_this_repository_refuse_no_case`]: files of this
+//!   repository created and removed while the rule reads them (ADR-120),
+//!   on tmpfs, where a strict read met one gone in 27 % of the walks.
 
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use boneli_app::contract::cases::every_built;
@@ -39,7 +48,7 @@ use boneli_cases_toml::TomlCases;
 use boneli_domain::CaseId;
 use boneli_git_cli::case_repository::{Outside, RepoRule, repository_rule};
 
-use crate::support::{Scratch, host_git};
+use crate::support::{Scratch, fixture_git, host_git};
 
 /// Set when this binary is re-run in a root of its own.
 const OWN_ROOT_VAR: &str = "BONELI_ACCEPTANCE_TEST_OWN_ROOT";
@@ -438,4 +447,141 @@ fn a_bind_mounted_refs_or_packed_refs_is_refused() {
     assert_eq!(rule(), Err(RepoRule::ThisRepository), "packed-refs bound");
     run("umount", &["/case.git/packed-refs"]);
     assert!(rule().is_ok(), "both taken off");
+}
+
+/// Two bare repositories in the root of their own, `/repo.git` for this
+/// repository and `/case.git`, each with the branch `main` pushed from
+/// `/src`, its reflog and `info/refs`; gives what a case must lie outside
+/// of. No templates: the root's tmpfs holds 1 MiB.
+fn two_repositories() -> Outside {
+    let root = Path::new("/");
+    fixture_git(root, &["init", "-q", "--template=", "src"]);
+    fixture_git(
+        Path::new("/src"),
+        &["commit", "-q", "--allow-empty", "-m", "base"],
+    );
+    for dir in ["/repo.git", "/case.git"] {
+        fixture_git(root, &["init", "-q", "--bare", "--template=", dir]);
+        fixture_git(
+            Path::new(dir),
+            &["config", "core.logAllRefUpdates", "always"],
+        );
+        push_main(dir);
+        fixture_git(Path::new(dir), &["update-server-info"]);
+        for file in SINGLE_FILES {
+            assert!(Path::new(dir).join(file).is_file(), "{dir}: {file}");
+        }
+    }
+    Outside {
+        uid: Some(fs::metadata("/repo.git").expect("stat").uid()),
+        git_dirs: vec![Path::new("/repo.git").to_path_buf()],
+        target: Path::new("/target").to_path_buf(),
+        trees: vec![Path::new("/checkout").to_path_buf()],
+        cases: Path::new("/cases").to_path_buf(),
+        work: Path::new("/work").to_path_buf(),
+    }
+}
+
+/// The files the single-file test binds: a reflog, a loose ref and the
+/// server info.
+const SINGLE_FILES: [&str; 3] = ["logs/refs/heads/main", "refs/heads/main", "info/refs"];
+
+/// Pushes `/src`'s HEAD to the branch `main` of `dir`.
+fn push_main(dir: &str) {
+    fixture_git(
+        Path::new("/src"),
+        &["push", "-q", dir, "HEAD:refs/heads/main"],
+    );
+}
+
+/// The rule on `/case.git`.
+fn case_rule(outside: &Outside) -> Result<(), RepoRule> {
+    repository_rule(
+        &host_git(),
+        &RepoUrl::new(String::from("file:///case.git")),
+        outside,
+    )
+    .map(|_| ())
+}
+
+/// A bind mount of one file of this repository's over the same file of a
+/// case's is refused as a shared file (#418, ADR-120 D1): a reflog, a
+/// loose ref and `info/refs`, each alone. Such a file has one link, and
+/// its folder's listing gives the covered file's inode number, so only a
+/// `stat` of its path tells it. Each taken off again, the case passes. The
+/// premise for the reflog is measured: a push to the case appends its line
+/// to this repository's.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_bind_mounted_single_file_is_refused() {
+    if !in_own_root("case::files::a_bind_mounted_single_file_is_refused") {
+        return;
+    }
+    let outside = two_repositories();
+    assert_eq!(case_rule(&outside), Ok(()), "the case alone");
+    for file in SINGLE_FILES {
+        let (ours, theirs) = (format!("/repo.git/{file}"), format!("/case.git/{file}"));
+        assert_eq!(fs::metadata(&ours).expect("stat").nlink(), 1, "{file}");
+        run("mount", &["--bind", &ours, &theirs]);
+        assert_eq!(case_rule(&outside), Err(RepoRule::SharesFile), "{file}");
+        run("umount", &[&theirs]);
+        assert_eq!(case_rule(&outside), Ok(()), "{file} taken off");
+    }
+    let (ours, theirs) = (
+        format!("/repo.git/{}", SINGLE_FILES[0]),
+        format!("/case.git/{}", SINGLE_FILES[0]),
+    );
+    run("mount", &["--bind", &ours, &theirs]);
+    let before = fs::read(&ours).expect("read");
+    fixture_git(
+        Path::new("/src"),
+        &["commit", "-q", "--allow-empty", "-m", "case"],
+    );
+    push_main("/case.git");
+    let after = fs::read(&ours).expect("read");
+    assert!(
+        after.len() > before.len() && after.starts_with(&before),
+        "the push appended to this repository's reflog"
+    );
+    run("umount", &[&theirs]);
+}
+
+/// Files of this repository that vanish while the rule reads them refuse
+/// no case (#418, ADR-120 D3): 50 calls while a thread creates and removes
+/// 20 files in its `refs/heads` without a pause, as its other git
+/// processes do more slowly. Taking a vanished file here as unreadable
+/// would refuse some of them.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn vanishing_files_of_this_repository_refuse_no_case() {
+    if !in_own_root("case::files::vanishing_files_of_this_repository_refuse_no_case") {
+        return;
+    }
+    let outside = two_repositories();
+    let stop = Arc::new(AtomicBool::new(false));
+    let churn = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let files: Vec<String> = (0..20)
+                .map(|n| format!("/repo.git/refs/heads/x{n}"))
+                .collect();
+            let mut rounds = 0_u64;
+            while !stop.load(Ordering::Relaxed) {
+                for file in &files {
+                    fs::write(file, b"").expect("create");
+                }
+                for file in &files {
+                    fs::remove_file(file).expect("rm");
+                }
+                rounds += 1;
+            }
+            rounds
+        })
+    };
+    let refused: Vec<RepoRule> = (0..50).filter_map(|_| case_rule(&outside).err()).collect();
+    stop.store(true, Ordering::Relaxed);
+    let rounds = churn.join().expect("the churn thread");
+    println!("case files: 50 rule calls beside {rounds} rounds of 20 files");
+    assert!(rounds > 0, "no file churned");
+    assert!(refused.is_empty(), "refused: {refused:?}");
 }
