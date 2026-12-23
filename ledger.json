@@ -1107,11 +1107,11 @@
    "title": "Patch policy: disabled-test detection for Python and in-source .vue/.svelte tests",
    "epic": null,
    "order": 42,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "b7b04507",
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-23T13:45:25+00:00",
+   "pr": 451,
+   "note": "PR #451 open",
+   "updated_at": "2026-12-23T17:25:02+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4633,14 +4633,6 @@
  "log": [
   {
    "at": "2026-12-23T03:31:17+00:00",
-   "issue": 439,
-   "from": "ready",
-   "to": "claimed",
-   "by": "7270a989",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-23T03:31:17+00:00",
    "issue": 437,
    "from": "ready",
    "to": "claimed",
@@ -5030,6 +5022,14 @@
    "to": "pr-review",
    "by": "43009c1c",
    "note": "PR 3 #444: QA has no open finding; review run 2 of 3 left only the paid round's test; fix round 2 running, then dry run and one approved live round"
+  },
+  {
+   "at": "2026-12-23T17:25:02+00:00",
+   "issue": 69,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #451 open"
   }
  ],
  "open": [
@@ -5062,7 +5062,7 @@
   449
  ],
  "xopen": [],
- "updated_at": "2026-12-23T16:18:10+00:00",
+ "updated_at": "2026-12-23T17:25:02+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5084,5 +5084,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-23T15:56:06+00:00"
+ "synced_at": "2026-12-23T17:24:57+00:00"
 }
