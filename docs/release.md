@@ -11,8 +11,9 @@ per architecture and libc, each with a SHA-256 sidecar, as a GitHub
 Release, with the matching [`CHANGELOG.md`](../CHANGELOG.md) section as
 release notes. Nothing is published to crates.io (`publish = false`).
 Decisions and their reasons:
-[ADR-019](adr/019-release-process-and-third-party-notices.md) and
-[ADR-111](adr/111-the-cli-and-the-static-shim-ship.md).
+[ADR-019](adr/019-release-process-and-third-party-notices.md),
+[ADR-111](adr/111-the-cli-and-the-static-shim-ship.md) and
+[ADR-122](adr/122-changelog-entry-files.md).
 
 ## Versioning
 
@@ -24,17 +25,86 @@ patch. The single source of truth is `[workspace.package] version` in
 `Cargo.toml`, which every member inherits. A version with a prerelease part
 (`0.2.0-rc.1`) is published as a GitHub prerelease.
 
+## Changelog entries
+
+A pull request never edits `CHANGELOG.md`; two that did would conflict
+there. It writes its entry to a file of its own, and the release PR moves
+the files into the version's section.
+
+- **Name:** `changelog.d/<number>-<slug>.<kind>.md`, for example
+  `changelog.d/439-entry-files.changed.md`. `<number>` is the issue the PR
+  closes, or the PR's own number when it closes none, without a leading
+  zero. `<slug>` is lower-case words (`a-z`, `0-9`) joined by `-`.
+  `<kind>` is `added`, `changed`, `fixed` or `removed`. A PR with entries
+  of two kinds writes two files.
+- **Text:** Markdown bullets, as they will stand in `CHANGELOG.md`. The
+  first line starts with `- `; every other line starts with `- ` or is
+  indented by at least two spaces. No headings, blank lines, tabs or CRs.
+  Every bullet has a letter or digit (ASCII) and does not start with `<`.
+- **Who needs one:** every PR except a release PR. A PR with nothing to
+  tell a user (a test fix, for example) has a line
+  `No-Changelog: <reason>` in its body instead.
+- An entry that is not released yet may be edited or removed by a later PR,
+  for a correction or a revert. Editing one counts as that PR's entry,
+  removing one does not.
+
+CI checks this in the step "Changelog entries" of `check`. Before a push,
+commit and run it with the file that holds the PR body:
+
+```sh
+tools/changelog.sh check origin/main pr-body.md
+```
+
+It reads commits, not the working tree. Without the body file it does not
+look for a missing entry or `No-Changelog:` line, so it can pass where CI
+fails.
+
+Text that stood under `## [Unreleased]` when entry files came in (#439)
+stays there until the next release PR. The revert of a PR merged before
+that also takes its text out of `CHANGELOG.md`, which the check refuses:
+put the file back with `git checkout origin/main -- CHANGELOG.md` and write
+an entry that names the text the revert voids. As long as no release
+holds that text, the release PR takes both out after the cut. Once one
+does, the entry stays, because it tells users that the change is gone.
+
 ## Recipe
 
 1. **Release PR.**
    - Bump `[workspace.package] version` in `Cargo.toml` and refresh the
      lockfile with `cargo check --workspace`.
-   - In `CHANGELOG.md` rename `## [Unreleased]` to
-     `## [X.Y.Z] - YYYY-MM-DD` and add a fresh empty `## [Unreleased]` above
-     it. Headings are Keep a Changelog: `Added`, `Changed`, `Fixed`,
-     `Removed`.
+   - Run `tools/changelog.sh release X.Y.Z YYYY-MM-DD`. It moves the text
+     under `## [Unreleased]` and the files of `changelog.d/` into the
+     section `## [X.Y.Z] - YYYY-MM-DD` and deletes the files. Headings are
+     Keep a Changelog, in this order: `Added`, `Changed`, `Fixed`,
+     `Removed`; below each the text of `[Unreleased]` comes first, then the
+     files by number and slug. The wording may be edited afterwards.
+   - A release needs something to say: a final release after a release
+     candidate with nothing new in between needs one entry that says so.
    - Preview the notes: `tools/release-notes.sh X.Y.Z`. It fails when the
      section is missing or empty.
+     An interrupted run is undone with
+     `git checkout HEAD -- ':(top,icase)changelog*'`, which brings back
+     `CHANGELOG.md` and every committed entry file it deleted.
+   - Cut again whenever `main` gained, changed or removed an entry after
+     the cut. `check` fails only on a gained one, which is left as a file;
+     the text of a removed one stays in the section unnoticed. Before the
+     branch is updated, `git log HEAD..origin/main -- changelog.d` (after
+     `git fetch origin`) lists the commits that touched entries. To cut
+     again (edits of the wording are lost), resolve any conflict outside
+     `CHANGELOG.md` and `changelog.d/` before the third command; the last one
+     commits every file as it stands:
+
+     ```sh
+     git fetch origin
+     git merge origin/main   # a conflict in the changelog files needs no resolving
+     git restore --source=origin/main --staged --worktree -- ':(top,icase)changelog*'
+     tools/changelog.sh release X.Y.Z YYYY-MM-DD
+     cargo check --workspace   # the lockfile, as above
+     git commit -a -m "Cut X.Y.Z again"
+     ```
+
+     The one pattern stands for `CHANGELOG.md` and `changelog.d/`, so the
+     command also works when `main` has no entry file left.
    - The PR body carries the usual `Closes #N` or `No-Issue: <reason>` line.
 2. **Tag after the merge.** Tag the squash-merge commit and push the tag
    immediately: `git tag vX.Y.Z <merge-sha> && git push origin vX.Y.Z`. A
@@ -50,7 +120,8 @@ patch. The single source of truth is `[workspace.package] version` in
 
 Before building anything, on tag pushes, `tools/release-check.sh`: the tag
 is exactly `v` + the workspace version, the tagged commit is an ancestor of
-`origin/main`, `CHANGELOG.md` has a non-empty section for it (no release with
+`origin/main`, no entry file is left in `changelog.d/`, `CHANGELOG.md` has
+a non-empty section for it (no release with
 an empty body), and every package in `tools/release-packages` and
 `tools/release-packages-musl` is a member with a binary target and not one
 of the test or tool roots

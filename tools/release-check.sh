@@ -1,5 +1,5 @@
 #!/bin/sh
-# The guards of a release (#22, ADR-019, ADR-111). Usage:
+# The guards of a release (#22, ADR-019, ADR-111, ADR-122). Usage:
 #
 #   tools/release-check.sh <tag> [<sha>]   guard a release tag
 #   tools/release-check.sh --packages      print the packages of the glibc archives
@@ -14,8 +14,9 @@
 # and none of the test or tool roots. With a tag it also requires that the
 # tag is exactly `v` + the workspace version, that every listed package is
 # at that version, that <sha> (default HEAD) is an ancestor of origin/main,
-# and that CHANGELOG.md has a non-empty section for the version (no release
-# with an empty body). Exits 1 on a failed guard, 2 on a usage error. POSIX
+# that no entry file is left in changelog.d/ at that commit (its text would be
+# missing from the notes), and that CHANGELOG.md has a non-empty section for
+# the version (no release with an empty body). Exits 1 on a failed guard, 2 on a usage error. POSIX
 # sh, dash-safe; needs cargo, jq and git. Acts on the workspace this script
 # lives in.
 set -eu
@@ -131,6 +132,10 @@ commit=$(git -C "$root" rev-parse --verify --quiet "$sha^{commit}") \
   || fail "$sha is not a commit"
 git -C "$root" merge-base --is-ancestor "$commit" origin/main \
   || fail "commit $commit is not on origin/main"
+
+left=$(git -C "$root" ls-tree -r --name-only "$commit" -- changelog.d) \
+  || fail "cannot list changelog.d of $commit"
+[ -z "$left" ] || fail "changelog entries left out of the release: $left"
 
 sh "$root/tools/release-notes.sh" "$version" "$root/CHANGELOG.md" > /dev/null \
   || fail "CHANGELOG.md has no non-empty section [$version]"

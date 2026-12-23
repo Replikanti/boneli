@@ -26,7 +26,12 @@ jobs:
       # here (ADR-001; the architecture check also rejects such files).
       RUSTUP_TOOLCHAIN: stable
     steps:
+      # Depth 2: "Changelog entries" compares HEAD with HEAD^1. On a pull
+      # request HEAD is GitHub's merge commit and HEAD^1 is main; on a push
+      # to main HEAD^1 is the previous commit (squash merges only).
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       # Every PR closes its issue ("Closes #N") or states why none applies
       # ("No-Issue: <reason>"). The body goes through an env var, never
       # interpolated into the script (untrusted input).
@@ -108,6 +113,24 @@ jobs:
             echo "the architecture check changed the checkout:"
             echo "$dirty"
             exit 1
+          fi
+      # A pull request writes its changelog entry to a file of its own in
+      # changelog.d/ or says why it has none ("No-Changelog: <reason>");
+      # only a release PR edits CHANGELOG.md (ADR-122, docs/release.md).
+      # The body goes through an env var (untrusted input). A push has no
+      # body, so it checks everything but that line.
+      # It runs a script of the checkout, so it stands below the gate
+      # (ADR-015, D2); tools/test-release.sh holds it to this place and text.
+      - name: Changelog entries
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
+            tools/changelog.sh check HEAD^1 "$RUNNER_TEMP/pr-body.md"
+          else
+            tools/changelog.sh check HEAD^1
           fi
       # Every rule has fail cases; a weakened rule turns this step red.
       - name: Architecture rule fixtures
