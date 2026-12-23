@@ -1107,11 +1107,11 @@
    "title": "Patch policy: disabled-test detection for Python and in-source .vue/.svelte tests",
    "epic": null,
    "order": 42,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "b7b04507",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-23T11:09:47+00:00",
+   "updated_at": "2026-12-23T11:42:02+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4606,14 +4606,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T23:59:48+00:00",
-   "issue": 321,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "6a2379c6",
-   "note": null
-  },
-  {
    "at": "2026-12-23T00:00:13+00:00",
    "issue": 325,
    "from": "ready",
@@ -5004,6 +4996,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-23T11:42:02+00:00",
+   "issue": 69,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "b7b04507",
+   "note": null
   }
  ],
  "open": [
@@ -5038,7 +5038,7 @@
   447
  ],
  "xopen": [],
- "updated_at": "2026-12-23T11:18:00+00:00",
+ "updated_at": "2026-12-23T11:42:02+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
