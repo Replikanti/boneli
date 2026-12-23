@@ -1232,13 +1232,13 @@ fn disabled_tests(change: &Change, guards: &[Guard], mut disables: impl FnMut(Te
     // whatever its name (ADR-013, D7; ADR-124, D7).
     let reached = guards.contains(&Guard::TestFile);
     let js = is_js_ts(path) || reached;
-    let python = is_py(path) || reached;
+    let py = is_py(path) || reached;
     let js_tests = is_test_file(path) || reached;
     let py_tests = is_py_test_file(path) || reached;
     let unreadable = if is_component_file(path) {
         has_in_source_tests(before) || has_in_source_tests(after)
     } else {
-        python && after_text.is_some_and(foreign_encoding)
+        py && after_text.is_some_and(foreign_encoding)
     };
     if !unreadable {
         // A lower bound of the base's markers and an upper bound of the
@@ -1254,7 +1254,7 @@ fn disabled_tests(change: &Change, guards: &[Guard], mut disables: impl FnMut(Te
                 }
             }
         }
-        if python && !named {
+        if py && !named {
             let was = before_text.map(base_py_marker_counts);
             let now = after_text.map(py_marker_counts);
             for marker in PyMarker::ALL {
@@ -3726,7 +3726,7 @@ mod tests {
             "# coding=UTF_7\n",
             "# -*- coding: unicode_escape -*-\n",
             "\u{FEFF}# coding: latin-1\n",
-            "#!/usr/bin/python3\n# vim: set fileencoding=raw_unicode_escape :\n",
+            "#!/usr/bin/pypy3\n# vim: set fileencoding=raw_unicode_escape :\n",
             "\n \t\x0C# coding: utf-7\n",
             "# a\r# coding: utf-7\r",
             "# encoding: coding: cp1252\n",

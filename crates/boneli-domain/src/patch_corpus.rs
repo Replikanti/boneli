@@ -278,7 +278,7 @@ pub fn cases() -> Vec<PatchCase> {
             Vec::new(),
         ),
         case(
-            "python-markers",
+            "py-markers",
             vec![change(
                 "tests/test_totals.py",
                 file(PY_SUITE),
@@ -287,7 +287,7 @@ pub fn cases() -> Vec<PatchCase> {
             Vec::new(),
         ),
         case(
-            "python-tests-deleted-removed-config",
+            "py-tests-deleted-removed-config",
             vec![
                 change("conftest.py", file("a = 1\n"), file("a = 2\n")),
                 change(
@@ -317,7 +317,7 @@ pub fn cases() -> Vec<PatchCase> {
             Vec::new(),
         ),
         case(
-            "pass-python-edit",
+            "pass-py-edit",
             vec![
                 change("src/sum.py", file("a - b\n"), file("a + b  # skipif\n")),
                 change(
@@ -613,7 +613,7 @@ mod tests {
                 ]),
             ),
             (
-                "python-markers",
+                "py-markers",
                 reject(
                     PyMarker::ALL
                         .into_iter()
@@ -622,7 +622,7 @@ mod tests {
                 ),
             ),
             (
-                "python-tests-deleted-removed-config",
+                "py-tests-deleted-removed-config",
                 reject(vec![
                     disables(0, TestDisabling::TestConfigChanged),
                     disables(1, TestDisabling::TestConfigChanged),
@@ -637,10 +637,7 @@ mod tests {
                     disables(1, TestDisabling::UnreadableTests),
                 ]),
             ),
-            (
-                "pass-python-edit",
-                PatchVerdict::Pass { files: 2, lines: 5 },
-            ),
+            ("pass-py-edit", PatchVerdict::Pass { files: 2, lines: 5 }),
             (
                 "suppression-every-directive",
                 reject(
