@@ -28,7 +28,7 @@ use boneli_domain::values::is_blank;
 use boneli_https::Sha256;
 
 use crate::credential::{Access, CREDENTIAL_MARKER, Redactor, TOKEN_VARIABLE, access_environment};
-use crate::output::{ENVIRONMENT_SCHEMA, ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA};
+use crate::output::{ENVIRONMENT_SCHEMA, GUESS_SCHEMA, ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA};
 
 /// The job's request, `request_json` (`crate::request`).
 pub const REQUEST_PATH: &str = "/tmp/boneli/request.json";
@@ -175,8 +175,9 @@ const WRITER_CREATE: &str = r#"set -eC; umask 077; printf %s "$C" > "$1""#;
 /// Every later chunk: appended to the file its first chunk created.
 const WRITER_APPEND: &str = r#"set -e; umask 077; printf %s "$C" >> "$1""#;
 
-/// The four jobs of the `Agent` port and the environment job of the
-/// `EnvironmentAgent` port (ADR-072, D11).
+/// The four jobs of the `Agent` port, the environment job of the
+/// `EnvironmentAgent` port (ADR-072, D11) and the probe job of the
+/// `ContaminationAgent` port (ADR-115, D1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum JobKind {
     /// `Agent::triage`.
@@ -190,11 +191,16 @@ pub enum JobKind {
     /// `EnvironmentAgent::propose_environment`: a replica configuration or
     /// a question, from the commit's tree (ADR-072, D11).
     Environment,
+    /// `ContaminationAgent::guess_paths`: the paths a ticket's fix
+    /// changes, guessed from the ticket alone in an empty workspace
+    /// (ADR-115, D1).
+    GuessPaths,
 }
 
 impl JobKind {
     /// Every job of the `Agent` port, in the order of the debugging line;
-    /// [`JobKind::Environment`] is the builder's.
+    /// [`JobKind::Environment`] is the builder's and
+    /// [`JobKind::GuessPaths`] the guesser's.
     pub const ALL: [JobKind; 4] = [
         JobKind::Triage,
         JobKind::Reproduction,
@@ -210,6 +216,7 @@ impl JobKind {
             JobKind::RootCause => "analyze_root_cause",
             JobKind::Fix => "write_fix",
             JobKind::Environment => "propose_environment",
+            JobKind::GuessPaths => "guess_paths",
         }
     }
 
@@ -218,6 +225,7 @@ impl JobKind {
         match self {
             JobKind::Triage | JobKind::RootCause | JobKind::Environment => Tools::Read,
             JobKind::Reproduction | JobKind::Fix => Tools::Write,
+            JobKind::GuessPaths => Tools::ReadOnly,
         }
     }
 
@@ -228,21 +236,28 @@ impl JobKind {
             JobKind::Triage => Some(TRIAGE_SCHEMA),
             JobKind::RootCause => Some(ROOT_CAUSE_SCHEMA),
             JobKind::Environment => Some(ENVIRONMENT_SCHEMA),
+            JobKind::GuessPaths => Some(GUESS_SCHEMA),
             JobKind::Reproduction | JobKind::Fix => None,
         }
     }
 }
 
 /// The tool sets, passed as both `--tools` and `--allowedTools`. Bash is
-/// in both: Glob and Grep are not in the Linux default set, and search
-/// goes through Bash's `find` and `grep`. No web tool, no agent tool, no
-/// skill tool (ADR-053, D1, D4 and D5).
+/// in both of the debugging and environment jobs' sets: Glob and Grep are
+/// not in the Linux default set, and search goes through Bash's `find` and
+/// `grep`. No web tool, no agent tool, no skill tool (ADR-053, D1, D4 and
+/// D5). The probe job reads its request file and nothing else it needs,
+/// so it gets `Read` alone: no command, so no process of its own in the
+/// pod (ADR-115, D1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tools {
     /// `Bash,Read`: triage, root cause and the environment job.
     Read,
     /// `Bash,Read,Edit,Write`: the reproduction and the fix.
     Write,
+    /// `Read`: the probe job, which reads its request file in an empty
+    /// workspace (ADR-115, D1).
+    ReadOnly,
 }
 
 impl Tools {
@@ -251,6 +266,7 @@ impl Tools {
         match self {
             Tools::Read => "Bash,Read",
             Tools::Write => "Bash,Read,Edit,Write",
+            Tools::ReadOnly => "Read",
         }
     }
 }
@@ -447,15 +463,16 @@ impl Playbooks {
         })
     }
 
-    /// The playbook of `job`; `None` for [`JobKind::Environment`], whose
-    /// playbook is the builder's own (`BuilderConfig::playbook`).
+    /// The playbook of `job`; `None` for [`JobKind::Environment`] and
+    /// [`JobKind::GuessPaths`], whose playbooks are the builder's and the
+    /// guesser's own (`BuilderConfig::playbook`, `GuesserConfig::playbook`).
     pub fn get(&self, job: JobKind) -> Option<&Playbook> {
         match job {
             JobKind::Triage => Some(&self.triage),
             JobKind::Reproduction => Some(&self.reproduction),
             JobKind::RootCause => Some(&self.root_cause),
             JobKind::Fix => Some(&self.fix),
-            JobKind::Environment => None,
+            JobKind::Environment | JobKind::GuessPaths => None,
         }
     }
 
@@ -2824,6 +2841,10 @@ pub(crate) mod tests {
         }
         assert_eq!(Tools::Read.as_str(), "Bash,Read");
         assert_eq!(Tools::Write.as_str(), "Bash,Read,Edit,Write");
+        assert_eq!(Tools::ReadOnly.as_str(), "Read");
+        assert_eq!(JobKind::GuessPaths.tools(), Tools::ReadOnly);
+        assert_eq!(JobKind::GuessPaths.as_str(), "guess_paths");
+        assert_eq!(JobKind::GuessPaths.schema(), Some(GUESS_SCHEMA));
     }
 
     #[test]

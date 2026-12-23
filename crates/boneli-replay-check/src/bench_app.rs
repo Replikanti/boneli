@@ -351,6 +351,10 @@ pub struct Measured {
     pub extra: Vec<(String, String)>,
     /// The `lib/sum.js` its fix writes.
     pub sum: String,
+    /// The model ids its rig reports in the agent's usage
+    /// (`CaseRig::reported_models`, ADR-115 D5); empty, as a scripted
+    /// agent's.
+    pub models: Vec<String>,
 }
 
 impl Measured {
@@ -366,6 +370,7 @@ impl Measured {
             beside_test: Vec::new(),
             extra: Vec::new(),
             sum: String::from(CORRECT),
+            models: Vec::new(),
         }
     }
 
@@ -1026,6 +1031,15 @@ impl CaseRig for Rig<'_, '_> {
     fn forge(&self) -> &dyn Forge {
         &self.forge
     }
+    /// The measured agent's (its answers are rebased on the request's
+    /// base; a control's are not); a control reports none.
+    fn reported_models(&self) -> Vec<String> {
+        if self.agent.rebase {
+            self.rigs.measured.models.clone()
+        } else {
+            Vec::new()
+        }
+    }
     fn close(self: Box<Self>) {
         let _ = self.rigs.recorder.record(BenchCall::RigClose);
         *lock(&self.rigs.closed) += 1;
@@ -1610,7 +1624,8 @@ pub fn every_run_bench_error() -> Vec<RunBenchError> {
                     detail: String::from(FAULT),
                 }),
             }),
-            RunBenchError::Run { .. } => None,
+            RunBenchError::Run { .. } => Some(RunBenchError::UnreportedModel(case.clone())),
+            RunBenchError::UnreportedModel(_) => None,
         };
         all.push(error);
     }

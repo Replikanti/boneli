@@ -1,6 +1,7 @@
-//! Boneli adapter: the `Agent` and `EnvironmentAgent` ports on Claude
-//! Code (ADR-053, `docs/adr/053-claude-code-as-the-agent-adapter.md`;
-//! ADR-072, D11; `docs/ARCHITECTURE.md`, "LLM access and egress").
+//! Boneli adapter: the `Agent`, `EnvironmentAgent` and
+//! `ContaminationAgent` ports on Claude Code (ADR-053,
+//! `docs/adr/053-claude-code-as-the-agent-adapter.md`; ADR-072, D11;
+//! ADR-115, D1; `docs/ARCHITECTURE.md`, "LLM access and egress").
 //!
 //! Each job gets one fresh pod of the `Sandbox` port and runs one
 //! `claude -p --output-format stream-json` process in it, started by the
@@ -11,7 +12,9 @@
 //! [`ClaudeCodeAgent`] runs the jobs through the `Git`, `Sandbox` and
 //! `Evidence` ports, built from a [`ClaudeCodeConfig`];
 //! [`ClaudeCodeBuilder`] runs the environment job the same way, built from
-//! a [`BuilderConfig`] with a playbook of its own; [`prepare_binary`]
+//! a [`BuilderConfig`] with a playbook of its own; [`ClaudeCodeGuesser`]
+//! runs the probe job on an empty workspace with no `Git` port, built
+//! from a [`GuesserConfig`]; [`prepare_binary`]
 //! checks the Claude Code binary against its [`Pin`] and seals it as the
 //! layer every agent pod mounts. Under them: the credential and the
 //! redaction rule ([`Access`], [`OauthToken`]), the commands a job runs
@@ -28,6 +31,7 @@
 //! | `analyze_root_cause` | base + test | `Bash,Read` | `structured_output` per [`ROOT_CAUSE_SCHEMA`]; every citation's commit is the base |
 //! | `write_fix` | base + test | `Bash,Read,Edit,Write` | `Git::diff(base, export)`: the test unchanged plus the fix |
 //! | `propose_environment` | the request's commit | `Bash,Read` | `structured_output` per [`ENVIRONMENT_SCHEMA`]: a configuration with its suite plans, or a question |
+//! | `guess_paths` | empty | `Read` | `structured_output` per [`GUESS_SCHEMA`]: at most 5 paths in all ([`guessed_paths`]); `modelUsage` must name the configured model |
 //!
 //! A code-writing job whose export equals its starting tree fails, and so
 //! does a fix that changes any path of the reproduction test.
@@ -104,6 +108,7 @@ mod agent;
 mod builder;
 mod cost;
 mod credential;
+mod guesser;
 mod invocation;
 mod layer;
 mod output;
@@ -122,6 +127,7 @@ pub use credential::{
     Access, CREDENTIAL_MARKER, MAX_TOKEN_BYTES, MIN_TOKEN_BYTES, OauthToken, PlaybookHoldsToken,
     TOKEN_VARIABLE, TokenProblem,
 };
+pub use guesser::{ClaudeCodeGuesser, GuesserConfig};
 pub use invocation::{
     BASH_DYNAMIC, BASH_READONLY, CLAUDE_JSON, COMMANDS_HOME, CONFIG_DIR, DEFAULT_PROXY_PORT,
     ENV_INDIRECTION, ENV_INDIRECTION_PATH, EnvironmentProblem, HOME_DIR, InvocationProblem,
@@ -137,9 +143,9 @@ pub use layer::{
     prepare_binary, prepare_limits,
 };
 pub use output::{
-    ENVIRONMENT_SCHEMA, MAX_PROPOSAL_CONFIG_BYTES, MAX_QUESTION_BYTES, MAX_QUESTION_CHARS,
-    NOT_BLANK_PATTERN, OutputProblem, ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA, environment_proposal,
-    root_cause, triage_verdict,
+    ENVIRONMENT_SCHEMA, GUESS_SCHEMA, MAX_GUESSED_PATH_CHARS, MAX_PROPOSAL_CONFIG_BYTES,
+    MAX_QUESTION_BYTES, MAX_QUESTION_CHARS, NOT_BLANK_PATTERN, OutputProblem, ROOT_CAUSE_SCHEMA,
+    TRIAGE_SCHEMA, environment_proposal, guessed_paths, root_cause, triage_verdict,
 };
 pub use pin::{
     DOWNLOAD_BASE, LINUX_ARM64, LINUX_ARM64_MUSL, LINUX_X64, LINUX_X64_MUSL, MANIFEST_SHA256, PINS,
@@ -147,7 +153,7 @@ pub use pin::{
 };
 pub use pod_job::{JobPod, JobPods, Pods};
 pub use request::{
-    ENVIRONMENT_REQUEST_FORMAT, JobRequest, MAX_FEEDBACK_DETAIL_BYTES, REQUEST_FORMAT,
-    RequestProblem, environment_request_json, request_json,
+    ENVIRONMENT_REQUEST_FORMAT, GUESS_REQUEST_FORMAT, JobRequest, MAX_FEEDBACK_DETAIL_BYTES,
+    REQUEST_FORMAT, RequestProblem, environment_request_json, guess_request_json, request_json,
 };
 pub use stream::ModelUsage;

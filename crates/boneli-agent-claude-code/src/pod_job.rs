@@ -1,6 +1,7 @@
 //! One job in its pod, shared by the debugging agent ([`ClaudeCodeAgent`],
-//! ADR-053) and the environment builder ([`ClaudeCodeBuilder`], ADR-072
-//! D11): the workspace from the `Git` port, the pod, the writers, the
+//! ADR-053), the environment builder ([`ClaudeCodeBuilder`], ADR-072
+//! D11) and the contamination probe ([`ClaudeCodeGuesser`], ADR-115 D1):
+//! the workspace from the `Git` port, or an empty one ([`Start`]), the pod, the writers, the
 //! claude exec under the shim, the export of a code-writing job, the end
 //! of the pod (always; its error joins the detail), the scans for the
 //! token and the playbook texts, the transcript into the `Evidence` port,
@@ -15,6 +16,7 @@
 //!
 //! [`ClaudeCodeAgent`]: crate::ClaudeCodeAgent
 //! [`ClaudeCodeBuilder`]: crate::ClaudeCodeBuilder
+//! [`ClaudeCodeGuesser`]: crate::ClaudeCodeGuesser
 
 use std::fmt;
 use std::rc::Rc;
@@ -122,10 +124,11 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What both adapters are built from besides their playbooks and limits.
+/// What every adapter is built from besides its playbooks and limits.
 pub(crate) struct Common<'c> {
-    /// The repository every job works on.
-    pub(crate) repo: &'c RepoUrl,
+    /// The repository every job works on; `None` for an adapter whose
+    /// jobs all start from an empty workspace ([`Start::Empty`]).
+    pub(crate) repo: Option<&'c RepoUrl>,
     /// The credential.
     pub(crate) access: &'c Access,
     /// The pods.
@@ -146,6 +149,23 @@ pub(crate) struct Common<'c> {
     pub(crate) max_job_cost_micro_usd: u64,
 }
 
+/// Where a job's workspace starts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Start<'r> {
+    /// The commit's tree from the `Git` port, with the reproduction test
+    /// applied to it before the pod when one is given.
+    Commit {
+        /// The commit.
+        base: &'r CommitSha,
+        /// The reproduction test.
+        test: Option<&'r [u8]>,
+    },
+    /// An empty workspace: no `Git` call and no repository (the
+    /// contamination probe, ADR-115 D1), so nothing of a tree reaches the
+    /// pod.
+    Empty,
+}
+
 /// One job's inputs.
 pub(crate) struct JobSpec<'r> {
     /// The job.
@@ -154,10 +174,8 @@ pub(crate) struct JobSpec<'r> {
     pub(crate) playbook: &'r Playbook,
     /// The limits of its writers and its claude exec.
     pub(crate) limits: Limits,
-    /// The commit its workspace starts from.
-    pub(crate) base: &'r CommitSha,
-    /// The reproduction test, applied to the base before the pod.
-    pub(crate) test: Option<&'r [u8]>,
+    /// Where its workspace starts.
+    pub(crate) start: Start<'r>,
     /// Its request file, from the paths the test touches (none without a
     /// test); an error is a failure before the pod.
     pub(crate) request: &'r dyn Fn(&[String]) -> Result<String, String>,
@@ -177,14 +195,14 @@ enum Source {
 
 /// The jobs of one adapter over its ports.
 pub(crate) struct PodJobs<'a> {
-    repo: RepoUrl,
+    repo: Option<RepoUrl>,
     source: Source,
     binary: BinaryLayer,
     egress_socket: String,
     cap: u64,
     fixed: FixedInvocation,
     pub(crate) redactor: Redactor,
-    git: &'a dyn Git,
+    git: Option<&'a dyn Git>,
     sandbox: &'a dyn Sandbox,
     evidence: &'a dyn Evidence,
     records: Mutex<Vec<JobRecord>>,
@@ -193,9 +211,10 @@ pub(crate) struct PodJobs<'a> {
 /// What a job that ran cleanly hands to its method.
 pub(crate) struct Done {
     pub(crate) result: ResultMessage,
-    /// The checkouts: the base, and where the job started.
-    base: CheckoutId,
-    start: CheckoutId,
+    /// The checkouts: the base, and where the job started; `None` for a
+    /// job that started from an empty workspace.
+    base: Option<CheckoutId>,
+    start: Option<CheckoutId>,
     /// The exported workspace of a code-writing job.
     export: Option<Vec<u8>>,
     /// The paths the reproduction test changes, which a fix must leave as
@@ -238,11 +257,13 @@ pub(crate) fn status_text(status: ExitStatus, wall_ms: u64) -> String {
 
 impl<'a> PodJobs<'a> {
     /// The jobs of `common` with `playbooks` over these ports, or the
-    /// first rule the configuration breaks.
+    /// first rule the configuration breaks. `git` is `None` for an adapter
+    /// whose jobs all start from an empty workspace; a [`Start::Commit`]
+    /// job then fails before the pod.
     pub(crate) fn new<'p>(
         common: Common<'_>,
         playbooks: impl IntoIterator<Item = &'p Playbook>,
-        git: &'a dyn Git,
+        git: Option<&'a dyn Git>,
         sandbox: &'a dyn Sandbox,
         evidence: &'a dyn Evidence,
     ) -> Result<PodJobs<'a>, ConfigProblem> {
@@ -290,7 +311,7 @@ impl<'a> PodJobs<'a> {
             Pods::Provided(provider) => Source::Provided(Rc::clone(provider)),
         };
         Ok(PodJobs {
-            repo: common.repo.clone(),
+            repo: common.repo.cloned(),
             source,
             binary: common.binary.clone(),
             egress_socket: common.egress_socket.to_owned(),
@@ -403,41 +424,73 @@ impl<'a> PodJobs<'a> {
         InPod::Ran { exec, export }
     }
 
-    /// Runs one job to the point where its method reads the result.
-    pub(crate) fn run(&self, job: &JobSpec<'_>) -> Result<Done, JobFailure> {
-        let base = self
-            .git
-            .fetch_base(&self.repo, job.base)
+    /// The `Git` port, which a job that starts from a commit needs; an
+    /// adapter built without one fails such a job before the pod.
+    fn git(&self) -> Result<&'a dyn Git, JobFailure> {
+        self.git
+            .ok_or_else(|| self.before("the adapter has no Git port for a job on a commit"))
+    }
+
+    /// The repository of a job that starts from a commit.
+    fn repo(&self) -> Result<&RepoUrl, JobFailure> {
+        self.repo
+            .as_ref()
+            .ok_or_else(|| self.before("the adapter has no repository for a job on a commit"))
+    }
+
+    /// The checkouts of a job on `base`: the base and where the job starts
+    /// (the base with `test` applied), and the paths the test changes.
+    fn checkouts(
+        &self,
+        base: &CommitSha,
+        test: Option<&[u8]>,
+    ) -> Result<((CheckoutId, CheckoutId), Vec<String>), JobFailure> {
+        let git = self.git()?;
+        let base = git
+            .fetch_base(self.repo()?, base)
             .map_err(|e| self.before(&format!("fetching the base commit failed: {e}")))?;
-        let (start, test_paths) = match job.test {
-            None => (base.clone(), Vec::new()),
-            Some(test) => {
-                let start = self.git.apply(&base, test).map_err(|e| {
-                    self.before(&format!(
-                        "the reproduction test does not apply to the base commit: {e}"
-                    ))
-                })?;
-                let paths = match self.git.patch_between(&base, &start) {
-                    Ok(Ok(patch)) => patch.changes.into_iter().map(|c| c.path).collect(),
-                    Ok(Err(unreadable)) => {
-                        return Err(self.before(&format!(
-                            "the reproduction test touches a path that is not UTF-8 ({unreadable:?})"
-                        )));
-                    }
-                    Err(e) => {
-                        return Err(
-                            self.before(&format!("reading the reproduction test failed: {e}"))
-                        );
-                    }
-                };
-                (start, paths)
+        let Some(test) = test else {
+            return Ok(((base.clone(), base), Vec::new()));
+        };
+        let start = git.apply(&base, test).map_err(|e| {
+            self.before(&format!(
+                "the reproduction test does not apply to the base commit: {e}"
+            ))
+        })?;
+        let paths = match git.patch_between(&base, &start) {
+            Ok(Ok(patch)) => patch.changes.into_iter().map(|c| c.path).collect(),
+            Ok(Err(unreadable)) => {
+                return Err(self.before(&format!(
+                    "the reproduction test touches a path that is not UTF-8 ({unreadable:?})"
+                )));
+            }
+            Err(e) => {
+                return Err(self.before(&format!("reading the reproduction test failed: {e}")));
             }
         };
-        let request = (job.request)(&test_paths).map_err(|e| self.before(&e))?;
-        let snapshot = self
-            .git
-            .snapshot(&start)
-            .map_err(|e| self.before(&format!("the workspace snapshot failed: {e}")))?;
+        Ok(((base, start), paths))
+    }
+
+    /// Runs one job to the point where its method reads the result.
+    pub(crate) fn run(&self, job: &JobSpec<'_>) -> Result<Done, JobFailure> {
+        let (checkouts, test_paths, request, snapshot) = match job.start {
+            Start::Empty => {
+                // No `Git` call: the workspace is the empty tree, and the
+                // request is the job's alone.
+                let request = (job.request)(&[]).map_err(|e| self.before(&e))?;
+                let empty = Workspace::<TreeRule>::default().encode();
+                (None, Vec::new(), request, empty)
+            }
+            Start::Commit { base, test } => {
+                let (checkouts, test_paths) = self.checkouts(base, test)?;
+                let request = (job.request)(&test_paths).map_err(|e| self.before(&e))?;
+                let snapshot = self
+                    .git()?
+                    .snapshot(&checkouts.1)
+                    .map_err(|e| self.before(&format!("the workspace snapshot failed: {e}")))?;
+                (Some(checkouts), test_paths, request, snapshot)
+            }
+        };
         let (in_pod, end_problem) = match &self.source {
             Source::Own {
                 environment,
@@ -486,9 +539,11 @@ impl<'a> PodJobs<'a> {
                 }
                 Err(self.before(&detail))
             }
-            InPod::Ran { exec, export } => self
-                .judged(job, base, start, exec, export, end_problem)
-                .map(|done| Done { test_paths, ..done }),
+            InPod::Ran { exec, export } => {
+                let (base, start) = checkouts.map_or((None, None), |(b, s)| (Some(b), Some(s)));
+                self.judged(job, base, start, exec, export, end_problem)
+                    .map(|done| Done { test_paths, ..done })
+            }
         }
     }
 
@@ -497,8 +552,8 @@ impl<'a> PodJobs<'a> {
     fn judged(
         &self,
         job: &JobSpec<'_>,
-        base: CheckoutId,
-        start: CheckoutId,
+        base: Option<CheckoutId>,
+        start: Option<CheckoutId>,
         exec: Result<ExecResult, SandboxError>,
         export: Option<Result<Vec<u8>, SandboxError>>,
         end_problem: Option<String>,
@@ -673,21 +728,22 @@ impl<'a> PodJobs<'a> {
         let Some(export) = &done.export else {
             return Err(self.after(done, "the job exported no workspace"));
         };
-        let from_start = self
-            .git
-            .diff(&done.start, export)
+        let (Some(git), Some(base), Some(start)) = (self.git, &done.base, &done.start) else {
+            return Err(self.after(done, "the job started from no commit"));
+        };
+        let from_start = git
+            .diff(start, export)
             .map_err(|e| self.after(done, &format!("the diff failed: {e}")))?;
         if from_start.is_empty() {
             return Err(self.after(done, "the job changed nothing"));
         }
         if !done.test_paths.is_empty() {
-            self.test_unchanged(done, &from_start)?;
+            self.test_unchanged(git, done, start, &from_start)?;
         }
-        let content = if done.start == done.base {
+        let content = if start == base {
             from_start
         } else {
-            self.git
-                .diff(&done.base, export)
+            git.diff(base, export)
                 .map_err(|e| self.after(done, &format!("the diff failed: {e}")))?
         };
         if self.redactor.contains_token(&content) {
@@ -709,11 +765,17 @@ impl PodJobs<'_> {
     /// changes a path of the reproduction test: its content, its mode or
     /// its kind, or removes it (ADR-053, D1). The detail names the path,
     /// never content.
-    fn test_unchanged(&self, done: &Done, from_start: &[u8]) -> Result<(), JobFailure> {
-        let after = self.git.apply(&done.start, from_start).map_err(|e| {
+    fn test_unchanged(
+        &self,
+        git: &dyn Git,
+        done: &Done,
+        start: &CheckoutId,
+        from_start: &[u8],
+    ) -> Result<(), JobFailure> {
+        let after = git.apply(start, from_start).map_err(|e| {
             self.after(done, &format!("checking the reproduction test failed: {e}"))
         })?;
-        let patch = match self.git.patch_between(&done.start, &after) {
+        let patch = match git.patch_between(start, &after) {
             Ok(Ok(patch)) => patch,
             Ok(Err(unreadable)) => {
                 return Err(self.after(

@@ -50,11 +50,22 @@
 //!
 //! The configuration an attempt was stored under (its evidence reference)
 //! is not in the request: `last_config` carries the one the agent needs.
+//!
+//! The probe job (ADR-115, D1) has a request of its own,
+//! [`guess_request_json`], at the same path, with exactly these members in
+//! this order:
+//!
+//! - `format`: `"boneli-guess-request 1"`;
+//! - `job`: `guess_paths`;
+//! - `ticket`: `{"source", "key", "title", "body"}`, as above.
+//!
+//! No repository, no commit, nothing else: the model's answer can come
+//! only from the ticket and from what it remembers.
 
 use std::fmt;
 
 use boneli_app::build_bounds::cap_middle;
-use boneli_app::{EnvironmentRequest, RepoUrl};
+use boneli_app::{EnvironmentRequest, GuessRequest, RepoUrl};
 use boneli_domain::{
     AttemptFeedback, AttemptRefusal, CommitSha, GuardRule, JudgeRule, Ticket, TicketSource,
     TrialStep,
@@ -68,6 +79,9 @@ pub const REQUEST_FORMAT: &str = "boneli-agent-request 1";
 
 /// The environment job's request format tag (ADR-072, D11).
 pub const ENVIRONMENT_REQUEST_FORMAT: &str = "boneli-environment-request 1";
+
+/// The probe job's request format tag (ADR-115, D1).
+pub const GUESS_REQUEST_FORMAT: &str = "boneli-guess-request 1";
 
 /// The longest feedback detail a request carries, in bytes (ADR-072, D6
 /// and D11). A longer one is cut in the middle by
@@ -135,12 +149,7 @@ pub fn request_json(request: &JobRequest<'_>) -> Result<String, RequestProblem> 
                 .to_owned(),
         ),
     };
-    let ticket = request.ticket;
-    let mut ticket_object = Object::with_capacity(4);
-    ticket_object.insert("source", source_name(ticket.source));
-    ticket_object.insert("key", ticket.key.as_str());
-    ticket_object.insert("title", ticket.title.as_str());
-    ticket_object.insert("body", ticket.body.as_str());
+    let ticket_object = ticket_value(request.ticket);
     let strings = |items: &[String]| -> Value {
         Value::Array(items.iter().map(|s| Value::String(s.clone())).collect())
     };
@@ -156,6 +165,31 @@ pub fn request_json(request: &JobRequest<'_>) -> Result<String, RequestProblem> 
     match boneli_json::to_string(&Value::Object(object)) {
         Ok(text) => Ok(text),
         Err(_) => unreachable!("a request nests 3 deep"),
+    }
+}
+
+/// The ticket as both requests give it: `source`, `key`, `title`, `body`.
+fn ticket_value(ticket: &Ticket) -> Object {
+    let mut object = Object::with_capacity(4);
+    object.insert("source", source_name(ticket.source));
+    object.insert("key", ticket.key.as_str());
+    object.insert("title", ticket.title.as_str());
+    object.insert("body", ticket.body.as_str());
+    object
+}
+
+/// The probe job's request file (ADR-115, D1): compact JSON of exactly
+/// `format`, `job` and `ticket`, in that order. The same request gives the
+/// same bytes, and it holds nothing but the ticket the request carries.
+pub fn guess_request_json(request: &GuessRequest) -> String {
+    let mut object = Object::with_capacity(3);
+    object.insert("format", GUESS_REQUEST_FORMAT);
+    object.insert("job", JobKind::GuessPaths.as_str());
+    object.insert("ticket", ticket_value(&request.ticket));
+    // Depth 2: within what the serializer accepts, so it cannot fail.
+    match boneli_json::to_string(&Value::Object(object)) {
+        Ok(text) => text,
+        Err(_) => unreachable!("a guess request nests 2 deep"),
     }
 }
 
@@ -340,6 +374,47 @@ mod tests {
 
     fn sha() -> CommitSha {
         CommitSha::parse(&"0123456789abcdef".repeat(4)[..40]).expect("sha")
+    }
+
+    /// Edge case (plan, `guess_request_json_is_ticket_only`): the probe's
+    /// request holds the format, the job and the ticket, nothing else, in
+    /// that order; equal requests give equal bytes, a quote and a line
+    /// end are escaped, and a character outside ASCII is kept as UTF-8.
+    #[test]
+    fn guess_request_json_is_ticket_only() {
+        let request = GuessRequest {
+            ticket: Ticket {
+                key: "CASE-1".to_owned(),
+                ..ticket("A total \"misses\" one", "Steps:\n1. add\u{00e9}")
+            },
+        };
+        let text = guess_request_json(&request);
+        assert_eq!(
+            text,
+            r#"{"format":"boneli-guess-request 1","job":"guess_paths","ticket":{"source":"github","key":"CASE-1","title":"A total \"misses\" one","body":"Steps:\n1. addé"}}"#
+        );
+        assert_eq!(guess_request_json(&request.clone()), text);
+        let value = boneli_json::parse(
+            text.as_bytes(),
+            &boneli_json::Limits::new(1 << 16, 8, 64).expect("limits"),
+        )
+        .expect("JSON");
+        let object = value.as_object().expect("an object");
+        assert_eq!(
+            object.keys().collect::<Vec<_>>(),
+            ["format", "job", "ticket"]
+        );
+        let ticket = value
+            .get("ticket")
+            .and_then(Value::as_object)
+            .expect("ticket");
+        assert_eq!(
+            ticket.keys().collect::<Vec<_>>(),
+            ["source", "key", "title", "body"]
+        );
+        for absent in ["base", "repository", "commit", "test_paths", "analysis"] {
+            assert!(!text.contains(absent), "{absent}");
+        }
     }
 
     #[test]

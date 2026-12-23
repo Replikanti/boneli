@@ -668,6 +668,11 @@ impl CaseRig for Rig<'_, '_> {
         &self.rigs.forge
     }
 
+    /// `BuildCase` never asks it, and the scripted agent reports no usage.
+    fn reported_models(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn close(self: Box<Self>) {
         let _ = self.rigs.recorder.record(CaseCall::RigClose);
         *self

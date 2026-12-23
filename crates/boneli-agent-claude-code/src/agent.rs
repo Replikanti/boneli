@@ -30,7 +30,7 @@ use crate::credential::{Access, PlaybookHoldsToken};
 use crate::invocation::{InvocationProblem, JobKind, Playbook, PlaybookProblem, Playbooks};
 use crate::layer::BinaryLayer;
 use crate::output::{root_cause, triage_verdict};
-use crate::pod_job::{Common, Done, JobSpec, PodJobs, Pods};
+use crate::pod_job::{Common, Done, JobSpec, PodJobs, Pods, Start};
 use crate::request::{JobRequest, request_json};
 use crate::stream::ModelUsage;
 
@@ -75,15 +75,16 @@ pub struct JobLimits {
 }
 
 impl JobLimits {
-    /// The limits of `job`; `None` for [`JobKind::Environment`], whose
-    /// limits are the builder's (`BuilderConfig::limits`).
+    /// The limits of `job`; `None` for [`JobKind::Environment`] and
+    /// [`JobKind::GuessPaths`], whose limits are the builder's and the
+    /// guesser's (`BuilderConfig::limits`, `GuesserConfig::limits`).
     pub fn get(&self, job: JobKind) -> Option<Limits> {
         match job {
             JobKind::Triage => Some(self.triage),
             JobKind::Reproduction => Some(self.reproduction),
             JobKind::RootCause => Some(self.root_cause),
             JobKind::Fix => Some(self.fix),
-            JobKind::Environment => None,
+            JobKind::Environment | JobKind::GuessPaths => None,
         }
     }
 }
@@ -232,7 +233,7 @@ impl<'a> ClaudeCodeAgent<'a> {
     ) -> Result<ClaudeCodeAgent<'a>, ConfigProblem> {
         let jobs = PodJobs::new(
             Common {
-                repo: &config.repo,
+                repo: Some(&config.repo),
                 access: &config.access,
                 pods: &config.pods,
                 binary: &config.binary,
@@ -244,7 +245,7 @@ impl<'a> ClaudeCodeAgent<'a> {
                 max_job_cost_micro_usd: config.max_job_cost_micro_usd,
             },
             &config.playbooks,
-            git,
+            Some(git),
             sandbox,
             evidence,
         )?;
@@ -287,8 +288,10 @@ impl<'a> ClaudeCodeAgent<'a> {
             kind: job.kind,
             playbook,
             limits,
-            base: job.base,
-            test: job.test,
+            start: Start::Commit {
+                base: job.base,
+                test: job.test,
+            },
             request: &request,
         })
     }
@@ -669,6 +672,7 @@ pub(crate) mod tests {
     const READY: &str = r#"{"verdict":"ready","questions":[]}"#;
     const CAUSE: &str = r#"{"analysis":"x is one","citations":[{"path":"src/a.rs","line":1,"quote":"let x = 1;"}]}"#;
     pub(crate) const PROPOSAL: &str = r#"{"kind":"proposal","config":"name = \"app\"\n","suites":[{"name":"unit","runner":"node:test"}],"question":""}"#;
+    pub(crate) const GUESS: &str = r#"{"paths":["lib/sum.js"]}"#;
 
     fn notes(content: &[u8]) -> Vec<(RelativePath, Write)> {
         vec![(relative("notes.txt"), Write::File(content.to_vec()))]
@@ -681,6 +685,7 @@ pub(crate) mod tests {
             JobKind::RootCause => (Some(CAUSE), Vec::new()),
             JobKind::Reproduction | JobKind::Fix => (None, notes(b"one\nchecked\n")),
             JobKind::Environment => (Some(PROPOSAL), Vec::new()),
+            JobKind::GuessPaths => (Some(GUESS), Vec::new()),
         };
         Claude {
             status: ExitStatus::Code(0),
@@ -1019,7 +1024,7 @@ pub(crate) mod tests {
             JobKind::Reproduction => reproduction(agent).map(|_| ()),
             JobKind::RootCause => cause(agent).map(|_| ()),
             JobKind::Fix => fix(agent).map(|_| ()),
-            JobKind::Environment => panic!("not a job of the Agent port"),
+            JobKind::Environment | JobKind::GuessPaths => panic!("not a job of the Agent port"),
         }
         .expect_err("the job fails")
     }
@@ -1112,6 +1117,7 @@ pub(crate) mod tests {
                 JobKind::RootCause => Some(CAUSE),
                 JobKind::Reproduction | JobKind::Fix => None,
                 JobKind::Environment => Some(PROPOSAL),
+                JobKind::GuessPaths => Some(GUESS),
             };
             assert_eq!(stored(&world, record, answer), transcript(structured));
         }
@@ -1547,7 +1553,7 @@ pub(crate) mod tests {
                     JobKind::Reproduction => reproduction(&agent).map(|_| ()),
                     JobKind::RootCause => cause(&agent).map(|_| ()),
                     JobKind::Fix => fix(&agent).map(|_| ()),
-                    JobKind::Environment => Ok(()),
+                    JobKind::Environment | JobKind::GuessPaths => Ok(()),
                 };
             }
             assert_eq!(lock(&world.sandbox.created).len(), 4, "{name}");
@@ -2522,7 +2528,7 @@ pub(crate) mod tests {
             JobKind::Reproduction => reproduction(agent).map(|_| ()),
             JobKind::RootCause => cause(agent).map(|_| ()),
             JobKind::Fix => fix(agent).map(|_| ()),
-            JobKind::Environment => panic!("not a job of the Agent port"),
+            JobKind::Environment | JobKind::GuessPaths => panic!("not a job of the Agent port"),
         }
     }
 

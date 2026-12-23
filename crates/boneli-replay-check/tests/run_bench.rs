@@ -1388,6 +1388,53 @@ fn run_ends_are_counted_by_kind() {
     );
 }
 
+/// ADR-115 D5 (review run 1 of #360 part 1): a measured round whose
+/// model is not among the ids its agent reports, such as a round labelled
+/// with an alias, ends at its first run, for the operator; a round whose
+/// model the agent reports beside another id runs as one whose agent
+/// reports none, and a control round is held to nothing.
+#[test]
+fn a_measured_round_names_a_model_its_agent_reports() {
+    use boneli_replay_check::bench_app::MODEL;
+    for reported in [
+        vec![String::from("model-x-2026-01-01")],
+        vec![String::from("Model-X")],
+        vec![String::from("model-x "), String::from("side")],
+    ] {
+        let mut s = measured("alias-round");
+        s.measured.models = reported.clone();
+        let played = play(&s);
+        match played.results.as_slice() {
+            [Err(error)] => {
+                let RunBenchError::UnreportedModel(case) = error else {
+                    panic!("{reported:?}: {error:?}");
+                };
+                assert_eq!(case.as_str(), REAL, "the first case run");
+                assert_eq!(error.side(), Side::Operator);
+                let shown = error.to_string();
+                assert!(shown.contains("never an alias (ADR-115, D5)"), "{shown}");
+                assert!(!shown.contains(MODEL), "{shown}");
+            }
+            other => panic!("{reported:?}: {other:?}"),
+        }
+    }
+    let plain = play(&measured("no-usage"));
+    let mut s = measured("reported");
+    s.measured.models = vec![String::from("side"), String::from(MODEL)];
+    let reported = play(&s);
+    assert_eq!(
+        only(&reported).aggregate().render(),
+        only(&plain).aggregate().render()
+    );
+    for id in [REAL, INJECTED] {
+        assert_eq!(score(only(&reported), id), score(only(&plain), id));
+    }
+    let mut controls = scenario("controls-reported");
+    controls.rounds = vec![RoundSpec::of(RoundAgent::Oracle)];
+    controls.measured.models = vec![String::from("model-x-2026-01-01")];
+    assert!(play(&controls).results.iter().all(Result::is_ok));
+}
+
 #[test]
 fn errors_are_sided_by_variant_and_withhold_hidden_values() {
     use boneli_app::CasesError;
@@ -1400,8 +1447,8 @@ fn errors_are_sided_by_variant_and_withhold_hidden_values() {
     all.extend(every_run_bench_error().into_iter().skip(1));
     assert_eq!(
         all.len(),
-        7 + 6,
-        "seven case errors and the six other variants"
+        7 + 7,
+        "seven case errors and the seven other variants"
     );
     for error in &all {
         let expected = match error {
@@ -1413,6 +1460,7 @@ fn errors_are_sided_by_variant_and_withhold_hidden_values() {
             | RunBenchError::Unreadable { .. }
             | RunBenchError::Truth { .. }
             | RunBenchError::NotBuilt(_) => Side::Author,
+            RunBenchError::UnreportedModel(_) => Side::Operator,
         };
         assert_eq!(error.side(), expected, "{error:?}");
         let shown = format!("{error} {error:?}");

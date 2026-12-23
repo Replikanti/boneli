@@ -124,6 +124,9 @@ impl CaseRig for Rig<'_> {
     fn forge(&self) -> &dyn Forge {
         &self.0.forge
     }
+    fn reported_models(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn close(self: Box<Self>) {}
 }
 

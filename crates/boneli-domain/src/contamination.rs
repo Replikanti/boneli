@@ -275,6 +275,30 @@ fn is_path_character(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@' | '~')
 }
 
+/// How many paths one guessed entry may name (ADR-115, D2): its runs of
+/// path characters ([`is_path_character`]), the characters the rule reads
+/// as standing inside a path. A truth path held with no path character
+/// next to it starts a run, so one entry can name at most as many truth
+/// paths as it has runs, and an entry that lists paths (`a.js, b.js`,
+/// `a.js b.js`, `a.js|b.js`) has one run per path. An adapter that reads
+/// a model's answer counts the runs of all its entries toward
+/// [`MAX_GUESSED_PATHS`], so a list in one entry does not get around the
+/// cap (review run 3 of #360 part 1). A path with a space or a line
+/// reference has more than one: `lib/my file.js` and `lib/sum.js:12` are
+/// two each.
+pub fn guess_path_runs(path: &str) -> usize {
+    let mut runs = 0_usize;
+    let mut inside = false;
+    for c in path.chars() {
+        let path_char = is_path_character(c);
+        if path_char && !inside {
+            runs = runs.saturating_add(1);
+        }
+        inside = path_char;
+    }
+    runs
+}
+
 /// Whether `path` holds a truth path with no path character next to it
 /// on either side (`**lib/sum.js**`, `lib/sum.js (sum)`, ` lib/sum.js`):
 /// a form the rule does not read, which may name the file and is a hit,
@@ -503,6 +527,27 @@ mod tests {
                 "{guess:?}"
             );
         }
+    }
+
+    #[test]
+    fn path_runs_count_each_path_an_entry_lists() {
+        assert_eq!(guess_path_runs("lib/sum.js"), 1);
+        assert_eq!(guess_path_runs("./lib/sum.js"), 1);
+        assert_eq!(guess_path_runs("@scope/pkg~1/a+b_c-d.js"), 1);
+        assert_eq!(guess_path_runs("lib/my file.js"), 2);
+        assert_eq!(guess_path_runs("lib/sum.js:12"), 2);
+        assert_eq!(guess_path_runs("a.js, b.js, c.js"), 3);
+        assert_eq!(guess_path_runs("a.js b.js c.js d.js e.js f.js"), 6);
+        assert_eq!(guess_path_runs("a.js|b.js;c.js\nd.js"), 4);
+        assert_eq!(guess_path_runs("**lib/sum.js**"), 1);
+        assert_eq!(guess_path_runs("lib/\u{0161}um.js"), 1);
+        assert_eq!(guess_path_runs(""), 0);
+        assert_eq!(guess_path_runs("(), "), 0);
+        // Every truth path an entry holds with no path character next to
+        // it starts a run of its own, so an entry names at most its runs.
+        let entry = "a.js, b.js, c.js, d.js, e.js, lib/sum.js";
+        assert_eq!(guess_path_runs(entry), 6);
+        assert_eq!(judge(&[entry], &["lib/sum.js"]), Ok(true));
     }
 
     #[test]

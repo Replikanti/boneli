@@ -33,7 +33,7 @@ use crate::credential::Access;
 use crate::invocation::{JobKind, Playbook, check_playbook};
 use crate::layer::BinaryLayer;
 use crate::output::environment_proposal;
-use crate::pod_job::{Common, JobSpec, PodJobs, Pods};
+use crate::pod_job::{Common, JobSpec, PodJobs, Pods, Start};
 use crate::request::environment_request_json;
 
 /// Everything the builder is built from: the fields of
@@ -102,7 +102,7 @@ impl<'a> ClaudeCodeBuilder<'a> {
         let pods = Pods::Own(config.environment.clone());
         let jobs = PodJobs::new(
             Common {
-                repo: &config.repo,
+                repo: Some(&config.repo),
                 access: &config.access,
                 pods: &pods,
                 binary: &config.binary,
@@ -114,7 +114,7 @@ impl<'a> ClaudeCodeBuilder<'a> {
                 max_job_cost_micro_usd: config.max_job_cost_micro_usd,
             },
             [&config.playbook],
-            git,
+            Some(git),
             sandbox,
             evidence,
         )?;
@@ -140,8 +140,10 @@ impl EnvironmentAgent for ClaudeCodeBuilder<'_> {
             kind: JobKind::Environment,
             playbook: &self.config.playbook,
             limits: self.config.limits,
-            base: &request.commit,
-            test: None,
+            start: Start::Commit {
+                base: &request.commit,
+                test: None,
+            },
             request: &request_file,
         })?;
         let proposal = environment_proposal(done.result.structured_output.as_ref())
