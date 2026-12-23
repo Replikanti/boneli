@@ -4460,7 +4460,7 @@
    "title": "docs: SECURITY.md that says how to report a vulnerability and what counts as one",
    "epic": null,
    "order": 176,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "b1af0ffb",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4469,7 +4469,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-23T03:35:19+00:00",
+   "updated_at": "2026-12-23T06:06:13+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -4505,14 +4505,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T16:12:35+00:00",
-   "issue": 292,
-   "from": "ready",
-   "to": "claimed",
-   "by": "d1d8b99a",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-22T16:13:57+00:00",
    "issue": 292,
@@ -4904,6 +4896,14 @@
    "to": "plan-review",
    "by": "7270a989",
    "note": null
+  },
+  {
+   "at": "2026-12-23T06:06:13+00:00",
+   "issue": 437,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "b1af0ffb",
+   "note": null
   }
  ],
  "open": [
@@ -4937,7 +4937,7 @@
   439
  ],
  "xopen": [],
- "updated_at": "2026-12-23T03:43:18+00:00",
+ "updated_at": "2026-12-23T06:06:13+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -4947,7 +4947,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797980027,
+  "at": 1798005973,
   "private": false
  },
  "schema": 2,
