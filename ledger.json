@@ -4319,8 +4319,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 433,
-   "note": "QA findings (docs) fixed, rebased; waiting for CI, then merge",
-   "updated_at": "2026-12-23T17:39:58+00:00",
+   "note": "QA findings fixed, rebased over #435 (795aacd2); waiting for CI, then merge",
+   "updated_at": "2026-12-23T18:09:12+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4631,14 +4631,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T06:40:53+00:00",
-   "issue": 439,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "7270a989",
-   "note": null
-  },
   {
    "at": "2026-12-23T06:42:14+00:00",
    "issue": 441,
@@ -5030,6 +5022,14 @@
    "to": "implementing",
    "by": "0fe93f55",
    "note": null
+  },
+  {
+   "at": "2026-12-23T18:09:12+00:00",
+   "issue": 418,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "3199736c",
+   "note": "QA findings fixed, rebased over #435 (795aacd2); waiting for CI, then merge"
   }
  ],
  "open": [
@@ -5061,7 +5061,7 @@
   449
  ],
  "xopen": [],
- "updated_at": "2026-12-23T18:02:42+00:00",
+ "updated_at": "2026-12-23T18:09:12+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
