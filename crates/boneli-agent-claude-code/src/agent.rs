@@ -539,7 +539,16 @@ pub(crate) mod tests {
         fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
             lock(&self.specs).push(spec.clone());
             lock(&self.log).push("create".to_owned());
-            let id = self.inner.create(spec)?;
+            // A job with no repository starts from the production format's
+            // empty workspace (`pod_job::empty_workspace`); the empty tree
+            // of `MemorySandbox`'s own format is no bytes.
+            let id = if spec.workspace.as_bytes() == crate::pod_job::empty_workspace() {
+                let mut empty = spec.clone();
+                empty.workspace = WorkspaceBytes::new(Vec::new());
+                self.inner.create(&empty)?
+            } else {
+                self.inner.create(spec)?
+            };
             lock(&self.created).push(id.clone());
             Ok(id)
         }

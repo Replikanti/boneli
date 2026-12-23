@@ -366,7 +366,9 @@ port on Claude Code, a fourth job kind, `guess_paths`, beside the
 
 - **No repository.** The job starts from an empty workspace
   (`Start::Empty` in `pod_job.rs`): no `Git` call, no checkout, and the
-  adapter holds no repository at all. The request file is
+  adapter holds no repository at all. The empty workspace is
+  `boneli-workspace`'s encoding of no entries, the snapshot format of
+  `boneli-git-cli` that `boneli-sandbox-linux` reads. The request file is
   `boneli-guess-request 1` with exactly `format`, `job` and `ticket`
   (`source`, `key`, `title`, `body`). The pod is the operator's own
   (`Pods::Own`), never a replica pod.

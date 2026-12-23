@@ -166,6 +166,14 @@ pub(crate) enum Start<'r> {
     Empty,
 }
 
+/// The workspace of a [`Start::Empty`] job: `boneli-workspace`'s
+/// encoding of no entries, the snapshot format of `boneli-git-cli` that
+/// the production sandbox (`boneli-sandbox-linux`) reads, as every export
+/// this module decodes is (`token_path`).
+pub(crate) fn empty_workspace() -> Vec<u8> {
+    Workspace::<TreeRule>::default().encode()
+}
+
 /// One job's inputs.
 pub(crate) struct JobSpec<'r> {
     /// The job.
@@ -478,8 +486,7 @@ impl<'a> PodJobs<'a> {
                 // No `Git` call: the workspace is the empty tree, and the
                 // request is the job's alone.
                 let request = (job.request)(&[]).map_err(|e| self.before(&e))?;
-                let empty = Workspace::<TreeRule>::default().encode();
-                (None, Vec::new(), request, empty)
+                (None, Vec::new(), request, empty_workspace())
             }
             Start::Commit { base, test } => {
                 let (checkouts, test_paths) = self.checkouts(base, test)?;
