@@ -4508,16 +4508,16 @@
    "title": "fix(release): keep the GitHub Release body under its size limit before the first tag",
    "epic": null,
    "order": 178,
-   "state": "pr-review",
-   "owner": "e0ff4e5e",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 448,
    "note": "PR #448 open",
-   "updated_at": "2026-12-23T13:10:33+00:00",
+   "updated_at": "2026-12-23T15:56:06+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -4631,14 +4631,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T03:31:17+00:00",
-   "issue": 437,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-23T03:31:17+00:00",
    "issue": 436,
@@ -5030,6 +5022,14 @@
    "to": "implementing",
    "by": "95ee4b75",
    "note": "plan approved 12-23; PR 1 of 3"
+  },
+  {
+   "at": "2026-12-23T15:56:06+00:00",
+   "issue": 441,
+   "from": "pr-review",
+   "to": "done",
+   "by": "e0ff4e5e",
+   "note": null
   }
  ],
  "open": [
@@ -5056,14 +5056,13 @@
   427,
   436,
   438,
-  441,
   442,
   445,
   447,
   449
  ],
  "xopen": [],
- "updated_at": "2026-12-23T15:53:06+00:00",
+ "updated_at": "2026-12-23T15:56:09+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5085,5 +5084,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-23T13:51:09+00:00"
+ "synced_at": "2026-12-23T15:56:06+00:00"
 }
