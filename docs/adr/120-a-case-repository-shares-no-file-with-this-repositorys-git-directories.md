@@ -1,6 +1,6 @@
 # ADR-120: A case repository shares no file with this repository's git directories
 
-- Status: proposed
+- Status: accepted (2026-12-23, on the host tests, the churn and the cost below)
 - Date: 2026-12-22
 
 Amends ADR-113: D1 and D3 (a plain file in the case's git directories is
@@ -170,11 +170,12 @@ are (ADR-117 D1).
 ### D4. The bounds of ADR-113 and ADR-117 stay
 
 `MAX_WALKED_DIRS` (100,000) stays the hang bound, and files get no bound
-of their own: a directory's files cost a part of what the directory costs
-(see Cost), and a second bound could only refuse a legitimate repository
-earlier. `WALK_ATTEMPTS` (50) and the pause of 100 ms stay as ADR-117 D3
-derived them; whether they hold with file reads is what the churn below
-measures.
+of their own. They do cost: an attempt takes about 1.7 times the CPU time
+it took without them on this repository, and 2.7 times near the bound (see
+Cost). But the walk ends with the files that are there, and a second bound
+could only refuse a legitimate repository earlier. `WALK_ATTEMPTS` (50)
+and the pause of 100 ms stay as ADR-117 D3 derived them: with file reads
+no call of the churn below took more than 4 walks.
 
 ## Measurement
 
@@ -189,11 +190,22 @@ one round each.
 | the push's own gc, 12,000 loose objects, 100 loose refs with reflogs, btrfs | directories only: 64 of 42,603; with files: 74 of 38,474, none on a file | 0.094 s; 0.075 s | 39,542 calls, 1 started over, 3 walks, 0 refused |
 | the same with 5,000 loose refs with reflogs | directories only: 4 of 903; with files: 4 of 793, none on a file | 0.183 s; 0.144 s | 769 calls, 1 started over, 2 walks, 0 refused |
 
-**On the rule itself: pending.** The churn probe of ADR-117
-("Measurement") on this change, at least 5 rounds and 2,000 calls; one
-round with 5,000 loose refs with reflogs; and the file churn of the first
-row on tmpfs. More than 25 walks in one call would mean the bound of
-ADR-117 D3 has to be thought over.
+**On the rule itself** (2026-12-23, optimized build, git 2.56.1, Linux
+7.3.6, the cases on tmpfs, this repository's own checkout as the other
+side): the probe of ADR-117 ("Measurement"), a bare case with 12,000 loose
+blobs, one push into it as `GitCli` pushes, then calls of the rule for 20 s
+while the gc that push started runs; a fresh case per round. In every round
+the gc had packed all loose objects by the end. Load average 1 to 12 in the
+first row, 13 to 20 in the other two.
+
+| Churn in the case | Rounds | Calls | Refused | Calls that started over | Most walks in a call |
+|---|---|---|---|---|---|
+| the push's own gc | 18 | 2,807 | 0 | 18, one per round | 4 |
+| the same with 5,000 loose refs with reflogs | 2 | 152 | 0 | 2, one per round | 3 |
+| 20 files created and removed without a pause, 60 s | 1 | 252 | 0 | 40 | 4 |
+
+So the most is 4 of 50 walks, as in ADR-117's own probe. More than 25
+would have meant that the bound of ADR-117 D3 has to be thought over.
 
 ### Cost
 
@@ -220,7 +232,32 @@ the case is refused at once. A case just under it with a link that stays
 dangling takes 50 such walks: 120 to 145 s against 55 to 100 s without
 files (derived), plus the pauses; ADR-117 D3 accepts minutes there.
 
-**On the rule's own functions: pending**, with the build profile.
+**On the rule's own functions** (2026-12-23, `release` profile, warm cache,
+btrfs). The figures are CPU time of the calling thread: the probe ran under
+a CPU quota shared with other work, which froze it for 64 to 76 ms in many
+walks, so its wall time says more about the quota than about the rule. Each
+figure is the median of 5 run medians, with their range; 200 calls per run,
+100 for the whole call. Load average 1 to 14. This repository had 324
+directories and 2,176 files, 144 of them outside `objects/`; the case, a
+bare clone of it, 265 directories and 19 files outside `objects/`.
+
+| What | Before this change | With it |
+|---|---|---|
+| walk of this repository, directories only | 6.0 ms (6.0 to 6.8) | |
+| the same with the files outside `objects/` | | 7.0 ms (6.9 to 7.2) |
+| the same with every file | | 13.1 ms (12.9 to 13.6) |
+| one attempt, both sides | 11.0 ms (9.9 to 11.9) | 18.6 ms (16.9 to 19.8) |
+| `repository_rule`, without the git processes it starts | 10.0 ms (9.2 to 11.0) | 17.0 ms (16.4 to 17.6) |
+
+That is about twice the planning figures, and the change adds 7 to 8 ms per
+call, nearly all of it for this repository's own files. Near the bound, a
+case with a link into a tree of 99,310 directories and 693,018 files (one
+run of 7 calls): 1.6 s of CPU time before, 4.3 s with files; in wall time,
+under the quota, 4.1 and 10.4 s. Derived, not run: 50 attempts take 0.9 s
+of CPU time on a small case, and about 3.5 minutes just under the bound
+when a link stays dangling, plus the pauses. In wall time that worst case
+is more than the planning estimate above. It is still minutes, which
+ADR-117 D3 accepts.
 
 ## Consequences
 
@@ -259,7 +296,7 @@ Known limits:
   `boneli/case-c1-base` in that folder (run by review run 2 of PR #433),
   and the rule accepts the case, before this change as after it (by
   reading), because the folder is neither one of the git directories'
-  nor beneath one. Each needs a link or mount made by hand. What lands in
+  nor beneath one. #445 is the follow-up for all of these. Each needs a link or mount made by hand. What lands in
   the checkout is a changed file, which `git status` shows when it is
   tracked, or a new one, which it shows as untracked unless ignored.
 - **A program whose build checkout is gone compares nothing.** ADR-119 D3
@@ -287,13 +324,13 @@ Known limits:
   case's `modules/` count as files outside `objects/`. They refuse a case
   only when they are hard links of this repository's.
 
-## Accept when
+## Accepted on
 
 - The host tests `case::files::a_bind_mounted_single_file_is_refused` and
   `case::files::vanishing_files_of_this_repository_refuse_no_case` passed
-  on both `acceptance` legs.
+  on both `acceptance` legs (run 51298135405).
 - The churn on the rule itself refused no case, with some calls started
-  over and at most 25 walks in one.
+  over and at most 25 walks in one: 0 refused, 4 walks.
 - The cost of the rule's own functions is recorded above.
 
 ## Alternatives considered
