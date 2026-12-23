@@ -4660,16 +4660,16 @@
    "title": "Paid benchmark round test: check calibration before paying, allow a retry in the same directory, run without git",
    "epic": null,
    "order": 184,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "4056111e",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-23T23:05:33+00:00",
+   "note": "",
+   "updated_at": "2026-12-23T23:05:44+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4684,16 +4684,16 @@
    "title": "Tell the root cause job that citations must be on the base commit, and decide what a citation of its own test does",
    "epic": null,
    "order": 185,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "ac5e21d6",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-23T23:05:33+00:00",
+   "note": "",
+   "updated_at": "2026-12-23T23:05:44+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -4706,22 +4706,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T10:47:33+00:00",
-   "issue": 445,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-23T10:47:33+00:00",
-   "issue": 441,
-   "from": "ready",
-   "to": "claimed",
-   "by": "e0ff4e5e",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-23T10:50:01+00:00",
    "issue": 15,
@@ -5105,6 +5089,22 @@
    "to": "ready",
    "by": "sync",
    "note": "added"
+  },
+  {
+   "at": "2026-12-23T23:05:44+00:00",
+   "issue": 455,
+   "from": "ready",
+   "to": "claimed",
+   "by": "ac5e21d6",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-23T23:05:44+00:00",
+   "issue": 456,
+   "from": "ready",
+   "to": "claimed",
+   "by": "4056111e",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -5137,7 +5137,7 @@
   456
  ],
  "xopen": [],
- "updated_at": "2026-12-23T23:05:33+00:00",
+ "updated_at": "2026-12-23T23:05:44+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5159,5 +5159,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-23T23:05:26+00:00"
+ "synced_at": "2026-12-23T23:05:39+00:00"
 }
