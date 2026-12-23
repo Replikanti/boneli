@@ -206,8 +206,8 @@
    "state": "implementing",
    "owner": "0080c58f",
    "pr": 311,
-   "note": "draw done 12-22 (18 rows, preflight ok, boneli-cloud#22); 18 drawn rows running with v1",
-   "updated_at": "2026-12-22T18:21:20+00:00",
+   "note": "rows done: green 3 of 20; closing qualification narrowly missed (370.7 s vs 365), operator: record it; next PR D",
+   "updated_at": "2026-12-23T10:50:01+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4580,14 +4580,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T19:59:05+00:00",
-   "issue": 326,
-   "from": "pr-review",
-   "to": "done",
-   "by": "3c5926bd",
-   "note": null
-  },
-  {
    "at": "2026-12-22T20:31:24+00:00",
    "issue": 359,
    "from": "implementing",
@@ -4978,6 +4970,14 @@
    "to": "claimed",
    "by": "e0ff4e5e",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-23T10:50:01+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "0080c58f",
+   "note": "rows done: green 3 of 20; closing qualification narrowly missed (370.7 s vs 365), operator: record it; next PR D"
   }
  ],
  "open": [
@@ -5012,7 +5012,7 @@
   445
  ],
  "xopen": [],
- "updated_at": "2026-12-23T10:48:03+00:00",
+ "updated_at": "2026-12-23T10:50:01+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
