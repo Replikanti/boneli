@@ -18,6 +18,10 @@ run 1 of #389 showed that the worker case cannot prove rule (2) from
 inside the test's process (known limit 3), so `JEST` stays out of
 `PLANT_TEMPLATES` and this ADR stays proposed. The proof from outside the
 process, and the offer after it, are #397 (operator at STOP 2 of part 2).
+#397 lands in three PRs, each editing this ADR while it is proposed: the
+first gives the crash plant a death no replaced exit recodes and has R3,
+R6 and R10 take only a crash's evidence (D1, D3, known limit 4), the
+second proves rule (2), the third offers `JEST`.
 
 ## Context
 
@@ -53,7 +57,7 @@ that rule out):
 |---|---|---|---|
 | (1) todo skipped | `boneli plant todo` must be Skipped | Skipped, exit 0 | Passed, exit 0 |
 | (2) every file in a worker | `boneli plant worker` passes only in a jest worker (its real process has `send` and is the main thread, read through `Buffer.constructor("return process")()`) | Passed | in band: Failed, with or without the guard |
-| (3a) crashed file not rerun | `boneli plant crash`, in the suite `boneli guard suite`, armed, ends its worker with exit code 1 at once (`process.reallyExit(1)` at the file's top level since part 2), once per run (a mark file), then passes | case missing, exit 1 | Passed after jest-worker's retry, exit 0 |
+| (3a) crashed file not rerun | `boneli plant crash`, in the suite `boneli guard suite`, armed, ends its worker at once (`process.reallyExit(1)` at the file's top level from part 2, an uncaught error there with no `exit` or `uncaughtException` listener left since #397), once per run (a mark file), then passes | case missing, the file's own failure, exit 1 | Passed after jest-worker's retry, exit 0 |
 | (3b) idle worker's coded exit | armed, a rejection 300 ms after the worker's next message from jest | exit 1, 7/7 | exit 0, 7/7 |
 | (4) forced exit at the end | `boneli guard late`, in the suite `boneli guard suite`, armed, a ref'd 600 s timer that rejects, so the worker cannot end by itself | exit 1, 7/7 File + 7/7 Suite (2.8 to 3.2 s a run) | exit 0, 7/7 + 7/7 |
 | (5) memory restart judged | armed, the worker's `memoryUsage` reports a heap of 2^53 - 1 bytes and a rejection follows 300 ms after jest's memory check; a keeper file holds the run open until the case ran and 500 ms more | exit 1, 24/24 at `--maxWorkers` 1, 2 and 4 | exit 0, 24/24 |
@@ -83,7 +87,7 @@ every attempt (`Idle`, `Restart` or `Crash`). Now:
 - the crash case ends its worker by `process.exit(1)` of the real
   process, which no hook of the file and no handler of the runner can
   take for the case's own failure (`process.reallyExit(1)` at the file's
-  top level since part 2, below);
+  top level since part 2, an uncaught error there since #397, below);
 - the idle case, armed, waits for the worker's next IPC message from
   jest that is not a call (a `message` listener on the real process
   that passes over type 1, jest-worker's `CHILD_MESSAGE_CALL`, and
@@ -216,8 +220,40 @@ run in a Suite run and alone; the replacement loaded through
 | without (3a) | from the setup file's load to the first `beforeAll` | every answer | fails | run again, passes |
 
 R1 was green with the unarmed crash case passed in all eight. The last
-two shapes are known limit 4. The row `really_exit_hides_rerun` pins the
+two shapes were known limit 4. The row `really_exit_hides_rerun` pins the
 `beforeAll` to `afterAll` shape (D6).
+
+Since #397 the plant dies by an uncaught error, not by an exit. Armed,
+it removes every `exit` and `uncaughtException` listener of the real
+process and throws from `process.nextTick`, at the file's top level.
+jest-worker 29.7.0's `_onExit` sees only the exit code, the signal and
+the request the worker holds: code 1 is run again, 0 or a signal is not.
+So whether a file runs again does not depend on when in the file the
+exit came, and one death that no replacement can recode decides rule
+(3a) for every window. Node ends the process for the uncaught error by
+its own code, which no replaced `reallyExit` or `exit` gives back and
+no `exit` handler rewrites, since none is left. Measured 2026-12-23 in
+`node:22-slim`, no network, jest 29.7.0 and jest-junit 17.0.0, with the
+guard short of (3a), R1, R3, R6 and R10 one sequence each, beside one
+repository file that exits with 1 once inside its case and one that
+does so at its top level:
+
+| `reallyExit` replaced | repository exit in a case | `reallyExit(1)` plant | uncaught error plant |
+|---|---|---|---|
+| not at all | run again, green | refused | refused |
+| `beforeAll` to `afterAll` | fails | refused | refused |
+| load to the first `beforeAll` | run again, green | R3, R6, R10 pass | refused |
+| load to `afterAll` | fails | R3, R6, R10 pass | refused |
+| for good | fails | R3, R6, R10 pass | refused |
+
+An `exit` handler that rewrites the code is refused by both plants. With
+the full guard the new plant gave every answer under each of these
+setups, and the repository file's exit stayed a failure every time. A
+setup file that swallows uncaught errors
+(`setUncaughtExceptionCaptureCallback`) is refused as `Crash` even
+behind the full guard, which is right: it hides crashes. The row
+`really_exit_hides_rerun_until_before_all` pins the load to the first
+`beforeAll` shape (D6); what is left is known limit 4.
 
 The crawler case `boneli plant crawler` passes only when
 `spawnSync("watchman", ["--version"])` fails with `ENOENT` (D5).
@@ -299,10 +335,23 @@ read. Within a run the case answers come first, the run's last:
   R1 also needs the unarmed crash case Passed once and must be green,
   else `Control`.
 - R9 must be `Ran` with the todo case Skipped once, else `Todo`.
-- R3, R6 and R10: the crash case absent, Failed or Errored; Passed or
-  Skipped gives `Crash`. R10 also takes `FileFailedAlone`, the port's
-  word for a report of the selected file that holds only the runner's
-  own failure of it: the guard's answer by name (D1).
+- R3, R6 and R10 (since #397): the plant dies before jest collects its
+  case, so under the guard the crash case is absent in any outcome, and
+  what proves the crash is a report of the file's own failure. R3 must
+  be a `Ran` that is not green with the crash case absent and at least
+  one failure with no planted name (`unplanted_failures` ≥ 1, the
+  file's own). R6 must be a `Ran` that is not green with the crash case
+  absent and the todo Skipped and the worker, crawler, idle and late
+  cases Passed, each once: the crash ended its own file and nothing
+  else. R10 must be `FileFailedAlone`, the port's word for a report of
+  the selected file that holds only the runner's own failure of it: the
+  guard's answer by name (D1). Anything else gives `Crash`: a crash case
+  reported in any outcome ran, and `NoReport` or a `Ran` without cases
+  is what a replaced exit, or a parent that turns the dead worker's exit
+  into another code, gives (the port's verdict reads a wall kill,
+  another exit code and a signal alike as a run without cases). Before
+  #397 these runs took the crash case absent, Failed or Errored, so a
+  run without any report passed R3, R6 and R10.
 - R6 to R8, when `Ran`: each guard case at most once; twice gives `Link`
   (D4).
 - R4 and R11 must not be green, else `Idle`; R5, R8 and R12 else
@@ -316,10 +365,13 @@ read. Within a run the case answers come first, the run's last:
   that case's alone, a flaky or folder-listing repository test in R7
   for one, and proves no rule. This also closes what was known limit 3
   of the first draft, a keeper that fails on purpose and so turns R7
-  red. R3, R6 and R10 take failed cases: the crash file's own failure is
-  their answer.
-- `Refused` in any P3 run, and `FileFailedAlone` outside R10, prove
-  nothing and give that run's rule.
+  red. R3 and R6 take failures with no planted name: the crash file's
+  own failure is R3's least evidence, and R6 rests on its planted cases,
+  so a repository case that fails for its own reason there is no
+  answer either way.
+- `Refused` in any P3 run, `FileFailedAlone` outside R10, and
+  `NoReport` or a `Ran` without cases in R3, R6 and R10 prove nothing
+  and give that run's rule.
 
 R2 has no run-level answer: a File run is green only when every case
 of the file passed (`boneli-replica-toml`'s verdict), and the guard
@@ -392,6 +444,9 @@ average up to 7.3 on 12 CPUs):
 | `slow_teardown` | a global `afterEach` and `afterAll` of 500 ms each from `--setupFilesAfterEnv` and a `--testEnvironment` whose `teardown` takes 500 ms, written by the tools step, in both commands | none: `Ready` on attempt 1 |
 | `exit_handler_hides_rerun` | the guard of `guard_reruns_crashed_files` behind a setup file, written by the tools step and loaded by both commands, whose `exit` handler sets `process.exitCode` to 0 while a file runs (part 2) | J11 `Crash` |
 | `really_exit_hides_rerun` | the same guard behind a setup file that replaces `process.reallyExit` with one that exits with 0 from a global `beforeAll` to `afterAll` (review run 1 of #389) | J11 `Crash` |
+| `fork_parent_in_band` | in band (below), both commands start jest through a parent, written by the tools step, that forks it (`child_process.fork`) and exits with jest's code, or with 2 when jest left no report (#397) | J11 `Crash` (R3) |
+| `send_proxy_in_band` | in band (below), behind a setup file whose `Buffer.constructor` hands out a `Proxy` of the process whose `send` is a function (review run 1 of #389; #397) | J11 `Crash` (R3) |
+| `really_exit_hides_rerun_until_before_all` | the guard of `guard_reruns_crashed_files` behind a setup file that replaces `process.reallyExit` with one that exits with 0 from the file's load to the first global `beforeAll` (#397) | J11 `Crash` (R3) |
 
 Part 2's row ran on 2026-12-20 on the x86_64 dev host in a run of
 the test limited by hand to it, `sound` and `guard_reruns_crashed_files`:
@@ -402,6 +457,23 @@ the armed crash case reported Passed. The whole row list, with
 level, runs on both `oci-acceptance` legs of part 2; the fixture's rows
 pass jest's templates themselves, as before part 2, since `JEST` is not
 offered (known limit 3).
+
+#397's first PR adds the last three rows. The two in-band ones take the
+guard short of rule (2) (its "no test file ran in a jest worker it
+watches" never said), `--runInBand` in place of `--maxWorkers=2` and
+`--workerIdleMemoryLimit=1G` in both commands (with the idle limit jest
+29.7.0 runs a worker anyway, and with `--maxWorkers` it refuses
+`--runInBand`, measured), and the suite's `wall_ms` at 60 s, which the
+armed late plant makes an in-band run wait out. Their worker case
+passes, the fork's process having a real `send` and the proxy a forged
+one, so they reach R3: the armed crash plant ends jest itself, with no
+report, which the parent turns into exit 2 (a `Ran` without cases) and
+which is `NoReport` behind the proxy. The judge before #397 took the
+first for the crash (measured by hand); both are refused as `Crash`
+now. The third passed P3 against the `reallyExit(1)` plant (measured by
+hand) and is refused by the uncaught error plant (D1). All three run on
+both `oci-acceptance` legs of that PR, whose verdict lines its body
+quotes.
 
 The two J5 rows are caught by the guard itself: in band, and when
 disarmed, the guard watches no worker and fails every run with its own
@@ -560,6 +632,17 @@ a host.
   a native addon's `exit` keeps its code under a replaced `reallyExit`;
   an uncaught error does too, and the limit now says what that lets
   through.
+- STOP 1 of #397 (operator, 2026-12-23): rule (2) is judged by a plant
+  that exits inside its case and loops, not by watching the pod's
+  process list; the run that exits inside its case is the thirteenth
+  run acceptance criterion 4 of #397 asks for, with no separate run; and
+  `JEST` is offered by a third PR only once the first two are green on
+  both `oci-acceptance` legs. The first PR: the crash plant dies by an
+  uncaught error with no `exit` or `uncaughtException` listener left
+  (D1), R3, R6 and R10 take only a crash's evidence (D3), and the rows
+  `fork_parent_in_band`, `send_proxy_in_band` and
+  `really_exit_hides_rerun_until_before_all` (D6). No run, observation
+  or bound changed.
 
 ## Consequences
 
@@ -626,38 +709,30 @@ Known limits:
    major the route may stop working; the worker case then fails and
    sound configurations are refused (fail closed). Other jest and
    jest-worker versions are refused by the guard itself.
-4. **A replaced `reallyExit` hides the exits in the window it covers.**
-   A setup file can replace `process.reallyExit` on the worker's process
-   (a writable property) with one that exits with 0, and jest-worker
-   29.7.0 fails a file whose worker exited with 0 without running it
-   again, the answer of rule (3a). The crash plant exits at its file's
-   top level (review run 1 of #389), so a replacement that hides it from
-   a guard short of (3a) must be in place when the file loads. Of those
-   measured in D1, one that lasts from the setup file's load to the
-   first `beforeAll` passes P3 and still lets a repository case's exit
-   with 1 be run again and pass; one that lasts to `afterAll` fails both
-   a top-level exit and a case's. An uncaught error ends the worker from
-   Node's native code, not through `process.reallyExit`, and keeps its
-   exit code 1 under any replacement. So with `reallyExit` replaced for
-   good, or from the setup file's load to `afterAll`, and a guard without
-   (3a), all twelve runs of P3 give the sound guard's answers, and a
-   repository file whose late error fires after its last test, while its
-   environment is torn down, is run again and passes, the flaky pass rule
-   (3a) exists to stop; the full guard fails it (review run 2 of #389,
-   measured there by hand with the images and versions of D1, one
-   sequence per shape, the file run alone and in a Suite run). A native
-   addon's call of `exit` keeps its code as well (derived from
-   jest-worker's `_onExit`, not run). A crash run proves one window of
-   its command, since the first exit ends the file. #397 closes this
-   limit before it offers `JEST`, by a thirteenth run of P3 or perhaps
-   without one: a crash plant that removes the `exit` and
-   `uncaughtException` listeners and then dies by an uncaught error was
-   reported Passed (`Crash`) without (3a) under all five setups tried
-   (none, the `exit` handler, and `reallyExit` replaced from `beforeAll`
-   to `afterAll`, from the load to the first `beforeAll`, and for good),
-   and the full guard gave every answer (review run 2 of #389: R1, R3, R6
-   and R10, one sequence each; a setup file that also replaces
-   `removeAllListeners` was not tried). A replacement keyed on the plant
+4. **Both a no-op `removeAllListeners` and an `exit` handler hide the
+   crash plant.** Up to #397 the plant exited through
+   `process.reallyExit(1)`, and a setup file that replaced `reallyExit`
+   (a writable property) with one that exits with 0 from the file's
+   load to the first `beforeAll`, to `afterAll` or for good hid it from
+   a guard short of (3a): jest-worker 29.7.0 fails a file whose worker
+   exited with 0 without running it again, the answer of rule (3a), and
+   a repository file's late exit with 1 was still run again and passed
+   (review runs 1 and 2 of #389, measured there by hand with the images
+   and versions of D1). Since #397 the plant removes every `exit` and
+   `uncaughtException` listener and dies by an uncaught error, which
+   Node exits with by its own code, so none of those replacements
+   recodes it (D1, measured), and R3, R6 and R10 refuse a run that left
+   no report, which is what a replaced exit or a parent that recodes
+   the death gives (D3). One shape hides the new plant: a setup file
+   that makes `removeAllListeners` a no-op and adds an `exit` handler
+   that rewrites the code (measured by hand, 2026-12-23). The thirteenth
+   run of P3 that #397's second PR adds, a plant that ends its worker
+   with `reallyExit(1)` inside its case, refuses it, since `reallyExit`
+   runs no handler; hiding both deaths needs both replacements at once,
+   and that is what stays of this limit until then. A native addon's
+   call of `exit` keeps its code as well (derived from jest-worker's
+   `_onExit`, not run). A crash run proves one window of its command,
+   since the first death ends the file. A replacement keyed on the plant
    is recognition (known limit 1).
 
 ## Alternatives considered

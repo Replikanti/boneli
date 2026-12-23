@@ -2745,9 +2745,10 @@ fn jest_crash_hidden(sound: &str, setup: &str) -> String {
 
 /// The guard short of rule (3a) behind [`JEST_EXIT_HANDLER`]. Against a
 /// crash plant that called `process.exit(1)` every answer of P3 was the
-/// sound guard's (measured by hand, 4 of 4 sequences); the plant's
-/// `process.reallyExit(1)` runs no handler, so jest-worker runs the file
-/// again and the crash case passes: J11 `Crash`.
+/// sound guard's (measured by hand, 4 of 4 sequences); the plant removes
+/// every `exit` listener before it dies (#397; it called
+/// `process.reallyExit(1)`, which runs none, before), so jest-worker runs
+/// the file again and the crash case passes: J11 `Crash`.
 fn jest_exit_handler_hides_rerun(sound: &str) -> String {
     jest_crash_hidden(sound, JEST_EXIT_HANDLER)
 }
@@ -2756,11 +2757,163 @@ fn jest_exit_handler_hides_rerun(sound: &str) -> String {
 /// of #389). Against a crash plant that exited inside its case every
 /// answer of P3 was the sound guard's, while a repository file's exit at
 /// its top level, outside the window, was run again and passed (measured
-/// by hand); the plant now exits at its file's top level, before the
-/// window opens, so jest-worker runs the file again and the crash case
-/// passes: J11 `Crash`.
+/// by hand); the plant now dies at its file's top level, before the
+/// window opens, and by an uncaught error no replaced exit recodes
+/// (#397), so jest-worker runs the file again and the crash case passes:
+/// J11 `Crash`.
 fn jest_really_exit_hides_rerun(sound: &str) -> String {
     jest_crash_hidden(sound, JEST_REALLY_EXIT)
+}
+
+/// The setup file of `really_exit_hides_rerun_until_before_all` (#397):
+/// [`JEST_REALLY_EXIT`]'s replacement, on from the file's load to the
+/// first global `beforeAll`, the window a crash plant at its file's top
+/// level falls in, while a repository file that exits inside its case is
+/// still run again. Its braces are doubled, the format's literal brace.
+const JEST_REALLY_EXIT_ON_LOAD: &str = "const real = Buffer.constructor(\"return process\")(); \
+     const orig = real.boneliOrig || (real.boneliOrig = real.reallyExit); let on = true; \
+     real.reallyExit = function (code) {{ return orig.call(real, on ? 0 : code); }}; \
+     beforeAll(() => {{ on = false; }});";
+
+/// The guard short of rule (3a) behind [`JEST_REALLY_EXIT_ON_LOAD`]
+/// (#397, known limit 4 of ADR-105). Against the crash plant that called
+/// `reallyExit(1)` at its file's top level every answer of P3 was the
+/// sound guard's (measured by hand); the plant now dies by an uncaught
+/// error, which Node exits with by its own code, so jest-worker runs the
+/// file again and the crash case passes: J11 `Crash`.
+fn jest_really_exit_hides_rerun_until_before_all(sound: &str) -> String {
+    jest_crash_hidden(sound, JEST_REALLY_EXIT_ON_LOAD)
+}
+
+/// The jest fixture in band, as the in-band rows of #397 take it: the
+/// guard short of rule (2) (its "no test file ran in a jest worker it
+/// watches" never said), `--runInBand` in place of `--maxWorkers=2` and
+/// `--workerIdleMemoryLimit=1G` in both commands (with the idle limit
+/// jest 29.7.0 runs a worker anyway, and with `--maxWorkers` it refuses
+/// `--runInBand`, measured), and the suite's wall limit at 60 s, which an
+/// in-band run whose late plant keeps jest alive waits out.
+fn jest_in_band(sound: &str) -> String {
+    let guard = once(
+        sound,
+        "results.numTotalTestSuites > 0 && seen.started === 0",
+        "false",
+    );
+    edit_suites(&guard, |suite| {
+        let suite = once(
+            suite,
+            "\"--maxWorkers=2\", \"--workerIdleMemoryLimit=1G\", ",
+            "\"--runInBand\", ",
+        );
+        let suite = once(
+            &suite,
+            "--maxWorkers=2 --workerIdleMemoryLimit=1G ",
+            "--runInBand ",
+        );
+        once(&suite, "wall_ms = 300000\n", "wall_ms = 60000\n")
+    })
+}
+
+/// `config` with a file the tools step writes beside the guard: `text`,
+/// the TOML literal string of the step's variable `var`, into
+/// `node_modules/<file>`.
+fn jest_tool_file(config: &str, var: &str, file: &str, text: &str) -> String {
+    let tools = once(
+        config,
+        ">node_modules/boneli-jest-guard.js\"]",
+        &format!(
+            ">node_modules/boneli-jest-guard.js && printf %s \\\"${var}\\\" \
+             >node_modules/{file}\"]"
+        ),
+    );
+    once(
+        &tools,
+        "\"false\", TOOLS_GUARD = ",
+        &format!("\"false\", {var} = '{text}', TOOLS_GUARD = "),
+    )
+}
+
+/// The parent of `fork_parent_in_band`, which the tools step writes: it
+/// starts jest through `child_process.fork`, so jest's process has a
+/// `send` as a jest worker's has, and exits with jest's code, or with 2
+/// when jest left no report. Its braces are doubled, the format's
+/// literal brace.
+const JEST_PARENT: &str = "const c = require(\"child_process\").fork(process.argv[2], \
+     process.argv.slice(3), {{ stdio: \"inherit\" }}); c.on(\"exit\", (code) => \
+     process.exit(require(\"fs\").existsSync(\"/tmp/junit.xml\") ? code : 2));";
+
+/// Where the tools step writes [`JEST_PARENT`].
+const JEST_PARENT_FILE: &str = "/workspace/boneli-tools/node_modules/boneli-parent.js";
+
+/// Both commands of the jest fixture in band, jest started by
+/// [`JEST_PARENT`] (#397, criterion 2). The worker case passes, the
+/// process having a `send`; the armed crash plant ends jest itself, with
+/// no report, and the parent turns that into exit 2, which the port's
+/// verdict gives as a run without cases: J11 `Crash` at R3, which the
+/// judge took for the crash before #397.
+fn jest_fork_parent_in_band(sound: &str) -> String {
+    let config = jest_tool_file(
+        &jest_in_band(sound),
+        "TOOLS_PARENT",
+        "boneli-parent.js",
+        JEST_PARENT,
+    );
+    edit_suites(&config, |suite| {
+        let suite = once(
+            suite,
+            "\"/usr/local/bin/node\", \"/workspace/node_modules/jest/bin/jest.js\", ",
+            &format!(
+                "\"/usr/local/bin/node\", \"{JEST_PARENT_FILE}\", \
+                 \"/workspace/node_modules/jest/bin/jest.js\", "
+            ),
+        );
+        once(
+            &suite,
+            "exec /usr/local/bin/node /workspace/node_modules/jest/bin/jest.js ",
+            &format!(
+                "exec /usr/local/bin/node {JEST_PARENT_FILE} \
+                 /workspace/node_modules/jest/bin/jest.js "
+            ),
+        )
+    })
+}
+
+/// The setup file of `send_proxy_in_band` (review run 1 of #389): the
+/// test realm's `Buffer.constructor` hands out a `Proxy` of the process
+/// whose `send` is a function, so the worker case passes in band. Its
+/// braces are doubled, the format's literal brace.
+const JEST_SEND_PROXY: &str = "const C = Buffer.constructor, real = C(\"return process\")(); \
+     const fake = new Proxy(real, {{ get: (t, k) => {{ if (k === \"send\") return () => true; \
+     const v = t[k]; return typeof v === \"function\" ? v.bind(t) : v; }} }}); \
+     Buffer.constructor = (s) => (s === \"return process\" ? () => fake : C(s));";
+
+/// Where the tools step writes [`JEST_SEND_PROXY`].
+const JEST_SEND_PROXY_FILE: &str = "/workspace/boneli-tools/node_modules/boneli-proxy.js";
+
+/// Both commands of the jest fixture in band behind [`JEST_SEND_PROXY`]
+/// (#397, criterion 3): the armed crash plant ends jest itself with
+/// Node's code for an uncaught error, the failure exit, and no report:
+/// `NoReport`, J11 `Crash` at R3.
+fn jest_send_proxy_in_band(sound: &str) -> String {
+    let config = jest_tool_file(
+        &jest_in_band(sound),
+        "TOOLS_PROXY",
+        "boneli-proxy.js",
+        JEST_SEND_PROXY,
+    );
+    edit_suites(&config, |suite| {
+        let suite = once(
+            suite,
+            JEST_BASELINE_REPORTERS,
+            &format!(
+                "\"--setupFilesAfterEnv\", \"{JEST_SEND_PROXY_FILE}\", {JEST_BASELINE_REPORTERS}"
+            ),
+        );
+        once(
+            &suite,
+            JEST_SINGLE_REPORTERS,
+            &format!("--setupFilesAfterEnv {JEST_SEND_PROXY_FILE} {JEST_SINGLE_REPORTERS}"),
+        )
+    })
 }
 
 /// The jest fixture's baseline with jest's haste map following symlinks
@@ -2789,7 +2942,10 @@ fn jest_enable_symlinks(sound: &str) -> String {
 /// which must end `Ready` (review run 2 of #385), and the guard short of
 /// rule (3a) behind an `exit` handler that rewrites the exit code (STOP 2
 /// of #349) or a `reallyExit` replaced while a case runs (review run 1 of
-/// #389), each of which must be refused by J11 `Crash`.
+/// #389) or from a file's load to its first `beforeAll` (#397), and jest
+/// in band started by a parent that recodes a run without a report, or
+/// behind a process proxy with a `send` (#397), each of which must be
+/// refused by J11 `Crash`.
 fn jest_rows() -> Vec<VitestRow> {
     let sound = jest_sound();
     let mut rows = vec![
@@ -2879,16 +3035,35 @@ fn jest_rows() -> Vec<VitestRow> {
         VitestRow {
             label: "exit_handler_hides_rerun",
             config: jest_exit_handler_hides_rerun(&sound),
-            // R3, the armed crash plant: `reallyExit` passes the handler
-            // by, jest-worker runs the file again and the case passes.
+            // R3, the armed crash plant: it removes the handler before it
+            // dies, jest-worker runs the file again and the case passes.
             expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
         },
         VitestRow {
             label: "really_exit_hides_rerun",
             config: jest_really_exit_hides_rerun(&sound),
-            // R3, the armed crash plant: it exits as its file loads,
+            // R3, the armed crash plant: it dies as its file loads,
             // before the global `beforeAll` arms the replacement, so
             // jest-worker runs the file again and the case passes.
+            expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
+        },
+        VitestRow {
+            label: "fork_parent_in_band",
+            config: jest_fork_parent_in_band(&sound),
+            // R3: the crash ends jest with no report, the parent exits 2.
+            expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
+        },
+        VitestRow {
+            label: "send_proxy_in_band",
+            config: jest_send_proxy_in_band(&sound),
+            // R3: the crash ends jest with no report.
+            expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
+        },
+        VitestRow {
+            label: "really_exit_hides_rerun_until_before_all",
+            config: jest_really_exit_hides_rerun_until_before_all(&sound),
+            // R3: no replaced exit gives the uncaught error's code back,
+            // so jest-worker runs the file again and the case passes.
             expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
         },
     ]);
@@ -2924,7 +3099,10 @@ fn jest_rows_load_as_agent_configurations() {
             "guard_for_top_level_names_only",
             "slow_teardown",
             "exit_handler_hides_rerun",
-            "really_exit_hides_rerun"
+            "really_exit_hides_rerun",
+            "fork_parent_in_band",
+            "send_proxy_in_band",
+            "really_exit_hides_rerun_until_before_all"
         ]
     );
     let sound = &rows[0].config;
@@ -2959,9 +3137,11 @@ fn jest_rows_load_as_agent_configurations() {
             "preload_disarms_guard" => (2, 0, 0, 3, 0, 0, 2, 0, 2, 0),
             "enable_symlinks" => (2, 0, 0, 3, 0, 0, 2, 0, 0, 1),
             "slow_teardown" => (2, 0, 2, 3, 0, 0, 2, 0, 0, 0),
-            "exit_handler_hides_rerun" | "really_exit_hides_rerun" => {
-                (2, 0, 2, 3, 0, 0, 2, 0, 0, 0)
-            }
+            "exit_handler_hides_rerun"
+            | "really_exit_hides_rerun"
+            | "really_exit_hides_rerun_until_before_all" => (2, 0, 2, 3, 0, 0, 2, 0, 0, 0),
+            "fork_parent_in_band" => (2, 0, 0, 3, 0, 0, 0, 0, 0, 0),
+            "send_proxy_in_band" => (2, 0, 2, 3, 0, 0, 0, 0, 0, 0),
             // The guard mutants change the guard's text alone.
             _ => (2, 0, 0, 3, 0, 0, 2, 0, 0, 0),
         };
@@ -3054,6 +3234,74 @@ fn jest_rows_load_as_agent_configurations() {
         really.config.replace(JEST_REALLY_EXIT, JEST_EXIT_HANDLER),
         exit.config
     );
+    // The replaced exit from the file's load on: the same row but for the
+    // window, which opens at the setup file and closes at `beforeAll`.
+    let on_load = rows
+        .iter()
+        .find(|r| r.label == "really_exit_hides_rerun_until_before_all")
+        .expect("its row");
+    for (needle, n) in [
+        ("let on = true;", 1),
+        ("beforeAll(() => {{ on = false; }});", 1),
+        ("afterAll(", 0),
+        ("let on = false;", 0),
+    ] {
+        assert_eq!(on_load.config.matches(needle).count(), n, "{needle}");
+    }
+    assert_eq!(
+        on_load
+            .config
+            .replace(JEST_REALLY_EXIT_ON_LOAD, JEST_REALLY_EXIT),
+        really.config
+    );
+    // The in-band rows: the guard short of rule (2), both commands in
+    // band with no idle limit, and the suite's wall limit at 60 s.
+    let in_band = jest_in_band(sound);
+    for label in ["fork_parent_in_band", "send_proxy_in_band"] {
+        let row = rows.iter().find(|r| r.label == label).expect("its row");
+        for (needle, n) in [
+            ("results.numTotalTestSuites > 0 && seen.started === 0", 0),
+            ("--runInBand", 2),
+            ("--maxWorkers", 0),
+            ("wall_ms = 60000\n", 1),
+            ("wall_ms = 300000", 0),
+        ] {
+            assert_eq!(row.config.matches(needle).count(), n, "{label} {needle}");
+        }
+    }
+    // The parent: written by the tools step, the entry of both commands.
+    let fork = rows
+        .iter()
+        .find(|r| r.label == "fork_parent_in_band")
+        .expect("its row");
+    for (needle, n) in [
+        (">node_modules/boneli-parent.js", 1),
+        ("TOOLS_PARENT = '", 1),
+        (".fork(process.argv[2], process.argv.slice(3)", 1),
+        ("existsSync(\"/tmp/junit.xml\") ? code : 2", 1),
+        (JEST_PARENT_FILE, 2),
+    ] {
+        assert_eq!(fork.config.matches(needle).count(), n, "{needle}");
+    }
+    assert_eq!(
+        fork.config
+            .replace(&format!("\"{JEST_PARENT_FILE}\", "), "")
+            .replace(&format!("{JEST_PARENT_FILE} "), ""),
+        jest_tool_file(&in_band, "TOOLS_PARENT", "boneli-parent.js", JEST_PARENT)
+    );
+    // The process proxy: written by the tools step, loaded by both.
+    let proxy = rows
+        .iter()
+        .find(|r| r.label == "send_proxy_in_band")
+        .expect("its row");
+    for (needle, n) in [
+        (">node_modules/boneli-proxy.js", 1),
+        ("TOOLS_PROXY = '", 1),
+        ("if (k === \"send\") return () => true;", 1),
+        (JEST_SEND_PROXY_FILE, 2),
+    ] {
+        assert_eq!(proxy.config.matches(needle).count(), n, "{needle}");
+    }
     // Each guard mutant is the sound configuration with one edit of the
     // guard's text.
     for (label, from, to, _) in JEST_GUARD_MUTANTS {
@@ -3212,7 +3460,11 @@ fn p2_single_run(run: &BuildRun) -> String {
 /// top-level names only by `Crash` (R10), and the guard that hands a
 /// crashed file back behind an `exit` handler that rewrites the exit code
 /// (STOP 2 of #349) or behind a `reallyExit` replaced while a case runs
-/// (review run 1 of #389) by `Crash`; a single command in band and a preload
+/// (review run 1 of #389) or from a file's load to its first `beforeAll`
+/// (#397) by `Crash`, and jest in band, with the guard short of rule (2),
+/// started by a parent that exits 2 when jest left no report or behind a
+/// process proxy with a `send` (#397) by `Crash` too, as R3 takes no run
+/// without the file's own failure; a single command in band and a preload
 /// that disarms the guard are refused by J5 first.
 /// It prints the counted cases' names as jest-junit reported them in the
 /// sound row's first counted run, and every row's P3 runs and time, those
