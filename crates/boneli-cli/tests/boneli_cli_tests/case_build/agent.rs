@@ -10,7 +10,7 @@ use boneli_app::{
     Agent, CaseView, ControlAnswers, FixRequest, JobFailure, ReproductionRequest, RootCauseReport,
     RootCauseRequest, TriageReport, TriageRequest, Written,
 };
-use boneli_cli::rigs::{RigAgents, control_script};
+use boneli_cli::rigs::{RigAgent, RigAgents, control_script};
 use boneli_domain::CommitSha;
 use boneli_memory::{AgentRequest, AgentScript, MemoryAgent, Response};
 
@@ -23,19 +23,26 @@ pub(super) struct AgentRun {
     pub(super) case: String,
     pub(super) wrote: Wrote,
     agent: MemoryAgent,
+    /// What the agent reports it ran under: the measured agent's model,
+    /// none for a control or no agent.
+    models: Vec<String>,
 }
 
 /// The agents of a round, each kept for the checks: a control's answers,
-/// or `measured`'s script, or none.
+/// or `measured`'s script, or none. A measured agent reports `model` as
+/// the model its jobs ran under (ADR-115, D6), as a Claude Code agent
+/// reports its jobs' `modelUsage` keys.
 pub(super) struct Scripted<'m> {
     measured: Option<&'m Measured<'m>>,
+    model: &'m str,
     runs: RefCell<Vec<Rc<AgentRun>>>,
 }
 
 impl<'m> Scripted<'m> {
-    pub(super) fn new(measured: Option<&'m Measured<'m>>) -> Scripted<'m> {
+    pub(super) fn new(measured: Option<&'m Measured<'m>>, model: &'m str) -> Scripted<'m> {
         Scripted {
             measured,
+            model,
             runs: RefCell::new(Vec::new()),
         }
     }
@@ -52,16 +59,17 @@ impl RigAgents for Scripted<'_> {
         view: &CaseView,
         base: &CommitSha,
         control: Option<ControlAnswers>,
-    ) -> Box<dyn Agent + '_> {
-        let script = match (control, self.measured) {
-            (Some(answers), _) => control_script(&answers),
-            (None, Some(measured)) => measured(view, base),
-            (None, None) => AgentScript::default(),
+    ) -> Box<dyn RigAgent + '_> {
+        let (script, models) = match (control, self.measured) {
+            (Some(answers), _) => (control_script(&answers), Vec::new()),
+            (None, Some(measured)) => (measured(view, base), vec![self.model.to_owned()]),
+            (None, None) => (AgentScript::default(), Vec::new()),
         };
         let run = Rc::new(AgentRun {
             case: view.visible().id().as_str().to_owned(),
             wrote: Wrote::of(&script),
             agent: MemoryAgent::new(script),
+            models,
         });
         self.runs.borrow_mut().push(Rc::clone(&run));
         Box::new(Shared(run))
@@ -69,6 +77,12 @@ impl RigAgents for Scripted<'_> {
 }
 
 struct Shared(Rc<AgentRun>);
+
+impl RigAgent for Shared {
+    fn reported_models(&self) -> Vec<String> {
+        self.0.models.clone()
+    }
+}
 
 impl Agent for Shared {
     fn triage(&self, request: &TriageRequest) -> Result<TriageReport, JobFailure> {

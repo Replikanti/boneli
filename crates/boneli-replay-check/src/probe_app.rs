@@ -136,7 +136,7 @@ pub struct Played {
 
 /// Plays `scenario`.
 pub fn play(scenario: &ProbeScenario) -> Played {
-    let agent = MemoryContaminationAgent::new(scenario.answers.clone());
+    let agent = MemoryContaminationAgent::new(&scenario.run.model, scenario.answers.clone());
     let result = ProbeCases {
         cases: &scenario.cases,
         agent: &agent,
@@ -259,7 +259,8 @@ pub fn every_probe_cases_error() -> Vec<ProbeCasesError> {
     let mut next = Some(ProbeCasesError::Model("blank"));
     while let Some(error) = next {
         next = match &error {
-            ProbeCasesError::Model(_) => Some(ProbeCasesError::ZeroJobCap),
+            ProbeCasesError::Model(_) => Some(ProbeCasesError::AgentModel),
+            ProbeCasesError::AgentModel => Some(ProbeCasesError::ZeroJobCap),
             ProbeCasesError::ZeroJobCap => Some(ProbeCasesError::JobCapOverSetCap),
             ProbeCasesError::JobCapOverSetCap => {
                 Some(ProbeCasesError::UnknownId(case_id("case-0099")))

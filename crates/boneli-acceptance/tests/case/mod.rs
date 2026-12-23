@@ -4,3 +4,4 @@
 //! `case_build::builds_the_synthetic_set` (ADR-119).
 
 mod files;
+mod probe;

@@ -187,6 +187,17 @@ fn read_text(dir: &Path, name: &'static str) -> Result<String, PlaybookDirError>
 /// [`MAX_TASK_BYTES`] and UTF-8, taken whole (nothing trimmed), and the
 /// result under `check_playbook`.
 pub fn read_playbook_dir(dir: &Path) -> Result<Playbook, PlaybookDirError> {
+    read_playbook_dir_for(dir, JobKind::Environment, PLAYBOOK_ID)
+}
+
+/// [`read_playbook_dir`] for the playbook of job `kind`, with the id
+/// `id`: the contamination probe's (`bench::probe`, ADR-115) reads its
+/// own the same way.
+pub fn read_playbook_dir_for(
+    dir: &Path,
+    kind: JobKind,
+    id: &str,
+) -> Result<Playbook, PlaybookDirError> {
     if !dir.is_absolute() {
         return Err(PlaybookDirError::NotAbsolute);
     }
@@ -196,12 +207,12 @@ pub fn read_playbook_dir(dir: &Path) -> Result<Playbook, PlaybookDirError> {
     let system = read_text(dir, PLAYBOOK_FILES[0])?;
     let task = read_text(dir, PLAYBOOK_FILES[1])?;
     let playbook = Playbook {
-        id: PLAYBOOK_ID.to_owned(),
+        id: id.to_owned(),
         version: playbook_version(&system, &task),
         system,
         task,
     };
-    check_playbook(JobKind::Environment, &playbook).map_err(PlaybookDirError::Rules)?;
+    check_playbook(kind, &playbook).map_err(PlaybookDirError::Rules)?;
     Ok(playbook)
 }
 

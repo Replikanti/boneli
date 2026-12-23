@@ -15,6 +15,11 @@
 //!   block and its record go to `BONELI_BENCH_OUT`.
 //! - `bench::aggregate` (`#[ignore]`, no host): the public aggregate of
 //!   the records under the list.
+//! - `bench::probe_cases` (`#[ignore]`, the model): the by-hand
+//!   contamination probe of an operator's case set (#360, ADR-115 D4),
+//!   and `bench::probe_live` (`#[ignore]`, the model), one probe of a
+//!   synthetic case with a neutral placeholder playbook; their rules'
+//!   tests are `probe_inputs`, which run in every `cargo test`.
 //!
 //! The run file and the list are the operator's private inputs; no
 //! repository of a drawn row is named in this repository. The harness
@@ -23,6 +28,8 @@
 //! in every `cargo test` (`edge`).
 
 mod edge;
+mod probe;
+mod probe_inputs;
 mod screen;
 mod screen_edge;
 
@@ -178,6 +185,28 @@ pub fn settle(
         print,
         failure,
     })
+}
+
+/// The by-hand contamination probe (ADR-115, D4): every built case of
+/// `BONELI_BENCH_CASES`, or the one `BONELI_BENCH_CASE` names, on the
+/// real API under the exact model `BONELI_BENCH_PROBE_MODEL`, within the
+/// job and set caps, with the operator's playbook. It prints one line per
+/// case from numbers and enums only; the private report in the work
+/// directory maps each case's number to its id, its guessed paths and its
+/// transcript. `docs/cases.md`, "Probing a case set by hand".
+#[test]
+#[ignore = "private inputs: probes the operator's case set; network: calls the Anthropic API with the operator's subscription token and pulls node:22; host: user namespaces, cgroup v2 delegation; needs BONELI_BENCH_CASES, BONELI_BENCH_WORK, BONELI_BENCH_PROBE_MODEL, BONELI_BENCH_PROBE_JOB_MICRO_USD, BONELI_BENCH_PROBE_SET_MICRO_USD, BONELI_BENCH_PROBE_PLAYBOOK_DIR, BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE, BONELI_CLAUDE_CODE_BINARY, BONELI_EGRESS_BINARY and BONELI_SHIM_BINARY"]
+fn probe_cases() {
+    probe::probe_cases();
+}
+
+/// The live probe (ADR-115): one synthetic case in a scratch root, the
+/// neutral placeholder playbook, `BONELI_LIVE_PROBE_MODEL`, at most
+/// 100,000 micro-USD. Run by hand, never in a workflow.
+#[test]
+#[ignore = "network: calls the Anthropic API with the operator's subscription token and pulls node:22; host: user namespaces, cgroup v2 delegation; needs BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE, BONELI_LIVE_PROBE_MODEL, BONELI_CLAUDE_CODE_BINARY, BONELI_EGRESS_BINARY and BONELI_SHIM_BINARY"]
+fn probe_live() {
+    probe::probe_live();
 }
 
 /// The variable that names the screen's private directory (ADR-078 D10).

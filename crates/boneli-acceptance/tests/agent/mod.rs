@@ -44,6 +44,8 @@ mod fake_api;
 mod real;
 mod replica_pod;
 
+pub(crate) use real::{ProbeSeen, probe_job, probe_rig};
+
 /// The fake `claude`. Every mode prints the init line and the path it
 /// runs from first; `exit 3` with no result is the default, which the
 /// contract suite's sample ticket gets.
@@ -360,7 +362,7 @@ fn next() -> u64 {
 
 /// One agent test's world: the sandbox with the shim, the fake sealed as
 /// the binary layer, the repository and the broker.
-struct Rig {
+pub(crate) struct Rig {
     sandbox: LinuxSandbox,
     git: FixtureGit,
     evidence: MapEvidence,

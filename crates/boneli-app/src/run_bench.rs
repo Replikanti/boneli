@@ -30,6 +30,9 @@
 //!    ticket key is the case's position in the round ([`neutral_key`]).
 //! 7. scores the run from its stored run log ([`EventStore::load`]), so
 //!    nothing is scored that the store does not hold, then closes the rig.
+//!    In a measured round, a rig whose agent reported model ids in its
+//!    usage that do not include the round's model ends the round
+//!    ([`RunBenchError::UnreportedModel`], ADR-115 D5).
 //!
 //! A round's only publishable text is its aggregate's render
 //! ([`RoundAggregate::render`]). [`RoundReport`] also lists each case's id
@@ -331,6 +334,12 @@ pub enum RunBenchError {
         /// The error.
         error: DebugTicketError,
     },
+    /// A measured round's model is not among the model ids the rig's
+    /// agent reported in its usage for the case's run
+    /// ([`CaseRig::reported_models`]): the round is labelled with an alias
+    /// or another model, so it would match no probe record of the model
+    /// that ran (ADR-115, D5). The operator's: the round names the model.
+    UnreportedModel(CaseId),
 }
 
 impl RunBenchError {
@@ -347,6 +356,7 @@ impl RunBenchError {
             | RunBenchError::Truth { .. }
             | RunBenchError::NotBuilt(_) => Side::Author,
             RunBenchError::Git { .. } | RunBenchError::Run { .. } => Side::Host,
+            RunBenchError::UnreportedModel(_) => Side::Operator,
         }
     }
 }
@@ -380,6 +390,12 @@ impl fmt::Display for RunBenchError {
             RunBenchError::Run { case, error } => {
                 write!(f, "case {}: the run failed: {error}", case.as_str())
             }
+            RunBenchError::UnreportedModel(case) => write!(
+                f,
+                "case {}: the agent's usage does not name the round's model; a measured round \
+                 names the exact model id its agent runs under, never an alias (ADR-115, D5)",
+                case.as_str()
+            ),
         }
     }
 }
@@ -814,8 +830,20 @@ impl RunBench<'_> {
             }
         };
         let scored = self.run_and_score(&*rig, round, position, case, built, prepared);
+        let models = rig.reported_models();
         rig.close();
-        scored
+        let scored = scored?;
+        // ADR-115 D5: the records name the exact id a probe ran under, so a
+        // measured round's model must be the one its agent reports. An
+        // agent that reports none (a control, a scripted agent) has no id
+        // to hold the round to.
+        if round.agent == RoundAgent::Measured
+            && !models.is_empty()
+            && !models.contains(&round.model)
+        {
+            return Err(RunBenchError::UnreportedModel(case.visible.id().clone()));
+        }
+        Ok(scored)
     }
 
     fn run_and_score(

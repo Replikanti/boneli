@@ -13,14 +13,16 @@ use crate::{Response, lock, next};
 /// fails with `no scripted response for guess_paths`.
 #[derive(Debug, Default)]
 pub struct MemoryContaminationAgent {
+    model: String,
     responses: Mutex<VecDeque<Response<GuessReport>>>,
     requests: Mutex<Vec<GuessRequest>>,
 }
 
 impl MemoryContaminationAgent {
-    /// An agent that answers with `responses`, in order.
-    pub fn new(responses: Vec<Response<GuessReport>>) -> MemoryContaminationAgent {
+    /// An agent of `model` that answers with `responses`, in order.
+    pub fn new(model: &str, responses: Vec<Response<GuessReport>>) -> MemoryContaminationAgent {
         MemoryContaminationAgent {
+            model: model.to_owned(),
             responses: Mutex::new(responses.into()),
             requests: Mutex::new(Vec::new()),
         }
@@ -33,6 +35,10 @@ impl MemoryContaminationAgent {
 }
 
 impl ContaminationAgent for MemoryContaminationAgent {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
     fn guess_paths(&self, request: &GuessRequest) -> Result<GuessReport, JobFailure> {
         lock(&self.requests).push(request.clone());
         next(&self.responses, "guess_paths")

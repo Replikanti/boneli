@@ -1158,7 +1158,10 @@ retry bound. The fix job's first probe also tries to attach to claude
 legs, which read Yama scope 1; a host at scope 0 under the override
 records the positive control instead (`fix.ptrace.arm`). Setup, the token file and what each line means:
 `docs/agent-claude-code.md`. The command names the test exactly: the
-target also holds the env builder's live run below, which costs more.
+target also holds the env builder's live run below, which costs more,
+and the contamination probe's `bench::probe_live` (ADR-115, "The
+benchmark cases (#16)" below), which runs the guess job on the real API
+with the same token and binaries plus `BONELI_LIVE_PROBE_MODEL`.
 
 ```sh
 cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl
@@ -1334,6 +1337,25 @@ on a full tmpfs) and the case repository rule on a bind mount of the
 git directory and of its `refs` and `packed-refs` (ADR-113);
 `oci-acceptance` runs both. Flags, case repositories, repeat runs and
 exit codes: `docs/cases.md`, "Building a case set".
+`bench::probe_cases` (the Claude Code target, `tests/bench/probe.rs`)
+runs the contamination probe (ADR-115) over an operator's built case set
+by hand: `ProbeCases` with `ClaudeCodeGuesser` on the pinned claude in `node:22` pods, through
+the static shim and the real `boneli-egress` allowing
+`api.anthropic.com:443` only, on the real API with the operator's
+token and playbook (`BONELI_BENCH_PROBE_PLAYBOOK_DIR`), under the exact
+model `BONELI_BENCH_PROBE_MODEL` and the caps
+`BONELI_BENCH_PROBE_JOB_MICRO_USD` and `BONELI_BENCH_PROBE_SET_MICRO_USD`;
+it prints one line per case from enums and numbers only and writes the
+private report `probe-<n>.txt` into the work directory.
+`bench::probe_live` probes one synthetic case with a neutral placeholder
+playbook under `BONELI_LIVE_PROBE_MODEL` and caps of 100,000 µUSD and is
+the run ADR-115 was accepted on. Both are `#[ignore]`d, in no workflow
+and cost money; their rules (`bench::probe_inputs::`) run in every
+`cargo test`, and the sandbox target's `case::probe::probe_on_the_fake_api`
+runs the job on the fake Messages API over three cases (a hit, a miss,
+a refused guess), an alias run and a measured round in
+`oci-acceptance`. Variables and commands: `docs/cases.md`, "Probing a
+case set by hand".
 
 ### Interop and live test (boneli-https)
 
