@@ -1020,7 +1020,8 @@ changelog_check_rejects_incomplete_release() {
   # A section with nothing in it.
   bad_release '/^## \[0\.2\.0\]/,/^## \[0\.1\.0\]/{
 /^## /!d
-}' "the section [0.2.0] is empty" || return 1
+}' "the section [0.2.0] gives no release notes" || return 1
+  has "$err" "no non-empty '## [0.2.0]' section" || return 1
   # An entry file left over.
   again
   entry 9-left.added.md '- Left.\n'
@@ -1131,7 +1132,8 @@ changelog_release_without_entries() {
   diff "$tmp/want" "$out" || return 1
   # Nothing under [Unreleased] either, now that it was cut.
   set_version 0.3.0
-  refuses "nothing to release" 0.3.0 2026-02-02
+  refuses "no release notes for 0.3.0" 0.3.0 2026-02-02 || return 1
+  has "$err" "no non-empty '## [0.3.0]' section"
 }
 
 # The release must refuse with $1 and leave the tree as it is.
@@ -1244,6 +1246,29 @@ changelog_release_keeps_an_overlong_section() {
   cmp "$tmp/want" "$out"
 }
 
+# When not even the link text fits, the cut and the check of the release PR
+# name the limit; neither calls the section empty.
+changelog_names_the_limit() {
+  long_entry="- $(printf '%0200d' 0)\n"
+  mkcl
+  c checkout -q -b pr
+  entry 5-long.added.md "$long_entry"
+  set_version 0.2.0
+  cut_release 0.2.0 || return 1
+  lower_limit "$cl/tools/release-notes.sh" || return 1
+  save lowered
+  fails "the section [0.2.0] gives no release notes" || return 1
+  has "$err" "limit is 50" || return 1
+  hasnt "$err" "non-empty" || return 1
+  mkcl
+  entry 5-long.added.md "$long_entry"
+  lower_limit "$cl/tools/release-notes.sh" || return 1
+  set_version 0.2.0
+  refuses "no release notes for 0.2.0" 0.2.0 2026-02-01 || return 1
+  has "$err" "limit is 50" || return 1
+  hasnt "$err" "non-empty"
+}
+
 # Checks how the `check` job of workflow $1 runs the changelog check: two
 # commits of history, the step with exactly this text directly below the
 # architecture gate, no call of the script above the gate (ADR-015, D2), and
@@ -1349,6 +1374,7 @@ check changelog_release_without_entries
 check changelog_release_refuses_and_changes_nothing
 check release_check_rejects_leftover_entries
 check changelog_release_keeps_an_overlong_section
+check changelog_names_the_limit
 check changelog_check_is_wired
 
 # --- third-party-notices.sh --------------------------------------------------

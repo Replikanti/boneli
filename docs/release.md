@@ -91,7 +91,7 @@ The limit counts Unicode characters, not bytes; a line feed is one, the
 last one included. GitHub's documentation does not mention it. The number
 is the API's own answer (2026-12-23, the measurement is in ADR-123). To ask
 again without creating anything, send a body that is too long together with
-a tag name GitHub refuses as well (more than 256 characters):
+a tag name GitHub refuses as well (5,000 characters here):
 
 ```sh
 head -c 125001 /dev/zero | tr '\0' a > body.txt
