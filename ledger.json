@@ -1107,11 +1107,11 @@
    "title": "Patch policy: disabled-test detection for Python and in-source .vue/.svelte tests",
    "epic": null,
    "order": 42,
-   "state": "ready",
-   "owner": null,
+   "state": "claimed",
+   "owner": "b7b04507",
    "pr": null,
-   "note": "released",
-   "updated_at": "2026-12-23T11:09:33+00:00",
+   "note": "",
+   "updated_at": "2026-12-23T11:09:47+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -1123,10 +1123,10 @@
     "debugger"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -4580,14 +4580,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T22:53:47+00:00",
-   "issue": 418,
-   "from": "claimed",
-   "to": "implementing",
-   "by": "3199736c",
-   "note": "plan updated in place (ADR-120); local heavy runs wait for #15's 'bench done'"
-  },
-  {
    "at": "2026-12-22T23:42:25+00:00",
    "issue": 418,
    "from": "implementing",
@@ -4978,6 +4970,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-23T11:09:47+00:00",
+   "issue": 69,
+   "from": "ready",
+   "to": "claimed",
+   "by": "b7b04507",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -5011,7 +5011,7 @@
   445
  ],
  "xopen": [],
- "updated_at": "2026-12-23T11:09:33+00:00",
+ "updated_at": "2026-12-23T11:09:47+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
