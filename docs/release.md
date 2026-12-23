@@ -63,8 +63,9 @@ Text that stood under `## [Unreleased]` when entry files came in (#439)
 stays there until the next release PR. The revert of a PR merged before
 that also takes its text out of `CHANGELOG.md`, which the check refuses:
 put the file back with `git checkout origin/main -- CHANGELOG.md` and write
-an entry that names the text the revert voids. The release PR takes both
-out after the cut.
+an entry that names the text the revert voids. As long as no release
+holds that text, the release PR takes both out after the cut. Once one
+does, the entry stays, because it tells users that the change is gone.
 
 ## Recipe
 
@@ -89,13 +90,16 @@ out after the cut.
      the text of a removed one stays in the section unnoticed. Before the
      branch is updated, `git log HEAD..origin/main -- changelog.d` (after
      `git fetch origin`) lists the commits that touched entries. To cut
-     again (edits of the wording are lost):
+     again (edits of the wording are lost), resolve any conflict outside
+     `CHANGELOG.md` and `changelog.d/` before the third command; the last one
+     commits every file as it stands:
 
      ```sh
      git fetch origin
-     git merge origin/main   # a changed entry conflicts here; go on
+     git merge origin/main   # a conflict in the changelog files needs no resolving
      git restore --source=origin/main --staged --worktree -- ':(top,icase)changelog*'
      tools/changelog.sh release X.Y.Z YYYY-MM-DD
+     cargo check --workspace   # the lockfile, as above
      git commit -a -m "Cut X.Y.Z again"
      ```
 
