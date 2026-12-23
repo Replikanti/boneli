@@ -247,7 +247,8 @@ other jobs do not set them. The guesser's `model()` is that id, and
 `ProbeCases` refuses a run whose model is another. The paths go to the
 domain's rule as given, which judges a hit, a miss or a refusal, and
 counts a list in one entry toward the cap of 5 only when no entry names
-a truth path; the report names the job's transcript.
+a truth path or opens with one (ADR-126); the report names the job's
+transcript.
 `docs/cases.md`, "Probing a case set by hand", has the by-hand and the
 live probe.
 

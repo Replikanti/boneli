@@ -232,14 +232,16 @@ paths of at most 4,095 bytes under the citation path rule; `hit` is
 whether one of them names a truth path, as written, in a written form
 ADR-115 D2 reads (quoted, with a line reference, `./`, a diff side or
 header, a forge URL, the case's `owner/name` in front) or holding it
-with no path character next to it; a held one counts only when the
-paths name at most 5 in all, each entry counted by its runs of path
-characters that hold a `/` or a `.` (a word or a line number beside a
-path is none) and the truth path as one, and a miss with more than 5
-such runs in all is refused like a list of 6 paths. A hit keeps the paths a record can
-hold, a refused one as the truth path it names (ADR-115 D2). Records are outside the stamp: a
-probe leaves the build record and the case's calibrations as they were,
-and so does removing a record.
+with no path character next to it; a held one is a hit when it is the
+first path of its entry, whatever follows it (ADR-126), and otherwise
+only when the paths name at most 5 in all, each entry counted by its
+runs of path characters that hold a `/` or a `.` (a word or a line
+number beside a path is none) and the truth path as one. More than 5
+such runs in all, with the truth path named by no entry and first in
+none, are refused like a list of 6 paths. A hit keeps the paths a
+record can hold, a refused one as the truth path it names (ADR-115 D2).
+Records are outside the stamp: a probe leaves the build record and the
+case's calibrations as they were, and so does removing a record.
 
 A read judges every record again against the current truth: a record
 whose `hit` its paths no longer give (the truth was edited and the case
@@ -665,11 +667,12 @@ It takes `--max-turns 4` and at most 600 s. It fails, and writes no
 record, when its answer is not a list of at most 5 entries, when it
 holds the token or a playbook text, and when claude's usage report
 does not name the exact model the run names and no other: an alias
-such as `haiku` fails every job. An answer that names a truth path is
-a hit; one that names none and lists more than 5 paths in all (counted
-by their runs of path characters that hold a `/` or a `.`, so
-`a.js, b.js` in one entry counts two and `lib/sum.js (sum)` one) is a
-refused guess, which writes no record either (ADR-115, D2).
+such as `haiku` fails every job. An answer that names a truth path, or
+has an entry that opens with one, is a hit; any other that lists more
+than 5 paths in all (counted by their runs of path characters that hold
+a `/` or a `.`, so `a.js, b.js` in one entry counts two and
+`lib/sum.js (sum)` one) is a refused guess, which writes no record
+either (ADR-115, D2; ADR-126).
 
 ### Probe inputs
 
