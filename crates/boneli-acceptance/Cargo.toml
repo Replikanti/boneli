@@ -80,6 +80,11 @@ boneli-private-dir.workspace = true
 # The benchmark's case set adapter on disk, on mounts of a namespace of
 # its own (#16 part 6, ADR-100 D5). An adapter, no new external edge.
 boneli-cases-toml.workspace = true
+# The contamination probe's tests (#360 part 2, ADR-115 D6): the
+# in-memory event store, evidence, git, ids and clock of the measured
+# round over the probe's records, and the scripted contamination agent of
+# the by-hand probe's input rules. An adapter, no new external edge.
+boneli-memory.workspace = true
 
 # The pod test is `boneli_acceptance_sandbox` so that the host-setup
 # AppArmor glob (CLAUDE.md) can name its binary without matching every
