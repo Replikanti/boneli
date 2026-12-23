@@ -3860,8 +3860,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 444,
-   "note": "PR 3 #444: fix round 1 running (review 1 of 3: 2 medium, 5 low; QA: 1 blocker), then dry run and one approved live round",
-   "updated_at": "2026-12-23T13:24:13+00:00",
+   "note": "PR 3 #444: fix round 1 done (2 h 37 min), review run 2 of 3 and QA recheck running; then dry run and one approved live round",
+   "updated_at": "2026-12-23T16:01:46+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4633,14 +4633,6 @@
  "log": [
   {
    "at": "2026-12-23T03:31:17+00:00",
-   "issue": 436,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-23T03:31:17+00:00",
    "issue": 438,
    "from": "ready",
    "to": "blocked",
@@ -5030,6 +5022,14 @@
    "to": "done",
    "by": "e0ff4e5e",
    "note": null
+  },
+  {
+   "at": "2026-12-23T16:01:46+00:00",
+   "issue": 359,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "43009c1c",
+   "note": "PR 3 #444: fix round 1 done (2 h 37 min), review run 2 of 3 and QA recheck running; then dry run and one approved live round"
   }
  ],
  "open": [
@@ -5062,7 +5062,7 @@
   449
  ],
  "xopen": [],
- "updated_at": "2026-12-23T15:56:09+00:00",
+ "updated_at": "2026-12-23T16:01:46+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
