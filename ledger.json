@@ -4508,7 +4508,7 @@
    "title": "fix(release): keep the GitHub Release body under its size limit before the first tag",
    "epic": null,
    "order": 178,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "e0ff4e5e",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4517,7 +4517,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-23T10:54:47+00:00",
+   "updated_at": "2026-12-23T11:00:35+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -4579,14 +4579,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T22:31:53+00:00",
-   "issue": 418,
-   "from": "claimed",
-   "to": "stopped",
-   "by": "3199736c",
-   "note": "RESCOPE: approved plan predates #431, which moved the rule to crates/boneli-git-cli/src/case_repository.rs; plan needs an update, size medium, reviewer required"
-  },
   {
    "at": "2026-12-22T22:44:58+00:00",
    "issue": 321,
@@ -4978,6 +4970,14 @@
    "to": "plan-review",
    "by": "e0ff4e5e",
    "note": null
+  },
+  {
+   "at": "2026-12-23T11:00:35+00:00",
+   "issue": 441,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "e0ff4e5e",
+   "note": null
   }
  ],
  "open": [
@@ -5012,7 +5012,7 @@
   445
  ],
  "xopen": [],
- "updated_at": "2026-12-23T10:57:41+00:00",
+ "updated_at": "2026-12-23T11:00:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
