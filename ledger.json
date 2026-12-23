@@ -4508,7 +4508,7 @@
    "title": "fix(release): keep the GitHub Release body under its size limit before the first tag",
    "epic": null,
    "order": 178,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "e0ff4e5e",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4517,7 +4517,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-23T10:47:33+00:00",
+   "updated_at": "2026-12-23T10:54:47+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -4579,14 +4579,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T22:30:27+00:00",
-   "issue": 418,
-   "from": "ready",
-   "to": "claimed",
-   "by": "3199736c",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-22T22:31:53+00:00",
    "issue": 418,
@@ -4978,6 +4970,14 @@
    "to": "pr-review",
    "by": "0080c58f",
    "note": "PR D #446 (results + ADR-078 accepted)"
+  },
+  {
+   "at": "2026-12-23T10:54:47+00:00",
+   "issue": 441,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "e0ff4e5e",
+   "note": null
   }
  ],
  "open": [
@@ -5012,7 +5012,7 @@
   445
  ],
  "xopen": [],
- "updated_at": "2026-12-23T10:54:29+00:00",
+ "updated_at": "2026-12-23T10:54:47+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
