@@ -3860,8 +3860,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 432,
-   "note": "PR 1 of 3 merged (#431); PR 2 case build in work",
-   "updated_at": "2026-12-23T02:42:15+00:00",
+   "note": "PR 2 of 3: fix round after review run 1 of 3; then PR 3 (bench) and the live round",
+   "updated_at": "2026-12-23T02:54:20+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4408,14 +4408,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T14:34:33+00:00",
-   "issue": 427,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-12-22T15:03:54+00:00",
    "issue": 359,
    "from": "plan-review",
@@ -4806,6 +4798,14 @@
    "to": "pr-review",
    "by": "43009c1c",
    "note": null
+  },
+  {
+   "at": "2026-12-23T02:54:20+00:00",
+   "issue": 359,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "43009c1c",
+   "note": "PR 2 of 3: fix round after review run 1 of 3; then PR 3 (bench) and the live round"
   }
  ],
  "open": [
@@ -4835,7 +4835,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-23T02:42:15+00:00",
+ "updated_at": "2026-12-23T02:54:20+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
