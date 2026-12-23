@@ -32,13 +32,16 @@ pub(super) struct Part {
 }
 
 /// The area of a file: its folder below `test/integration`, and for
-/// `graphql` and `metadata` the folder or the file below their `suites`.
+/// `graphql` and `metadata` the folder below their `suites`. The files that
+/// lie loose there are one area together, which is how ADR-125 D1 counts.
 pub(super) fn area(file: &str) -> Option<String> {
     let (_, below) = file.split_once("/test/integration/")?;
     let mut parts = below.split('/');
     let first = parts.next()?;
     match (first, parts.next(), parts.next()) {
-        ("graphql" | "metadata", Some("suites"), Some(third)) => Some(format!("{first}/{third}")),
+        ("graphql" | "metadata", Some("suites"), Some(third)) if parts.next().is_some() => {
+            Some(format!("{first}/{third}"))
+        }
         _ => Some(first.to_owned()),
     }
 }
@@ -168,7 +171,8 @@ mod tests {
         for (name, want) in [
             ("upgrade/suites/a", "upgrade"),
             ("graphql/suites/auth/b/c", "graphql/auth"),
-            ("metadata/suites/d", "metadata/d.integration-spec.ts"),
+            ("graphql/suites/auth/b", "graphql/auth"),
+            ("metadata/suites/d", "metadata"),
             ("graphql/other/e", "graphql"),
         ] {
             assert_eq!(area(&file(name)).as_deref(), Some(want));
