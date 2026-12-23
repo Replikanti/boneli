@@ -4532,7 +4532,7 @@
    "title": "Contamination probe: path-count gaps left by the #435 review",
    "epic": null,
    "order": 179,
-   "state": "ready",
+   "state": "blocked",
    "owner": null,
    "user": null,
    "machine": null,
@@ -4541,24 +4541,18 @@
    "parked": null,
    "pr": null,
    "note": "waits for #360 (PR #435)",
-   "updated_at": "2026-12-23T06:47:03+00:00",
+   "updated_at": "2026-12-23T06:47:11+00:00",
    "priority": "P?",
    "size": "small",
-   "deps": [],
+   "deps": [
+    360
+   ],
    "xdeps": [],
    "areas": [],
    "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T16:48:58+00:00",
-   "issue": 397,
-   "from": "stopped",
-   "to": "claimed",
-   "by": "95ee4b75",
-   "note": "operator 2026-12-22: one issue, several PRs; planning"
-  },
   {
    "at": "2026-12-22T16:49:15+00:00",
    "issue": 292,
@@ -4950,6 +4944,14 @@
    "to": "ready",
    "by": "5655387f",
    "note": "waits for #360 (PR #435)"
+  },
+  {
+   "at": "2026-12-23T06:47:11+00:00",
+   "issue": 442,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4984,7 +4986,7 @@
   442
  ],
  "xopen": [],
- "updated_at": "2026-12-23T06:47:03+00:00",
+ "updated_at": "2026-12-23T06:47:11+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
