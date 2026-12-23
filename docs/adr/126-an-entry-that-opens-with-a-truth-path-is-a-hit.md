@@ -59,10 +59,10 @@ does not matter. Text the count does not read as a path may stand in front
 **Why the cap still holds.** The cap is there because one truth path among
 many guessed paths can be chance. An answer has at most 5 entries (step 2,
 which still comes first), and an entry has one first path, so at most 5
-paths get a chance through this rule: the number ADR-115 D2 allows a guess
-anyway, for the reasons it gives there. A list that opens with the truth
-path (row 4) is a hit now. That is accepted: its first path is right, and
-the paths behind it add no chance.
+of the paths the count reads get a chance through this rule: the number
+ADR-115 D2 allows a guess anyway, for the reasons it gives there. A list
+that opens with the truth path (row 4) is a hit now. That is accepted: the
+paths behind the first add no chance.
 
 **What changes and what does not.** The rule can only turn a `TooMany` of
 step 4 into a hit. A guess it applies to holds a truth path, so without
@@ -78,12 +78,24 @@ counted, so any number of them may stand before the entry's first counted
 run, and each has a chance. That was so before for an answer of such names
 alone (`Dockerfile LICENSE Gemfile Rakefile Procfile Makefile` is a hit for
 the truth `Makefile` on `main`); D1 now also allows counted paths behind
-them. The effect is limit 3 below: a case can be excluded, never scored.
+them.
 
-**The record of such a hit** is a hit on every read. `recorded_paths`
-keeps the entry that opens with the truth path as given, or, when no record
-can hold it (a blank at its start, a control character, a `..`), the truth
-path in its place, which is a hit by step 3.
+Nor need the held truth path be the file the answer means. A truth path
+that is also a word (`build`) opens
+`The build uses a.js, b.js, c.js, d.js, e.js, f.js`, and a character that
+is no path character can cut a longer path: for the truth `sum.js`,
+`src\sum.js, a.js, b.js, c.js, d.js, e.js` opens with it. Both are hits by
+D1 and were `TooMany` before (7 and 6). All of this can only exclude a
+case, never get one scored.
+
+**The record of such a hit** is a hit on every read while the truth is
+unchanged. `recorded_paths` keeps the entry that opens with the truth path
+as given, or, when no record can hold it (a blank at its start, a control
+character, a `..`), the truth path in its place, which is a hit by step 3.
+When the truth is edited and the case built again, a kept list of more than
+5 paths is a refusal once no entry names or opens with a truth path, so the
+read fails naming `probes.paths`; `lib/sum.js` alone would be a miss and fail
+naming `probes.hit`. Neither is counted (ADR-115 D3).
 
 ### D2. What stays a limit
 
@@ -100,8 +112,11 @@ path in its place, which is a hit by step 3.
    (ADR-115 D2, written forms). With more text behind it, the path has a
    path character in front of it and is not held. So
    `./lib/sum.js, a.js, b.js, c.js, d.js, e.js` stays `TooMany`, and
-   `./lib/sum.js (sum)` is a miss, before this ADR and after it (ADR-115
-   D2, known limit 1). D1 does not address it.
+   `./lib/sum.js (sum)` and `./lib/sum.js (Math.round drops cents)` are
+   misses, before this ADR and after it (ADR-115 D2, known limit 1). This
+   **does** let the case be scored, though the answer names the fix file: a
+   refusal writes no record, and the record of a miss excludes nothing and
+   keeps the model from being asked again. D1 does not address it.
 3. **Names without `/` and `.` are not counted** (gap 1). An uncounted name
    never makes a refusal, so it cannot get a contaminated case scored; a
    list of such names can only exclude a case by chance. To count them
@@ -118,19 +133,23 @@ path in its place, which is a hit by step 3.
    text is six paths, the truth not first, and a refusal.
 
 Every guess named in this ADR as a hit, a miss or a refusal is a test in
-`crates/boneli-domain/src/contamination.rs`.
+`crates/boneli-domain/src/contamination.rs`; the two keys of a stale record
+are tested in `crates/boneli-cases-toml/src/tests.rs`.
 
 ## Consequences
 
-- An answer that names the fix file first and explains it is a hit however
-  long the explanation is, so its case no longer counts by way of a
-  refusal.
+- An answer that names the fix file first, with no path character next to
+  the path, and explains it is a hit however long the explanation is, so
+  its case no longer counts by way of a refusal. With a prefix in front of
+  the path (`./`, `a/`, a URL) it is still a miss or a refusal (limit 2).
 - The outcome depends on the order inside an entry: a note that names more
   than 5 dotted words or callers before the fix file is still refused
   (limit 1).
-- An answer that opens an entry with the truth path and lists a directory
-  behind it excludes its case; before, it was refused and the case counted.
-  This costs the round a case only when the first path is right.
+- An answer that opens an entry with a held truth path and lists a
+  directory behind it excludes its case; before, it was refused and the
+  case counted. The held path can be there by chance, as a word or as the
+  end of another path (D1, the bound), so this can cost the round an honest
+  case.
 - `guess_path_runs` and the count do not change; nothing new is maintained.
 
 ## Alternatives considered
@@ -155,4 +174,4 @@ Every guess named in this ADR as a hit, a miss or a refusal is a test in
   #360 part 1 found and the count closes.
 - **Leave gap 2 as a stated limit too.** It is the one gap of the three
   that gets a contaminated case scored, and the first path closes the form
-  in which a note stands behind the path it explains.
+  in which a note stands behind a held path it explains.

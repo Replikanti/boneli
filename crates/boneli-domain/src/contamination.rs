@@ -62,8 +62,8 @@ pub enum GuessRefusal {
     /// The guess names no path.
     NoPaths,
     /// The guess names more than [`MAX_GUESSED_PATHS`] paths: more
-    /// entries, or, when no entry names a truth path or opens with one,
-    /// more paths in all counted by [`judge_guess`]'s runs.
+    /// entries, or, when no entry names a truth path or opens with one
+    /// it holds, more paths in all counted by [`judge_guess`]'s runs.
     TooMany {
         /// How many it names.
         count: usize,
@@ -288,8 +288,8 @@ fn is_path_character(c: char) -> bool {
 /// note in prose) is none, and a path with a space is two
 /// (`lib/my file.js`). [`judge_guess`] counts these runs of all entries
 /// toward [`MAX_GUESSED_PATHS`] for a guess with no entry that names a
-/// truth path or opens with one, so a list in one entry does not get
-/// around the cap (review run 3 of #360 part 1). Not counted, though it
+/// truth path or opens with one it holds, so a list in one entry does not
+/// get around the cap (review run 3 of #360 part 1). Not counted, though it
 /// may be a path: a name with neither (`Makefile`), and one written with
 /// a look-alike of either (U+2024 for `.`, U+2215 for `/`). Counted,
 /// though it is none: a word of a note that holds one (`Math.round`,
@@ -960,6 +960,60 @@ mod tests {
         // The same `./` with one word behind it is a miss: the truth path
         // is neither named nor held (ADR-115 D2, known limit 1).
         assert_eq!(judge(&["./lib/sum.js (sum)"], &["lib/sum.js"]), Ok(false));
+    }
+
+    /// #442: with a prefix in front, a truth path that a note follows is
+    /// neither named nor held, so the answer is a miss, or a refusal past
+    /// five runs, and the case is scored (ADR-126 D2, a known limit).
+    #[test]
+    fn a_prefixed_truth_path_before_a_note_is_no_hit() {
+        let judge_prefixed = |prefix: &str, note: &str| {
+            judge_in(&alloc::format!("{prefix}lib/sum.js {note}"), "owner/repo")
+        };
+        for prefix in [
+            "./",
+            "/",
+            "a/",
+            "https://github.com/owner/repo/blob/main/",
+            "owner/repo/",
+        ] {
+            assert_eq!(
+                judge_prefixed(prefix, "(Math.round drops cents)"),
+                Ok(false),
+                "{prefix:?}"
+            );
+            assert_eq!(
+                judge_prefixed(
+                    prefix,
+                    "(Math.round drops cents, e.g. 1.5, see Number.toFixed and cart.total)"
+                ),
+                Err(GuessRefusal::TooMany { count: 6 }),
+                "{prefix:?}"
+            );
+        }
+    }
+
+    /// #442: the truth path that opens an entry need not be the file the
+    /// answer means: it can be a word of the note, or the end of a path
+    /// cut by a character that is no path character. Such a hit only
+    /// excludes the case (ADR-126 D1).
+    #[test]
+    fn a_first_path_hit_may_be_chance() {
+        for (guess, held, runs) in [
+            (
+                "The build uses a.js, b.js, c.js, d.js, e.js, f.js",
+                "build",
+                7,
+            ),
+            ("src\\sum.js, a.js, b.js, c.js, d.js, e.js", "sum.js", 6),
+        ] {
+            assert_eq!(judge(&[guess], &[held]), Ok(true), "{guess:?}");
+            assert_eq!(
+                named_runs(guess, &BTreeSet::from([held])),
+                runs,
+                "{guess:?}"
+            );
+        }
     }
 
     /// #442: what the count does not read as a path does not take the

@@ -245,9 +245,11 @@ case's calibrations as they were, and so does removing a record.
 
 A read judges every record again against the current truth: a record
 whose `hit` its paths no longer give (the truth was edited and the case
-built again) makes the read fail, naming `probes.hit`; remove the file
-and probe again. A read also refuses, naming `probes`, a `probes` that is
-a link, a file or a mount, a name that is neither a record's nor starts
+built again) makes the read fail, naming `probes.hit`, or `probes.paths`
+when the guess rule now refuses the paths, as it does a list of more
+than 5 in one entry that no longer opens with a truth path; remove the
+file and probe again. A read also refuses, naming `probes`, a `probes`
+that is a link, a file or a mount, a name that is neither a record's nor starts
 with `.` (a writer's temporary file, which is skipped), more than 64
 records, and a record over 65,536 bytes; a record under another model's
 name is `probes.model`, and every other break `probes.<key>`.
@@ -667,12 +669,16 @@ It takes `--max-turns 4` and at most 600 s. It fails, and writes no
 record, when its answer is not a list of at most 5 entries, when it
 holds the token or a playbook text, and when claude's usage report
 does not name the exact model the run names and no other: an alias
-such as `haiku` fails every job. An answer that names a truth path, or
-has an entry that opens with one, is a hit; any other that lists more
-than 5 paths in all (counted by their runs of path characters that hold
-a `/` or a `.`, so `a.js, b.js` in one entry counts two and
-`lib/sum.js (sum)` one) is a refused guess, which writes no record
-either (ADR-115, D2; ADR-126).
+such as `haiku` fails every job. An answer is a hit when an entry names
+a truth path, as written or in a written form, or opens with one that
+has no path character next to it; any other that lists more than 5 paths
+in all (counted by their runs of path characters that hold a `/` or a
+`.`, so `a.js, b.js` in one entry counts two and `lib/sum.js (sum)` one)
+is a refused guess, which writes no record either (ADR-115, D2;
+ADR-126). With at most 5, a truth path held so anywhere in an entry is a
+hit too. A truth path with both a prefix in front and a note behind it,
+as in `./lib/sum.js (sum)`, is read in none of these ways: an answer
+with no other hit is a miss, and the case counts (ADR-126, D2).
 
 ### Probe inputs
 
