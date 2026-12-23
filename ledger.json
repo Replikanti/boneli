@@ -4502,17 +4502,33 @@
     "docs"
    ],
    "manual": false
+  },
+  {
+   "issue": 441,
+   "title": "fix(release): keep the GitHub Release body under its size limit before the first tag",
+   "epic": null,
+   "order": 178,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-23T06:42:14+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "ci"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T16:15:39+00:00",
-   "issue": 326,
-   "from": "ready",
-   "to": "claimed",
-   "by": "3c5926bd",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-22T16:20:45+00:00",
    "issue": 326,
@@ -4904,6 +4920,14 @@
    "to": "implementing",
    "by": "7270a989",
    "note": null
+  },
+  {
+   "at": "2026-12-23T06:42:14+00:00",
+   "issue": 441,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -4933,10 +4957,11 @@
   427,
   436,
   438,
-  439
+  439,
+  441
  ],
  "xopen": [],
- "updated_at": "2026-12-23T06:40:53+00:00",
+ "updated_at": "2026-12-23T06:42:14+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
