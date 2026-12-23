@@ -3825,7 +3825,7 @@
    "title": "Contamination probe job for benchmark cases",
    "epic": 25,
    "order": 150,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "90a0b212",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3833,8 +3833,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 420,
-   "note": "",
-   "updated_at": "2026-12-22T02:56:58+00:00",
+   "note": "PR 1 #420 merged (23140520); PR 2 next",
+   "updated_at": "2026-12-23T00:35:50+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4408,14 +4408,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T12:18:35+00:00",
-   "issue": 15,
-   "from": "implementing",
-   "to": "plan-review",
-   "by": "0080c58f",
-   "note": "v1 public rows: Cal.diy question (fail), Documenso question (pass); checkpoint: freeze v1 and draw?"
-  },
-  {
    "at": "2026-12-22T12:29:41+00:00",
    "issue": 359,
    "from": "claimed",
@@ -4806,6 +4798,14 @@
    "to": "pr-review",
    "by": "3199736c",
    "note": "review run 2: approve, two doc points A+B to fix; waiting for #15's 'bench done', then mutants, probe, cost table, QA; STOP 2: working-tree limit (files and linked folders)"
+  },
+  {
+   "at": "2026-12-23T00:35:50+00:00",
+   "issue": 360,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "90a0b212",
+   "note": "PR 1 #420 merged (23140520); PR 2 next"
   }
  ],
  "open": [
@@ -4836,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-23T00:29:40+00:00",
+ "updated_at": "2026-12-23T00:35:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
