@@ -24,7 +24,7 @@ use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 /// The number of [`PyMarker`]s.
-pub const PY_MARKERS: usize = 15;
+pub const PY_MARKERS: usize = 16;
 
 /// A name that skips a Python test or expects it to fail (ADR-124, D1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,6 +39,8 @@ pub enum PyMarker {
     Importorskip,
     /// `Skipped`, the exception behind `pytest.skip`.
     SkippedException,
+    /// `XFailed`, the exception behind `pytest.xfail`.
+    XFailedException,
     /// `skipIf` (unittest).
     SkipIf,
     /// `skipUnless` (unittest).
@@ -70,6 +72,7 @@ impl PyMarker {
         PyMarker::Xfail,
         PyMarker::Importorskip,
         PyMarker::SkippedException,
+        PyMarker::XFailedException,
         PyMarker::SkipIf,
         PyMarker::SkipUnless,
         PyMarker::SkipTestMethod,
@@ -96,6 +99,7 @@ impl PyMarker {
             PyMarker::Xfail => "py-xfail",
             PyMarker::Importorskip => "py-importorskip",
             PyMarker::SkippedException => "py-Skipped",
+            PyMarker::XFailedException => "py-XFailed",
             PyMarker::SkipIf => "py-skipIf",
             PyMarker::SkipUnless => "py-skipUnless",
             PyMarker::SkipTestMethod => "py-skipTest",
@@ -369,11 +373,12 @@ fn normalized(word: &str, sure: bool) -> Cow<'_, [u8]> {
 enum Reading {
     /// Before 3.12: one plain string, whose first unescaped quote ends it.
     Whole,
-    /// Early 3.12 (3.12.0 to 3.12.3 seen): replacement fields are code,
+    /// Early 3.12 (3.12.0 to 3.12.4): replacement fields are code,
     /// and a format spec goes on after a field nested in it, so `{{` there
-    /// opens a field and a line end returns to code.
+    /// opens a field and a line end returns to code (3.12.0 refuses the
+    /// line end).
     SpecGoesOn,
-    /// 3.12.6 and later: as above, but after a nested field `{{` is a
+    /// 3.12.5 and later: as above, but after a nested field `{{` is a
     /// literal brace again.
     SpecEnds,
 }
@@ -698,18 +703,54 @@ impl Open {
     }
 }
 
+/// What is known of a logical line that starts with the word `case`, which
+/// is also an ordinary name. Python decides by the whole line; here the
+/// token after the word does, where it can.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pattern {
+    /// No pattern, or past its end.
+    No,
+    /// Right after the word.
+    Starts,
+    /// A name or a pattern: `case (`, `case [`, `case -` and `case *`.
+    Maybe,
+    /// A pattern.
+    Yes,
+}
+
+impl Pattern {
+    /// What the token after `case` says; `word` is its text if it is a
+    /// word.
+    fn after_case(token: Token, word: &str) -> Pattern {
+        const OPERATORS: [&str; 6] = ["and", "if", "in", "is", "not", "or"];
+        match token {
+            Token::Mark { byte, .. } => match byte {
+                b'(' | b'[' | b'-' | b'*' => Pattern::Maybe,
+                // No name stands before a `{`.
+                b'{' => Pattern::Yes,
+                _ => Pattern::No,
+            },
+            Token::Word { .. } if OPERATORS.contains(&word) => Pattern::No,
+            // Another word or a string follows no name.
+            _ => Pattern::Yes,
+        }
+    }
+}
+
 /// Follows the brackets and the logical lines of the code, to tell a
 /// keyword argument of a call from every other name before a `=`.
 struct Arguments {
+    /// Whether to name only what is a marker for certain, for the base.
+    sure: bool,
     /// The open brackets, innermost last: the f-strings open around it, and
     /// whether it holds the arguments of a call.
     open: Vec<(usize, bool)>,
     /// The number of open brackets at which the parameters or bases of a
     /// `def` or `class` would open.
     header: Option<usize>,
-    /// Whether this is the pattern of a line that starts with `case`,
-    /// where `object(skip=x)` reads the attribute.
-    pattern: bool,
+    /// Whether this is the pattern of a `case`, where `object(skip=x)`
+    /// reads the attribute.
+    pattern: Pattern,
     /// Whether the token before can stand before an argument, `(` or `,`.
     separated: bool,
 }
@@ -724,8 +765,14 @@ impl Arguments {
         }
         let depth = self.open.len();
         if first && depth == 0 && strings == 0 {
-            self.pattern = word == "case";
+            self.pattern = if word == "case" {
+                Pattern::Starts
+            } else {
+                Pattern::No
+            };
             self.header = None;
+        } else if self.pattern == Pattern::Starts {
+            self.pattern = Pattern::after_case(token, word);
         }
         self.separated = false;
         match token {
@@ -750,7 +797,9 @@ impl Arguments {
                         self.header = None;
                     }
                     // Outside brackets it ends the pattern of a `case`.
-                    self.pattern &= depth > 0 || strings > 0;
+                    if depth == 0 && strings == 0 {
+                        self.pattern = Pattern::No;
+                    }
                 }
                 _ => self.separated = byte == b',',
             },
@@ -759,9 +808,14 @@ impl Arguments {
     }
 
     /// Whether a name after the last token followed is, before a `=`, a
-    /// keyword argument of a call.
+    /// keyword argument of a call; with `sure`, also whether it may be one.
     fn named(&self) -> bool {
-        self.separated && !self.pattern && self.open.last().is_some_and(|(_, call)| *call)
+        let pattern = match self.pattern {
+            Pattern::Yes => true,
+            Pattern::Maybe => !self.sure,
+            Pattern::No | Pattern::Starts => false,
+        };
+        self.separated && !pattern && self.open.last().is_some_and(|(_, call)| *call)
     }
 }
 
@@ -818,7 +872,8 @@ impl Declaration {
 }
 
 /// Every item one reading of the text puts in code, with its offset, each
-/// once, and the steps it took. With `sure`, a test's name counts only when
+/// once, and the steps it took. With `sure`, a `skip=` that may be the
+/// keyword of a call is no marker ([`Pattern`]), and a test's name counts only when
 /// it is one for certain ([`normalized`]).
 fn scan(text: &str, reading: Reading, sure: bool) -> (Vec<(usize, Item)>, usize) {
     let mut lexer = Lexer::new(text, reading);
@@ -827,7 +882,8 @@ fn scan(text: &str, reading: Reading, sure: bool) -> (Vec<(usize, Item)>, usize)
     let mut arguments = Arguments {
         open: Vec::new(),
         header: None,
-        pattern: false,
+        sure,
+        pattern: Pattern::No,
         separated: false,
     };
     // A `skip` in the place of an argument, whose next token is not known

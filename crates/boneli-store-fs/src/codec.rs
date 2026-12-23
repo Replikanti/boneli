@@ -339,6 +339,7 @@ fn py_marker_name(marker: PyMarker) -> &'static str {
         PyMarker::Xfail => "Xfail",
         PyMarker::Importorskip => "Importorskip",
         PyMarker::SkippedException => "SkippedException",
+        PyMarker::XFailedException => "XFailedException",
         PyMarker::SkipIf => "SkipIf",
         PyMarker::SkipUnless => "SkipUnless",
         PyMarker::SkipTestMethod => "SkipTestMethod",
@@ -1765,7 +1766,8 @@ mod tests {
             M::Skipif => Some(M::Xfail),
             M::Xfail => Some(M::Importorskip),
             M::Importorskip => Some(M::SkippedException),
-            M::SkippedException => Some(M::SkipIf),
+            M::SkippedException => Some(M::XFailedException),
+            M::XFailedException => Some(M::SkipIf),
             M::SkipIf => Some(M::SkipUnless),
             M::SkipUnless => Some(M::SkipTestMethod),
             M::SkipTestMethod => Some(M::SkipTestException),
@@ -3061,10 +3063,10 @@ mod tests {
         assert_eq!(Directive::ALL.to_vec(), every_directive());
         assert_eq!(every_change_problem().len(), 15);
         assert_eq!(every_link_problem().len(), 18);
-        assert_eq!(every_test_disabling().len(), 36);
+        assert_eq!(every_test_disabling().len(), 37);
         // 5 variants without a nested enum, `BaseLinksLeftOut` at 1 and
-        // `usize::MAX`, 15 + 15 + 6 + 3 + 18 + 36 + 17 with a nested enum.
-        assert_eq!(every_violation().len(), 117);
+        // `usize::MAX`, 15 + 15 + 6 + 3 + 18 + 37 + 17 with a nested enum.
+        assert_eq!(every_violation().len(), 118);
         for check in every_patch_check() {
             let event = RunEvent::PatchChecked {
                 check,

@@ -822,6 +822,11 @@ fn guard_bit(guard: Guard) -> u16 {
     }
 }
 
+/// Marks what a link reaches that lies in a directory which another link at
+/// a test path reaches. It is no guard, it only carries the search for
+/// Python names on (ADR-124, D7).
+const BENEATH_TESTS: u16 = 1 << 9;
+
 fn guards_of(bits: u16) -> impl Iterator<Item = Guard> {
     const CLASSES: [ForbiddenClass; 6] = [
         ForbiddenClass::RepositoryMetadata,
@@ -997,7 +1002,8 @@ impl<'a> Reached<'a> {
                     continue;
                 }
                 self.mark(place, bits);
-                let followed = if bits & guard_bit(Guard::TestFile) != 0 && is_py(component) {
+                let test = bits & (guard_bit(Guard::TestFile) | BENEATH_TESTS) != 0;
+                let followed = if test && is_py(component) {
                     bits | guard_bit(Guard::PyTestFile)
                 } else {
                     bits
@@ -1031,6 +1037,64 @@ impl<'a> Reached<'a> {
             }
         }
         true
+    }
+
+    /// Follows the links that lie in what a link at a test path reaches:
+    /// Python finds a test through `tests/s -> ../s` and `s/base.py ->
+    /// c.txt` as through one link (ADR-124, D7). Only the Python guard
+    /// comes of it; what these links reach is no JS/TS test file, as
+    /// before. `false` as for [`resolve`](Reached::resolve), whose budget
+    /// it shares.
+    fn resolve_beneath_tests(&mut self, tree: &LinkTree<'a>) -> bool {
+        let mut waiting: Vec<(&'a str, &'a [u8])> = tree
+            .links
+            .iter()
+            .copied()
+            .filter(|(path, _)| !is_test_path(path))
+            .collect();
+        loop {
+            let before = waiting.len();
+            let mut left = Vec::new();
+            for (path, target) in waiting {
+                match self.lies_beneath_tests(path) {
+                    None => return false,
+                    Some(false) => left.push((path, target)),
+                    Some(true) => {
+                        let mut bits = BENEATH_TESTS;
+                        if is_py(path) {
+                            bits |= guard_bit(Guard::PyTestFile);
+                        }
+                        if !self.resolve(tree, path, target, bits) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if left.len() == before {
+                return true;
+            }
+            waiting = left;
+        }
+    }
+
+    /// Whether a link at a test path reaches `path` or a directory above
+    /// it. `None` when the budget is spent.
+    fn lies_beneath_tests(&mut self, path: &str) -> Option<bool> {
+        let mut place = PLACE_ROOT;
+        for component in path.split('/') {
+            if !self.charge(component) {
+                return None;
+            }
+            match self.children.get(&(place, alias_key(component))) {
+                Some(&child) => place = child,
+                None => return Some(false),
+            }
+            let at = self.places.get(place).map_or(0, |p| p.at);
+            if at & (guard_bit(Guard::TestFile) | BENEATH_TESTS) != 0 {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// Takes one component's cost from the budget: its length plus one.
@@ -1097,6 +1161,10 @@ impl<'a> Context<'a> {
                     everywhere |= guard_bit(Guard::PyTestFile);
                 }
             }
+        }
+        // Last, so that no other guard depends on the budget it takes.
+        if py_link && !reached.resolve_beneath_tests(&tree) {
+            everywhere |= guard_bit(Guard::PyTestFile);
         }
         for path in patch
             .changes
@@ -1253,7 +1321,7 @@ fn disabled_tests(change: &Change, guards: &[Guard], mut disables: impl FnMut(Te
     let js = is_js_ts(path) || reached;
     let py = is_py(path) || reached_py;
     let js_tests = is_test_file(path) || reached;
-    let py_tests = is_py_test_file(path) || (py && reached);
+    let py_tests = is_py_test_file(path) || reached_py || (py && reached);
     let unreadable = if is_component_file(path) {
         has_in_source_tests(before) || has_in_source_tests(after)
     } else {
@@ -3662,11 +3730,81 @@ mod tests {
         }
     }
 
+    /// `case` is a name too. Where the token after it leaves open whether
+    /// it starts a pattern, the word counts after the fix and not in the
+    /// base; where it decides, both sides agree (review of #451, run 2).
+    #[test]
+    fn python_lines_that_may_be_patterns_take_the_refusing_bound() {
+        let edit = |before: &str, after: &str| {
+            let with = |line: &str| format!("{line}\n{PY_SUITE}");
+            py_edit("tests/test_totals.py", &with(before), &with(after))
+        };
+        let skip = "@pytest.mark.skip";
+        for call in [
+            "case.check(skip=1)",
+            "case(skip=1)",
+            "case (f(skip=1))",
+            "case[f(skip=1)]",
+            "case[f(skip=1)]: int = 2",
+            "case - f(skip=1)",
+            "case * f(skip=1)",
+            "case, a = f(skip=1)",
+            "case = f(skip=1)",
+            "case: int = f(skip=1)",
+            "case in f(skip=1)",
+            "case not in f(skip=1)",
+            "case is f(skip=1)",
+            "case and f(skip=1)",
+            "case or f(skip=1)",
+            "case if f(skip=1) else 2",
+            "case \\\n .check(skip=1)",
+        ] {
+            assert_eq!(
+                edit(call, &format!("{call}\n{skip}").replace("skip=1", "")),
+                py(PyMarker::Skip),
+                "{call:?} pays for no marker"
+            );
+        }
+        // The token after `case` decides for a name: no marker after the
+        // fix.
+        for call in [
+            "case.check(skip=1)",
+            "case, a = f(skip=1)",
+            "case = f(skip=1)",
+            "case in f(skip=1)",
+            "case if f(skip=1) else 2",
+        ] {
+            assert!(passes(&edit("a = 1", call)), "{call:?}");
+        }
+        // It decides for a pattern: an edit elsewhere in the file passes.
+        for pattern in [
+            "case A(skip=1): pass",
+            "case 1 | A(skip=1): pass",
+            "case 'a' | A(skip=1): pass",
+            "case {'a': A(skip=1)}: pass",
+        ] {
+            let was = format!("match a:\n    {pattern}");
+            assert!(passes(&edit(&was, &format!("{was}\n# note"))), "{pattern}");
+            assert_eq!(edit("a = 1", &was), py(PyMarker::Skip), "{pattern}");
+        }
+        // It decides for neither.
+        for pattern in [
+            "case (A(skip=1)): pass",
+            "case [A(skip=1)]: pass",
+            "case -1 | A(skip=1): pass",
+            "case *_, A(skip=1): pass",
+        ] {
+            let was = format!("match a:\n    {pattern}");
+            assert_eq!(edit("a = 1", &was), py(PyMarker::Skip), "{pattern}");
+        }
+    }
+
     /// Two more names of finding 5 of the review of #451.
     #[test]
     fn python_exception_and_flag_names_are_markers() {
         for (line, name) in [
             ("raise _pytest.outcomes.Skipped('x')", "Skipped"),
+            ("raise _pytest.outcomes.XFailed('x')", "XFailed"),
             (
                 "test_a.__unittest_expecting_failure__ = True",
                 "__unittest_expecting_failure__",
@@ -4235,6 +4373,60 @@ mod tests {
                 py(PyMarker::Xfail),
                 "{links:?}"
             );
+        }
+        // A link beneath a directory that another link reaches is on the way
+        // as well, at any depth and in any order (review of #451, run 2).
+        for links in [
+            vec![
+                base_link("tests/s", "../data"),
+                base_link("data/base.py", "cases.txt"),
+            ],
+            vec![
+                base_link("tests/s", "../lib"),
+                base_link("lib/a/base.py", "../../data/cases.txt"),
+            ],
+            vec![
+                base_link("tests/s", "../lib"),
+                base_link("lib/d", "../kit"),
+                base_link("kit/base.py", "../data/cases.txt"),
+            ],
+            vec![
+                base_link("tests/s", "../a"),
+                base_link("a/d", "../z"),
+                base_link("z/e", "../b"),
+                base_link("b/base.py", "../data/cases.txt"),
+            ],
+            vec![
+                base_link("tests/s", "../lib"),
+                base_link("lib/a", "../mid.py"),
+                base_link("mid.py", "data/cases.txt"),
+            ],
+        ] {
+            assert_eq!(
+                edit("data/cases.txt", "@xfail", links.clone()),
+                py(PyMarker::Xfail),
+                "{links:?}"
+            );
+            // What it reaches is a test file, and only that is.
+            let mut sorted = links.clone();
+            sorted.sort_by(|a, b| a.path.cmp(&b.path));
+            assert_eq!(
+                judge_with(
+                    vec![change(
+                        "data/cases.txt",
+                        file("def test_a(): 0\n"),
+                        file("def a(): 0\n")
+                    )],
+                    sorted
+                ),
+                one(disables(0, TestDisabling::TestsRemoved)),
+                "{links:?}"
+            );
+            assert!(
+                passes(&edit("data/other.txt", "@xfail", links.clone())),
+                "{links:?}"
+            );
+            assert!(passes(&edit("lib/p.ts", "const skip = 1", links)));
         }
         // Not on the way: another link's name, or a Python name before the
         // test path is entered.
