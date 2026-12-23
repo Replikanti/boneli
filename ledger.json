@@ -4319,8 +4319,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 433,
-   "note": "bench done: mutants, churn probe, cost table running; then QA and merge; follow-up #445 filed",
-   "updated_at": "2026-12-23T10:50:28+00:00",
+   "note": "mutants 16/16 killed, churn 0 refused, CI green on 41a088c7; QA running, then merge",
+   "updated_at": "2026-12-23T15:30:31+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4631,14 +4631,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T03:31:17+00:00",
-   "issue": 439,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-23T03:31:17+00:00",
    "issue": 438,
@@ -5030,6 +5022,14 @@
    "to": "plan-review",
    "by": "95ee4b75",
    "note": null
+  },
+  {
+   "at": "2026-12-23T15:30:31+00:00",
+   "issue": 418,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "3199736c",
+   "note": "mutants 16/16 killed, churn 0 refused, CI green on 41a088c7; QA running, then merge"
   }
  ],
  "open": [
@@ -5063,7 +5063,7 @@
   449
  ],
  "xopen": [],
- "updated_at": "2026-12-23T14:27:01+00:00",
+ "updated_at": "2026-12-23T15:30:31+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
