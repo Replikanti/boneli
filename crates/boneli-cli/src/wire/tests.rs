@@ -388,6 +388,8 @@ fn claude_keys_reach_the_adapter() {
     assert_eq!(config.max_turns, 10);
     assert_eq!(config.max_job_cost_micro_usd, 250_000);
     assert_eq!(config.model, "haiku");
+    // An ordinary run leaves claude's own fallback as it is.
+    assert!(!config.one_model);
     assert_eq!(config.proxy_port, 61_234);
     assert_eq!(config.job_limits, claude.limits);
     assert_eq!(config.egress_socket, "/s/3");

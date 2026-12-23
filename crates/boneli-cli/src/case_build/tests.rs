@@ -12,8 +12,8 @@ use std::rc::Rc;
 
 use boneli_app::{
     Agent, CaseText, CaseView, ControlAnswers, FixRequest, JobFailure, PreparedId,
-    ReproductionRequest, RootCauseReport, RootCauseRequest, TreePath, TriageReport, TriageRequest,
-    TruthText, Verifier, Written,
+    ReproductionRequest, RigFailure, RootCauseReport, RootCauseRequest, TreePath, TriageReport,
+    TriageRequest, TruthText, Verifier, Written,
 };
 use boneli_domain::{
     CheckStatus, Citation, CitationStatus, CodeCheckStatus, CommitSha, FixChecks, TestStatus,
@@ -33,8 +33,8 @@ use crate::log::tests::Lines;
 use crate::rigs::{RigAgent, RigAgents};
 use crate::work::tests::Scratch;
 
-const REPLICA: &[u8] = b"replica";
-const BUGGY: &str = "// Adds up a list of prices.\n\
+pub(crate) const REPLICA: &[u8] = b"replica";
+pub(crate) const BUGGY: &str = "// Adds up a list of prices.\n\
 export function sum(items) {\n\
   let total = 0;\n\
   for (let i = 0; i <= items.length; i++) {\n\
@@ -42,20 +42,21 @@ export function sum(items) {\n\
   }\n\
   return total;\n\
 }\n";
-const ORACLE: &str = "import { sum } from \"../lib/sum.js\";\nexpect(sum([2, 3])).toBe(5);\n";
+pub(crate) const ORACLE: &str =
+    "import { sum } from \"../lib/sum.js\";\nexpect(sum([2, 3])).toBe(5);\n";
 
 /// What one case of a set is about, beside the code they share.
 #[derive(Clone, Copy)]
-struct Subject {
-    id: &'static str,
-    repo: &'static str,
-    upstream: &'static str,
-    commit: &'static str,
-    title: &'static str,
-    body: &'static str,
+pub(crate) struct Subject {
+    pub(crate) id: &'static str,
+    pub(crate) repo: &'static str,
+    pub(crate) upstream: &'static str,
+    pub(crate) commit: &'static str,
+    pub(crate) title: &'static str,
+    pub(crate) body: &'static str,
 }
 
-const CART: Subject = Subject {
+pub(crate) const CART: Subject = Subject {
     id: "case-0001",
     repo: "memory://cases/acme/widgets",
     upstream: "acme/widgets",
@@ -63,7 +64,7 @@ const CART: Subject = Subject {
     title: "Cart total is not a number",
     body: "Adding two items to the cart shows NaN as the total.",
 };
-const BASKET: Subject = Subject {
+pub(crate) const BASKET: Subject = Subject {
     id: "case-0002",
     repo: "memory://cases/acme/baskets",
     upstream: "acme/baskets",
@@ -71,7 +72,7 @@ const BASKET: Subject = Subject {
     title: "Checkout shows no price",
     body: "The price at checkout is blank for any order.",
 };
-const FLEET: Subject = Subject {
+pub(crate) const FLEET: Subject = Subject {
     id: "yacht-7",
     repo: "memory://cases/zenith/harbour",
     upstream: "zenith/harbour",
@@ -79,7 +80,7 @@ const FLEET: Subject = Subject {
     title: "Berth fee is wrong",
     body: "The monthly fee of a berth cannot be computed.",
 };
-const FERRY: Subject = Subject {
+pub(crate) const FERRY: Subject = Subject {
     id: "zeta-ferry",
     repo: "memory://cases/zenith/ferries",
     upstream: "zenith/ferries",
@@ -89,11 +90,11 @@ const FERRY: Subject = Subject {
 };
 
 impl Subject {
-    fn id(&self) -> CaseId {
+    pub(crate) fn id(&self) -> CaseId {
         CaseId::parse(self.id).expect("an id")
     }
 
-    fn case(&self) -> MemoryCase {
+    pub(crate) fn case(&self) -> MemoryCase {
         let fixed = BUGGY.replace("i <= items", "i < items");
         MemoryCase {
             text: CaseText {
@@ -130,7 +131,7 @@ impl Subject {
         }
     }
 
-    fn commit(&self) -> GitCommit {
+    pub(crate) fn commit(&self) -> GitCommit {
         GitCommit {
             repo: RepoUrl::new(String::from(self.repo)),
             sha: CommitSha::parse(self.commit).expect("a sha"),
@@ -144,7 +145,7 @@ impl Subject {
     }
 
     /// Every value of the case that no published line may hold.
-    fn values(&self) -> Vec<String> {
+    pub(crate) fn values(&self) -> Vec<String> {
         let mut values = vec![
             String::from(self.id),
             String::from(self.repo),
@@ -161,14 +162,14 @@ impl Subject {
     }
 }
 
-fn path(text: &str) -> TreePath {
+pub(crate) fn path(text: &str) -> TreePath {
     TreePath::parse(text.as_bytes()).expect("a path")
 }
 
 /// The case store, every fallible call counted.
-struct FCases {
-    inner: MemoryCases,
-    f: Rc<Faults>,
+pub(crate) struct FCases {
+    pub(crate) inner: MemoryCases,
+    pub(crate) f: Rc<Faults>,
 }
 
 impl FCases {
@@ -217,8 +218,8 @@ impl Cases for FCases {
 
 /// Verifiers that confirm every case: the reproduction fails on the base
 /// and both fix gates pass.
-struct FVerifiers {
-    f: Rc<Faults>,
+pub(crate) struct FVerifiers {
+    pub(crate) f: Rc<Faults>,
 }
 
 struct FVerifier<'a> {
@@ -226,7 +227,7 @@ struct FVerifier<'a> {
     f: &'a Faults,
 }
 
-fn passing() -> FixChecks {
+pub(crate) fn passing() -> FixChecks {
     let passed = CodeCheckStatus::Passed {
         places: NonZeroU32::MIN,
     };
@@ -288,13 +289,13 @@ impl RunVerifier for FVerifier<'_> {
 }
 
 /// The git adapters of the cases, over one set of repositories.
-struct FGits {
-    f: Rc<Faults>,
-    git: FGit,
-    verifiers: FVerifiers,
+pub(crate) struct FGits {
+    pub(crate) f: Rc<Faults>,
+    pub(crate) git: Rc<FGit>,
+    pub(crate) verifiers: FVerifiers,
     /// Roots made and not removed.
-    live: Cell<usize>,
-    opened: Cell<usize>,
+    pub(crate) live: Cell<usize>,
+    pub(crate) opened: Cell<usize>,
 }
 
 impl CaseGits for FGits {
@@ -304,7 +305,7 @@ impl CaseGits for FGits {
         }
         self.opened.set(self.opened.get() + 1);
         self.live.set(self.live.get() + 1);
-        run(&self.git, &self.verifiers);
+        run(&*self.git, &self.verifiers);
         // A failed removal still removes, as a failed release still
         // releases: the end can only be told by what it reports.
         self.live.set(self.live.get() - 1);
@@ -316,29 +317,29 @@ impl CaseGits for FGits {
 }
 
 /// The world of a build: its ports and what they saw.
-struct World {
-    f: Rc<Faults>,
-    cases: FCases,
-    gits: FGits,
-    replica: Rc<FReplica>,
-    sessions: FSessions,
-    evidence: FEvidence,
+pub(crate) struct World {
+    pub(crate) f: Rc<Faults>,
+    pub(crate) cases: FCases,
+    pub(crate) gits: FGits,
+    pub(crate) replica: Rc<FReplica>,
+    pub(crate) sessions: FSessions,
+    pub(crate) evidence: FEvidence,
     /// The repositories the rule was asked about.
-    judged: RefCell<Vec<String>>,
+    pub(crate) judged: RefCell<Vec<String>>,
     /// The repository the rule refuses, if any.
-    refuses: Option<(&'static str, CaseRepoRule)>,
-    out: Scratch,
+    pub(crate) refuses: Option<(&'static str, CaseRepoRule)>,
+    pub(crate) out: Scratch,
 }
 
 /// One command's end.
-struct Ran {
-    code: u8,
-    stdout: String,
-    log: Lines,
+pub(crate) struct Ran {
+    pub(crate) code: u8,
+    pub(crate) stdout: String,
+    pub(crate) log: Lines,
 }
 
 impl World {
-    fn new(subjects: &[Subject]) -> World {
+    pub(crate) fn new(subjects: &[Subject]) -> World {
         let f = Rc::new(Faults::default());
         let cases = MemoryCases::new();
         for subject in subjects {
@@ -355,10 +356,10 @@ impl World {
             },
             gits: FGits {
                 f: Rc::clone(&f),
-                git: FGit {
+                git: Rc::new(FGit {
                     inner: MemoryGit::new(subjects.iter().map(Subject::commit).collect()),
                     f: Rc::clone(&f),
-                },
+                }),
                 verifiers: FVerifiers { f: Rc::clone(&f) },
                 live: Cell::new(0),
                 opened: Cell::new(0),
@@ -384,12 +385,12 @@ impl World {
     }
 
     /// Runs the command on every case of the set.
-    fn run(&self) -> Ran {
+    pub(crate) fn run(&self) -> Ran {
         let ids = self.cases.inner.ids().expect("ids");
         self.run_on(&ids, self.out.path())
     }
 
-    fn run_on(&self, ids: &[CaseId], out_dir: &Path) -> Ran {
+    pub(crate) fn run_on(&self, ids: &[CaseId], out_dir: &Path) -> Ran {
         let (log, lines) = Lines::log();
         let clock = StepClock::new(1_000, 100);
         let ports = BuildPorts {
@@ -420,7 +421,7 @@ impl World {
     }
 
     /// Nothing the command made is still there.
-    fn assert_nothing_left(&self, what: &str) {
+    pub(crate) fn assert_nothing_left(&self, what: &str) {
         assert_eq!(self.replica.inner.open_pods(), 0, "{what}: a pod");
         assert_eq!(self.replica.inner.prepared_layers(), 0, "{what}: a layer");
         assert_eq!(
@@ -439,7 +440,7 @@ impl World {
         assert_eq!(self.gits.live.get(), 0, "{what}: a git root");
     }
 
-    fn report(&self, n: u32) -> String {
+    pub(crate) fn report(&self, n: u32) -> String {
         fs::read_to_string(self.out.path().join(format!("build-{n}.txt"))).expect("the report")
     }
 }
@@ -554,9 +555,10 @@ impl RigAgents for Unasked {
         &self,
         _: &CaseView,
         _: &CommitSha,
+        _: &PreparedId,
         _: Option<ControlAnswers>,
-    ) -> Box<dyn RigAgent + '_> {
-        Box::new(Unasked)
+    ) -> Result<Box<dyn RigAgent + '_>, RigFailure> {
+        Ok(Box::new(Unasked))
     }
 }
 
@@ -595,9 +597,10 @@ impl RigAgents for Reporting {
         &self,
         _: &CaseView,
         _: &CommitSha,
+        _: &PreparedId,
         _: Option<ControlAnswers>,
-    ) -> Box<dyn RigAgent + '_> {
-        Box::new(Reporting)
+    ) -> Result<Box<dyn RigAgent + '_>, RigFailure> {
+        Ok(Box::new(Reporting))
     }
 }
 
@@ -622,7 +625,7 @@ fn a_rig_reports_the_models_of_its_agent() {
     let agents: [(&dyn RigAgents, &[&str]); 3] =
         [(&Reporting, &[REPORTED]), (&NoAgent, &[]), (&Unasked, &[])];
     for (agents, models) in agents {
-        let rigs = CliCaseRigs::new(ports, &w.gits.git, &w.gits.verifiers, agents);
+        let rigs = CliCaseRigs::new(ports, &*w.gits.git, &w.gits.verifiers, agents);
         let Ok(rig) = rigs.open(&view, &base, None) else {
             panic!("the rig did not open");
         };
@@ -648,10 +651,10 @@ fn a_build_asks_no_agent_and_no_forge() {
         clock: &clock,
         log: &log,
     };
-    let rigs = CliCaseRigs::new(ports, &w.gits.git, &w.gits.verifiers, &Unasked);
+    let rigs = CliCaseRigs::new(ports, &*w.gits.git, &w.gits.verifiers, &Unasked);
     let built = BuildCase {
         cases: &w.cases,
-        git: &w.gits.git,
+        git: &*w.gits.git,
         rigs: &rigs,
         clock: &clock,
     }
@@ -1083,8 +1086,8 @@ fn repository_rule_and_build_read_the_case_once() {
             clock: &clock,
             log: &log,
         };
-        let rigs = CliCaseRigs::new(ports, &world.gits.git, &world.gits.verifiers, &NoAgent);
-        store.build(&world.gits.git, &rigs, &clock)
+        let rigs = CliCaseRigs::new(ports, &*world.gits.git, &world.gits.verifiers, &NoAgent);
+        store.build(&*world.gits.git, &rigs, &clock)
     };
     let built = build(&store);
     assert!(

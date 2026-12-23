@@ -573,6 +573,7 @@ impl ReplicaRig {
             proxy_port: DEFAULT_PROXY_PORT,
             shim_path: SHIM_PATH.to_owned(),
             model: "haiku".to_owned(),
+            one_model: false,
             max_turns: 10,
             job_limits: JobLimits {
                 triage: limits,

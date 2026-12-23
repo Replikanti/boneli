@@ -547,4 +547,4 @@ pub fn exit_code(summary: &DebugSummary, stored: Option<&EvidenceRef>) -> u8 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

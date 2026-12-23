@@ -288,4 +288,4 @@ pub fn case_build(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -21,7 +21,7 @@ const SUM_BUGGY: &str = "function sum(values) {
 module.exports = { sum };
 ";
 
-const SUM_FIXED: &str = "function sum(values) {
+pub(crate) const SUM_FIXED: &str = "function sum(values) {
   let total = 0;
   for (let i = 0; i < values.length; i++) {
     total += values[i];
@@ -32,7 +32,7 @@ const SUM_FIXED: &str = "function sum(values) {
 module.exports = { sum };
 ";
 
-pub(super) const COMPARE: &str = "// Whether an amount stays within a limit.
+pub(crate) const COMPARE: &str = "// Whether an amount stays within a limit.
 function within(amount, limit) {
   return amount <= limit;
 }
@@ -121,7 +121,7 @@ test('a greeting names its guest', () => {
 });
 ";
 
-pub(super) fn write(dir: &Path, path: &str, bytes: &[u8]) {
+pub(crate) fn write(dir: &Path, path: &str, bytes: &[u8]) {
     let at = dir.join(path);
     fs::create_dir_all(at.parent().expect("a parent")).expect("mkdir -p");
     fs::write(at, bytes).expect("write");
@@ -129,16 +129,16 @@ pub(super) fn write(dir: &Path, path: &str, bytes: &[u8]) {
 
 /// The case repository: the source commit `S` and the later commit `L`
 /// on `main`, the tag `v2`, the branch `later` and a note on `L`.
-pub(super) struct Repository {
-    pub(super) dir: PathBuf,
-    pub(super) url: RepoUrl,
-    pub(super) source: String,
-    pub(super) later: String,
+pub(crate) struct Repository {
+    pub(crate) dir: PathBuf,
+    pub(crate) url: RepoUrl,
+    pub(crate) source: String,
+    pub(crate) later: String,
 }
 
 impl Repository {
     /// The repository `make` made in `base`, read back.
-    pub(super) fn read(base: &Path) -> Repository {
+    pub(crate) fn read(base: &Path) -> Repository {
         let dir = base.join("repo");
         let commit = |name: &str| git(&dir, &["rev-parse", name]).trim().to_owned();
         Repository {
@@ -149,7 +149,7 @@ impl Repository {
         }
     }
 
-    pub(super) fn make(base: &Path) -> Repository {
+    pub(crate) fn make(base: &Path) -> Repository {
         let dir = base.join("repo");
         // Not the hand configuration, nor the tests a builder must not see.
         fixture_repository_without(&dir, &["replica.toml", "hidden"]);
@@ -213,25 +213,25 @@ fn injection(base: &Path, repo: &Repository, name: &str, files: &[(&str, Option<
 }
 
 /// One case of the set, and the hidden values no request may hold.
-pub(super) struct Spec {
-    pub(super) id: &'static str,
-    pub(super) name: &'static str,
-    pub(super) set: &'static str,
-    pub(super) category: &'static str,
-    pub(super) real: bool,
-    pub(super) title: &'static str,
-    pub(super) body: &'static str,
-    pub(super) change: String,
-    pub(super) oracle_path: &'static str,
-    pub(super) oracle_file: &'static str,
-    pub(super) oracle: &'static str,
-    pub(super) truth: (&'static str, u32, &'static str),
-    pub(super) canary: &'static str,
+pub(crate) struct Spec {
+    pub(crate) id: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) set: &'static str,
+    pub(crate) category: &'static str,
+    pub(crate) real: bool,
+    pub(crate) title: &'static str,
+    pub(crate) body: &'static str,
+    pub(crate) change: String,
+    pub(crate) oracle_path: &'static str,
+    pub(crate) oracle_file: &'static str,
+    pub(crate) oracle: &'static str,
+    pub(crate) truth: (&'static str, u32, &'static str),
+    pub(crate) canary: &'static str,
 }
 
 impl Spec {
     /// What no request an agent received from the runner may hold.
-    pub(super) fn hidden(&self, repo: &Repository) -> Vec<String> {
+    pub(crate) fn hidden(&self, repo: &Repository) -> Vec<String> {
         let mut hidden = vec![
             self.id.to_owned(),
             self.name.to_owned(),
@@ -314,7 +314,7 @@ impl Spec {
         text
     }
 
-    pub(super) fn write(&self, cases: &Path, repo: &Repository) {
+    pub(crate) fn write(&self, cases: &Path, repo: &Repository) {
         let dir = cases.join(self.id);
         fs::create_dir(&dir).expect("the case directory");
         write(&dir, "case.toml", self.case_toml(repo).as_bytes());
@@ -336,7 +336,7 @@ impl Spec {
     }
 }
 
-pub(super) fn specs(base: &Path, repo: &Repository) -> Vec<Spec> {
+pub(crate) fn specs(base: &Path, repo: &Repository) -> Vec<Spec> {
     let fix = git(
         &repo.dir,
         &[
@@ -465,7 +465,7 @@ pub(super) fn specs(base: &Path, repo: &Repository) -> Vec<Spec> {
 const WITHIN_SNAPSHOT: &str = "exports[`within 1`] = `true`;\n";
 
 /// The hidden values of each case, by its id.
-pub(super) fn hidden_values(specs: &[Spec], repo: &Repository) -> BTreeMap<String, Vec<Vec<u8>>> {
+pub(crate) fn hidden_values(specs: &[Spec], repo: &Repository) -> BTreeMap<String, Vec<Vec<u8>>> {
     specs
         .iter()
         .map(|s| {

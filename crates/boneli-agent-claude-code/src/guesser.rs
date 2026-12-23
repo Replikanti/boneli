@@ -43,6 +43,7 @@ use crate::layer::BinaryLayer;
 use crate::output::guessed_paths;
 use crate::pod_job::{Common, JobSpec, PodJobs, Pods, Start};
 use crate::request::guess_request_json;
+use crate::stream::only_model;
 
 /// Everything the guesser is built from: the fields of
 /// [`BuilderConfig`](crate::BuilderConfig) but the repository, which the
@@ -116,6 +117,7 @@ impl<'a> ClaudeCodeGuesser<'a> {
                 proxy_port: config.proxy_port,
                 shim_path: &config.shim_path,
                 model: &config.model,
+                one_model: true,
                 max_turns: config.max_turns,
                 max_job_cost_micro_usd: config.max_job_cost_micro_usd,
             },
@@ -154,11 +156,7 @@ impl ContaminationAgent for ClaudeCodeGuesser<'_> {
         // byte, and no other model: an answer that another model gave,
         // after a fallback, would be recorded as this model's (review run
         // 1 of #360 part 2).
-        let only_configured = matches!(
-            done.result.model_usage.as_slice(),
-            [only] if only.model == self.config.model
-        );
-        if !only_configured {
+        if !only_model(&done.result.model_usage, &self.config.model) {
             return Err(self.jobs.after(
                 &done,
                 "the result's modelUsage does not name the configured model alone; a probe \

@@ -670,6 +670,17 @@ fn answers(
 impl RunBench<'_> {
     /// Runs `round` over every case of the set.
     pub fn run(&self, round: &Round) -> Result<RoundReport, RunBenchError> {
+        self.run_telling(round, &mut |_, _| {})
+    }
+
+    /// [`RunBench::run`], which also gives `finished` each case it tried, as
+    /// soon as that case has its result. A round that ends with an error
+    /// gives no report, and the cases it finished before were paid for.
+    pub fn run_telling(
+        &self,
+        round: &Round,
+        finished: &mut dyn FnMut(&CaseId, &CaseResult),
+    ) -> Result<RoundReport, RunBenchError> {
         let ids = self.cases.ids().map_err(RunBenchError::Cases)?;
         let mut results: Vec<Option<CaseResult>> = vec![None; ids.len()];
         let mut stamps = Vec::new();
@@ -703,7 +714,11 @@ impl RunBench<'_> {
             }
             match self.attempt(round, position, &case, &built, &prepared)? {
                 Attempt::Host => retry.push((position, case, prepared)),
-                attempt => results[position] = Some(result(attempt, Exclusion::Broken)),
+                attempt => {
+                    let result = result(attempt, Exclusion::Broken);
+                    finished(id, &result);
+                    results[position] = Some(result);
+                }
             }
         }
         // A rig the runner failed to open gets one more try, after the
@@ -714,7 +729,9 @@ impl RunBench<'_> {
                 .clone()
                 .ok_or_else(|| RunBenchError::NotBuilt(case.visible.id().clone()))?;
             let attempt = self.attempt(round, position, &case, &built, &prepared)?;
-            results[position] = Some(result(attempt, Exclusion::Void));
+            let result = result(attempt, Exclusion::Void);
+            finished(case.visible.id(), &result);
+            results[position] = Some(result);
         }
         let mut cases = Vec::new();
         for (id, result) in ids.into_iter().zip(results) {

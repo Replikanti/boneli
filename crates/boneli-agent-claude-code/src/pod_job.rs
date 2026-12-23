@@ -23,8 +23,8 @@ use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use boneli_app::{
-    Broker, BrokerName, CheckoutId, ContainerName, Evidence, ExecResult, ExitStatus, Git,
-    JobFailure, LayerRef, Limits, Phase, Refusals, RepoUrl, Sandbox, SandboxError, SandboxId,
+    Broker, BrokerName, CheckoutId, ContainerName, Evidence, ExecResult, ExitStatus, FaultOrigin,
+    Git, JobFailure, LayerRef, Limits, Phase, Refusals, RepoUrl, Sandbox, SandboxError, SandboxId,
     SandboxSpec, WorkspaceBytes, Written,
 };
 use boneli_domain::{CommitSha, EvidenceRef, Transcript};
@@ -143,6 +143,8 @@ pub(crate) struct Common<'c> {
     pub(crate) shim_path: &'c str,
     /// `--model`.
     pub(crate) model: &'c str,
+    /// `ClaudeCodeConfig::one_model`.
+    pub(crate) one_model: bool,
     /// `--max-turns`.
     pub(crate) max_turns: u32,
     /// The per-job cap in micro-USD.
@@ -281,6 +283,7 @@ impl<'a> PodJobs<'a> {
             claude_path: &common.binary.program,
             proxy_port: common.proxy_port,
             model: common.model,
+            one_model: common.one_model,
             max_turns: common.max_turns,
             budget_micro_usd: common.max_job_cost_micro_usd,
             access: common.access,
@@ -585,6 +588,10 @@ impl<'a> PodJobs<'a> {
                     subtype: None,
                     num_turns: None,
                     model_usage: Vec::new(),
+                    // The workload's own failure is its output cap, which
+                    // claude's lines reach only with a model's answers.
+                    model_answered: e.origin() == FaultOrigin::Workload,
+                    api_error_status: None,
                     permission_denials: 0,
                     refusals: Refusals::none(),
                     max_line_values: 0,
@@ -663,6 +670,8 @@ impl<'a> PodJobs<'a> {
             subtype: result.map(|r| r.subtype.clone()),
             num_turns: result.and_then(|r| r.num_turns),
             model_usage: result.map(|r| r.model_usage.clone()).unwrap_or_default(),
+            model_answered: transcript.model_answered,
+            api_error_status: result.and_then(|r| r.api_error_status),
             permission_denials: result.map_or(0, |r| r.permission_denials),
             refusals: out.refusals.clone(),
             max_line_values: transcript.max_line_values,

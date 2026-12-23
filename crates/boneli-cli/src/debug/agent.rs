@@ -132,7 +132,7 @@ impl Charged for RootCauseReport {
 
 /// A failure the job's answer did not give: the CLI's, with the answer's
 /// charge and transcript kept.
-fn kept<T: Charged>(
+pub(crate) fn kept<T: Charged>(
     answer: &Result<T, JobFailure>,
     origin: FaultOrigin,
     detail: &str,

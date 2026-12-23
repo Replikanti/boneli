@@ -480,13 +480,14 @@ non-empty list that lacks the round's model with
 with an alias ends at its first case instead of matching no record and
 counting every contaminated case. The case's run is spent first, since
 only the run tells the model; a control or a scripted agent reports
-none and passes. No agent of a rig in this repository runs a model
-yet: the program's rig (`boneli_cli::rigs::CliRig`, ADR-119) gets its
-agent from `RigAgents`, and the build's agent is scripted, so the rule
-is pinned by the replay corpus
+none and passes. The program's rig (`boneli_cli::rigs::CliRig`, ADR-119)
+gets its agent from `RigAgents`; the build's agent and the controls run
+no model, and the measured agent of `boneli bench` reports the ids of its
+case's jobs (ADR-119, D8). The rule is pinned by the replay corpus
 (`a_measured_round_names_a_model_its_agent_reports`, whose rig reports
-its agent's models and refuses an alias round) and by the scripted
-rounds of `case_build::builds_the_synthetic_set`. A Claude Code agent
+its agent's models and refuses an alias round), by
+`bench::tests::alias_model_stops_the_round` and by the last scripted
+round of `bench::dry_run_scores_and_controls`. A Claude Code agent
 must make `reported_models` return the `modelUsage` keys of that
 case's jobs, never an empty list: an empty list passes, so a rig that
 answered with none would turn the rule off without a sign. So

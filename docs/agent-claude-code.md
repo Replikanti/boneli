@@ -118,6 +118,7 @@ sets.
 | `DISABLE_COMPACT` | compaction, automatic, reactive or manual |
 | `CLAUDE_ENV_FILE` | names the layer's constant that sources the workload variables in each command's shell |
 | `CLAUDE_CODE_SHELL=/bin/bash` | zsh and its start files |
+| `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK`, `CLAUDE_CODE_NO_MODEL_FALLBACK` | going on under another model after a refusal or when the model is not available; set for the probe job, whose record names one model (ADR-115 D6), and for the jobs of `boneli bench`, which measures one (`ClaudeCodeConfig::one_model`, ADR-119 D8); no other job sets them |
 
 The command line adds `--setting-sources user`, `--strict-mcp-config`
 with no MCP configuration, `--disable-slash-commands` and `--safe-mode`:
@@ -242,8 +243,9 @@ byte: the probe runs under the one exact model id its records name,
 never an alias and never a second model (ADR-115, D5 and D6). The job
 sets `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` and
 `CLAUDE_CODE_NO_MODEL_FALLBACK=1`, so claude does not go on under
-another model after a refusal or when its model is not available; the
-other jobs do not set them. The guesser's `model()` is that id, and
+another model after a refusal or when its model is not available. The
+jobs of `boneli bench` set them too and are held to the same rule
+(`only_model`; ADR-119, D8); the other jobs do not set them. The guesser's `model()` is that id, and
 `ProbeCases` refuses a run whose model is another. The paths go to the
 domain's rule as given, which judges a hit, a miss or a refusal, and
 counts a list in one entry toward the cap of 5 only when no entry names
