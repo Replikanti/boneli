@@ -3852,16 +3852,16 @@
    "title": "`boneli case build` and `boneli bench`: benchmark rounds in the CLI",
    "epic": 25,
    "order": 151,
-   "state": "pr-review",
-   "owner": "43009c1c",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 444,
    "note": "PR 3 #444: rebased over #435 and #433, CI and dry run green on 18de4edc; review run 3 of 3 running, then the one approved live round and merge",
-   "updated_at": "2026-12-23T21:58:55+00:00",
+   "updated_at": "2026-12-23T23:05:26+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4654,33 +4654,58 @@
     "bench"
    ],
    "manual": false
+  },
+  {
+   "issue": 456,
+   "title": "Paid benchmark round test: check calibration before paying, allow a retry in the same directory, run without git",
+   "epic": null,
+   "order": 184,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-23T23:05:33+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "bench"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 455,
+   "title": "Tell the root cause job that citations must be on the base commit, and decide what a citation of its own test does",
+   "epic": null,
+   "order": 185,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-23T23:05:33+00:00",
+   "priority": "P2",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "agent",
+    "debugger"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T10:23:39+00:00",
-   "issue": 418,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "3199736c",
-   "note": "STOP 2 answered: working-tree limit → follow-up issue; mutants, probe, cost table, QA wait for #15's 'bench done'"
-  },
-  {
-   "at": "2026-12-23T10:47:33+00:00",
-   "issue": 445,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-23T10:47:33+00:00",
-   "issue": 359,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #444 open"
-  },
   {
    "at": "2026-12-23T10:47:33+00:00",
    "issue": 445,
@@ -5056,6 +5081,30 @@
    "to": "pr-review",
    "by": "43009c1c",
    "note": "PR 3 #444: rebased over #435 and #433, CI and dry run green on 18de4edc; review run 3 of 3 running, then the one approved live round and merge"
+  },
+  {
+   "at": "2026-12-23T23:05:26+00:00",
+   "issue": 359,
+   "from": "pr-review",
+   "to": "done",
+   "by": "43009c1c",
+   "note": null
+  },
+  {
+   "at": "2026-12-23T23:05:33+00:00",
+   "issue": 456,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-23T23:05:33+00:00",
+   "issue": 455,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -5070,7 +5119,6 @@
   251,
   266,
   292,
-  359,
   381,
   390,
   391,
@@ -5084,10 +5132,12 @@
   445,
   447,
   449,
-  453
+  453,
+  455,
+  456
  ],
  "xopen": [],
- "updated_at": "2026-12-23T21:58:55+00:00",
+ "updated_at": "2026-12-23T23:05:33+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5109,5 +5159,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-23T21:15:02+00:00"
+ "synced_at": "2026-12-23T23:05:26+00:00"
 }
