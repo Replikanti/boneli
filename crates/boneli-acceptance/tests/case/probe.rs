@@ -46,6 +46,9 @@ struct Scripted<'r> {
 }
 
 impl ContaminationAgent for Scripted<'_> {
+    fn model(&self) -> &str {
+        MODEL
+    }
     fn guess_paths(&self, request: &GuessRequest) -> Result<GuessReport, JobFailure> {
         let paths = self
             .answers
@@ -267,7 +270,8 @@ fn probe_on_the_fake_api() {
             "probe: {} num_turns {:?}, modelUsage {keys:?}, charged {} µUSD",
             spec.id, record.num_turns, record.charged_micro_usd
         );
-        assert!(keys.contains(&MODEL), "{}: {keys:?}", spec.id);
+        // The exact id alone (ADR-115, D6): a second key fails the job.
+        assert_eq!(keys, [MODEL], "{}", spec.id);
     }
     // Two cases with equal visible parts would give equal requests: these
     // three differ only by their tickets.

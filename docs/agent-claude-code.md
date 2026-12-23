@@ -235,14 +235,19 @@ value.
 
 The answer is the structured output of `GUESS_SCHEMA`: an object with
 exactly `paths`, 1 to 5 strings of 1 to 1,023 characters. The adapter
-checks it again and fails the job when an entry is over 4,095 bytes or
-the entries hold more than 5 runs of path characters in all (letters,
-digits and `/ . _ - + @ ~`; `a.js, b.js` in one entry is two), when a
-path holds the token or a playbook text, and when the result's
-`modelUsage` has no key equal to `--model`, byte for byte: the probe
-runs under the exact model id its records name, never an alias
-(ADR-115, D5). The paths go to the domain's rule as given, which judges
-a hit, a miss or a refusal; the report names the job's transcript.
+checks it again and fails the job when an entry is over 4,095 bytes,
+when a path holds the token or a playbook text, and when the result's
+`modelUsage` does not have exactly one key, equal to `--model` byte for
+byte: the probe runs under the one exact model id its records name,
+never an alias and never a second model (ADR-115, D5 and D6). The job
+sets `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` and
+`CLAUDE_CODE_NO_MODEL_FALLBACK=1`, so claude does not go on under
+another model after a refusal or when its model is not available; the
+other jobs do not set them. The guesser's `model()` is that id, and
+`ProbeCases` refuses a run whose model is another. The paths go to the
+domain's rule as given, which judges a hit, a miss or a refusal, and
+counts a list in one entry toward the cap of 5 only when no entry names
+a truth path; the report names the job's transcript.
 `docs/cases.md`, "Probing a case set by hand", has the by-hand and the
 live probe.
 

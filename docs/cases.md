@@ -232,7 +232,10 @@ paths of at most 4,095 bytes under the citation path rule; `hit` is
 whether one of them names a truth path, as written, in a written form
 ADR-115 D2 reads (quoted, with a line reference, `./`, a diff side or
 header, a forge URL, the case's `owner/name` in front) or holding it
-with no path character next to it. A hit keeps the paths a record can
+with no path character next to it; a held one counts only when the
+paths name at most 5 in all, each entry counted by its runs of path
+characters and the truth path as one, and a miss with more than 5 runs
+in all is refused like a list of 6 paths. A hit keeps the paths a record can
 hold, a refused one as the truth path it names (ADR-115 D2). Records are outside the stamp: a
 probe leaves the build record and the case's calibrations as they were,
 and so does removing a record.
@@ -639,12 +642,14 @@ model is skipped, and so is every case once the set cap leaves no room
 for another job (ADR-115, D4). A probe job sees the ticket under the key
 `CASE-1` in `/tmp/boneli/request.json` and nothing else: an empty
 workspace, the `Read` tool only, no repository, commit or hidden value.
-It takes `--max-turns 3` and at most 600 s. It fails, and writes no
-record, when its answer is no list of at most 5 paths (counted by their
-runs of path characters, so `a.js, b.js` in one entry counts two), when
-it holds the token or a playbook text, and when claude's usage report
-does not name the exact model the run names: an alias such as `haiku`
-fails every job.
+It takes `--max-turns 4` and at most 600 s. It fails, and writes no
+record, when its answer is not a list of at most 5 entries, when it
+holds the token or a playbook text, and when claude's usage report
+does not name the exact model the run names and no other: an alias
+such as `haiku` fails every job. An answer that names a truth path is
+a hit; one that names none and lists more than 5 paths in all (counted
+by their runs of path characters, so `a.js, b.js` in one entry counts
+two) is a refused guess, which writes no record either (ADR-115, D2).
 
 ### Probe inputs
 

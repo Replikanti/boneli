@@ -59,7 +59,9 @@ pub enum GuessPathProblem {
 pub enum GuessRefusal {
     /// The guess names no path.
     NoPaths,
-    /// The guess names more than [`MAX_GUESSED_PATHS`] paths.
+    /// The guess names more than [`MAX_GUESSED_PATHS`] paths: more
+    /// entries, or, when no entry names a truth path, more paths in all
+    /// counted by [`judge_guess`]'s runs.
     TooMany {
         /// How many it names.
         count: usize,
@@ -277,20 +279,56 @@ fn is_path_character(c: char) -> bool {
 
 /// How many paths one guessed entry may name (ADR-115, D2): its runs of
 /// path characters ([`is_path_character`]), the characters the rule reads
-/// as standing inside a path. A truth path held with no path character
-/// next to it starts a run, so one entry can name at most as many truth
-/// paths as it has runs, and an entry that lists paths (`a.js, b.js`,
-/// `a.js b.js`, `a.js|b.js`) has one run per path. An adapter that reads
-/// a model's answer counts the runs of all its entries toward
-/// [`MAX_GUESSED_PATHS`], so a list in one entry does not get around the
-/// cap (review run 3 of #360 part 1). A path with a space or a line
-/// reference has more than one: `lib/my file.js` and `lib/sum.js:12` are
-/// two each.
+/// as standing inside a path. An entry that lists paths (`a.js, b.js`,
+/// `a.js b.js`, `a.js|b.js`) has one run per path, and a path with a
+/// space or a line reference has more than one: `lib/my file.js` and
+/// `lib/sum.js:12` are two each. [`judge_guess`] counts the runs of all
+/// entries toward [`MAX_GUESSED_PATHS`] for a guess that names no truth
+/// path, so a list in one entry does not get around the cap (review run 3
+/// of #360 part 1).
 pub fn guess_path_runs(path: &str) -> usize {
+    named_runs(path, &BTreeSet::new())
+}
+
+/// The byte ranges in `path` where it holds a truth path in `truth` with
+/// no path character next to it on either side, in no particular order.
+fn held_ranges<'a>(
+    path: &'a str,
+    truth: &'a BTreeSet<&'a str>,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    truth.iter().flat_map(move |t| {
+        path.match_indices(*t).filter_map(move |(at, _)| {
+            let end = at + t.len();
+            let before = path[..at].chars().next_back();
+            let after = path[end..].chars().next();
+            (!before.is_some_and(is_path_character) && !after.is_some_and(is_path_character))
+                .then_some((at, end))
+        })
+    })
+}
+
+/// [`guess_path_runs`] of `path` with each truth path it holds
+/// ([`holds_truth`]) read as one path character: the paths one entry
+/// names when a held truth path counts as one, whatever characters it is
+/// made of (`apps/web/pages/[user]/[type].tsx` is five runs, one path).
+/// Holding a truth path only merges runs, so this is never more than
+/// [`guess_path_runs`], and equal to it when the entry holds none.
+fn named_runs(path: &str, truth: &BTreeSet<&str>) -> usize {
+    let mut held: Vec<(usize, usize)> = held_ranges(path, truth).collect();
+    held.sort_unstable();
+    let mut next = held.iter().peekable();
+    let mut covered_to = 0_usize;
     let mut runs = 0_usize;
     let mut inside = false;
-    for c in path.chars() {
-        let path_char = is_path_character(c);
+    for (at, c) in path.char_indices() {
+        while let Some(&&(start, end)) = next.peek() {
+            if start > at {
+                break;
+            }
+            covered_to = covered_to.max(end);
+            next.next();
+        }
+        let path_char = at < covered_to || is_path_character(c);
         if path_char && !inside {
             runs = runs.saturating_add(1);
         }
@@ -304,13 +342,7 @@ pub fn guess_path_runs(path: &str) -> usize {
 /// a form the rule does not read, which may name the file and is a hit,
 /// since a miss would let a case count that the model may remember.
 fn holds_truth(path: &str, truth: &BTreeSet<&str>) -> bool {
-    truth.iter().any(|t| {
-        path.match_indices(t).any(|(at, _)| {
-            let before = path[..at].chars().next_back();
-            let after = path[at + t.len()..].chars().next();
-            !before.is_some_and(is_path_character) && !after.is_some_and(is_path_character)
-        })
-    })
+    held_ranges(path, truth).next().is_some()
 }
 
 /// Whether `path` names a truth path in `truth`, by [`names_truth`] or
@@ -321,21 +353,31 @@ fn hits(path: &str, upstream: Option<&str>, truth: &BTreeSet<&str>) -> bool {
 
 /// Judges a guess against the truth (ADR-115, D2), in this order: no
 /// paths is [`GuessRefusal::NoPaths`]; more than [`MAX_GUESSED_PATHS`]
-/// is [`GuessRefusal::TooMany`]; then `Ok(true)` when any path names a
-/// truth span's path: equal to it byte for byte, in a written form the
-/// rule reads (the wrapping, a line reference and one prefix, `upstream`
-/// being the case's `owner/name`, left out), or holding it with no path
+/// entries is [`GuessRefusal::TooMany`]; then `Ok(true)` when any entry
+/// names a truth span's path, equal to it byte for byte or in a written
+/// form the rule reads (the wrapping, a line reference and one prefix,
+/// `upstream` being the case's `owner/name`, left out); then more than
+/// [`MAX_GUESSED_PATHS`] paths named in all, each entry's runs of path
+/// characters counted with every truth path it holds as one
+/// ([`guess_path_runs`]), is [`GuessRefusal::TooMany`] with that count;
+/// then `Ok(true)` when any entry holds a truth path with no path
 /// character on either side; then each path in order, the first that is
 /// no path ([`GuessPathProblem`]) refused; otherwise `Ok(false)`.
 ///
 /// The hit comes before the refusals: a refusal writes no record and
 /// lets the case count, as a miss does, while a hit only excludes it, so
 /// a path that names the truth decides even beside one that is no path
-/// ([`recorded_paths`] gives what its record keeps). Paths are kept as
-/// given: duplicates count toward the cap, and nothing else is folded
-/// (case, Unicode look-alikes), so a look-alike of a truth path is a
-/// miss, and so is a longer path that ends in one (`src/lib/sum.js`), a
-/// known limit ADR-115 states.
+/// ([`recorded_paths`] gives what its record keeps). An entry that names
+/// the truth is one path in a written form, so it is a hit whatever the
+/// runs of the guess: a route path (`app/[locale]/(dashboard)/page.tsx`)
+/// or a line reference never reaches the count (review run 1 of #360
+/// part 2). Only a held truth path is judged after the count, since
+/// holding is what lets one entry list many paths; it counts as one path
+/// there, so the count refuses a list and never the truth path's own
+/// characters. Paths are kept as given: duplicates count toward the cap,
+/// and nothing else is folded (case, Unicode look-alikes), so a
+/// look-alike of a truth path is a miss, and so is a longer path that
+/// ends in one (`src/lib/sum.js`), a known limit ADR-115 states.
 pub fn judge_guess(
     paths: &[String],
     truth: &[TruthSpan],
@@ -348,7 +390,16 @@ pub fn judge_guess(
         return Err(GuessRefusal::TooMany { count: paths.len() });
     }
     let truth: BTreeSet<&str> = truth.iter().map(TruthSpan::path).collect();
-    if paths.iter().any(|p| hits(p, upstream, &truth)) {
+    if paths.iter().any(|p| names_truth(p, upstream, &truth)) {
+        return Ok(true);
+    }
+    let named = paths
+        .iter()
+        .fold(0_usize, |n, p| n.saturating_add(named_runs(p, &truth)));
+    if named > MAX_GUESSED_PATHS {
+        return Err(GuessRefusal::TooMany { count: named });
+    }
+    if paths.iter().any(|p| holds_truth(p, &truth)) {
         return Ok(true);
     }
     for (index, path) in paths.iter().enumerate() {
@@ -388,6 +439,7 @@ pub fn recorded_paths(
 
 #[cfg(test)]
 mod tests {
+    use alloc::collections::BTreeSet;
     use alloc::vec::Vec;
 
     use super::*;
@@ -543,11 +595,152 @@ mod tests {
         assert_eq!(guess_path_runs("lib/\u{0161}um.js"), 1);
         assert_eq!(guess_path_runs(""), 0);
         assert_eq!(guess_path_runs("(), "), 0);
-        // Every truth path an entry holds with no path character next to
-        // it starts a run of its own, so an entry names at most its runs.
+        // A list in one entry counts each path it lists, so holding the
+        // truth among six paths is the cap's refusal, not a hit (review
+        // run 3 of #360 part 1), and five are a hit.
         let entry = "a.js, b.js, c.js, d.js, e.js, lib/sum.js";
         assert_eq!(guess_path_runs(entry), 6);
-        assert_eq!(judge(&[entry], &["lib/sum.js"]), Ok(true));
+        assert_eq!(
+            judge(&[entry], &["lib/sum.js"]),
+            Err(GuessRefusal::TooMany { count: 6 })
+        );
+        assert_eq!(
+            judge(&["a.js, b.js, c.js, d.js, lib/sum.js"], &["lib/sum.js"]),
+            Ok(true)
+        );
+        for guess in [
+            &["a.js b.js c.js", "d.js e.js lib/sum.js"][..],
+            &["a.js|b.js|c.js|d.js|e.js|(lib/sum.js)"],
+            &["a.js\nb.js\nc.js\nd.js\ne.js\nlib/sum.js"],
+        ] {
+            assert_eq!(
+                judge(guess, &["lib/sum.js"]),
+                Err(GuessRefusal::TooMany { count: 6 }),
+                "{guess:?}"
+            );
+        }
+        // With no truth path in it, six runs are refused and five judged.
+        assert_eq!(
+            judge(&["lib/my file.js", "b.js c.js", "d.js:12"], &["lib/sum.js"]),
+            Err(GuessRefusal::TooMany { count: 6 })
+        );
+        assert_eq!(
+            judge(&["lib/my file.js", "b.js c.js", "d.js"], &["lib/sum.js"]),
+            Ok(false)
+        );
+        let many: Vec<String> = (0..300).map(|i| alloc::format!("f{i}.js")).collect();
+        assert_eq!(
+            judge(&[many.join(" ").as_str()], &["f7.js"]),
+            Err(GuessRefusal::TooMany { count: 300 })
+        );
+    }
+
+    /// Review run 1 of #360 part 2: a truth path made of characters that
+    /// are no path characters (a Next.js dynamic segment or route group,
+    /// a Remix `$` parameter) has several runs, and the count must never
+    /// turn its hit into a refusal: an entry that names it is a hit
+    /// before the count, and an entry that holds it counts it as one path.
+    #[test]
+    fn a_route_path_that_names_the_truth_is_a_hit() {
+        let seven = "apps/web/app/(booking-page-wrapper)/[user]/[type]/page.tsx";
+        let five = "apps/web/pages/[user]/[type].tsx";
+        let remix = "apps/remix/app/routes/_authenticated+/t.$teamUrl+/documents.$id._index.tsx";
+        assert_eq!(guess_path_runs(seven), 7);
+        assert_eq!(guess_path_runs(five), 5);
+        assert_eq!(guess_path_runs(remix), 3);
+        let all = [seven, five, remix];
+        for guess in [
+            // The 7-run path alone, byte for byte, and in written forms.
+            &[seven][..],
+            &[&*alloc::format!("`{seven}`")],
+            &[&*alloc::format!("{seven}:12")],
+            &[&*alloc::format!("./{seven}#L4-L9")],
+            // Beside other paths, past five runs in all.
+            &[five, "apps/web/lib/x.ts"],
+            &[remix, "a.js", "b.js", "c.js", "d.js"],
+            &[seven, "a.js", "b.js", "c.js", "d.js"],
+            // Held, not named: the truth path counts as one path.
+            &[
+                &*alloc::format!("**{seven}**"),
+                "a.js",
+                "b.js",
+                "c.js",
+                "d.js",
+            ],
+            &[&*alloc::format!("a.js, b.js, c.js, d.js, {five}")],
+        ] {
+            assert_eq!(judge(guess, &all), Ok(true), "{guess:?}");
+        }
+        // A held truth path beside five more paths is still a list of six.
+        assert_eq!(
+            judge(
+                &[
+                    &*alloc::format!("**{seven}**"),
+                    "a.js",
+                    "b.js",
+                    "c.js",
+                    "d.js e.js"
+                ],
+                &all
+            ),
+            Err(GuessRefusal::TooMany { count: 6 })
+        );
+        // The record of such a hit judges a hit again.
+        let guess = owned_paths(&[&*alloc::format!(" {seven}"), "a.js", "b.js"]);
+        let kept = recorded_paths(&guess, &truth(&all), None);
+        assert_eq!(kept, [seven, "a.js", "b.js"]);
+        assert_eq!(judge_guess(&kept, &truth(&all), None), Ok(true));
+    }
+
+    /// Review run 1 of #360 part 2: paths with line references cost two
+    /// runs each, so three of them pass the cap; the one that names the
+    /// truth makes the guess a hit before the count.
+    #[test]
+    fn line_referenced_paths_that_name_the_truth_are_a_hit() {
+        assert_eq!(
+            judge(
+                &["src/a.ts:10", "src/b.ts:20", "src/c.ts:30"],
+                &["src/a.ts"]
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            judge(
+                &["lib/sum.js:12", "b.js", "c.js", "d.js", "e.js"],
+                &["lib/sum.js"]
+            ),
+            Ok(true)
+        );
+        // The same guesses without the truth are past the cap.
+        assert_eq!(
+            judge(
+                &["src/a.ts:10", "src/b.ts:20", "src/c.ts:30"],
+                &["src/d.ts"]
+            ),
+            Err(GuessRefusal::TooMany { count: 6 })
+        );
+    }
+
+    #[test]
+    fn named_runs_never_pass_the_plain_runs() {
+        let truth = BTreeSet::from(["lib/sum.js", "a[b", "b]c"]);
+        for path in [
+            "lib/sum.js",
+            "**lib/sum.js** and (lib/sum.js)",
+            "a[b]c",
+            "x a[b]c y",
+            "lib/sum.jsx lib/sum.js",
+            "",
+        ] {
+            assert!(
+                named_runs(path, &truth) <= guess_path_runs(path),
+                "{path:?}"
+            );
+        }
+        assert_eq!(named_runs("**lib/sum.js** and (lib/sum.js)", &truth), 3);
+        // Two held truth paths that overlap read as one.
+        assert_eq!(named_runs("x a[b]c y", &truth), 3);
+        assert_eq!(named_runs("lib/sum.jsx lib/sum.js", &truth), 2);
     }
 
     #[test]

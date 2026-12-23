@@ -3495,7 +3495,8 @@ pub(crate) fn probe_job(
         proxy_port: debug.proxy_port,
         shim_path: debug.shim_path,
         model: model.to_owned(),
-        max_turns: 3,
+        // The probe's own `--max-turns` (bench::probe's PROBE_MAX_TURNS).
+        max_turns: 4,
         limits: Limits {
             wall_ms: 120_000,
             output_bytes: 1 << 20,

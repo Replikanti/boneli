@@ -48,6 +48,9 @@ failed job is a `JobFailure` with its cost. Its contract
 suite (`contract::contamination_agent`) has the one clause every job
 port has, `silent-failure-detail`; `MemoryContaminationAgent` in
 `boneli-memory` answers from a script and records every request.
+Part 2 gives the port a second method, `model`, the exact id its jobs
+run under ("One model per run" in D6), which
+`MemoryContaminationAgent::new` takes.
 
 ### D2. The rule: `judge_guess`
 
@@ -55,13 +58,17 @@ port has, `silent-failure-detail`; `MemoryContaminationAgent` in
 miss, or a `GuessRefusal`, in this order:
 
 1. no paths: `NoPaths`;
-2. more than `MAX_GUESSED_PATHS` (5): `TooMany { count }`;
-3. a hit when any path names a truth span's path: equal to it byte for
-   byte, in one of the written forms below, or holding it with no path
-   character next to it on either side (a path character is a letter or
-   digit of any script or one of `/ . _ - + @ ~`): `**lib/sum.js**`,
+2. more than `MAX_GUESSED_PATHS` (5) entries: `TooMany { count }`;
+3. a hit when any entry names a truth span's path: equal to it byte for
+   byte, or in one of the written forms below;
+4. more than 5 paths named in all: `TooMany { count }`, each entry
+   counted by its runs of path characters (a path character is a letter
+   or digit of any script or one of `/ . _ - + @ ~`), a truth path the
+   entry holds as in step 5 counting as one;
+5. a hit when any entry holds a truth span's path with no path
+   character next to it on either side: `**lib/sum.js**`,
    `lib/sum.js (sum)`, ` lib/sum.js`;
-4. each path in order, the first that is no path refused as
+6. each path in order, the first that is no path refused as
    `Path { index, problem }`: the citation path rule (`path_problem`:
    blank, absolute, a backslash, a NUL, an empty, `.` or `..`
    component) of the path without a leading `https://` or `http://`, or
@@ -70,7 +77,7 @@ miss, or a `GuessRefusal`, in this order:
    character that is white space or a Unicode
    `Default_Ignorable_Code_Point` (`EdgeBlank`), then a control character
    anywhere (`Control`);
-5. otherwise a miss.
+7. otherwise a miss.
 
 **One rule for what may name the truth.** A refusal writes no record,
 so the case stays unprobed and counts in a measured round, as after a
@@ -85,6 +92,25 @@ that keeps the case out. The one exception is the cap: a guess of more
 than 5 paths is refused before it is read, since past the cap a hit can
 be chance (the numbers below), and part 2's answer schema holds an
 answer to 5.
+
+**The cap on a list in one entry** (review run 3 of #360 part 1, review
+run 1 of part 2). An entry that lists paths (`a.js, b.js, c.js`) holds
+each of them as step 5 reads it, so one entry could get around the cap
+and make a shotgun answer a hit; step 4 counts what the entries name by
+their runs of path characters (`boneli_domain::guess_path_runs`), which
+gives one run per path of such a list. The count comes after step 3 and
+counts a held truth path as one, because a path need not be one run:
+Next.js and Remix paths hold `[ ] ( ) $`
+(`apps/web/app/(booking-page-wrapper)/[user]/[type]/page.tsx` is 7
+runs), and a line reference or a space adds one (`lib/sum.js:12`,
+`lib/my file.js`). Counted plainly, before the hit, such an answer
+from a model that remembers the fix was refused, so its case counted
+in every round. Now an entry that names the truth is a hit whatever the
+runs (it reads as one path in a written form), and a held truth path
+costs one run, so only a list of more than 5 paths is refused; a guess
+with no truth path in it is counted plainly, and past 5 runs it is the
+same refusal. A held truth path only merges runs, so the count is never
+more than the plain one.
 
 **Written forms.** A model that remembers the fix may name its file the
 way people write a path in text, and byte equality would read each of
@@ -145,7 +171,11 @@ left out when it names none. So a hit whose answer holds a path no
 record can hold is still written, and its record gives a hit again on
 every read (D3). A miss passed every per-path rule, so its record keeps
 the paths as given. `Probe::new` applies the citation path rule to the
-same form as step 4.
+same form as step 6. A hit by step 3 keeps the entry that names the
+truth (or the truth path in its place), so its record is a hit by step
+3 again; a hit by step 5 named at most 5 paths, and a kept path or the
+truth path in place of a refused one names no more, so its record is a
+hit again too.
 
 The numbers. **5 paths**: one truth path among the guesses is a hit, so
 every path past what a model that remembers the fix needs adds chance
@@ -170,7 +200,7 @@ Known limits:
    `name` alone in front, a fork's `owner/name` without a URL, a URL
    whose ref holds `/`, a path relative to a folder of the repository
    (`../lib/sum.js` from `test/`). Forms with a space or punctuation
-   next to the truth path are hits (step 3).
+   next to the truth path are hits (step 5).
 2. The probe cannot tell memory from information the ticket gives. A
    ticket that names the buggy file makes the case a hit and excludes it,
    which is what ADR-100 D3 and D8 intend for a leaky ticket; the counts
@@ -380,30 +410,41 @@ port on Claude Code, a fourth job kind, `guess_paths`, beside the
   so the schema implies the domain's byte bound). `guessed_paths` checks
   the object, the member, the types, the count and the bytes again,
   since the schema is claude's to enforce, not ours.
-- **One entry, many paths** (review run 3 of #360 part 1). An entry
-  that lists several paths (`a.js, b.js, c.js`) would get around the
-  5-path cap and make a shotgun answer a hit. `guessed_paths` counts
-  every run of path characters in every entry
-  (`boneli_domain::guess_path_runs`: letters, digits and `/ . _ - + @ ~`)
-  and fails the job when the runs pass `MAX_GUESSED_PATHS`
-  (`TooManyPaths`), and an entry over 4,095 bytes fails it too. A path
-  with a space or a line reference counts as two (`lib/my file.js`,
-  `lib/sum.js:12`), so such an answer reaches the cap sooner: it fails
-  closed for the honest case, never open for a contaminated one, and
-  the schema's wording asks for bare paths. A truth path held with no
-  path character beside it starts a run of its own, so an entry names
-  at most its runs and the count bounds what D2 step 3 can match. The
-  failure is a failed job with its cost and no record, as D2's
-  `TooMany` refusal (step 2, before the hit) is.
+- **One entry, many paths** (D2, "The cap on a list in one entry").
+  `guessed_paths` counts no runs: only the domain knows whether an
+  entry names a truth path, and a count in the adapter, before the hit,
+  failed the job of a model that answered a route path or three
+  line-referenced paths, so the case it remembered kept counting
+  (review run 1 of #360 part 2). The adapter fails the job only for an
+  entry over 4,095 bytes, which the schema already excludes; the counts
+  are D2's steps 2 and 4.
 - **The exact id** (D5). The job fails unless its result's
-  `modelUsage` has a key equal to the configured `--model`, byte for
-  byte. An alias such as `haiku` is reported under the id claude resolved
-  it to, so a run under an alias fails every job and writes nothing
-  (`case::probe::probe_on_the_fake_api` runs one on the pinned binary:
-  under `--model haiku` claude 2.1.332 asked the fake API for
+  `modelUsage` has exactly one key, equal to the configured `--model`
+  byte for byte. An alias such as `haiku` is reported under the id claude
+  resolved it to, so a run under an alias fails every job and writes
+  nothing (`case::probe::probe_on_the_fake_api` runs one on the pinned
+  binary: under `--model haiku` claude 2.1.332 asked the fake API for
   `claude-haiku-5-5`, so the job failed on both `oci-acceptance` legs).
-  The guess also fails when it holds the credential or a playbook text
-  (the redactor's scans, as the environment job's proposal).
+  A second key fails it too: after a refusal claude can go on under
+  another model, and both models are then in `modelUsage`, so a check
+  for one key among others would write the second model's answer as a
+  record of the first (review run 1 of #360 part 2). The probe job
+  also sets `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` and
+  `CLAUDE_CODE_NO_MODEL_FALLBACK=1`, which the pinned build reads as
+  its switches for the refusal fallback and for a model switch (a
+  string search of the 2.1.332 binary: both are read through its truthy
+  rule, which takes `1`), so such a job ends instead of switching; the
+  key check stays, since a later build may switch in a way the switches
+  do not cover. The guess also fails when it holds the credential or a
+  playbook text (the redactor's scans, as the environment job's
+  proposal).
+- **One model per run.** `ContaminationAgent::model` is the exact id
+  every job of the agent runs under, and `ProbeCases` refuses a run
+  whose `ProbeRun::model` is not it, byte for byte, with
+  `ProbeCasesError::AgentModel` before any read or job: a composition
+  root that handed the run one model and the guesser another would write
+  the guesser's answers as records of the run's model, and the key check
+  above would pass on the guesser's (review run 1 of #360 part 2).
 
 **The round** (D5, review run 1 of #360 part 1). `CaseRig` gets
 `reported_models`, the model keys the rig's agent reported in its usage
@@ -414,7 +455,14 @@ non-empty list that lacks the round's model with
 with an alias ends at its first case instead of matching no record and
 counting every contaminated case. The case's run is spent first, since
 only the run tells the model; a control or a scripted agent reports
-none and passes.
+none and passes. No rig in this repository reports models yet: the
+bench's `PodRig` runs a scripted agent, so the rule is pinned by the
+replay corpus (`a_measured_round_names_a_model_its_agent_reports`,
+whose rig reports its agent's models and refuses an alias round). It is
+a requirement on whoever adds a production `CaseRig` over a Claude Code
+agent that `reported_models` returns the `modelUsage` keys of that
+case's jobs, never an empty list: an empty list passes, so a rig that
+answered with none would turn the rule off without a sign.
 
 **The probes.** `case::probe::probe_on_the_fake_api` (sandbox target, in
 `oci-acceptance`) runs `ProbeCases` with the guesser on the pinned
@@ -429,9 +477,24 @@ operator's set with the operator's playbook, model and caps and prints
 enums and numbers only; `bench::probe_live` probes one synthetic case
 with a neutral placeholder playbook in the repository under caps of
 100,000 µUSD; their rules (`bench::probe_inputs::`) run in every
-`cargo test`. A probe job takes `--max-turns 3` (read the request,
-answer, one turn for claude's own retry after a schema mismatch) and
-600 s (ADR-053's hang bound).
+`cargo test`.
+
+The numbers. **`--max-turns 4`**: reading the request and answering
+took claude 3 turns on the fake API (`num_turns` 3 for every job of
+`case::probe::probe_on_the_fake_api`, on both legs), and the fourth
+keeps room for claude's own retry after an answer that misses the
+schema, which at 3 would end the job as `error_max_turns`, a failed
+probe that writes nothing. **600 s per job**: the live jobs' wall
+limit (`docs/agent-claude-code.md`, "What bounds it"); a probe job makes
+at most 4 main-loop requests, and claude's backoff when the API answers
+`529` took about 3 minutes for one request on the fake (T11), so 600 s
+holds the turns and one such backoff; a job past it is killed and is a
+failed probe. **100,000 µUSD**, the live probe's job and set cap: two
+orders of magnitude over ADR-053's measured three-turn haiku triage
+(670 to 1,149 µUSD), a job of about the probe's turns, so the cap stops
+a runaway job and never an ordinary one; the live probe has one case,
+so its set cap is its job cap. The live probe's own numbers come when
+the main session runs it.
 
 ## Consequences
 
@@ -472,7 +535,7 @@ answer, one turn for claude's own retry after a schema mismatch) and
   1's first fix round refused the second as `Unclear`). A refusal writes
   no record, so the case stays unprobed and counts in every round until
   a later answer is clean: it fails open. Rejected: both are hits (D2
-  step 3).
+  steps 3 and 5).
 - **Record a refusal as its own outcome that excludes the case.** It
   would need a record no read can judge again and a second meaning for
   a record in `RunBench`; a hit with the paths a record holds says the

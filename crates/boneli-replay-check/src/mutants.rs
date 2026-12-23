@@ -1509,6 +1509,9 @@ impl EnvironmentAgent for StatusDroppingEnvironmentAgent {
 struct StatusDroppingContaminationAgent(MemoryContaminationAgent);
 
 impl ContaminationAgent for StatusDroppingContaminationAgent {
+    fn model(&self) -> &str {
+        self.0.model()
+    }
     fn guess_paths(&self, request: &GuessRequest) -> Result<GuessReport, JobFailure> {
         self.0.guess_paths(request).map_err(without_status)
     }
@@ -8476,7 +8479,10 @@ pub fn mutants() -> Vec<Mutant> {
     for &operation in contract::contamination_agent::OPERATIONS {
         all.push(silent_mutant("ContaminationAgent", operation, || {
             contract::contamination_agent::run(|| SilentFailure {
-                adapter: StatusDroppingContaminationAgent(MemoryContaminationAgent::new(fails())),
+                adapter: StatusDroppingContaminationAgent(MemoryContaminationAgent::new(
+                    "model-x",
+                    fails(),
+                )),
                 status: String::from(STATUS),
             })
         }));
@@ -9564,7 +9570,7 @@ pub fn blank_status_violations() -> Vec<(&'static str, Result<(), Violation>)> {
         status: String::from("\u{3164}"),
     });
     let contamination = contract::contamination_agent::run(|| SilentFailure {
-        adapter: MemoryContaminationAgent::new(vec![Response::Fail(blank("\u{FEFF}"))]),
+        adapter: MemoryContaminationAgent::new("model-x", vec![Response::Fail(blank("\u{FEFF}"))]),
         status: String::from("\u{FEFF}"),
     });
     vec![

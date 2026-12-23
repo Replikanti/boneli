@@ -240,6 +240,30 @@ impl JobKind {
             JobKind::Reproduction | JobKind::Fix => None,
         }
     }
+
+    /// The environment the job adds to [`fixed_environment`]: the probe's
+    /// two switches that keep claude on the model it was started with
+    /// (ADR-115, D6), none for the other jobs. A probe's record names one
+    /// model, so the answer must come from that model alone: after a
+    /// refusal claude 2.1.332 can go on under another model unless
+    /// `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK` is set, and it may switch
+    /// models when one is not available unless
+    /// `CLAUDE_CODE_NO_MODEL_FALLBACK` is. The pinned binary reads both
+    /// through its truthy rule, which takes `1` (review run 1 of #360
+    /// part 2, by a string search of the pinned build).
+    pub fn environment(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            JobKind::GuessPaths => &[
+                ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1"),
+                ("CLAUDE_CODE_NO_MODEL_FALLBACK", "1"),
+            ],
+            JobKind::Triage
+            | JobKind::Reproduction
+            | JobKind::RootCause
+            | JobKind::Fix
+            | JobKind::Environment => &[],
+        }
+    }
 }
 
 /// The tool sets, passed as both `--tools` and `--allowedTools`. Bash is
@@ -1387,6 +1411,11 @@ impl Invocation {
         let mut environment = vec![(ALLOWED_NAME.to_owned(), self.path.clone())];
         environment.extend(access_environment(&self.fixed.access));
         environment.extend(fixed_environment(self.fixed.proxy_port));
+        environment.extend(
+            job.environment()
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+        );
         Command {
             container: self.container.clone(),
             program: self.fixed.shim_path.clone(),
@@ -2527,6 +2556,14 @@ pub(crate) mod tests {
         // DISABLE_COMPACT=1 (D5, compaction) 26.
         assert_eq!((owned, with_safe_mode), (980, 1_012));
         assert!(with_safe_mode < 2_048);
+        // The probe job's two fallback switches (ADR-115, D6), 47 and 40.
+        let probe: usize = JobKind::GuessPaths
+            .environment()
+            .iter()
+            .map(|(n, v)| workload_entry_cost(n, v))
+            .sum();
+        assert_eq!(with_safe_mode + probe, 1_099);
+        assert!(with_safe_mode + probe < 2_048);
     }
 
     #[test]
@@ -2845,6 +2882,20 @@ pub(crate) mod tests {
         assert_eq!(JobKind::GuessPaths.tools(), Tools::ReadOnly);
         assert_eq!(JobKind::GuessPaths.as_str(), "guess_paths");
         assert_eq!(JobKind::GuessPaths.schema(), Some(GUESS_SCHEMA));
+        // Only the probe job keeps claude on its model (ADR-115, D6).
+        let names = |kind: JobKind| -> Vec<&str> {
+            kind.environment().iter().map(|(name, _)| *name).collect()
+        };
+        assert_eq!(
+            names(JobKind::GuessPaths),
+            [
+                "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK",
+                "CLAUDE_CODE_NO_MODEL_FALLBACK"
+            ]
+        );
+        for kind in JobKind::ALL.into_iter().chain([JobKind::Environment]) {
+            assert!(kind.environment().is_empty(), "{kind:?}");
+        }
     }
 
     #[test]

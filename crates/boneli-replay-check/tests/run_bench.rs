@@ -1017,7 +1017,7 @@ fn probe_answers_decide_the_round_end_to_end() {
         let cases = MemoryCases::new();
         cases.put(REAL, s.cases[0].1.clone());
         build(&cases, REAL);
-        let agent = MemoryContaminationAgent::new(vec![guess(&[answer], 10)]);
+        let agent = MemoryContaminationAgent::new(MODEL, vec![guess(&[answer], 10)]);
         let mut run = run_of(1_000, 10_000);
         run.model = String::from(MODEL);
         let report = ProbeCases {

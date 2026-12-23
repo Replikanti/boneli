@@ -1,8 +1,11 @@
 //! `ProbeCases`: the contamination probe over a case set (ADR-100, D8;
 //! ADR-115, D4).
 //!
-//! For each case id, in ascending order (or the one case a run names),
-//! `ProbeCases`:
+//! Before any read, `ProbeCases` refuses the run's own values (the
+//! model rule, a job cap of 0 or over the set cap) and a run whose model
+//! is not the agent's own ([`ContaminationAgent::model`]), so a record
+//! names the model its job ran under. Then, for each case id, in
+//! ascending order (or the one case a run names), it:
 //!
 //! 1. reads the case through [`Cases::read`]: a stale case is skipped
 //!    ([`ProbeSkip::Stale`]) and any other error ends the run; a case
@@ -193,6 +196,9 @@ impl ProbeReport {
 pub enum ProbeCasesError {
     /// The model fails `probe_model_problem`; the reason.
     Model(&'static str),
+    /// The run's model is not the model the probe job runs under
+    /// ([`ContaminationAgent::model`]), byte for byte.
+    AgentModel,
     /// The job cap is 0.
     ZeroJobCap,
     /// The job cap is over the set cap.
@@ -207,6 +213,9 @@ impl fmt::Display for ProbeCasesError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ProbeCasesError::Model(detail) => write!(f, "probe model: {detail}"),
+            ProbeCasesError::AgentModel => {
+                write!(f, "probe model: not the model the probe job runs under")
+            }
             ProbeCasesError::ZeroJobCap => write!(f, "probe job cap: 0"),
             ProbeCasesError::JobCapOverSetCap => {
                 write!(f, "probe job cap: over the set cap")
@@ -250,6 +259,13 @@ impl ProbeCases<'_> {
         }
         if run.job_cap_micro_usd > run.set_cap_micro_usd {
             return Err(ProbeCasesError::JobCapOverSetCap);
+        }
+        // A record names the run's model, so the job must run under it:
+        // a root that hands the run one model and the job another would
+        // write the second's answers as records of the first (review run
+        // 1 of #360 part 2).
+        if self.agent.model() != run.model {
+            return Err(ProbeCasesError::AgentModel);
         }
         let mut ids = self.cases.ids().map_err(ProbeCasesError::Cases)?;
         if let Some(only) = &run.only {

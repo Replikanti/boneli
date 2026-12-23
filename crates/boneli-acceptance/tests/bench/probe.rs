@@ -70,14 +70,21 @@ pub const LIVE_MODEL_VAR: &str = "BONELI_LIVE_PROBE_MODEL";
 
 /// The playbook id the operator's playbook is read under.
 pub const PROBE_PLAYBOOK_ID: &str = "contamination-probe";
-/// `--max-turns` of a probe job: read the request, answer, and one turn
-/// for claude's own retry after a schema mismatch.
-pub const PROBE_MAX_TURNS: u32 = 3;
-/// The wall bound of a probe job: ADR-053's hang bound of a job.
+/// `--max-turns` of a probe job (ADR-115, D6): reading the request and
+/// answering took claude 3 turns on the fake API (`num_turns` 3 in
+/// `case::probe::probe_on_the_fake_api` on both legs), and one more
+/// keeps room for claude's own retry after a schema mismatch, which at
+/// 3 would end the job as `error_max_turns`.
+pub const PROBE_MAX_TURNS: u32 = 4;
+/// The wall bound of a probe job (ADR-115, D6): the live jobs' limit
+/// (`docs/agent-claude-code.md`), which holds the at most 4 turns and
+/// claude's backoff on an overloaded API (about 3 minutes for one
+/// request on the fake, T11) with room.
 pub const PROBE_WALL_MS: u64 = 600_000;
-/// The live probe's cap per job and per set, in micro-USD: two orders of
-/// magnitude over ADR-053's measured three-turn haiku triage (670 to
-/// 1,149 µUSD).
+/// The live probe's cap per job and per set, in micro-USD (ADR-115, D6):
+/// two orders of magnitude over ADR-053's measured three-turn haiku
+/// triage (670 to 1,149 µUSD), a job of about the probe's turns, so the
+/// cap stops a runaway job and never an ordinary one.
 pub const LIVE_CAP_MICRO_USD: u64 = 100_000;
 
 // ------------------------------------------------------------ inputs
@@ -359,6 +366,9 @@ struct Timed<'a> {
 }
 
 impl ContaminationAgent for Timed<'_> {
+    fn model(&self) -> &str {
+        self.inner.model()
+    }
     fn guess_paths(&self, request: &GuessRequest) -> Result<GuessReport, JobFailure> {
         let started = Instant::now();
         let answer = self.inner.guess_paths(request);

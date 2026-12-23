@@ -259,7 +259,7 @@ fn call_times_go_to_the_cases_that_had_a_call() {
         .create(&dir)
         .expect("mkdir");
     let set = write_live_case(&dir);
-    let agent = MemoryContaminationAgent::new(vec![]);
+    let agent = MemoryContaminationAgent::new(MODEL, vec![]);
     let report = ProbeCases {
         cases: &set,
         agent: &agent,
@@ -302,11 +302,14 @@ fn the_live_case_probes_and_its_lines_name_nothing() {
     let before = set.read(&id).expect("the case");
     assert!(before.built.is_some(), "built");
     assert!(before.probes.is_empty());
-    let agent = MemoryContaminationAgent::new(vec![Response::Answer(boneli_app::GuessReport {
-        paths: vec![String::from("lib/sum.js"), String::from("lib/other\n.js")],
-        cost_micro_usd: 1_234,
-        transcript: Transcript::NotProduced,
-    })]);
+    let agent = MemoryContaminationAgent::new(
+        MODEL,
+        vec![Response::Answer(boneli_app::GuessReport {
+            paths: vec![String::from("lib/sum.js"), String::from("lib/other\n.js")],
+            cost_micro_usd: 1_234,
+            transcript: Transcript::NotProduced,
+        })],
+    );
     let report = ProbeCases {
         cases: &set,
         agent: &agent,
@@ -351,7 +354,7 @@ fn the_live_case_probes_and_its_lines_name_nothing() {
     assert!(private.iter().all(|l| !l.contains('\n')), "{private:?}");
 
     // Probed again under the same model: no call.
-    let again = MemoryContaminationAgent::new(vec![]);
+    let again = MemoryContaminationAgent::new(MODEL, vec![]);
     let report = ProbeCases {
         cases: &set,
         agent: &again,

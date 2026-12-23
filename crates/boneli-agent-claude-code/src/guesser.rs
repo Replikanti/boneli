@@ -17,7 +17,10 @@
 //!   `--model` byte for byte (ADR-115, D5): a probe record names the
 //!   model the job ran under, and an alias such as `haiku` names different
 //!   models over time, so its record could exclude or admit a case for a
-//!   model that was never probed.
+//!   model that was never probed; a second key fails it too, and the
+//!   job sets claude's two fallback switches
+//!   ([`JobKind::environment`](crate::JobKind::environment)), so its
+//!   answer comes from that one model (ADR-115, D6).
 //!
 //! The answer is the `structured_output` of [`GUESS_SCHEMA`], read by
 //! [`guessed_paths`]; the domain's `judge_guess` judges it.
@@ -132,6 +135,10 @@ impl<'a> ClaudeCodeGuesser<'a> {
 }
 
 impl ContaminationAgent for ClaudeCodeGuesser<'_> {
+    fn model(&self) -> &str {
+        &self.config.model
+    }
+
     fn guess_paths(&self, request: &GuessRequest) -> Result<GuessReport, JobFailure> {
         let text = guess_request_json(request);
         let request_file = |_: &[String]| Ok(text.clone());
@@ -142,18 +149,20 @@ impl ContaminationAgent for ClaudeCodeGuesser<'_> {
             start: Start::Empty,
             request: &request_file,
         })?;
-        // D5: the record names the model the job ran under, so the job's
-        // own usage report must name the configured id, byte for byte.
-        let named = done
-            .result
-            .model_usage
-            .iter()
-            .any(|usage| usage.model == self.config.model);
-        if !named {
+        // D5 and D6: the record names the model the job ran under, so the
+        // job's own usage report must name the configured id, byte for
+        // byte, and no other model: an answer that another model gave,
+        // after a fallback, would be recorded as this model's (review run
+        // 1 of #360 part 2).
+        let only_configured = matches!(
+            done.result.model_usage.as_slice(),
+            [only] if only.model == self.config.model
+        );
+        if !only_configured {
             return Err(self.jobs.after(
                 &done,
-                "the result's modelUsage does not name the configured model; a probe runs \
-                 under an exact model id, never an alias (ADR-115, D5)",
+                "the result's modelUsage does not name the configured model alone; a probe \
+                 runs under one exact model id, never an alias or a second model (ADR-115, D5)",
             ));
         }
         let paths = guessed_paths(done.result.structured_output.as_ref())
@@ -498,6 +507,19 @@ mod tests {
         assert_eq!(after("--json-schema").as_deref(), Some(GUESS_SCHEMA));
         assert_eq!(after("--model").as_deref(), Some(MODEL));
         assert_eq!(after("--max-turns").as_deref(), Some("3"));
+        // D6: claude stays on the model it was started with.
+        for name in [
+            "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK",
+            "CLAUDE_CODE_NO_MODEL_FALLBACK",
+        ] {
+            let set: Vec<&str> = claude[0]
+                .environment
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(set, ["1"], "{name}");
+        }
         let file = world.request_file();
         assert_eq!(file, guess_request_json(&request()));
         assert!(!file.contains(&world.token));
@@ -510,8 +532,9 @@ mod tests {
     /// Edge case (plan, `alias_model_fails_the_guess`; ADR-115, D5): a
     /// result whose `modelUsage` lacks the configured id fails the job
     /// after claude ran, charged and with its transcript, also when it
-    /// names a longer id of the same family; a usage that names the id
-    /// beside a side model passes.
+    /// names a longer id of the same family or names it beside a second
+    /// model; a usage that names the id alone passes, and the guesser
+    /// reports that id as its model.
     #[test]
     fn alias_model_fails_the_guess() {
         for (model, usage) in [
@@ -519,6 +542,10 @@ mod tests {
             (MODEL, vec!["claude-haiku-4-5"]),
             (MODEL, vec!["Claude-Haiku"]),
             (MODEL, Vec::new()),
+            // A second model beside the configured one, either order: an
+            // answer after a fallback (review run 1 of #360 part 2).
+            (MODEL, vec!["claude-side-1", MODEL]),
+            (MODEL, vec![MODEL, "claude-side-1"]),
         ] {
             let claude = with_usage(&usage, GUESS);
             let world = world_with(claude, |c| c.model = model.to_owned());
@@ -529,14 +556,16 @@ mod tests {
             assert!(
                 failure
                     .detail()
-                    .contains("modelUsage does not name the configured model"),
+                    .contains("modelUsage does not name the configured model alone"),
                 "{model} {usage:?}: {failure:?}"
             );
             assert_eq!(failure.cost_micro_usd(), COST);
             assert!(matches!(failure.transcript(), Transcript::Stored(_)));
         }
-        let world = world_with(with_usage(&["claude-side-1", MODEL], GUESS), |_| {});
-        let report = world.guesser().guess_paths(&request()).expect("named");
+        let world = world_with(with_usage(&[MODEL], GUESS), |_| {});
+        let guesser = world.guesser();
+        assert_eq!(guesser.model(), MODEL);
+        let report = guesser.guess_paths(&request()).expect("named");
         assert_eq!(report.paths.len(), 2);
     }
 
@@ -553,10 +582,6 @@ mod tests {
             ),
             (r#"{"paths":[7]}"#, "paths[0]"),
             (r#"["lib/sum.js"]"#, "structured_output"),
-            (
-                r#"{"paths":["a.js, b.js, c.js, d.js, e.js, lib/sum.js"]}"#,
-                "name 6 paths in all",
-            ),
         ];
         for (output, named) in cases {
             let world = world_with(answering(output), |_| {});
@@ -612,7 +637,6 @@ mod tests {
         assert!(failure.detail().contains("credential"), "{failure:?}");
         assert_eq!(failure.cost_micro_usd(), COST);
 
-        // One run of path characters, so the cap of 5 passes it on.
         let prefix = "placeholder/guesser/text/";
         let system = format!("{prefix}[");
         let task = "read/the/request.json";
@@ -634,6 +658,45 @@ mod tests {
             "{failure:?}"
         );
         assert!(!failure.detail().contains(&system));
+    }
+
+    /// QA M29 (#360 part 2): the token in claude's own output, a tool
+    /// result that printed it, fails the guess although its answer passes,
+    /// and the stored transcript holds it redacted, never as it was.
+    #[test]
+    fn token_in_the_guess_transcript_is_redacted_and_fails_the_job() {
+        let token = random_token();
+        let value = token.expose().to_owned();
+        let tool_result = format!(
+            r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","content":"env: TOKEN={value}"}}]}}}}"#
+        );
+        let mut claude = with_usage(&[MODEL], GUESS);
+        let at = claude
+            .stdout
+            .iter()
+            .position(|b| *b == b'\n')
+            .expect("the init line");
+        let result = claude.stdout.split_off(at + 1);
+        claude.stdout.extend(line(&tool_result));
+        claude.stdout.extend(result);
+        let world = world_with(claude, move |c| {
+            c.access = Access::Subscription(token);
+        });
+        let failure = world
+            .guesser()
+            .guess_paths(&request())
+            .expect_err("the token in the transcript");
+        assert!(!failure.detail().contains(&value), "{failure:?}");
+        assert!(failure.detail().contains("credential"), "{failure:?}");
+        assert_eq!(failure.cost_micro_usd(), COST);
+        let Transcript::Stored(stored) = failure.transcript() else {
+            panic!("a stored transcript: {failure:?}");
+        };
+        let bytes = world.evidence.inner.get(stored).expect("the transcript");
+        let text = String::from_utf8(bytes).expect("UTF-8");
+        assert!(text.contains("TOKEN=[credential]"), "{text}");
+        assert!(!text.contains(&value));
+        assert!(world.all_destroyed());
     }
 
     /// The guesser's playbook is held to the playbook rules and the token

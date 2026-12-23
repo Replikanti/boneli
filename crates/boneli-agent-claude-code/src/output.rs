@@ -14,7 +14,6 @@ use boneli_app::EnvironmentProposal;
 use boneli_domain::values::is_blank;
 use boneli_domain::{
     Citation, CommitSha, MAX_GUESSED_PATH_BYTES, MAX_GUESSED_PATHS, SuitePlan, TriageVerdict,
-    guess_path_runs,
 };
 use boneli_json::{Object, Value};
 
@@ -131,15 +130,6 @@ pub enum OutputProblem {
         /// The bound.
         max: usize,
     },
-    /// A guess whose entries name more paths in all than the domain's cap,
-    /// counted by their runs of path characters (`guess_path_runs`): a
-    /// list in one entry counts each path it lists (ADR-115, D2).
-    TooManyPaths {
-        /// The runs of all entries.
-        runs: usize,
-        /// The bound, `MAX_GUESSED_PATHS`.
-        max: usize,
-    },
 }
 
 impl fmt::Display for OutputProblem {
@@ -166,11 +156,6 @@ impl fmt::Display for OutputProblem {
             OutputProblem::TooLong { at, length, max } => write!(
                 f,
                 "structured_output's {at} is {length} bytes, over {max}"
-            ),
-            OutputProblem::TooManyPaths { runs, max } => write!(
-                f,
-                "structured_output's paths name {runs} paths in all, counted by their runs of \
-                 path characters, over {max}"
             ),
         }
     }
@@ -334,14 +319,14 @@ pub fn environment_proposal(output: Option<&Value>) -> Result<EnvironmentProposa
 }
 
 /// The paths of the probe job's `output` (ADR-115, D1 and D2): exactly
-/// the member `paths`, an array of strings, as the model gave them. The
-/// rules the domain's `judge_guess` cannot apply before it looks for a
-/// hit are checked here, since a hit is judged before any per-path
-/// refusal: each entry at most [`MAX_GUESSED_PATH_BYTES`] bytes, and the
-/// entries' runs of path characters (`guess_path_runs`) at most
-/// [`MAX_GUESSED_PATHS`] in all, so neither one long entry nor a list in
-/// one entry names more paths than the cap. The count, the path rule and
-/// the written forms are the domain's: an empty list reaches it as given.
+/// the member `paths`, an array of strings, as the model gave them, each
+/// at most [`MAX_GUESSED_PATH_BYTES`] bytes: the one rule the domain's
+/// `judge_guess` applies only after it looks for a hit, checked here so
+/// that no entry it reads is longer than a path. The counts, the cap on
+/// a list in one entry, the path rule and the written forms are the
+/// domain's, judged against the truth this adapter never sees, so a
+/// guess that names a truth path is a hit whatever its runs (review run
+/// 1 of #360 part 2): an empty list and a long list reach it as given.
 pub fn guessed_paths(output: Option<&Value>) -> Result<Vec<String>, OutputProblem> {
     let object = exact_object(
         output.ok_or(OutputProblem::Missing)?,
@@ -350,7 +335,6 @@ pub fn guessed_paths(output: Option<&Value>) -> Result<Vec<String>, OutputProble
     )?;
     let items = array(object, "paths", "paths")?;
     let mut paths = Vec::with_capacity(items.len());
-    let mut runs = 0_usize;
     for (i, item) in items.iter().enumerate() {
         let at = format!("paths[{i}]");
         let path = item.as_str().ok_or_else(|| shape(&at))?;
@@ -361,14 +345,7 @@ pub fn guessed_paths(output: Option<&Value>) -> Result<Vec<String>, OutputProble
                 max: MAX_GUESSED_PATH_BYTES,
             });
         }
-        runs = runs.saturating_add(guess_path_runs(path));
         paths.push(path.to_owned());
-    }
-    if runs > MAX_GUESSED_PATHS {
-        return Err(OutputProblem::TooManyPaths {
-            runs,
-            max: MAX_GUESSED_PATHS,
-        });
     }
     Ok(paths)
 }
@@ -1117,44 +1094,40 @@ mod tests {
         }
     }
 
-    /// Edge case (ADR-115, D2; review run 3 of #360 part 1): the entries'
-    /// runs of path characters count toward the cap, so a list in one
-    /// entry, comma, space, pipe or line separated, cannot name more than
-    /// five paths; five runs pass, a path with an inner space or a line
-    /// reference costs two.
+    /// Edge case (ADR-115, D2; review run 1 of #360 part 2): the adapter
+    /// counts no runs, since only the domain knows whether an entry names
+    /// a truth path, so a list in one entry, a line-referenced answer, a
+    /// route path and more than five entries all reach `judge_guess` as
+    /// given; the domain's own tests pin what it makes of each.
     #[test]
-    fn a_list_in_one_entry_counts_toward_the_cap() {
+    fn a_guess_reaches_the_domain_whatever_its_runs() {
         for (text, count) in [
-            (r#"{"paths":["a.js","b.js","c.js","d.js","e.js"]}"#, 5),
-            (r#"{"paths":["lib/my file.js","b.js","c.js","d.js"]}"#, 4),
-            (r#"{"paths":["a.js, b.js, c.js, d.js, e.js"]}"#, 1),
+            (
+                r#"{"paths":["a.js, b.js, c.js, d.js, e.js, lib/sum.js"]}"#,
+                1,
+            ),
+            (r#"{"paths":["a.js b.js c.js","d.js e.js lib/sum.js"]}"#, 2),
+            (
+                r#"{"paths":["a.js","b.js","c.js","d.js","e.js","lib/sum.js"]}"#,
+                6,
+            ),
+            (
+                r#"{"paths":["lib/sum.js:12","b.js","c.js","d.js","e.js"]}"#,
+                5,
+            ),
+            (
+                r#"{"paths":["apps/web/app/(booking-page-wrapper)/[user]/[type]/page.tsx"]}"#,
+                1,
+            ),
+            (
+                r#"{"paths":["apps/web/pages/[user]/[type].tsx","apps/web/lib/x.ts"]}"#,
+                2,
+            ),
         ] {
             assert_eq!(guess(text).map(|p| p.len()), Ok(count), "{text}");
         }
-        for text in [
-            r#"{"paths":["a.js, b.js, c.js, d.js, e.js, lib/sum.js"]}"#,
-            r#"{"paths":["a.js b.js c.js","d.js e.js lib/sum.js"]}"#,
-            r#"{"paths":["a.js|b.js|c.js|d.js|e.js|lib/sum.js"]}"#,
-            r#"{"paths":["a.js\nb.js\nc.js\nd.js\ne.js\nlib/sum.js"]}"#,
-            r#"{"paths":["a.js","b.js","c.js","d.js","e.js","lib/sum.js"]}"#,
-            r#"{"paths":["lib/sum.js:12","b.js","c.js","d.js","e.js"]}"#,
-        ] {
-            assert_eq!(
-                guess(text),
-                Err(OutputProblem::TooManyPaths { runs: 6, max: 5 }),
-                "{text}"
-            );
-        }
         let many: Vec<String> = (0..300).map(|i| format!("f{i}.js")).collect();
         let text = format!(r#"{{"paths":["{}"]}}"#, many.join(" "));
-        assert_eq!(
-            guess(&text),
-            Err(OutputProblem::TooManyPaths { runs: 300, max: 5 })
-        );
-        assert!(
-            OutputProblem::TooManyPaths { runs: 6, max: 5 }
-                .to_string()
-                .contains("name 6 paths in all")
-        );
+        assert_eq!(guess(&text).map(|p| p.len()), Ok(1));
     }
 }
