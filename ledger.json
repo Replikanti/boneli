@@ -4532,7 +4532,7 @@
    "title": "Contamination probe: path-count gaps left by the #435 review",
    "epic": null,
    "order": 179,
-   "state": "claimed",
+   "state": "stopped",
    "owner": "5655387f",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4540,8 +4540,8 @@
    "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-23T06:44:22+00:00",
+   "note": "NO-GO: blocked by open PR #435 (#360); the path-run count it changes is not on main, body has no Depends on line",
+   "updated_at": "2026-12-23T06:45:48+00:00",
    "priority": "P?",
    "size": "small",
    "deps": [],
@@ -4551,14 +4551,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T16:48:50+00:00",
-   "issue": 33,
-   "from": "stopped",
-   "to": "stopped",
-   "by": "a7eaba61",
-   "note": "operator 2026-12-22: postponed until the control plane design (boneli-cloud#7) decides the runner protocol; then resume with a plan split into several PRs"
-  },
   {
    "at": "2026-12-22T16:48:53+00:00",
    "issue": 20,
@@ -4950,6 +4942,14 @@
    "to": "claimed",
    "by": "5655387f",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-23T06:45:48+00:00",
+   "issue": 442,
+   "from": "claimed",
+   "to": "stopped",
+   "by": "5655387f",
+   "note": "NO-GO: blocked by open PR #435 (#360); the path-run count it changes is not on main, body has no Depends on line"
   }
  ],
  "open": [
@@ -4984,7 +4984,7 @@
   442
  ],
  "xopen": [],
- "updated_at": "2026-12-23T06:44:47+00:00",
+ "updated_at": "2026-12-23T06:45:48+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
