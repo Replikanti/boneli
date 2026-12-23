@@ -148,36 +148,56 @@ fn sealed_links_are_counted_by_where_they_lead() {
     );
 }
 
-/// The base links `tools/<name>` that pass an unseen link, by name, where
-/// each leads and how many tracked files no runner path covers are there.
-/// `nm` is the mount, and `gen` and `out/up` are links the open made.
-fn through(base: &[(&str, &str)], runner: &[&str]) -> Vec<(String, String, usize)> {
-    let mut all = links(&[
-        ("workspace/nm/cfg", "../real"),
-        ("workspace/nm/all", ".."),
-        ("workspace/gen", "real"),
-        ("workspace/out/up", "../nm/pkg"),
-    ]);
-    let mut names = Vec::new();
-    for (name, target) in base {
-        names.push(format!("tools/{name}"));
-        all.insert(format!("workspace/tools/{name}"), (*target).to_owned());
+/// The base links of `base` that pass an unseen link, by path, where each
+/// leads and how many tracked files no runner path covers are there. `nm`
+/// is the mount, and `gen`, `out/up` and those of `made` are links the open
+/// made.
+fn judged(
+    base: &[(&str, &str)],
+    made: &[(&str, &str)],
+    tracked: &[&str],
+    runner: &[&str],
+) -> Vec<(String, String, usize)> {
+    let mut all = links(&[("workspace/nm/cfg", "../real"), ("workspace/nm/all", "..")]);
+    let mut opened = BTreeSet::new();
+    for (path, target) in [("gen", "real"), ("out/up", "../nm/pkg")]
+        .iter()
+        .chain(made)
+    {
+        opened.insert(format!("workspace/{path}"));
+        all.insert(format!("workspace/{path}"), (*target).to_owned());
     }
-    let opened: BTreeSet<String> = ["workspace/gen", "workspace/out/up"]
-        .map(str::to_owned)
-        .into();
-    let tracked = paths(&["real/entry.js", "real/sub/b.js", "realm/c.js"]);
+    let mut names = Vec::new();
+    for (path, target) in base {
+        names.push((*path).to_owned());
+        all.insert(format!("workspace/{path}"), (*target).to_owned());
+    }
     through_unseen(
         &names,
         &all,
         &opened,
         &["nm".to_owned()],
         &paths(runner),
-        &tracked,
+        &paths(tracked),
     )
     .into_iter()
     .map(|t| (t.path, t.end.unwrap_or_default(), t.uncovered))
     .collect()
+}
+
+/// [`judged`] on the base links `tools/<name>` over three tracked files.
+fn through(base: &[(&str, &str)], runner: &[&str]) -> Vec<(String, String, usize)> {
+    let named: Vec<(String, &str)> = base
+        .iter()
+        .map(|(name, target)| (format!("tools/{name}"), *target))
+        .collect();
+    let base: Vec<(&str, &str)> = named.iter().map(|(p, t)| (p.as_str(), *t)).collect();
+    judged(
+        &base,
+        &[],
+        &["real/entry.js", "real/sub/b.js", "realm/c.js"],
+        runner,
+    )
 }
 
 fn row(name: &str, end: &str, uncovered: usize) -> (String, String, usize) {
@@ -241,4 +261,34 @@ fn a_base_link_through_a_link_the_open_made_needs_a_runner_path() {
     assert_eq!(through(&base, &[]), want(1, 2));
     assert_eq!(through(&base, &["real/entry.js"]), want(0, 1));
     assert_eq!(through(&base, &["real"]), want(0, 0));
+}
+
+/// A folder that holds no tracked file but links to some: every file the
+/// links lead on to has to be covered, through a second folder too, and a
+/// loop or a link into a mount adds none.
+#[test]
+fn a_base_link_to_a_folder_of_links_needs_what_they_lead_to_covered() {
+    let base = [
+        ("tools/cfg", "../nm/cfg"),
+        ("real/entry.js", "../lib/entry.js"),
+        ("real/more", "../far"),
+        ("far/back", "../real"),
+        ("far/loop", "loop"),
+        ("real/pkg", "../nm/pkg"),
+        // Not beneath the folder.
+        ("realm/other.js", "../lib/other.js"),
+    ];
+    let made = [("far/made.js", "../deep/made.js")];
+    let tracked = ["deep/made.js", "far/x.js", "lib/entry.js", "lib/other.js"];
+    let want = |uncovered| {
+        vec![
+            row("cfg", "real", uncovered),
+            ("real/pkg".to_owned(), "nm/pkg".to_owned(), 0),
+        ]
+    };
+    let count = |runner: &[&str]| judged(&base, &made, &tracked, runner);
+    assert_eq!(count(&[]), want(3));
+    assert_eq!(count(&["lib/entry.js"]), want(2));
+    assert_eq!(count(&["lib/entry.js", "far"]), want(1));
+    assert_eq!(count(&["lib/entry.js", "far", "deep/made.js"]), want(0));
 }

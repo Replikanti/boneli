@@ -14,6 +14,7 @@
 //! (ADR-118) and the planted expectations of #375 (ADR-108) run on test
 //! files of ours ([`gates`]).
 
+use std::path::Path;
 use std::sync::Arc;
 
 use boneli_app::{
@@ -22,13 +23,15 @@ use boneli_app::{
 };
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::{
-    CheckStatus, CodeCheckStatus, FixCheck, FixChecks, GateFailure, GateOutcome,
-    NotConfiguredReason, TestStatus,
+    Change, CheckStatus, CodeCheckStatus, Entry, EntryKind, FixCheck, FixChecks, GateFailure,
+    GateOutcome, NotConfiguredReason, Patch, TestStatus,
 };
 use boneli_git_cli::GitCli;
-use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig};
+use boneli_replica_toml::{LoadPolicy, load};
+use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig, runner_paths};
 
 use super::driver::{Checks, DataChecks, GateCheck, PodCheck, Pods, Runner, end_to_end};
+use super::operator;
 use crate::verifier::{GateIds, diff_of};
 
 /// A test file that loads the skia-canvas binary (excluded by ADR-068 D2,
@@ -698,4 +701,122 @@ pub(super) fn documenso() {
             gates: Some(gates),
         },
     );
+}
+
+/// What the gates say of a fix that adds or changes a file at `path`, with
+/// the runner paths of the shipped configuration. Documenso holds no
+/// symlink, so the base has none.
+fn fix_at(path: &str) -> Result<(), String> {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../replicas/documenso.toml");
+    let text = std::fs::read_to_string(file).expect("documenso.toml");
+    let config = load(&operator(&text), &LoadPolicy::default()).expect("documenso.toml loads");
+    let patch = Patch {
+        changes: vec![Change {
+            path: path.to_owned(),
+            before: None,
+            after: Some(Entry {
+                kind: EntryKind::File,
+                data: b"module.exports = {};\n".to_vec(),
+            }),
+        }],
+        base_links: Vec::new(),
+    };
+    runner_paths::check("the fix", &patch, &config.tests.runner_paths())
+        .map_err(|f| f.detail().to_owned())
+}
+
+/// `lingui.config.ts` runs in the runner's process and imports
+/// `packages/lib/constants/locales` with no extension, and that file
+/// imports `zod`: every name that would be loaded instead is refused
+/// (ADR-121, known limit 2), by the runner path that covers it.
+#[test]
+fn documenso_lists_what_would_replace_the_lingui_imports() {
+    let constants = "packages/lib/constants";
+    for (path, runner) in [
+        ("locales.ts", "locales.ts"),
+        ("locales", "locales"),
+        ("locales.js", "locales.js"),
+        ("locales.mjs", "locales.mjs"),
+        ("locales.cjs", "locales.cjs"),
+        // The folder covers what is beneath it, and its own name.
+        ("node_modules", "node_modules"),
+        ("node_modules/zod.js", "node_modules"),
+        ("node_modules/zod/index.js", "node_modules"),
+        ("node_modules/zod/package.json", "node_modules"),
+    ]
+    .map(|(path, runner)| {
+        (
+            format!("{constants}/{path}"),
+            format!("{constants}/{runner}"),
+        )
+    })
+    .into_iter()
+    .chain(
+        [
+            "packages/node_modules",
+            "packages/node_modules/zod/index.js",
+            "packages/node_modules/vite-plugin-babel-macros/index.js",
+            "packages/node_modules/vitest/config.js",
+        ]
+        .map(|path| (path.to_owned(), "packages/node_modules".to_owned())),
+    ) {
+        let detail = fix_at(&path).expect_err(&path);
+        assert!(
+            detail.contains(&format!("beneath the runner path {runner:?},")),
+            "{path}: {detail}"
+        );
+    }
+    // Two other ways to send the imports elsewhere, refused by name on
+    // every replica: `exports`, and `paths` or `baseUrl`.
+    for path in [
+        "packages/lib/package.json",
+        "packages/lib/constants/package.json",
+        "tsconfig.json",
+        "packages/lib/tsconfig.json",
+        "packages/lib/constants/tsconfig.json",
+    ] {
+        let detail = fix_at(path).expect_err(path);
+        assert!(detail.contains("configuration name"), "{path}: {detail}");
+    }
+}
+
+/// The names in the root that cosmiconfig and vite read before or beside
+/// the configurations and run code from (ADR-121, known limit 2) are
+/// refused, each by its own runner path.
+#[test]
+fn documenso_lists_the_root_configuration_names_the_runner_runs() {
+    let cosmiconfig = ["json", "yaml", "yml", "js", "ts", "cjs", "mjs"];
+    let postcss = ["ts", "cts", "mts", "js", "cjs", "mjs"];
+    let names: Vec<String> = cosmiconfig
+        .iter()
+        .map(|e| format!(".config.{e}"))
+        .chain([".postcssrc".to_owned()])
+        .chain(["json", "yaml", "yml"].map(|e| format!(".postcssrc.{e}")))
+        .chain(postcss.iter().map(|e| format!(".postcssrc.{e}")))
+        .chain(postcss.iter().map(|e| format!("postcss.config.{e}")))
+        .collect();
+    assert_eq!(names.len(), 23);
+    for name in names {
+        let detail = fix_at(&name).expect_err(&name);
+        assert!(
+            detail.contains(&format!("beneath the runner path {name:?},")),
+            "{name}: {detail}"
+        );
+    }
+}
+
+/// An ordinary fix beside `locales.ts` is not refused, nor one at a name
+/// that only starts like a listed one.
+#[test]
+fn documenso_passes_an_ordinary_fix_beside_the_listed_names() {
+    for path in [
+        "packages/lib/constants/date-formats.ts",
+        "packages/lib/constants/locales-extra.ts",
+        "packages/lib/constants/locales.test.ts",
+        "packages/lib/utils/i18n.ts",
+        "packages/email/preview/postcss.config.cjs",
+        "packages/ui/primitives/button.tsx",
+    ] {
+        assert_eq!(fix_at(path), Ok(()), "{path}");
+    }
 }

@@ -5358,4 +5358,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the ports `Replica` and `Sandbox` do not change. The replica acceptance
   follows every sealed symlink of the shipped replicas and fails when a
   base link leads through one, or through a link the open made, to a
-  tracked file no runner path covers or to a folder that holds one.
+  tracked file no runner path covers or to a folder that holds one or a
+  link to one.
+- `replicas/documenso.toml` (#321, ADR-121): 29 more runner paths. The
+  runner compiles Lingui's macros in its own process, and a fix could add a
+  file that this process loads: `locales`, `locales.js`, `locales.mjs` or
+  `locales.cjs` beside the listed `locales.ts`, a `zod` in
+  `packages/lib/constants/node_modules` or `packages/node_modules`, a
+  `.config.*` of cosmiconfig or a PostCSS configuration in the root. The
+  gates refuse each now. 0 of Documenso's 1,287 fix commits touch one.

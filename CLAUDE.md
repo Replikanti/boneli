@@ -849,7 +849,7 @@ mount in the workspace; it then follows every symlink beneath each
 dependency mount (`unseen_links.rs`, ADR-121 D4), prints per mount how many
 lead back into the workspace and to what, and fails when a base link comes
 back through one, or through a link the open made, to a tracked file no
-runner path covers or to a folder that holds one; it prints the time of
+runner path covers or to a folder that holds one or a link to one; it prints the time of
 the check, the generated folders and the listed nodes, and in the main pod, before any run, each
 absent runner path the configuration lists, made a FIFO and then an
 empty folder, must be refused by the gates' own judgement (R2); before

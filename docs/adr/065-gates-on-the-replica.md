@@ -313,6 +313,7 @@ configuration imports no repository file. Lingui's later search places
 (`.mjs`, the `lingui` key of `package.json`, `.linguirc*`) are never
 read while `lingui.config.ts` exists, and removing it is a change of a
 listed path; `package.json` is a dependency file ADR-013 refuses anyway.
+ADR-121 (known limit 2) adds 29 paths to this list.
 
 **Not listed, and no fixed list can hold it:** babel-plugin-macros runs
 in the runner's process too. For every file that uses a macro it looks

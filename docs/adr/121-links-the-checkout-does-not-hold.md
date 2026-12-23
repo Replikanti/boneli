@@ -168,7 +168,10 @@ or through a link the open made, and ends in the workspace outside every
 mount at a tracked file no runner path covers, or at a folder with such a
 file beneath it. For a folder every tracked file beneath it has to be
 covered, not only one: the link does not show which of them the runner
-loads. The remedy is a runner path for the folder or for each file, which
+loads. A link beneath the folder, of the base or of the open, is followed
+too, and so on, since the reader may take it: a sealed `nm/cfg -> ../real`
+with the base link `real/entry.js -> ../lib/entry.js` needs
+`lib/entry.js` covered. The remedy is a runner path for the folder or for each file, which
 refuses fixes there; no shipped replica has such a link. Two opens of the
 base must add the same links, or every gate on the replica would fail by
 R7. On Twenty it prints counts only (ADR-077 D7).
@@ -277,16 +280,41 @@ this gap than for its most expensive existing check.
      links lead to a folder and to nothing, and names them where the output
      is not redacted, but it cannot know the names a runner tries.
 
-     **Open on Documenso.** `lingui.config.ts` imports
+     **Closed on Documenso by 29 more runner paths.** Its list lacked names
+     that a fix could add and that the runner's own process then loads
+     (older than this ADR). `lingui.config.ts` imports
      `@documenso/lib/constants/locales` with no extension, through the
-     sealed link `node_modules/@documenso/lib`. The runner path is
-     `packages/lib/constants/locales.ts`. `@lingui/conf` 5.9.5 with jiti
-     2.6.1, the versions its lockfile pins, loads an added `locales`,
-     `locales.js`, `locales.mjs` or `locales.cjs` beside it instead
-     (measured on 2026-12-23 on a copy of that layout, 13 names tried, run
-     51242006653, on a branch deleted since). None of the four is in
-     `replicas/documenso.toml`. The gap is older than this ADR and is closed
-     by listing them; this ADR changes no replica configuration.
+     sealed link `node_modules/@documenso/lib`, and that file imports `zod`.
+     Each row was planted on a copy of the layout with the versions the
+     lockfile pins, and a trace of the run's file lookups gave the names to
+     plant (2026-12-23, run 51273862468, on a branch deleted since):
+
+     | Added by a fix | What happened | Now refused by |
+     |---|---|---|
+     | `locales`, `locales.js`, `.mjs`, `.cjs` beside `locales.ts` | loaded instead of it (nine other names were not, run 51242006653) | a runner path each |
+     | `zod` in `packages/lib/constants/node_modules` or `packages/node_modules` | loaded instead of the sealed one | the two folders as runner paths, which cover all beneath them |
+     | `zod` in `packages/lib/node_modules` | loaded on the copy | nothing needed: the folder is sealed, and its mount covers what the fix adds there |
+     | `vite-plugin-babel-macros` in `packages/node_modules` | loaded by `vitest.config.ts`, if it has a `package.json` | the same folder |
+     | `.config.` with `json`, `yaml`, `yml`, `js`, `ts`, `cjs`, `mjs` in the root | cosmiconfig 8.3.6 reads its own options there: a script runs, and a data file names another Lingui configuration | a runner path each |
+     | `.postcssrc`, its nine extensions and the six of `postcss.config` in the root | vite runs it, or the plugin it names, at every start | a runner path each |
+     | `exports` in `packages/lib/package.json` | sends the import to another file | ADR-065 D5's name rule, before this ADR |
+     | `paths` and `baseUrl` in five `tsconfig` or `jsconfig` files | no import went elsewhere | not needed |
+
+     The other absent names the trace showed are refused by name
+     (babel-plugin-macros' own and `package.json`), listed before (`.env`
+     and its three variants) or ran no planted code: `.pnp.*`, `lerna.json`,
+     `pnpm-workspace.yaml`, `public`, `.browserslistrc` and `browserslist`.
+     The last two can name a package, but only one in a `node_modules`
+     folder, and the root one is sealed.
+
+     The cost: 0 of Documenso's 1,287 fix commits up to the pin (3,799
+     non-merge commits) touch one of the 29 paths, by the method of the
+     table above (one-sided 95 % upper bound 0.23 %, derived; the same run).
+
+     **What stays open.** The trace holds for the versions pinned today and
+     for one test file with a macro, not for a later base. What the code
+     under test loads is not the runner's (ADR-065 D2). Cal.diy and Twenty
+     were not checked for cosmiconfig's and PostCSS's names.
   3. **Unchanged.** Links made while the tests run (ADR-065 known limit 2)
      and the contents of generated files (ADR-079 known limit 2).
 

@@ -10,9 +10,9 @@
 //! runner path, to a folder or to nothing, and names those that lead back.
 //! It prints each base link that passes through a mount or through a link
 //! the open made, and it fails when one of them comes back to a tracked
-//! file no runner path covers, or to a folder that holds one: the runner
-//! may load that file, no rule keeps a fix from editing it, and the
-//! configuration has to list it (ADR-065, D5).
+//! file no runner path covers, or to a folder that holds one or a link that
+//! leads on to one: the runner may load that file, no rule keeps a fix from
+//! editing it, and the configuration has to list it (ADR-065, D5).
 //!
 //! A sealed link that leads to nothing in the workspace, or to a folder
 //! there, is ADR-121's known limit 2: a fix can add a name the runner looks
@@ -202,8 +202,9 @@ pub(super) struct Through {
     pub path: String,
     /// Where it leads, beneath the workspace.
     pub end: Option<String>,
-    /// How many tracked files are there, at that path or beneath it, that
-    /// no runner path covers; none when it is in a mount.
+    /// How many tracked files no runner path covers are there: at that path
+    /// or beneath it, or where a link beneath it leads, and so on; none
+    /// when it is in a mount.
     pub uncovered: usize,
 }
 
@@ -219,6 +220,27 @@ pub(super) fn through_unseen(
 ) -> Vec<Through> {
     let in_mount = |path: &str| mounts.iter().any(|m| at_or_beneath(path, m));
     let at = |path: &str, end: &str| end.is_empty() || at_or_beneath(path, end);
+    // `end` and every place outside the mounts that the links beneath it,
+    // the base's and the open's, lead on to.
+    let reached = |end: &str| {
+        let mut places = BTreeSet::new();
+        let mut pending = vec![end.to_owned()];
+        while let Some(place) = pending.pop() {
+            if in_mount(&place) || !places.insert(place.clone()) {
+                continue;
+            }
+            pending.extend(
+                links
+                    .keys()
+                    .filter(|l| in_workspace(l).is_some_and(|l| !in_mount(l) && at(l, &place)))
+                    .filter_map(|l| {
+                        let end = follow(links, l).end?;
+                        in_workspace(&end).map(str::to_owned)
+                    }),
+            );
+        }
+        places
+    };
     base_links
         .iter()
         .filter_map(|path| {
@@ -231,13 +253,12 @@ pub(super) fn through_unseen(
                     .any(in_mount);
             unseen.then(|| {
                 let end = way.end.as_deref().and_then(in_workspace);
-                let uncovered = end.filter(|end| !in_mount(end)).map_or(0, |end| {
-                    tracked
-                        .iter()
-                        .map(RelativePath::as_str)
-                        .filter(|t| at(t, end) && !covered(t, runner))
-                        .count()
-                });
+                let places = end.map(reached).unwrap_or_default();
+                let uncovered = tracked
+                    .iter()
+                    .map(RelativePath::as_str)
+                    .filter(|t| places.iter().any(|p| at(t, p)) && !covered(t, runner))
+                    .count();
                 Through {
                     path: path.clone(),
                     end: end.map(str::to_owned),
@@ -322,8 +343,8 @@ pub(super) fn check(judge: &Judge<'_>, pod: &ReplicaPodId, added: &OpenAdded) {
     let uncovered = through.iter().filter(|t| t.uncovered > 0).count();
     out.say(format!(
         "base links through a mount or a link the open made (ADR-121): {} of {}, {uncovered} of \
-         them to a tracked file no runner path covers or to a folder that holds one: {:?}; links \
-         the open added: {}; the step took {:.2} s",
+         them to a tracked file no runner path covers or to a folder that holds one or a link to \
+         one: {:?}; links the open added: {}; the step took {:.2} s",
         through.len(),
         base_links.len(),
         &through[..through.len().min(named)],
@@ -333,8 +354,8 @@ pub(super) fn check(judge: &Judge<'_>, pod: &ReplicaPodId, added: &OpenAdded) {
     out.check(uncovered == 0, || {
         format!(
             "{uncovered} base link(s) lead through a sealed folder or a link the open made back to \
-             a tracked file no runner path covers, or to a folder that holds one; the replica \
-             configuration must list the file or the folder (ADR-121)"
+             a tracked file no runner path covers, or to a folder that holds one or a link to \
+             one; the replica configuration must list the file or the folder (ADR-121)"
         )
     });
 }
