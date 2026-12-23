@@ -4508,16 +4508,16 @@
    "title": "fix(release): keep the GitHub Release body under its size limit before the first tag",
    "epic": null,
    "order": 178,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "e0ff4e5e",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-23T11:00:35+00:00",
+   "pr": 448,
+   "note": "PR #448 open",
+   "updated_at": "2026-12-23T13:10:33+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -4605,14 +4605,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T00:35:50+00:00",
-   "issue": 360,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "90a0b212",
-   "note": "PR 1 #420 merged (23140520); PR 2 next"
-  },
   {
    "at": "2026-12-23T02:09:53+00:00",
    "issue": 396,
@@ -5004,6 +4996,14 @@
    "to": "pr-review",
    "by": "43009c1c",
    "note": "PR 1, 2 of 3 merged (#431, #432); PR 3 #444 in review, then one approved live round"
+  },
+  {
+   "at": "2026-12-23T13:10:33+00:00",
+   "issue": 441,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #448 open"
   }
  ],
  "open": [
@@ -5036,7 +5036,7 @@
   447
  ],
  "xopen": [],
- "updated_at": "2026-12-23T13:05:51+00:00",
+ "updated_at": "2026-12-23T13:10:33+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5058,5 +5058,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-23T12:53:13+00:00"
+ "synced_at": "2026-12-23T13:10:28+00:00"
 }
