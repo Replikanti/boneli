@@ -45,7 +45,7 @@ use boneli_sandbox_linux::{LinuxSandbox, SHIM_PATH};
 
 use crate::env_builder::{JOB_OUTPUT_BYTES, builder_pod, read_playbook_dir_for};
 use crate::support::bench::inputs::checkout_and_target;
-use crate::support::case::{
+use crate::support::case_inputs::{
     Vars, WORK_VAR, case_var, next_numbered, open_inputs, path_var, write_report,
 };
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};

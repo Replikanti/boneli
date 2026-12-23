@@ -478,14 +478,20 @@ non-empty list that lacks the round's model with
 with an alias ends at its first case instead of matching no record and
 counting every contaminated case. The case's run is spent first, since
 only the run tells the model; a control or a scripted agent reports
-none and passes. No rig in this repository reports models yet: the
-bench's `PodRig` runs a scripted agent, so the rule is pinned by the
-replay corpus (`a_measured_round_names_a_model_its_agent_reports`,
-whose rig reports its agent's models and refuses an alias round). It is
-a requirement on whoever adds a production `CaseRig` over a Claude Code
-agent that `reported_models` returns the `modelUsage` keys of that
+none and passes. No agent of a rig in this repository runs a model
+yet: the program's rig (`boneli_cli::rigs::CliRig`, ADR-119) gets its
+agent from `RigAgents`, and the build's agent is scripted, so the rule
+is pinned by the replay corpus
+(`a_measured_round_names_a_model_its_agent_reports`, whose rig reports
+its agent's models and refuses an alias round) and by the scripted
+rounds of `case_build::builds_the_synthetic_set`. A Claude Code agent
+must make `reported_models` return the `modelUsage` keys of that
 case's jobs, never an empty list: an empty list passes, so a rig that
-answered with none would turn the rule off without a sign.
+answered with none would turn the rule off without a sign. So
+`RigAgents::agent` returns a `RigAgent`, an `Agent` with
+`reported_models` of its own, which `CliRig` returns: an agent wired
+into the program's rig cannot leave the requirement out without the
+compiler refusing it.
 
 **The probes.** `case::probe::probe_on_the_fake_api` (sandbox target, in
 `oci-acceptance`) runs `ProbeCases` with the guesser on the pinned

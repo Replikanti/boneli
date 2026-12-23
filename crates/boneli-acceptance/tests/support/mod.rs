@@ -16,6 +16,8 @@
 //! - [`env_builder`]: the env builder's rig on the real adapters, run by
 //!   the live test with the real agent and by the sandbox target with a
 //!   scripted one (ADR-072, part 9);
+//! - [`case_inputs`]: the by-hand contamination probe's inputs
+//!   (`bench::probe_cases`, ADR-115 D4);
 //! - [`plants`]: the placeholder plants of the instruction-source checks;
 //! - [`live`]: the live jobs, what they print and what they assert, run
 //!   on the real API by `claude_code.rs` and on the fake one by the
@@ -23,6 +25,7 @@
 #![allow(dead_code)]
 
 pub mod bench;
+pub mod case_inputs;
 pub mod egress;
 pub mod env_builder;
 pub mod live;

@@ -1337,9 +1337,9 @@ on a full tmpfs) and the case repository rule on a bind mount of the
 git directory and of its `refs` and `packed-refs` (ADR-113);
 `oci-acceptance` runs both. Flags, case repositories, repeat runs and
 exit codes: `docs/cases.md`, "Building a case set".
-`bench::probe_cases` (same target, `tests/bench/probe.rs`) runs the
-contamination probe (ADR-115) over an operator's built case set by hand: `ProbeCases`
-with `ClaudeCodeGuesser` on the pinned claude in `node:22` pods, through
+`bench::probe_cases` (the Claude Code target, `tests/bench/probe.rs`)
+runs the contamination probe (ADR-115) over an operator's built case set
+by hand: `ProbeCases` with `ClaudeCodeGuesser` on the pinned claude in `node:22` pods, through
 the static shim and the real `boneli-egress` allowing
 `api.anthropic.com:443` only, on the real API with the operator's
 token and playbook (`BONELI_BENCH_PROBE_PLAYBOOK_DIR`), under the exact

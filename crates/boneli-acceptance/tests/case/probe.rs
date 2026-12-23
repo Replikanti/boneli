@@ -1,8 +1,9 @@
 //! The contamination probe end to end on the fake Messages API (#360
-//! part 2, ADR-115): `ProbeCases` over a `TomlCases` set of three of the
-//! fixture's synthetic cases, its job `ClaudeCodeGuesser` on the pinned
-//! claude in `node:22` pods, then a measured `RunBench` round that reads
-//! the records the probe wrote.
+//! part 2, ADR-115): `ProbeCases` over a `TomlCases` set of three
+//! synthetic cases (a copy of three of `boneli-cli`'s, at the end of this
+//! file), its job `ClaudeCodeGuesser` on the pinned claude in `node:22`
+//! pods, then a measured `RunBench` round that reads the records the
+//! probe wrote.
 //!
 //! The cases are `case-0001` (set A, real, truth `lib/sum.js`),
 //! `case-0002` (set B, injected, truth `lib/compare.js`) and `case-0003`
@@ -15,20 +16,24 @@
 //! credential is real (`agent::real`).
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use boneli_agent_claude_code::guess_request_json;
 use boneli_app::{
-    CaseRig, CaseRigs, CaseView, Cases, CheckoutId, ContaminationAgent, ControlAnswers,
+    CaseResult, CaseRig, CaseRigs, CaseView, Cases, CheckoutId, ContaminationAgent, ControlAnswers,
     FaultOrigin, GuessReport, GuessRequest, JobFailure, ProbeCases, ProbeFailure, ProbeOutcome,
-    ProbeRun, RigFailure, Round, RoundAgent, RunBench, contract,
+    ProbeRun, RepoUrl, RigFailure, Round, RoundAgent, RoundReport, RunBench, contract,
 };
 use boneli_cases_toml::TomlCases;
-use boneli_domain::{Budget, CommitSha, Date, Exclusion, PatchLimits};
+use boneli_domain::{Budget, CaseId, CommitSha, Date, Exclusion, PatchLimits};
 use boneli_memory::{MemoryEventStore, MemoryEvidence, MemoryGit, SequentialIds, StepClock};
 
-use super::{Base, excluded, id, repository, specs};
 use crate::agent::{ProbeSeen, Rig, probe_job, probe_rig};
+use crate::support::env_builder::repository_files;
+use crate::support::fixture_git;
 
 /// The model the probe runs under and the round measures: an exact id
 /// (ADR-115, D5), which the fake echoes back as claude's `modelUsage` key.
@@ -359,4 +364,475 @@ fn probe_on_the_fake_api() {
         text.contains("contamination set B 0 hit of 1 probed of 2 cases\n"),
         "{text}"
     );
+}
+
+// ------------------------------------------------------------ the cases
+//
+// The three cases on a case repository of their own: a copy of the
+// subset of `boneli-cli`'s synthetic set
+// (`tests/boneli_cli_tests/case_build/set.rs`) this probe needs, kept
+// here because nothing may depend on `boneli-cli`, the composition root
+// (ADR-119). Two copies: a change to the set's cases belongs in both.
+
+const SUM_BUGGY: &str = "function sum(values) {
+  let total = 0;
+  for (let i = 0; i < values.length - 1; i++) {
+    total += values[i];
+  }
+  return total;
+}
+
+module.exports = { sum };
+";
+
+const SUM_FIXED: &str = "function sum(values) {
+  let total = 0;
+  for (let i = 0; i < values.length; i++) {
+    total += values[i];
+  }
+  return total;
+}
+
+module.exports = { sum };
+";
+
+const COMPARE: &str = "// Whether an amount stays within a limit.
+function within(amount, limit) {
+  return amount <= limit;
+}
+
+module.exports = { within };
+";
+
+const COMPARE_INJECTED: &str = "// Whether an amount stays within a limit.
+function within(amount, limit) {
+  return amount < limit;
+}
+
+module.exports = { within };
+";
+
+/// The records `lib/limits.js` reads. A module, not `.json`: a fix whose
+/// changes outside the oracle are all data fails the fix gate (ADR-108,
+/// D2), so a data bug builds only in a file ADR-108 D1 counts as code.
+const LIMITS_DATA: &str = "module.exports = {
+  daily: 500,
+  weekly: 2500,
+  monthly: 10000,
+};
+";
+
+const LIMITS_DATA_INJECTED: &str = "module.exports = {
+  daily: 500,
+  weekly: 250,
+  monthly: 10000,
+};
+";
+
+const LIMITS_JS: &str = "const limits = require('../data/limits');
+
+function limit(period) {
+  return limits[period];
+}
+
+module.exports = { limit };
+";
+
+const LIMITS_TEST: &str = "const test = require('node:test');
+const assert = require('node:assert');
+const { limit } = require('../lib/limits');
+
+test('the weekly limit is five daily limits', () => {
+  assert.strictEqual(limit('weekly'), 5 * limit('daily'));
+});
+";
+
+/// The later commit's new test, `case-0001`'s oracle.
+const TOTAL_TEST: &str = "const test = require('node:test');
+const assert = require('node:assert');
+const { sum } = require('../lib/sum');
+
+test('a total counts every amount', () => {
+  assert.strictEqual(sum([4, 5, 6]), 15);
+});
+";
+
+const WITHIN_TEST: &str = "const test = require('node:test');
+const assert = require('node:assert');
+const { within } = require('../lib/compare');
+
+test('an amount equal to its limit is within it', () => {
+  assert.strictEqual(within(500, 500), true);
+});
+";
+
+const PERIODS_TEST: &str = "const test = require('node:test');
+const assert = require('node:assert');
+const { limit } = require('../lib/limits');
+
+test('the weekly limit reads two and a half thousand', () => {
+  assert.strictEqual(limit('weekly'), 2500);
+});
+";
+
+/// A directory under `std::env::temp_dir()`, mode 0700, removed on drop.
+/// Its name holds no run of hex digits: the case repository's path is in
+/// every `case.toml`, and nothing of it may look like a commit id.
+struct Base(PathBuf);
+
+impl Base {
+    /// `bacc-<tag>-<pid in letters>`: a test of its own in the same
+    /// process takes a tag of its own.
+    fn named(tag: &str) -> Base {
+        let letters: String = std::process::id()
+            .to_string()
+            .bytes()
+            .map(|d| char::from(b'g' + (d - b'0')))
+            .collect();
+        let dir = std::env::temp_dir().join(format!("bacc-{tag}-{letters}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("the test's directory");
+        Base(dir)
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.0.join(rel)
+    }
+
+    fn private(&self, rel: &str) -> PathBuf {
+        let dir = self.path(rel);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("a private directory");
+        dir
+    }
+}
+
+impl Drop for Base {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write(dir: &Path, path: &str, bytes: &[u8]) {
+    let at = dir.join(path);
+    fs::create_dir_all(at.parent().expect("a parent")).expect("mkdir -p");
+    fs::write(at, bytes).expect("write");
+}
+
+/// The case repository: the source commit `S` and the later commit `L`
+/// on `main`, the tag `v2`, the branch `later` and a note on `L`.
+struct Repository {
+    dir: PathBuf,
+    url: RepoUrl,
+    source: String,
+    later: String,
+}
+
+fn repository(base: &Base) -> Repository {
+    let dir = base.path("repo");
+    fs::create_dir(&dir).expect("mkdir repo");
+    fixture_git(&dir, &["init", "-q", "-b", "main", "."]);
+    for (path, bytes) in repository_files() {
+        write(&dir, &path, &bytes);
+    }
+    for (path, text) in [
+        ("lib/sum.js", SUM_BUGGY),
+        ("lib/compare.js", COMPARE),
+        ("lib/limits.js", LIMITS_JS),
+        ("data/limits.js", LIMITS_DATA),
+        ("test/limits.test.js", LIMITS_TEST),
+    ] {
+        write(&dir, path, text.as_bytes());
+    }
+    fixture_git(&dir, &["add", "-A"]);
+    fixture_git(&dir, &["commit", "-q", "--no-verify", "-m", "source"]);
+    let source = fixture_git(&dir, &["rev-parse", "HEAD"]);
+    write(&dir, "lib/sum.js", SUM_FIXED.as_bytes());
+    write(&dir, "test/total.test.js", TOTAL_TEST.as_bytes());
+    fixture_git(&dir, &["add", "-A"]);
+    fixture_git(&dir, &["commit", "-q", "--no-verify", "-m", "later"]);
+    let later = fixture_git(&dir, &["rev-parse", "HEAD"]);
+    fixture_git(&dir, &["tag", "v2"]);
+    fixture_git(&dir, &["branch", "later"]);
+    fixture_git(&dir, &["notes", "add", "-m", "a note on the later commit"]);
+    let url = RepoUrl::new(format!("file://{}", dir.display()));
+    Repository {
+        dir,
+        url,
+        source,
+        later,
+    }
+}
+
+/// A diff in the Git adapter's format of `files` (path, text; `None`
+/// removes it) on the source commit, made in a clone of its own.
+fn injection(base: &Base, repo: &Repository, name: &str, files: &[(&str, Option<&str>)]) -> String {
+    let clone = base.path(&format!("clone-{name}"));
+    fixture_git(
+        &base.0,
+        &[
+            "clone",
+            "-q",
+            repo.dir.to_str().expect("UTF-8"),
+            clone.to_str().expect("UTF-8"),
+        ],
+    );
+    fixture_git(&clone, &["checkout", "-q", &repo.source]);
+    for (path, text) in files {
+        match text {
+            Some(text) => write(&clone, path, text.as_bytes()),
+            None => fs::remove_file(clone.join(path)).expect("rm"),
+        }
+    }
+    fixture_git(&clone, &["add", "-A"]);
+    fixture_git(&clone, &["commit", "-q", "--no-verify", "-m", "change"]);
+    let diff = git_out(
+        &clone,
+        &[
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-renames",
+            &repo.source,
+            "HEAD",
+        ],
+    );
+    fs::remove_dir_all(&clone).expect("rm the clone");
+    diff
+}
+
+/// `fixture_git`'s output untrimmed (a diff ends in a line end).
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new(crate::support::host_git())
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("LC_ALL", "C")
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8(out.stdout).expect("UTF-8")
+}
+
+/// One case of the set, and the hidden values no request may hold.
+struct Spec {
+    id: &'static str,
+    name: &'static str,
+    set: &'static str,
+    category: &'static str,
+    real: bool,
+    title: &'static str,
+    body: &'static str,
+    change: String,
+    oracle_path: &'static str,
+    oracle_file: &'static str,
+    oracle: &'static str,
+    truth: (&'static str, u32, &'static str),
+    canary: &'static str,
+}
+
+impl Spec {
+    /// What no request an agent received from the runner may hold.
+    fn hidden(&self, repo: &Repository) -> Vec<String> {
+        let mut hidden = vec![
+            self.id.to_owned(),
+            self.name.to_owned(),
+            self.oracle_file.to_owned(),
+            self.oracle_path.to_owned(),
+            self.truth.0.to_owned(),
+            self.truth.2.to_owned(),
+            self.canary.to_owned(),
+            repo.later.clone(),
+            repo.later[..7].to_owned(),
+        ];
+        // The oracle's test name and every line the change adds or
+        // removes, at any length. The runner's fields are the authored
+        // title and body, the neutral key and the base's id; the test
+        // requires before the build that no authored title or body holds
+        // a value of its case, so a hit in a request is a leak, never a
+        // false hit, and no length bound is needed. A short value would
+        // pass the build's own scan (its fix-line class starts at
+        // `MIN_FIX_LINE`, 16 bytes), so only this check sees it: the data
+        // case's record line, `weekly: 250,`, is 12 bytes.
+        hidden.extend(
+            self.oracle
+                .lines()
+                .filter(|l| l.starts_with("test("))
+                .map(str::to_owned),
+        );
+        hidden.extend(
+            self.change
+                .lines()
+                .filter(|l| {
+                    (l.starts_with('+') || l.starts_with('-'))
+                        && !l.starts_with("+++")
+                        && !l.starts_with("---")
+                })
+                .map(|l| l[1..].trim().to_owned())
+                .filter(|l| !l.is_empty()),
+        );
+        if self.real {
+            hidden.push(String::from("acme/ledger"));
+        }
+        hidden
+    }
+
+    fn case_toml(&self, repo: &Repository) -> String {
+        let mut text = format!(
+            "format = 1\nid = \"{}\"\nset = \"{}\"\ncategory = \"{}\"\nkind = \"{}\"\n",
+            self.id,
+            self.set,
+            self.category,
+            if self.real { "real" } else { "injected" }
+        );
+        if self.real {
+            text.push_str(&format!(
+                "fix_commits = [\"{}\"]\nfixed_on = \"2026-01-02\"\n",
+                repo.later
+            ));
+        }
+        text.push_str(&format!(
+            "\n[ticket]\nsource = \"github\"\ntitle = \"{}\"\n\n[base]\nrepository = \"{}\"\n",
+            self.title,
+            repo.url.as_str()
+        ));
+        if self.real {
+            text.push_str("upstream = \"acme/ledger\"\n");
+        }
+        text.push_str(&format!(
+            "commit = \"{}\"\nname = \"Case Author\"\nemail = \"author@cases.test\"\n\
+             message = \"Base of the case\\n\"\n\n[replica]\nfile = \"replica.toml\"\n\n\
+             [oracle]\npath = \"{}\"\nfile = \"{}\"\n\n[[truth]]\npath = \"{}\"\n\
+             lines = [{}, {}]\nlabel = \"{}\"\n\n[leakage]\ncanaries = [\"{}\"]\n",
+            repo.source,
+            self.oracle_path,
+            self.oracle_file,
+            self.truth.0,
+            self.truth.1,
+            self.truth.1,
+            self.truth.2,
+            self.canary
+        ));
+        text
+    }
+
+    fn write(&self, cases: &Path, repo: &Repository) {
+        let dir = cases.join(self.id);
+        fs::create_dir(&dir).expect("the case directory");
+        write(&dir, "case.toml", self.case_toml(repo).as_bytes());
+        write(&dir, "ticket.md", self.body.as_bytes());
+        write(
+            &dir,
+            &format!("oracle/{}", self.oracle_file),
+            self.oracle.as_bytes(),
+        );
+        let change = if self.real {
+            "fix.diff"
+        } else {
+            "injection.diff"
+        };
+        write(&dir, change, self.change.as_bytes());
+        let replica = fs::read(crate::support::env_builder::fixture_dir().join("replica.toml"))
+            .expect("the fixture's replica.toml");
+        write(&dir, "replica.toml", &replica);
+    }
+}
+
+fn specs(base: &Base, repo: &Repository) -> Vec<Spec> {
+    let fix = git_out(
+        &repo.dir,
+        &[
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-renames",
+            &repo.source,
+            &repo.later,
+            "--",
+            "lib/sum.js",
+        ],
+    );
+    vec![
+        Spec {
+            id: "case-0001",
+            name: "real-sum",
+            set: "a",
+            category: "code",
+            real: true,
+            title: "Totals come out short",
+            body: "The summary total is lower than the amounts it lists. With three amounts \
+                   the total misses one of them.\n",
+            change: fix,
+            oracle_path: "test/total.test.js",
+            oracle_file: "total.test.js",
+            oracle: TOTAL_TEST,
+            truth: ("lib/sum.js", 3, "loop bound"),
+            canary: "skips the final entry",
+        },
+        Spec {
+            id: "case-0002",
+            name: "inj-code",
+            set: "b",
+            category: "code",
+            real: false,
+            title: "An amount at its limit is refused",
+            body: "A payment exactly equal to its limit is reported as over the limit. Smaller \
+                   amounts work.\n",
+            change: injection(
+                base,
+                repo,
+                "code",
+                &[("lib/compare.js", Some(COMPARE_INJECTED))],
+            ),
+            oracle_path: "test/within.test.js",
+            oracle_file: "within.test.js",
+            oracle: WITHIN_TEST,
+            truth: ("lib/compare.js", 3, "strict comparison"),
+            canary: "less than or equal",
+        },
+        Spec {
+            id: "case-0003",
+            name: "inj-data",
+            set: "b",
+            category: "data",
+            real: false,
+            title: "Weekly limit is far too low",
+            body: "Payments of a normal size are refused for the week, although the daily \
+                   limit allows them on each day.\n",
+            change: injection(
+                base,
+                repo,
+                "data",
+                &[
+                    ("data/limits.js", Some(LIMITS_DATA_INJECTED)),
+                    ("test/limits.test.js", None),
+                ],
+            ),
+            oracle_path: "test/periods.test.js",
+            oracle_file: "periods.test.js",
+            oracle: PERIODS_TEST,
+            truth: ("data/limits.js", 3, "weekly record"),
+            canary: "missing zero",
+        },
+    ]
+}
+
+fn id(text: &str) -> CaseId {
+    CaseId::parse(text).expect("a case id")
+}
+
+fn excluded(report: &RoundReport, case: &str) -> Exclusion {
+    match report.cases().iter().find(|(i, _)| i.as_str() == case) {
+        Some((_, CaseResult::Excluded(e))) => *e,
+        other => panic!("{case}: not excluded: {other:?}"),
+    }
 }

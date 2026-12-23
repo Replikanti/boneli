@@ -30,7 +30,7 @@ use crate::faults::{
     FEvidence, FGit, FReplica, FSessions, Faults, INJECTED, job_failure, replica_script,
 };
 use crate::log::tests::Lines;
-use crate::rigs::RigAgents;
+use crate::rigs::{RigAgent, RigAgents};
 use crate::work::tests::Scratch;
 
 const REPLICA: &[u8] = b"replica";
@@ -542,10 +542,95 @@ impl Agent for Unasked {
     }
 }
 
+/// An agent no job reaches runs no model.
+impl RigAgent for Unasked {
+    fn reported_models(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
 impl RigAgents for Unasked {
-    fn agent(&self, _: &CaseView, _: &CommitSha, _: Option<ControlAnswers>) -> Box<dyn Agent + '_> {
+    fn agent(
+        &self,
+        _: &CaseView,
+        _: &CommitSha,
+        _: Option<ControlAnswers>,
+    ) -> Box<dyn RigAgent + '_> {
         Box::new(Unasked)
     }
+}
+
+/// An agent no job reaches that reports one model, as a Claude Code agent
+/// reports its jobs' `modelUsage` keys.
+struct Reporting;
+
+const REPORTED: &str = "claude-haiku-4-5-20251001";
+
+impl Agent for Reporting {
+    fn triage(&self, _: &TriageRequest) -> Result<TriageReport, JobFailure> {
+        unreachable!("no job runs on the rig")
+    }
+
+    fn write_reproduction(&self, _: &ReproductionRequest) -> Result<Written, JobFailure> {
+        unreachable!("no job runs on the rig")
+    }
+
+    fn analyze_root_cause(&self, _: &RootCauseRequest) -> Result<RootCauseReport, JobFailure> {
+        unreachable!("no job runs on the rig")
+    }
+
+    fn write_fix(&self, _: &FixRequest) -> Result<Written, JobFailure> {
+        unreachable!("no job runs on the rig")
+    }
+}
+
+impl RigAgent for Reporting {
+    fn reported_models(&self) -> Vec<String> {
+        vec![String::from(REPORTED)]
+    }
+}
+
+impl RigAgents for Reporting {
+    fn agent(
+        &self,
+        _: &CaseView,
+        _: &CommitSha,
+        _: Option<ControlAnswers>,
+    ) -> Box<dyn RigAgent + '_> {
+        Box::new(Reporting)
+    }
+}
+
+/// ADR-115 D6: a rig of this program reports what its agent reports
+/// (`RigAgent::reported_models`), so a measured round holds the agent to
+/// its model; the build's agents run no model and report none.
+#[test]
+fn a_rig_reports_the_models_of_its_agent() {
+    let w = World::new(&[CART]);
+    let (log, _) = Lines::log();
+    let clock = StepClock::new(1_000, 100);
+    let ports = RigPorts {
+        replica: &*w.replica,
+        sessions: &w.sessions,
+        evidence: &w.evidence,
+        clock: &clock,
+        log: &log,
+    };
+    let case = w.cases.inner.read(&CART.id()).expect("the case");
+    let view = CaseView::of(&case);
+    let base = CommitSha::parse(CART.commit).expect("a sha");
+    let agents: [(&dyn RigAgents, &[&str]); 3] =
+        [(&Reporting, &[REPORTED]), (&NoAgent, &[]), (&Unasked, &[])];
+    for (agents, models) in agents {
+        let rigs = CliCaseRigs::new(ports, &w.gits.git, &w.gits.verifiers, agents);
+        let Ok(rig) = rigs.open(&view, &base, None) else {
+            panic!("the rig did not open");
+        };
+        assert_eq!(rig.reported_models(), models);
+        rig.close();
+        assert_eq!(rigs.left(), 0);
+    }
+    w.assert_nothing_left("the rigs");
 }
 
 /// ADR-100 D6: a build opens one rig, which runs the pre-check and both
