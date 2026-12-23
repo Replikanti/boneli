@@ -3345,16 +3345,16 @@
    "title": "Gates: links the checkout does not hold (sealed dependency folders, links the open adds) can lead a base link back unseen",
    "epic": null,
    "order": 131,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "6a2379c6",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-22T23:59:48+00:00",
+   "pr": 434,
+   "note": "PR #434 open",
+   "updated_at": "2026-12-23T02:09:57+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [
@@ -3395,16 +3395,16 @@
    "title": "Gates: a base link leading to a folder that holds a protected link is not protected itself",
    "epic": null,
    "order": 133,
-   "state": "blocked",
+   "state": "pr-review",
    "owner": null,
    "user": null,
    "machine": null,
    "session": null,
    "dispatched": null,
    "parked": null,
-   "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-23T00:00:13+00:00",
+   "pr": 434,
+   "note": "PR #434 open",
+   "updated_at": "2026-12-23T02:09:57+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [
@@ -3825,16 +3825,16 @@
    "title": "Contamination probe job for benchmark cases",
    "epic": 25,
    "order": 150,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "90a0b212",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 420,
-   "note": "PR 1 #420 merged (23140520); PR 2 next",
-   "updated_at": "2026-12-23T00:35:50+00:00",
+   "pr": 435,
+   "note": "PR #435 open",
+   "updated_at": "2026-12-23T02:09:57+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4135,16 +4135,16 @@
    "title": "fix(gates): a reproduction failing through an execa child on a missing file must not read as an assertion",
    "epic": null,
    "order": 163,
-   "state": "pr-review",
-   "owner": "93d752c5",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 428,
    "note": "PR #428 open",
-   "updated_at": "2026-12-22T15:20:39+00:00",
+   "updated_at": "2026-12-23T02:09:53+00:00",
    "priority": "P2",
    "size": "?",
    "deps": [
@@ -4386,7 +4386,7 @@
    "title": "fix(gates): failures of tinyexec, nano-spawn and a renamed Node child error on a missing file must not read as assertions",
    "epic": null,
    "order": 173,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -4395,7 +4395,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-22T14:34:33+00:00",
+   "updated_at": "2026-12-23T02:09:57+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [
@@ -4407,46 +4407,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T12:29:41+00:00",
-   "issue": 359,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "43009c1c",
-   "note": null
-  },
-  {
-   "at": "2026-12-22T12:42:51+00:00",
-   "issue": 396,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "93d752c5",
-   "note": null
-  },
-  {
-   "at": "2026-12-22T13:57:17+00:00",
-   "issue": 15,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "0080c58f",
-   "note": "v1 frozen (operator 12-22); next: salt to boneli-cloud, draw, preflight, 18 rows"
-  },
-  {
-   "at": "2026-12-22T14:33:50+00:00",
-   "issue": 396,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "93d752c5",
-   "note": null
-  },
-  {
-   "at": "2026-12-22T14:34:27+00:00",
-   "issue": 403,
-   "from": "pr-review",
-   "to": "done",
-   "by": "a3ffa65f",
-   "note": null
-  },
   {
    "at": "2026-12-22T14:34:33+00:00",
    "issue": 427,
@@ -4806,6 +4766,46 @@
    "to": "implementing",
    "by": "90a0b212",
    "note": "PR 1 #420 merged (23140520); PR 2 next"
+  },
+  {
+   "at": "2026-12-23T02:09:53+00:00",
+   "issue": 396,
+   "from": "pr-review",
+   "to": "done",
+   "by": "93d752c5",
+   "note": null
+  },
+  {
+   "at": "2026-12-23T02:09:57+00:00",
+   "issue": 360,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #435 open"
+  },
+  {
+   "at": "2026-12-23T02:09:57+00:00",
+   "issue": 325,
+   "from": "blocked",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #434 open"
+  },
+  {
+   "at": "2026-12-23T02:09:57+00:00",
+   "issue": 321,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #434 open"
+  },
+  {
+   "at": "2026-12-23T02:09:57+00:00",
+   "issue": 427,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4830,13 +4830,12 @@
   391,
   392,
   393,
-  396,
   397,
   418,
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-23T00:35:50+00:00",
+ "updated_at": "2026-12-23T02:09:57+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
