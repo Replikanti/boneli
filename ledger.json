@@ -3040,7 +3040,7 @@
    "owner": "d1d8b99a",
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": false,
+   "session": true,
    "dispatched": true,
    "parked": null,
    "pr": null,
@@ -4187,7 +4187,7 @@
    "owner": "95ee4b75",
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": false,
+   "session": true,
    "dispatched": true,
    "parked": null,
    "pr": null,
@@ -5036,7 +5036,7 @@
   447
  ],
  "xopen": [],
- "updated_at": "2026-12-23T12:52:56+00:00",
+ "updated_at": "2026-12-23T12:53:18+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5058,5 +5058,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-23T12:52:42+00:00"
+ "synced_at": "2026-12-23T12:53:13+00:00"
 }
