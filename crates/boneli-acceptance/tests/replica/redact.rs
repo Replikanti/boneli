@@ -202,6 +202,8 @@ pub(crate) fn codes(text: &str) -> String {
         "boneli:",
         // The adapter's own words for what it refused.
         "the placement deadline",
+        "standard output passed output_bytes",
+        "error output passed output_bytes",
         "the report holds the case",
         "holds no case",
         "another file",

@@ -286,6 +286,8 @@ fn codes_hold_no_text_of_the_output() {
     let got = super::codes("secret name: connect ECONNREFUSED 127.0.0.1\nTypeError: secret");
     assert_eq!(got, "61 B, \"ECONNREFUSED\" x 1, \"TypeError\" x 1");
     assert_eq!(super::codes(""), "0 B");
+    let got = super::codes("its standard output passed output_bytes 5; it was killed");
+    assert_eq!(got, "56 B, \"standard output passed output_bytes\" x 1");
 }
 
 /// `capture` keeps every line, screened, and prints none of them.
