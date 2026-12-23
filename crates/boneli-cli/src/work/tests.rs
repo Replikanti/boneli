@@ -500,20 +500,19 @@ fn close_says_what_stays() {
     );
     assert!(dir.join("sandbox").exists());
 
-    // Nothing in a directory without write permission can be removed,
-    // unless the tests run as root.
+    // Nothing can be removed from a `work` without write permission,
+    // unless the tests run as root. The removal gives itself that
+    // permission below the directory only.
     if fs::metadata("/proc/self").expect("proc").uid() == 0 {
         return;
     }
     let own = rig.open(NO_POD);
-    let stuck = own.path().join("stuck");
-    fs::create_dir(&stuck).expect("mkdir");
-    fs::write(stuck.join("f"), "x").expect("write");
-    let mode = |mode| fs::set_permissions(&stuck, fs::Permissions::from_mode(mode));
+    let dir = own.path().to_path_buf();
+    let mode = |mode| fs::set_permissions(rig.work(), fs::Permissions::from_mode(mode));
     mode(0o500).expect("chmod");
     let why = own.close().expect_err("it stays");
     assert!(why.starts_with("remove it: "), "{why}");
-    assert!(stuck.join("f").exists());
+    assert!(dir.exists());
     mode(0o700).expect("chmod");
 }
 
