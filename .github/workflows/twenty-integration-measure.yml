@@ -1,0 +1,120 @@
+name: twenty-integration-measure
+
+# Temporary (#292, ADR-124): measures Twenty's integration suite in real
+# `Verify` pods on GitHub-hosted runners, both architectures, through
+# `replica::twenty_integration_measure`. The last commit of the pull
+# request that adds this file deletes it; the ADR keeps the run ids.
+#
+# `PHASE` names what a push measures, and only a push whose last commit
+# touches this file measures anything: a `paths` filter looks at the whole
+# diff of a pull request, so it alone would repeat every phase on every
+# push. The log is redacted by the test (ADR-077, D7): paths, times and
+# counts for unmarked files, counts only for marked ones, no failure text;
+# `BONELI_REPLICA_KEEP_OUTPUT` is never set here.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/twenty-integration-measure.yml
+      - crates/boneli-acceptance/fixtures/replica-twenty-integration.toml
+      - crates/boneli-acceptance/tests/replica/twenty_integration.rs
+
+concurrency:
+  group: twenty-integration-measure-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PHASE: servers
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.jobs.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - id: jobs
+        run: |
+          jobs='[]'
+          if git diff --name-only HEAD~1 HEAD | grep -qx .github/workflows/twenty-integration-measure.yml; then
+            case $PHASE in
+              servers) jobs='[{"mode":"servers","part":""}]' ;;
+              *) echo "no phase is called $PHASE"; exit 1 ;;
+            esac
+          fi
+          jobs=$(printf %s "$jobs" | jq -c '[.[] as $j |
+            {arch: "x86_64", runner: "ubuntu-latest", musl: "x86_64-unknown-linux-musl"},
+            {arch: "arm64", runner: "ubuntu-24.04-arm", musl: "aarch64-unknown-linux-musl"} | . + $j]')
+          echo "$jobs"
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+
+  measure:
+    name: ${{ matrix.job.mode }} ${{ matrix.job.part }} (${{ matrix.job.arch }})
+    needs: plan
+    if: needs.plan.outputs.jobs != '[]'
+    runs-on: ${{ matrix.job.runner }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      SHIM_TARGET: ${{ matrix.job.musl }}
+      BONELI_TWENTY_MEASURE: ${{ matrix.job.mode }}
+      BONELI_TWENTY_PART: ${{ matrix.job.part }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.job.musl }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: twenty-integration-measure
+      - name: Build
+        run: |
+          cargo test -p boneli-acceptance --test boneli_acceptance_sandbox --no-run
+          cargo build --release --locked -p boneli-shim --target "$SHIM_TARGET"
+          cargo build --release --locked -p boneli-egress
+      # The host-setup block from CLAUDE.md, as in replica-acceptance.yml.
+      - name: Prepare the runner host
+        run: |
+          awk '/^<!-- host-setup:begin -->$/ { m = 1; next }
+               /^<!-- host-setup:end -->$/ { m = 0 }
+               m && /^```$/ { c = 0 }
+               m && c { print }
+               m && /^```sh$/ { c = 1 }' CLAUDE.md > "$RUNNER_TEMP/host-setup.sh"
+          if [ ! -s "$RUNNER_TEMP/host-setup.sh" ]; then
+            echo "the host-setup block in CLAUDE.md is empty or missing"
+            exit 1
+          fi
+          TARGET_DIR="$GITHUB_WORKSPACE/target" RUN_USER="$USER" ENABLE_LINGER=1 MODPROBE_INSTALL=1 \
+            sh -eu "$RUNNER_TEMP/host-setup.sh"
+      - name: The runner
+        run: |
+          uname -a
+          nproc
+          free -b
+          df -h "$GITHUB_WORKSPACE" /tmp
+      - name: Measure
+        run: |
+          set -o pipefail
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
+            env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
+            BONELI_EGRESS_BINARY=target/release/boneli-egress \
+            cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture \
+            --exact replica::twenty_integration_measure 2>&1 | tee "$RUNNER_TEMP/measure.log"
+          if ! grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/measure.log"; then
+            echo "not exactly one test ran and passed"
+            exit 1
+          fi

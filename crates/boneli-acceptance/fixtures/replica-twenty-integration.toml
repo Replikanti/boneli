@@ -1,0 +1,191 @@
+# Twenty's integration suite as a prototype (#292, ADR-124): what a
+# measurement of the suite in a real `Verify` pod adds to
+# `replicas/twenty.toml`. `replica::twenty_integration_measure` joins the
+# two files and sets the pod limits it names (`twenty_integration.rs`), so
+# nothing of the shipped configuration is repeated here. No file of the
+# repository is copied, and nothing names a file marked `@license
+# Enterprise` (ADR-077, D7).
+
+# servers:begin
+# Redis 8.12.2 and ClickHouse 25.8.8.26, the versions upstream's CI runs
+# (Redis by its major version), each pinned by hash as the runner fetches
+# it (ADR-070). Redis publishes sources only for a glibc image: one file
+# for both architectures, built below. ClickHouse's archive of the static
+# binary is on GitHub, which redirects once. Together 209,928,694 B on
+# amd64, of the 268,435,456 B ADR-070 allows.
+[[prepare.artifact]]
+name = "redis"
+destination = "/tmp/boneli-artifacts/redis.tar.gz"
+amd64 = { url = "https://download.redis.io/releases/redis-8.12.2.tar.gz", sha256 = "4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00", bytes = 24320937 }
+arm64 = { url = "https://download.redis.io/releases/redis-8.12.2.tar.gz", sha256 = "4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00", bytes = 24320937 }
+
+[[prepare.artifact]]
+name = "clickhouse"
+destination = "/tmp/boneli-artifacts/clickhouse.tgz"
+amd64 = { url = "https://github.com/ClickHouse/ClickHouse/releases/download/v25.8.8.26-lts/clickhouse-common-static-25.8.8.26-amd64.tgz", sha256 = "810fb773259d63c7c05748f50e21eace03ebcc2655ea99d36851a8abef1c4c75", bytes = 185607757 }
+arm64 = { url = "https://github.com/ClickHouse/ClickHouse/releases/download/v25.8.8.26-lts/clickhouse-common-static-25.8.8.26-arm64.tgz", sha256 = "f980482e0eabc4b3a3efeaffd41391a4a0f8d3c0224ff8ba6638e1aedde8eb59", bytes = 169761114 }
+redirect_hosts = ["release-assets.githubusercontent.com"]
+
+# Both binaries into the sealed tools folder. Redis with the image's own
+# compiler and libc's allocator: jemalloc and Redis' modules would only
+# add build time, and no test measures the allocator. The archives go
+# once they are unpacked: the pod's /tmp is memory.
+[[prepare.step]]
+container = "app"
+run = ["/bin/sh", "-c", "set -e; cd boneli-tools/node_modules; mkdir /tmp/boneli-redis; tar --no-same-owner -xzf \"$1\" -C /tmp/boneli-redis --strip-components=1; make -C /tmp/boneli-redis/src -j4 MALLOC=libc BUILD_TLS=no redis-server >/tmp/boneli-redis.log 2>&1 || {{ tail -n 40 /tmp/boneli-redis.log; exit 1; }}; strip -o boneli-redis-server /tmp/boneli-redis/src/redis-server; tar -xzOf \"$2\" clickhouse-common-static-25.8.8.26/usr/bin/clickhouse >boneli-clickhouse; chmod 755 boneli-redis-server boneli-clickhouse; rm -rf /tmp/boneli-redis /tmp/boneli-redis.log \"$1\" \"$2\"; ./boneli-redis-server --version; ./boneli-clickhouse server --version; ls -l boneli-redis-server boneli-clickhouse", "servers", "/tmp/boneli-artifacts/redis.tar.gz", "/tmp/boneli-artifacts/clickhouse.tgz"]
+wall_ms = 1200000
+output_bytes = 1048576
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+# The wrapper that gives one run its own Redis and ClickHouse. Every exec
+# of a pod is the first process of its own PID namespace, so both servers
+# end with the run, and each run starts them on a new directory: no state
+# passes from one run to the next, and the pod's one declared service, the
+# locked PostgreSQL, is the only server that outlives a run.
+[[prepare.step]]
+container = "app"
+run = ["/bin/sh", "-c", "set -e; cd boneli-tools/node_modules; printf %s \"$SERVICES\" >boneli-services.sh; printf %s \"$PORTS\" >boneli-ports.js; printf %s \"$CLICKHOUSE\" >boneli-clickhouse.xml"]
+wall_ms = 60000
+output_bytes = 65536
+
+[prepare.step.environment]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+SERVICES = '''
+#!/bin/sh
+# boneli-services.sh [--migrate] program [argument...]
+# Redis and ClickHouse on 127.0.0.1 and on empty directories of this run,
+# then the program (#292). Both end with the run: its PID namespace does.
+# Exit: the program's code; 70 when a server or the migration fails.
+tools=/workspace/boneli-tools/node_modules
+fail() {{
+  echo "boneli services: $1" >&2
+  exit 70
+}}
+migrate=
+if [ "${{1-}}" = --migrate ]; then
+  migrate=1
+  shift
+fi
+[ $# -gt 0 ] || fail "no program"
+/bin/rm -rf /tmp/boneli-services.* || fail "an old server directory stays"
+dir=$(/usr/bin/mktemp -d /tmp/boneli-services.XXXXXXXXXX) || fail "no directory"
+/bin/mkdir "$dir/redis" "$dir/clickhouse" || fail "no directory"
+ports=6379
+[ -z "${{CLICKHOUSE_URL-}}" ] || ports="6379 8123"
+/usr/local/bin/node "$tools/boneli-ports.js" free "$dir" $ports || fail "a port is taken"
+start=$(/bin/date +%s%3N)
+(
+  "$tools/boneli-redis-server" --bind 127.0.0.1 --port 6379 --save '' --appendonly no \
+    --daemonize no --dir "$dir/redis" --logfile "$dir/redis.log" >"$dir/redis.out" 2>&1
+  echo $? >"$dir/6379.exit"
+) &
+if [ -n "${{CLICKHOUSE_URL-}}" ]; then
+  /bin/sed "s|@DIR@|$dir/clickhouse|g" "$tools/boneli-clickhouse.xml" >"$dir/config.xml" ||
+    fail "no ClickHouse configuration"
+  (
+    CLICKHOUSE_WATCHDOG_ENABLE=0 "$tools/boneli-clickhouse" server \
+      --config-file="$dir/config.xml" >"$dir/clickhouse.out" 2>&1
+    echo $? >"$dir/8123.exit"
+  ) &
+fi
+/usr/local/bin/node "$tools/boneli-ports.js" up "$dir" $ports || fail "a server did not start"
+up=$(/bin/date +%s%3N)
+if [ -n "$migrate" ] && [ -n "${{CLICKHOUSE_URL-}}" ]; then
+  (cd /workspace/packages/twenty-server &&
+    exec /usr/local/bin/node dist/database/clickhouse/migrations/run-migrations.js) \
+    >"$dir/migrate.out" 2>&1 || fail "the ClickHouse migrations failed"
+fi
+echo "boneli services: up in $((up - start)) ms, migrated in $(($(/bin/date +%s%3N) - up)) ms" >&2
+"$@"
+code=$?
+for port in $ports; do
+  [ ! -e "$dir/$port.exit" ] || fail "the server on port $port ended during the run"
+done
+exit $code
+'''
+PORTS = '''
+// free: every port refuses a connection. up: each server answers within
+// 30 s and has not ended, which <directory>/<port>.exit would show.
+"use strict";
+const fs = require("fs");
+const net = require("net");
+const [mode, dir, ...ports] = process.argv.slice(2);
+const ask = (port, text, want) =>
+  new Promise((done) => {{
+    let got = "";
+    const socket = net.connect({{ host: "127.0.0.1", port: Number(port) }});
+    const end = (value) => {{
+      socket.destroy();
+      done(value);
+    }};
+    socket.setTimeout(1000, () => end("silent"));
+    socket.on("error", (e) => end(e.code));
+    socket.on("connect", () => (text ? socket.write(text) : end("open")));
+    socket.on("close", () => end("closed"));
+    socket.on("data", (d) => {{
+      got += d;
+      if (got.includes(want)) end("up");
+    }});
+  }});
+const PING = {{
+  6379: ["PING\r\n", "+PONG"],
+  8123: ["GET /ping HTTP/1.0\r\n\r\n", "Ok."],
+}};
+const say = (text) => process.stderr.write(`boneli services: ${{text}}\n`);
+(async () => {{
+  const limit = Date.now() + 30000;
+  for (const port of ports) {{
+    for (;;) {{
+      const got = await ask(port, ...(mode === "up" ? PING[port] : []));
+      if (mode === "free") {{
+        if (got === "ECONNREFUSED") break;
+        say(`port ${{port}}: ${{got}}`);
+        process.exit(1);
+      }}
+      if (fs.existsSync(`${{dir}}/${{port}}.exit`)) {{
+        say(`the server on port ${{port}} ended with ${{fs.readFileSync(`${{dir}}/${{port}}.exit`, "utf8").trim()}}`);
+        process.exit(1);
+      }}
+      if (got === "up") break;
+      if (Date.now() > limit) {{
+        say(`port ${{port}} after 30 s: ${{got}}`);
+        process.exit(1);
+      }}
+      await new Promise((r) => setTimeout(r, 50));
+    }}
+  }}
+}})();
+'''
+# Loopback, HTTP only, no system log tables, small caches and pools, and
+# 1 GiB for the whole server: the pod's memory is the test process's.
+CLICKHOUSE = '''
+<clickhouse>
+<logger><level>warning</level><log>@DIR@.log</log><errorlog>@DIR@.err</errorlog><size>10M</size><count>1</count></logger>
+<listen_host>127.0.0.1</listen_host>
+<http_port>8123</http_port>
+<path>@DIR@/</path>
+<tmp_path>@DIR@/tmp/</tmp_path>
+<user_files_path>@DIR@/user_files/</user_files_path>
+<format_schema_path>@DIR@/format_schemas/</format_schema_path>
+<max_server_memory_usage>1073741824</max_server_memory_usage>
+<mark_cache_size>16777216</mark_cache_size>
+<uncompressed_cache_size>0</uncompressed_cache_size>
+<index_mark_cache_size>0</index_mark_cache_size>
+<index_uncompressed_cache_size>0</index_uncompressed_cache_size>
+<mmap_cache_size>0</mmap_cache_size>
+<compiled_expression_cache_size>16777216</compiled_expression_cache_size>
+<background_pool_size>2</background_pool_size>
+<background_schedule_pool_size>4</background_schedule_pool_size>
+<background_common_pool_size>2</background_common_pool_size>
+<background_fetches_pool_size>1</background_fetches_pool_size>
+<background_move_pool_size>1</background_move_pool_size>
+<background_message_broker_schedule_pool_size>1</background_message_broker_schedule_pool_size>
+<background_distributed_schedule_pool_size>1</background_distributed_schedule_pool_size>
+<timezone>UTC</timezone>
+<merge_tree><number_of_free_entries_in_pool_to_execute_mutation>1</number_of_free_entries_in_pool_to_execute_mutation><number_of_free_entries_in_pool_to_lower_max_size_of_merge>1</number_of_free_entries_in_pool_to_lower_max_size_of_merge><number_of_free_entries_in_pool_to_execute_optimize_entire_partition>1</number_of_free_entries_in_pool_to_execute_optimize_entire_partition></merge_tree>
+<users><default><password></password><networks><ip>127.0.0.1</ip></networks><profile>default</profile><quota>default</quota></default></users>
+<profiles><default><max_threads>2</max_threads></default></profiles>
+<quotas><default></default></quotas>
+</clickhouse>
+'''
+# servers:end
