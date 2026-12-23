@@ -4556,16 +4556,16 @@
    "title": "Case repository rule: refuse links from a case's git directories into this repository's working trees",
    "epic": null,
    "order": 180,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "4bb96855",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-23T19:00:10+00:00",
+   "note": "",
+   "updated_at": "2026-12-23T19:00:18+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4631,14 +4631,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T06:45:48+00:00",
-   "issue": 442,
-   "from": "claimed",
-   "to": "stopped",
-   "by": "5655387f",
-   "note": "NO-GO: blocked by open PR #435 (#360); the path-run count it changes is not on main, body has no Depends on line"
-  },
   {
    "at": "2026-12-23T06:47:03+00:00",
    "issue": 442,
@@ -5030,6 +5022,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-23T19:00:18+00:00",
+   "issue": 445,
+   "from": "ready",
+   "to": "claimed",
+   "by": "4bb96855",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -5060,7 +5060,7 @@
   449
  ],
  "xopen": [],
- "updated_at": "2026-12-23T19:00:10+00:00",
+ "updated_at": "2026-12-23T19:00:18+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5082,5 +5082,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-23T19:00:05+00:00"
+ "synced_at": "2026-12-23T19:00:14+00:00"
 }
