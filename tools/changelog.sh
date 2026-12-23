@@ -205,8 +205,8 @@ check_release() {
     || fail "CHANGELOG.md: the heading after [Unreleased], '$heading', is not '## [$version] - YYYY-MM-DD'"
   ! has_section "$version" "$tmp/old.md" \
     || fail "CHANGELOG.md already had a section [$version]"
-  sh "$root/tools/release-notes.sh" "$version" "$tmp/new.md" > /dev/null 2>&1 \
-    || fail "CHANGELOG.md: the section [$version] is empty"
+  sh "$root/tools/release-notes.sh" "$version" "$tmp/new.md" > /dev/null \
+    || fail "CHANGELOG.md: the section [$version] gives no release notes (the reason is above)"
   echo "OK: changelog: release $version"
 }
 
@@ -301,8 +301,8 @@ release() {
       cat "$tmp/tail"
     fi
   } > "$tmp/CHANGELOG.md"
-  sh "$root/tools/release-notes.sh" "$1" "$tmp/CHANGELOG.md" > /dev/null 2>&1 \
-    || fail "nothing to release: no text under [Unreleased] and no entry file"
+  sh "$root/tools/release-notes.sh" "$1" "$tmp/CHANGELOG.md" > /dev/null \
+    || fail "no release notes for $1 (the reason is above; an empty section means no text under [Unreleased] and no entry file)"
 
   # Every rule passed; only now the tree changes.
   cat "$tmp/CHANGELOG.md" > "$changelog"

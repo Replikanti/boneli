@@ -9,11 +9,13 @@ tests the workspace, builds the packages listed in
 `boneli-shim`) as static musl binaries, and publishes four archives, one
 per architecture and libc, each with a SHA-256 sidecar, as a GitHub
 Release, with the matching [`CHANGELOG.md`](../CHANGELOG.md) section as
-release notes. Nothing is published to crates.io (`publish = false`).
-Decisions and their reasons:
+release notes, or a link to it when it is too long for GitHub
+([Release notes](#release-notes)). Nothing is published to crates.io
+(`publish = false`). Decisions and their reasons:
 [ADR-019](adr/019-release-process-and-third-party-notices.md),
-[ADR-111](adr/111-the-cli-and-the-static-shim-ship.md) and
-[ADR-122](adr/122-changelog-entry-files.md).
+[ADR-111](adr/111-the-cli-and-the-static-shim-ship.md),
+[ADR-122](adr/122-changelog-entry-files.md) and
+[ADR-123](adr/123-release-notes-within-githubs-body-limit.md).
 
 ## Versioning
 
@@ -67,6 +69,42 @@ an entry that names the text the revert voids. As long as no release
 holds that text, the release PR takes both out after the cut. Once one
 does, the entry stays, because it tells users that the change is gone.
 
+## Release notes
+
+`tools/release-notes.sh X.Y.Z` prints the notes of a release: the text of
+the version's section in `CHANGELOG.md`, as it stands there. GitHub takes at
+most **125,000 characters** as the body of a release. A longer section stays
+whole in `CHANGELOG.md`, and the notes are this text instead:
+
+```markdown
+The changelog of this version is longer than GitHub allows in a release body (125000 characters).
+
+[Read it in full in CHANGELOG.md at vX.Y.Z](https://github.com/Replikanti/boneli/blob/vX.Y.Z/CHANGELOG.md#xyz---yyyy-mm-dd)
+```
+
+The script then says on stderr how long the section is. It counts what it
+is about to print and fails, with the count and the limit, when that is over
+the limit. The tag guard runs it before anything is built, and `publish`
+runs it again before it creates the release.
+
+The limit counts Unicode characters, not bytes; a line feed is one, the
+last one included. GitHub's documentation does not mention it. The number
+is the API's own answer (2026-12-23, the measurement is in ADR-123). To ask
+again without creating anything, send a body that is too long together with
+a tag name GitHub refuses as well (5,000 characters here):
+
+```sh
+head -c 125001 /dev/zero | tr '\0' a > body.txt
+head -c 5000 /dev/zero | tr '\0' a > tag.txt
+gh api repos/Replikanti/boneli/releases -F draft=true -F tag_name=@tag.txt -F body=@body.txt
+```
+
+The answer is HTTP 422 with `body is too long (maximum is 125000
+characters)` and an error for the tag; with one character less, only the
+error for the tag is left. When the number changes, change `limit` in
+`tools/release-notes.sh`, the count in `tools/test-release.sh` and this
+section, and rehearse ([Dry run](#dry-run)).
+
 ## Recipe
 
 1. **Release PR.**
@@ -81,7 +119,8 @@ does, the entry stays, because it tells users that the change is gone.
    - A release needs something to say: a final release after a release
      candidate with nothing new in between needs one entry that says so.
    - Preview the notes: `tools/release-notes.sh X.Y.Z`. It fails when the
-     section is missing or empty.
+     section is missing or empty, and prints a link when the section is
+     longer than GitHub takes ([Release notes](#release-notes)).
      An interrupted run is undone with
      `git checkout HEAD -- ':(top,icase)changelog*'`, which brings back
      `CHANGELOG.md` and every committed entry file it deleted.
@@ -114,17 +153,19 @@ does, the entry stays, because it tells users that the change is gone.
    and `boneli-vX.Y.Z-linux-<arch>-musl.tar.gz` (static: `boneli-shim`),
    each with its `.sha256`. Download them and run `sha256sum -c` on each
    sidecar; then `tar -tzf` lists exactly one directory named like the
-   archive with the binaries, `LICENSE` and `THIRD-PARTY-NOTICES.txt`.
+   archive with the binaries, `LICENSE` and `THIRD-PARTY-NOTICES.txt`. When
+   the notes are a link, open it: it leads to the version's section in
+   `CHANGELOG.md` at the tag.
 
 ## What the workflow checks
 
 Before building anything, on tag pushes, `tools/release-check.sh`: the tag
 is exactly `v` + the workspace version, the tagged commit is an ancestor of
 `origin/main`, no entry file is left in `changelog.d/`, `CHANGELOG.md` has
-a non-empty section for it (no release with
-an empty body), and every package in `tools/release-packages` and
-`tools/release-packages-musl` is a member with a binary target and not one
-of the test or tool roots
+a non-empty section for it (no release with an empty body), the notes fit
+GitHub's limit ([Release notes](#release-notes)), and every package in
+`tools/release-packages` and `tools/release-packages-musl` is a member with
+a binary target and not one of the test or tool roots
 (`boneli-replay-check`, `boneli-acceptance`, `boneli-arch-check`). Then, on
 each architecture, `cargo test --workspace --locked`, a `--locked` release
 build of the listed packages (a drifting `Cargo.lock` fails the release),
@@ -171,9 +212,11 @@ and test exactly like a tag push and upload the archives as the artifacts
 `boneli-dev-<sha>-linux-<arch>[-musl]`), but never publish, also when
 dispatched on a tag ref (the tag guard runs then). A dispatch on a branch
 (`gh workflow run release.yml --ref <branch>`) also rehearses the publish
-path: it creates a draft release with the archives, holds its asset list
+path: it creates a draft release with the archives and with notes of
+exactly the length `tools/release-notes.sh` allows, holds its asset list
 to the four archives and four sidecars publish requires, checks the
-checksums, and deletes it again, also when a step before failed. GitHub creates a draft's
+checksums and that GitHub stored every character of the notes, and deletes
+it again, also when a step before failed. GitHub creates a draft's
 tag only on publishing, so no tag appears. Use it after changing the
 workflow or the toolchain, before cutting a tag.
 

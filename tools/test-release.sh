@@ -1,12 +1,13 @@
 #!/bin/sh
-# Tests of the release tooling (#22, ADR-019): tools/release-notes.sh,
-# tools/changelog.sh (#439, ADR-122) and how ci.yml calls it,
-# tools/release-check.sh, tools/third-party-notices.sh,
-# tools/release-package.sh and the expression rule of
-# .github/workflows/release.yml. Fixtures go to a temporary directory that
-# is removed on exit. The real-graph cases read the cargo registry, so run
-# this after `cargo test --workspace` (CI: step "Release tooling" of the
-# `check` job). POSIX sh, dash-safe. Usage:
+# Tests of the release tooling (#22, ADR-019): tools/release-notes.sh with
+# GitHub's limit on a release body (#441, ADR-123), tools/changelog.sh
+# (#439, ADR-122) and how ci.yml calls it, tools/release-check.sh,
+# tools/third-party-notices.sh, tools/release-package.sh and the rules of
+# .github/workflows/release.yml, whose rehearsal steps run against a fake
+# `gh`. Fixtures go to a temporary directory that is removed on exit. The
+# real-graph cases read the cargo registry, so run this after `cargo test
+# --workspace` (CI: step "Release tooling" of the `check` job). POSIX sh,
+# dash-safe. Usage:
 #
 #   sh tools/test-release.sh
 #
@@ -142,6 +143,153 @@ check release_notes_blank_only_section
 check release_notes_exact_heading_match
 check release_notes_prerelease_heading
 check release_notes_last_section
+
+# --- release-notes.sh: GitHub's limit on a release body (ADR-123) ------------
+
+# The limit counts characters, so the cases run with letters of one, two and
+# four UTF-8 bytes (x, U+00E9, U+1F600), each in two locales.
+letters="x $(printf '\303\251') $(printf '\360\237\230\200')"
+long="$tmp/LONG.md"
+
+# Prints 1,250 bullets of `- ` + 97 x the letter $1 + a line feed: 125,000
+# characters. $2 is added to the last line.
+bullets() {
+  awk -v c="$1" -v more="${2-}" 'BEGIN {
+    line = "- "
+    for (i = 0; i < 97; i++) line = line c
+    for (i = 1; i < 1250; i++) print line
+    print line more
+  }'
+}
+
+# Makes $long a changelog whose section 0.1.0 is the file $1, between two
+# short ones.
+long_changelog() {
+  {
+    printf '# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2026-03-01\n\n- After.\n\n## [0.1.0] - 2026-02-01\n\n'
+    cat "$1"
+    printf '\n## [0.0.1] - 2026-01-01\n\n- Before.\n'
+  } > "$long"
+}
+
+# Prints the notes that stand for an overlong section of version $1 whose
+# heading has the anchor $2.
+link_notes() {
+  printf 'The changelog of this version is longer than GitHub allows in a release body (125000 characters).\n\n'
+  printf '[Read it in full in CHANGELOG.md at v%s](https://github.com/Replikanti/boneli/blob/v%s/CHANGELOG.md#%s)\n' "$1" "$1" "$2"
+}
+
+release_notes_at_the_limit_unchanged() {
+  for letter in $letters; do
+    bullets "$letter" > "$tmp/want"
+    long_changelog "$tmp/want"
+    for locale in C C.UTF-8; do
+      run env LC_ALL="$locale" sh "$tools/release-notes.sh" 0.1.0 "$long"
+      want_rc 0 || return 1
+      cmp "$out" "$tmp/want" || fail_msg "letter $letter in $locale" || return 1
+      test ! -s "$err" || fail_msg "a message: $(cat "$err")" || return 1
+    done
+  done
+  # The fixture is what it says: 125,000 letters x are 125,000 bytes.
+  bullets x > "$tmp/want"
+  [ "$(wc -c < "$tmp/want")" -eq 125000 ] || fail_msg "the fixture has another length"
+}
+
+release_notes_over_the_limit_link() {
+  link_notes 0.1.0 010---2026-02-01 > "$tmp/want"
+  for letter in $letters; do
+    bullets "$letter" "$letter" > "$tmp/section"
+    long_changelog "$tmp/section"
+    for locale in C C.UTF-8; do
+      run env LC_ALL="$locale" sh "$tools/release-notes.sh" 0.1.0 "$long"
+      want_rc 0 || return 1
+      cmp "$out" "$tmp/want" || fail_msg "letter $letter in $locale" || return 1
+      has "$err" 125001 || return 1
+      has "$err" 125000 || return 1
+    done
+  done
+}
+
+release_notes_limit_ignores_outer_blank_lines() {
+  bullets x > "$tmp/want"
+  { printf '\n \t\n\n'; cat "$tmp/want"; printf '\n\n  \n'; } > "$tmp/section"
+  long_changelog "$tmp/section"
+  run sh "$tools/release-notes.sh" 0.1.0 "$long"
+  want_rc 0 || return 1
+  cmp "$out" "$tmp/want"
+}
+
+release_notes_limit_is_per_section() {
+  bullets x x > "$tmp/section"
+  long_changelog "$tmp/section"
+  for case in 0.2.0:After 0.0.1:Before; do
+    run sh "$tools/release-notes.sh" "${case%%:*}" "$long"
+    want_rc 0 || return 1
+    printf -- '- %s.\n' "${case#*:}" > "$tmp/want"
+    cmp "$out" "$tmp/want" || return 1
+    test ! -s "$err" || fail_msg "a message: $(cat "$err")" || return 1
+  done
+}
+
+# The anchors GitHub gives these headings.
+release_notes_link_anchor() {
+  bullets x x > "$tmp/section"
+  for case in \
+    '0.1.0|[0.1.0] - 2026-12-23|010---2026-12-23' \
+    '0.1.0-rc.1|[0.1.0-rc.1] - 2026-12-23|010-rc1---2026-12-23' \
+    '12.0.3|[12.0.3]|1203' \
+    '0.1.0|[0.1.0] - 2026-12-23 (Yanked_X)  |010---2026-12-23-yanked_x'; do
+    version=${case%%|*}
+    heading=${case#*|}
+    { printf '# Changelog\n\n## %s\n\n' "${heading%|*}"; cat "$tmp/section"; } > "$long"
+    run sh "$tools/release-notes.sh" "$version" "$long"
+    want_rc 0 || return 1
+    link_notes "$version" "${heading##*|}" > "$tmp/want"
+    cmp "$out" "$tmp/want" || fail_msg "$(tail -n 1 "$out")" || return 1
+  done
+}
+
+release_notes_link_names_this_repository() {
+  url=$(sed -n 's/^repository = "\(.*\)"$/\1/p' "$root/Cargo.toml")
+  test -n "$url" || fail_msg "no repository in Cargo.toml" || return 1
+  bullets x x > "$tmp/section"
+  long_changelog "$tmp/section"
+  run sh "$tools/release-notes.sh" 0.1.0 "$long"
+  want_rc 0 || return 1
+  has "$out" "]($url/blob/v0.1.0/CHANGELOG.md#"
+}
+
+# Lowers the limit of the script $1 to 50, less than the link text needs.
+lower_limit() {
+  sed 's/^limit=.*/limit=50/' "$1" > "$tmp/lowered"
+  if cmp -s "$tmp/lowered" "$1"; then
+    fail_msg "no line 'limit=' in $1"
+    return 1
+  fi
+  cp "$tmp/lowered" "$1"
+}
+
+release_notes_fail_when_nothing_fits() {
+  cp "$tools/release-notes.sh" "$tmp/notes-50.sh"
+  lower_limit "$tmp/notes-50.sh" || return 1
+  bullets x > "$tmp/section"
+  long_changelog "$tmp/section"
+  run sh "$tmp/notes-50.sh" 0.1.0 "$long"
+  want_rc 1 || return 1
+  test ! -s "$out" || fail_msg "printed notes over the limit" || return 1
+  has "$err" "limit is 50" || return 1
+  # What fits is still printed.
+  run sh "$tmp/notes-50.sh" 0.0.1 "$long"
+  want_rc 0
+}
+
+check release_notes_at_the_limit_unchanged
+check release_notes_over_the_limit_link
+check release_notes_limit_ignores_outer_blank_lines
+check release_notes_limit_is_per_section
+check release_notes_link_anchor
+check release_notes_link_names_this_repository
+check release_notes_fail_when_nothing_fits
 
 # --- release-check.sh ------------------------------------------------------
 
@@ -337,6 +485,34 @@ $p"
   has "$out" "musl: shim"
 }
 
+# Commits a changelog whose section 0.1.0 is one character over the limit.
+overlong_ws() {
+  mkws 0.1.0 app
+  bullets x x > "$tmp/section"
+  long_changelog "$tmp/section"
+  cp "$long" "$ws/CHANGELOG.md"
+  g commit -q -am overlong
+  g update-ref refs/remotes/origin/main HEAD
+}
+
+release_check_accepts_an_overlong_section() {
+  overlong_ws
+  release_check v0.1.0
+  want_rc 0 || return 1
+  has "$err" 125001
+}
+
+# Notes that cannot fit stop the tag before anything is built, and the log
+# says why.
+release_check_names_the_limit() {
+  overlong_ws
+  lower_limit "$ws/tools/release-notes.sh" || return 1
+  release_check v0.1.0
+  want_rc 1 || return 1
+  has "$err" "limit is 50" || return 1
+  hasnt "$err" "non-empty"
+}
+
 check release_check_passes
 check release_check_rejects_version_mismatch
 check release_check_rejects_malformed_tag
@@ -346,6 +522,8 @@ check release_check_rejects_commit_off_main
 check release_check_rejects_missing_changelog_section
 check release_check_package_list_guard
 check release_check_musl_list_rules
+check release_check_names_the_limit
+check release_check_accepts_an_overlong_section
 
 # --- changelog.sh --------------------------------------------------------------
 
@@ -842,7 +1020,8 @@ changelog_check_rejects_incomplete_release() {
   # A section with nothing in it.
   bad_release '/^## \[0\.2\.0\]/,/^## \[0\.1\.0\]/{
 /^## /!d
-}' "the section [0.2.0] is empty" || return 1
+}' "the section [0.2.0] gives no release notes" || return 1
+  has "$err" "no non-empty '## [0.2.0]' section" || return 1
   # An entry file left over.
   again
   entry 9-left.added.md '- Left.\n'
@@ -953,7 +1132,8 @@ changelog_release_without_entries() {
   diff "$tmp/want" "$out" || return 1
   # Nothing under [Unreleased] either, now that it was cut.
   set_version 0.3.0
-  refuses "nothing to release" 0.3.0 2026-02-02
+  refuses "no release notes for 0.3.0" 0.3.0 2026-02-02 || return 1
+  has "$err" "no non-empty '## [0.3.0]' section"
 }
 
 # The release must refuse with $1 and leave the tree as it is.
@@ -1042,6 +1222,51 @@ release_check_rejects_leftover_entries() {
   release_check v0.1.0
   want_rc 1 || return 1
   has "$err" "changelog.d/9-left.added.md"
+}
+
+# The link is for the release body only: CHANGELOG.md gets the whole text.
+changelog_release_keeps_an_overlong_section() {
+  mkcl
+  bullets x x > "$tmp/section"
+  { printf '# Changelog\n\n## [Unreleased]\n\n### Added\n\n'; cat "$tmp/section"; } > "$cl/CHANGELOG.md"
+  save overlong
+  c checkout -q -b pr
+  set_version 0.2.0
+  cut_release 0.2.0 || return 1
+  {
+    printf '# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2026-02-01\n\n### Added\n\n'
+    cat "$tmp/section"
+    printf '\n### Fixed\n\n- Earlier.\n'
+  } > "$tmp/want"
+  cmp "$tmp/want" "$cl/CHANGELOG.md" || return 1
+  save release
+  passes || return 1
+  run sh "$cl/tools/release-notes.sh" 0.2.0
+  link_notes 0.2.0 020---2026-02-01 > "$tmp/want"
+  cmp "$tmp/want" "$out"
+}
+
+# When not even the link text fits, the cut and the check of the release PR
+# name the limit; neither calls the section empty.
+changelog_names_the_limit() {
+  long_entry="- $(printf '%0200d' 0)\n"
+  mkcl
+  c checkout -q -b pr
+  entry 5-long.added.md "$long_entry"
+  set_version 0.2.0
+  cut_release 0.2.0 || return 1
+  lower_limit "$cl/tools/release-notes.sh" || return 1
+  save lowered
+  fails "the section [0.2.0] gives no release notes" || return 1
+  has "$err" "limit is 50" || return 1
+  hasnt "$err" "non-empty" || return 1
+  mkcl
+  entry 5-long.added.md "$long_entry"
+  lower_limit "$cl/tools/release-notes.sh" || return 1
+  set_version 0.2.0
+  refuses "no release notes for 0.2.0" 0.2.0 2026-02-01 || return 1
+  has "$err" "limit is 50" || return 1
+  hasnt "$err" "non-empty"
 }
 
 # Checks how the `check` job of workflow $1 runs the changelog check: two
@@ -1148,6 +1373,8 @@ check changelog_release_ends_each_entry
 check changelog_release_without_entries
 check changelog_release_refuses_and_changes_nothing
 check release_check_rejects_leftover_entries
+check changelog_release_keeps_an_overlong_section
+check changelog_names_the_limit
 check changelog_check_is_wired
 
 # --- third-party-notices.sh --------------------------------------------------
@@ -1918,10 +2145,170 @@ release_workflow_waits_for_musl() {
   done
 }
 
+# Prints job $2 of workflow $1 without its comments.
+job_of() {
+  awk -v j="  $2:" '$0 == j { on = 1; next } on && /^  [^ ]/ { exit } on' "$1" | grep -v '^ *#'
+}
+
+# Checks that the publish job of workflow $1 makes the notes in a command of
+# its own, whose failure ends the step, before it creates the release from
+# them. Prints what is wrong; exits 1 then.
+notes_before_release() {
+  # shellcheck disable=SC2016 # literal lines of the workflow
+  job_of "$1" publish | awk -v notes='          tools/release-notes.sh "${TAG#v}" > "$RUNNER_TEMP/notes.md"' \
+    -v from='--notes-file "$RUNNER_TEMP/notes.md"' '
+    /continue-on-error|set \+e/ { print "goes on after a failure: " $0; bad = 1 }
+    /release-notes\.sh/ && $0 != notes { print "not the plain call: " $0; bad = 1 }
+    $0 == notes && !made { made = NR }
+    /gh release create/ && !create { create = NR }
+    index($0, from) && !used { used = NR }
+    END {
+      if (!made || !create || !used || made > create || used < create) {
+        print "notes " made ", create " create ", --notes-file " used
+        bad = 1
+      }
+      exit bad
+    }
+  '
+}
+
+release_workflow_notes_before_release() {
+  wf="$root/.github/workflows/release.yml"
+  notes_before_release "$wf" || fail_msg "release.yml" || return 1
+  call='^          tools\/release-notes\.sh .*'
+  # A hidden failure (three forms), no call, a call after the release, and
+  # a release that takes other notes.
+  sed "s/$call/& || true/" "$wf" > "$tmp/notes-1.yml"
+  sed "s/$call/          set +e\\
+&/" "$wf" > "$tmp/notes-2.yml"
+  sed 's/^      - name: Publish GitHub Release$/&\
+        continue-on-error: true/' "$wf" > "$tmp/notes-3.yml"
+  sed "/$call/d" "$wf" > "$tmp/notes-4.yml"
+  awk '
+    /^          tools\/release-notes\.sh / && !held { held = $0; next }
+    { print }
+    held && /--notes-file/ { print held; held = "" }
+  ' "$wf" > "$tmp/notes-5.yml"
+  sed 's/--notes-file "[^"]*"/--generate-notes/' "$wf" > "$tmp/notes-6.yml"
+  for i in 1 2 3 4 5 6; do
+    if cmp -s "$wf" "$tmp/notes-$i.yml"; then
+      fail_msg "notes-$i.yml is release.yml unchanged"
+      return 1
+    fi
+    if notes_before_release "$tmp/notes-$i.yml" > /dev/null; then
+      fail_msg "the detector passed notes-$i.yml"
+      return 1
+    fi
+  done
+}
+
+# Prints the script of the step named $1 of the job on stdin.
+step_script() {
+  awk -v name="      - name: $1" '
+    /^      - / { step = ($0 == name); run = 0 }
+    step && run { print substr($0, 11) }
+    step && /^        run: \|$/ { run = 1 }
+  '
+}
+
+# Runs the rehearsal's steps with the scripts of this tree and a `gh` that
+# keeps the draft in a directory. $gh_limit is the limit of that GitHub, in
+# characters; $gh_keeps is how many bytes of a body it stores.
+rehearse() {
+  reh="$tmp/rehearsal"
+  rm -rf "$reh"
+  mkdir -p "$reh/bin" "$reh/work/dist" "$reh/tmp" "$reh/draft"
+  cp -R "$tools" "$reh/work/tools"
+  for arch in aarch64 x86_64; do
+    for libc in '' -musl; do
+      asset="boneli-dev-0-linux-$arch$libc.tar.gz"
+      printf '%s\n' "$asset" > "$reh/work/dist/$asset"
+      (cd "$reh/work/dist" && sha256sum "$asset" > "$asset.sha256")
+    done
+  done
+  cat > "$reh/bin/gh" <<'SH'
+#!/bin/sh
+set -eu
+# Not `jq -Rs length`: it splits a letter of two bytes between two reads.
+length() { LC_ALL=C tr -d '\200-\277' < "$1" | wc -c; }
+case "$1 $2" in
+  "release create")
+    body=
+    for arg in "$@"; do
+      case $arg in dist/*) cp "$arg" "$DRAFT_DIR/" ;; esac
+      [ "${last-}" != --notes-file ] || body=$arg
+      last=$arg
+    done
+    if [ "$(length "$body")" -gt "$GH_LIMIT" ]; then
+      echo "body is too long (maximum is $GH_LIMIT characters)" >&2
+      exit 1
+    fi
+    head -c "$GH_KEEPS" "$body" > "$DRAFT_DIR/../body"
+    ;;
+  "release view")
+    case $5 in
+      isDraft) echo true ;;
+      assets) ls "$DRAFT_DIR" ;;
+      body) [ "$7" = '.body | length' ] && length "$DRAFT_DIR/../body" ;;
+    esac
+    ;;
+  "release download") mkdir -p "$5" && cp "$DRAFT_DIR"/* "$5/" ;;
+  *) exit 1 ;;
+esac
+SH
+  chmod +x "$reh/bin/gh"
+  job_of "$root/.github/workflows/release.yml" rehearsal > "$tmp/job"
+  for step in "Create a draft release" "Check the draft"; do
+    step_script "$step" < "$tmp/job" > "$tmp/step.sh"
+    test -s "$tmp/step.sh" || fail_msg "no step '$step'" || return 1
+    # The shell GitHub runs a step with.
+    (cd "$reh/work" && env PATH="$reh/bin:$PATH" DRAFT_DIR="$reh/draft" \
+      GH_LIMIT="${gh_limit:-125000}" GH_KEEPS="${gh_keeps:-250000}" \
+      DRAFT=rehearsal-1-1 GITHUB_SHA=0 NAME=dev-0 RUNNER_TEMP="$reh/tmp" \
+      bash -e "$tmp/step.sh") > "$tmp/step.out" 2>&1 || {
+      printf '%s: %s\n' "$step" "$(cat "$tmp/step.out")"
+      return 1
+    }
+  done
+}
+
+# The rehearsal sends a body of exactly the limit, in a letter of two bytes,
+# and reads its length back (ADR-123).
+release_workflow_rehearses_the_limit() {
+  rehearse || fail_msg "the rehearsal failed" || return 1
+  [ "$(LC_ALL=C tr -d '\200-\277' < "$reh/body" | wc -c)" -eq 125000 ] || fail_msg "the body is not at the limit" || return 1
+  [ "$(wc -c < "$reh/body")" -gt 200000 ] || fail_msg "the body does not tell characters from bytes" || return 1
+  has "$reh/body" "deleted by the same run" || return 1
+  # A lower limit at GitHub, and a body that is stored cut, are red.
+  gh_limit=124999
+  if rehearse > "$tmp/red"; then
+    fail_msg "a lower limit at GitHub passed"
+    return 1
+  fi
+  has "$tmp/red" "Create a draft release: " || return 1
+  has "$tmp/red" "body is too long" || return 1
+  unset gh_limit
+  gh_keeps=240000
+  if rehearse > "$tmp/red"; then
+    fail_msg "a body stored cut passed"
+    return 1
+  fi
+  has "$tmp/red" "Check the draft: " || return 1
+  unset gh_keeps
+  # The scripts come from a checkout, which cleans the directory: it is the
+  # first step, and it leaves no token behind.
+  job_of "$root/.github/workflows/release.yml" rehearsal |
+    awk '/^    steps:$/ { on = 1; next } /^      - / { n++ } on && n == 1' > "$tmp/first-step"
+  printf '      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n' > "$tmp/want"
+  diff "$tmp/want" "$tmp/first-step"
+}
+
 check release_workflow_no_expression_in_run
 check release_workflow_publish_gate_and_pins
 check static_check_precedes_packaging
 check release_workflow_waits_for_musl
+check release_workflow_notes_before_release
+check release_workflow_rehearses_the_limit
 
 # -----------------------------------------------------------------------------
 
