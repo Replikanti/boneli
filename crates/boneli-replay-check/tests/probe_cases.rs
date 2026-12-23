@@ -72,7 +72,7 @@ fn run(
     Result<ProbeReport, ProbeCasesError>,
     MemoryContaminationAgent,
 ) {
-    let agent = MemoryContaminationAgent::new(answers);
+    let agent = MemoryContaminationAgent::new(&run.model, answers);
     let result = ProbeCases {
         cases,
         agent: &agent,
@@ -317,6 +317,19 @@ fn run_values_are_refused_first() {
         let watched = Watched::new(&cases);
         let (result, agent) = run(&watched, vec![guess(&["lib/sum.js"], 1)], &bad);
         assert_eq!(result, Err(want));
+        assert_eq!((watched.reads.get(), agent.requests().len()), (0, 0));
+    }
+    // A run whose model is not the agent's own, byte for byte, is
+    // refused before any read too (review run 1 of #360 part 2).
+    for other in [String::from("model-y"), MODEL.to_ascii_uppercase()] {
+        let watched = Watched::new(&cases);
+        let agent = MemoryContaminationAgent::new(&other, vec![guess(&["lib/sum.js"], 1)]);
+        let result = ProbeCases {
+            cases: &watched,
+            agent: &agent,
+        }
+        .run(&run_of(1_000, 10_000));
+        assert_eq!(result, Err(ProbeCasesError::AgentModel), "{other}");
         assert_eq!((watched.reads.get(), agent.requests().len()), (0, 0));
     }
     // A model of exactly 128 bytes runs.

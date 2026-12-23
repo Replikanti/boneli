@@ -1,6 +1,7 @@
 //! Benchmark rounds on the cases a build made (ADR-100, D7 to D9), on the
 //! command's own adapters: two oracle rounds, the decoy, the questions
-//! control and three rounds of a scripted measured agent.
+//! control and three rounds of a scripted measured agent, and one that
+//! names a model the agent does not report (ADR-115, D6).
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -11,8 +12,8 @@ use std::time::Instant;
 
 use boneli_app::{
     Built, Case, CaseResult, CaseView, Cases, CasesError, Git, RelativePath, RepoUrl,
-    RootCauseReport, Round, RoundAgent, RoundReport, RunBench, SourceStamp, TreePath,
-    TreePathProblem, TriageReport, Written,
+    RootCauseReport, Round, RoundAgent, RoundReport, RunBench, RunBenchError, SourceStamp,
+    TreePath, TreePathProblem, TriageReport, Written,
 };
 use boneli_cases_toml::TomlCases;
 use boneli_cli::bench_lines::rig_lines;
@@ -68,11 +69,14 @@ impl Cases for Only<'_> {
     }
 }
 
+/// The model every round names and the measured agent reports.
+const MODEL: &str = "scripted-model-1";
+
 fn round(agent: RoundAgent, calibration: Option<boneli_app::Calibration>) -> Round {
     Round {
         label: format!("fixture {}", agent.name()),
         agent,
-        model: String::from("scripted"),
+        model: String::from(MODEL),
         cutoff: None,
         budget: Budget {
             cost_micro_usd: 1_000_000,
@@ -117,7 +121,21 @@ fn run_round(
     round: &Round,
     measured: Option<&Measured<'_>>,
 ) -> (RoundReport, Rigs, u64) {
-    let agents = Scripted::new(measured);
+    try_round(on, cases, round, measured, MODEL)
+        .unwrap_or_else(|e| panic!("the {} round: {e:?}", round.agent.name()))
+}
+
+/// [`run_round`] with the measured agent reporting `reports` as its
+/// model, and the round's error returned, once every rig it opened is
+/// closed.
+fn try_round(
+    on: &CaseAdapters,
+    cases: &dyn Cases,
+    round: &Round,
+    measured: Option<&Measured<'_>>,
+    reports: &str,
+) -> Result<(RoundReport, Rigs, u64), RunBenchError> {
+    let agents = Scripted::new(measured, reports);
     let ids = RandomIds::new().expect("ids");
     let started = Instant::now();
     let mut ran = None;
@@ -133,8 +151,7 @@ fn run_round(
                 clock: ports.clock,
                 ids: &ids,
             }
-            .run(round)
-            .unwrap_or_else(|e| panic!("the {} round: {e:?}", round.agent.name()));
+            .run(round);
             assert_eq!(
                 rigs.left(),
                 0,
@@ -146,6 +163,7 @@ fn run_round(
     })
     .expect("the round's git root");
     let (report, entries) = ran.expect("the round ran");
+    let report = report?;
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     println!(
         "case e2e: {} round: {:.1} s, {} rigs",
@@ -164,7 +182,7 @@ fn run_round(
         entries,
         agents: agents.runs(),
     };
-    (report, rigs, ms)
+    Ok((report, rigs, ms))
 }
 
 fn scored(report: &RoundReport, case: &str) -> boneli_domain::CaseScore {
@@ -630,6 +648,21 @@ fn every_round(
     measured_rigs.extend(rigs_c);
     measured_ms += ms_c;
     requests_hold_nothing_hidden(&measured_rigs.agents, hidden);
+
+    // ADR-115 D6: every measured round above names the model its agent
+    // reports. A round that names another (an alias of it, say) ends with
+    // `UnreportedModel` on its first case, its rig closed.
+    let alias = Round {
+        model: String::from("scripted"),
+        ..round(RoundAgent::Measured, oracle.calibration())
+    };
+    let refused = try_round(on, &second, &alias, Some(&measured), MODEL)
+        .err()
+        .expect("a round under a model its agent does not report");
+    assert!(
+        matches!(&refused, RunBenchError::UnreportedModel(case) if case == &id(ALL[1])),
+        "{refused:?}"
+    );
 
     let runs: Vec<u64> = [&oracle_rigs, &decoy_rigs, &questions_rigs, &measured_rigs]
         .iter()

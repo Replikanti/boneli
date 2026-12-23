@@ -197,6 +197,15 @@ pub trait CaseRig {
     /// The forge; the bench rig's reaches nothing outside the runner.
     fn forge(&self) -> &dyn Forge;
 
+    /// The model ids the rig's agent reported in its usage for the jobs it
+    /// ran since the rig opened, each once (the `modelUsage` keys of a
+    /// Claude Code job): empty for an agent that reports none, such as a
+    /// control or a scripted agent. A measured round's model must be one of
+    /// them when there are any (ADR-115, D5): the records name the exact
+    /// id a probe ran under, so a round labelled with an alias would match
+    /// none of them.
+    fn reported_models(&self) -> Vec<String>;
+
     /// Releases what the rig holds (the prepared replica). Infallible: what
     /// the root cannot release it reports itself, and the caller's result
     /// does not depend on it.

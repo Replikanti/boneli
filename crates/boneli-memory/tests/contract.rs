@@ -217,7 +217,7 @@ fn in_memory_tally_passes_contract() {
 fn in_memory_contamination_agent_passes_contract() {
     assert_eq!(
         contract::contamination_agent::run(|| SilentFailure {
-            adapter: MemoryContaminationAgent::new(fails()),
+            adapter: MemoryContaminationAgent::new("model-x", fails()),
             status: String::from(STATUS),
         }),
         Ok(())

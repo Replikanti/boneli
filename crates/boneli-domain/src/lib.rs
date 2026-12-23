@@ -98,8 +98,8 @@ pub use case_text::{
 };
 pub use command::RunCommand;
 pub use contamination::{
-    GuessPathProblem, GuessRefusal, MAX_GUESSED_PATH_BYTES, MAX_GUESSED_PATHS, judge_guess,
-    recorded_paths,
+    GuessPathProblem, GuessRefusal, MAX_GUESSED_PATH_BYTES, MAX_GUESSED_PATHS, guess_path_runs,
+    judge_guess, recorded_paths,
 };
 pub use error::DomainError;
 pub use event::{EventKind, RunEvent, TriageVerdict};

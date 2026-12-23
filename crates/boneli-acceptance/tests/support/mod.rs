@@ -16,6 +16,8 @@
 //! - [`env_builder`]: the env builder's rig on the real adapters, run by
 //!   the live test with the real agent and by the sandbox target with a
 //!   scripted one (ADR-072, part 9);
+//! - [`case_inputs`]: the by-hand contamination probe's inputs
+//!   (`bench::probe_cases`, ADR-115 D4);
 //! - [`plants`]: the placeholder plants of the instruction-source checks;
 //! - [`live`]: the live jobs, what they print and what they assert, run
 //!   on the real API by `claude_code.rs` and on the fake one by the
@@ -23,6 +25,7 @@
 #![allow(dead_code)]
 
 pub mod bench;
+pub mod case_inputs;
 pub mod egress;
 pub mod env_builder;
 pub mod live;
@@ -150,6 +153,22 @@ impl LeasedRootfs for OciLease {
     fn pin_descriptors(&self) -> Result<Vec<OwnedFd>, RootfsError> {
         Ok(self.0.pin_descriptors()?)
     }
+}
+
+/// The `YYYY-MM-DD` date of day `z` since 1970-01-01 (Howard Hinnant's
+/// `civil_from_days`): the screen's draw dates and the probe's record
+/// date (`bench::probe`).
+pub fn civil_from_days(z: i64) -> String {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// A directory next to the test binary, on the target directory's disk,

@@ -36,6 +36,12 @@ pub struct GuessReport {
 
 /// The job that guesses which paths a ticket's fix changes.
 pub trait ContaminationAgent {
+    /// The exact model id every job of this agent runs under. A record
+    /// names the run's model, so `ProbeCases` refuses a run whose model
+    /// is not this one before any job (ADR-115, D6): the record's model
+    /// and the model the job is checked against have one source.
+    fn model(&self) -> &str;
+
     /// The model's guess for the request's ticket. A job that fails
     /// reports a [`JobFailure`] whose detail names the status it failed
     /// with (the contract clause `silent-failure-detail`), and what it

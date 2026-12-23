@@ -17611,6 +17611,9 @@ fn build_case_inputs_pass_the_real_fix_gate() {
         fn forge(&self) -> &dyn boneli_app::Forge {
             panic!("BuildCase asks no forge")
         }
+        fn reported_models(&self) -> Vec<String> {
+            panic!("BuildCase asks no agent")
+        }
         fn close(self: Box<Self>) {}
     }
     impl CaseRigs for Rigs {
@@ -17810,6 +17813,9 @@ fn run_bench_scoring_inputs_pass_the_real_verifier() {
         }
         fn forge(&self) -> &dyn boneli_app::Forge {
             &self.0.forge
+        }
+        fn reported_models(&self) -> Vec<String> {
+            Vec::new()
         }
         fn close(self: Box<Self>) {}
     }
@@ -21415,6 +21421,9 @@ impl boneli_app::CaseRig for InputsRig<'_> {
     }
     fn forge(&self) -> &dyn boneli_app::Forge {
         panic!("BuildCase asks no forge")
+    }
+    fn reported_models(&self) -> Vec<String> {
+        panic!("BuildCase asks no agent")
     }
     fn close(self: Box<Self>) {}
 }

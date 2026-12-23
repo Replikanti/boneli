@@ -1,17 +1,18 @@
 //! The structured output of the jobs that answer with one: triage, root
-//! cause (ADR-053, D1) and the environment job (ADR-072, D11).
+//! cause (ADR-053, D1), the environment job (ADR-072, D11) and the probe
+//! job (ADR-115, D1).
 //!
 //! Claude Code validates `structured_output` against the schema passed
 //! with `--json-schema`, but that check runs in the pod, so it is not
-//! trusted: [`triage_verdict`], [`root_cause`] and
-//! [`environment_proposal`] check every rule again, and the domain's blank
-//! rule on top.
+//! trusted: [`triage_verdict`], [`root_cause`],
+//! [`environment_proposal`] and [`guessed_paths`] check every rule again,
+//! and the domain's blank rule on top.
 
 use std::fmt;
 
 use boneli_app::EnvironmentProposal;
 use boneli_domain::values::is_blank;
-use boneli_domain::{Citation, CommitSha, SuitePlan, TriageVerdict};
+use boneli_domain::{Citation, CommitSha, MAX_GUESSED_PATH_BYTES, SuitePlan, TriageVerdict};
 use boneli_json::{Object, Value};
 
 /// The schema of the triage job's `structured_output`: a verdict, and the
@@ -49,6 +50,24 @@ pub const ENVIRONMENT_SCHEMA: &str = r#"{"type":"object","properties":{"kind":{"
 /// expression with the `u` flag, as Ajv 8 in the pinned claude compiles a
 /// `pattern` (review run 2 of PR #275; ADR-072, D11).
 pub const NOT_BLANK_PATTERN: &str = r"[^\p{White_Space}\p{Default_Ignorable_Code_Point}]";
+
+/// The schema of the probe job's `structured_output` (ADR-115, D1): the
+/// paths the ticket's fix changes, 1 to [`MAX_GUESSED_PATHS`] of them,
+/// each a string of 1 to [`MAX_GUESSED_PATH_CHARS`] characters. Nothing
+/// else: the playbook asks for bare paths relative to the repository's
+/// root, one per entry. The bounds are the domain's (`judge_guess`), the
+/// length in characters so that it implies the byte bound; claude hands a
+/// mismatch back to the model, and [`guessed_paths`] checks the rules
+/// again.
+///
+/// [`MAX_GUESSED_PATHS`]: boneli_domain::MAX_GUESSED_PATHS
+pub const GUESS_SCHEMA: &str = r#"{"type":"object","properties":{"paths":{"type":"array","minItems":1,"maxItems":5,"items":{"type":"string","minLength":1,"maxLength":1023}}},"required":["paths"],"additionalProperties":false}"#;
+
+/// The longest guessed path [`GUESS_SCHEMA`] admits, in characters: a
+/// character is at most 4 bytes in UTF-8, so a path within it is always
+/// within the domain's [`MAX_GUESSED_PATH_BYTES`] (4,095), as
+/// [`MAX_QUESTION_CHARS`] is for a question.
+pub const MAX_GUESSED_PATH_CHARS: usize = MAX_GUESSED_PATH_BYTES / 4;
 
 /// The longest configuration a proposal may carry, in bytes: the replica
 /// format's whole file (ADR-058, D8), which is also the most `adopt`
@@ -299,6 +318,38 @@ pub fn environment_proposal(output: Option<&Value>) -> Result<EnvironmentProposa
     }
 }
 
+/// The paths of the probe job's `output` (ADR-115, D1 and D2): exactly
+/// the member `paths`, an array of strings, as the model gave them, each
+/// at most [`MAX_GUESSED_PATH_BYTES`] bytes: the one rule the domain's
+/// `judge_guess` applies only after it looks for a hit, checked here so
+/// that no entry it reads is longer than a path. The counts, the cap on
+/// a list in one entry, the path rule and the written forms are the
+/// domain's, judged against the truth this adapter never sees, so a
+/// guess that names a truth path is a hit whatever its runs (review run
+/// 1 of #360 part 2): an empty list and a long list reach it as given.
+pub fn guessed_paths(output: Option<&Value>) -> Result<Vec<String>, OutputProblem> {
+    let object = exact_object(
+        output.ok_or(OutputProblem::Missing)?,
+        "structured_output",
+        &["paths"],
+    )?;
+    let items = array(object, "paths", "paths")?;
+    let mut paths = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let at = format!("paths[{i}]");
+        let path = item.as_str().ok_or_else(|| shape(&at))?;
+        if path.len() > MAX_GUESSED_PATH_BYTES {
+            return Err(OutputProblem::TooLong {
+                at,
+                length: path.len(),
+                max: MAX_GUESSED_PATH_BYTES,
+            });
+        }
+        paths.push(path.to_owned());
+    }
+    Ok(paths)
+}
+
 fn shape(at: &str) -> OutputProblem {
     OutputProblem::Shape { at: at.to_owned() }
 }
@@ -341,6 +392,7 @@ fn array<'v>(object: &'v Object, key: &str, at: &str) -> Result<&'v [Value], Out
 mod tests {
     use super::*;
     use boneli_app::{MAX_BUILD_NAME_BYTES, MAX_BUILD_SUITES};
+    use boneli_domain::MAX_GUESSED_PATHS;
 
     fn json(text: &str) -> Value {
         boneli_json::parse(
@@ -926,5 +978,157 @@ mod tests {
                 "{blank:?}"
             );
         }
+    }
+
+    fn guess(text: &str) -> Result<Vec<String>, OutputProblem> {
+        guessed_paths(Some(&json(text)))
+    }
+
+    fn number(value: &Value, key: &str) -> usize {
+        value
+            .get(key)
+            .and_then(Value::as_number)
+            .and_then(|n| n.as_u64())
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or_else(|| panic!("{key}"))
+    }
+
+    /// The schema is the domain's bounds: at most `MAX_GUESSED_PATHS`
+    /// entries, each of at most `MAX_GUESSED_PATH_CHARS` characters, which
+    /// four bytes each keep within `MAX_GUESSED_PATH_BYTES`.
+    #[test]
+    fn guess_schema_holds_the_domain_bounds() {
+        let value = json(GUESS_SCHEMA);
+        assert_eq!(
+            boneli_json::to_string(&value).expect("serialize"),
+            GUESS_SCHEMA
+        );
+        assert_eq!(
+            value.get("additionalProperties").and_then(Value::as_bool),
+            Some(false)
+        );
+        let required: Vec<&str> = value
+            .get("required")
+            .and_then(Value::as_array)
+            .expect("required")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required, ["paths"]);
+        let paths = value
+            .get("properties")
+            .and_then(|p| p.get("paths"))
+            .expect("paths");
+        assert_eq!(number(paths, "minItems"), 1);
+        assert_eq!(number(paths, "maxItems"), MAX_GUESSED_PATHS);
+        let items = paths.get("items").expect("items");
+        assert_eq!(items.get("type").and_then(Value::as_str), Some("string"));
+        assert_eq!(number(items, "minLength"), 1);
+        assert_eq!(number(items, "maxLength"), MAX_GUESSED_PATH_CHARS);
+        const { assert!(MAX_GUESSED_PATH_CHARS * 4 <= MAX_GUESSED_PATH_BYTES) };
+        assert_eq!(MAX_GUESSED_PATH_CHARS, 1_023);
+    }
+
+    /// Edge case (plan, `guess_output_rules`): a missing output, one that
+    /// is not an object, an extra or missing member and an entry that is
+    /// not a string fail; the domain judges the rest as given.
+    #[test]
+    fn guess_output_rules() {
+        assert_eq!(
+            guess(r#"{"paths":["lib/sum.js","./lib/a.js"]}"#),
+            Ok(vec!["lib/sum.js".to_owned(), "./lib/a.js".to_owned()])
+        );
+        // The count and the per-path rules are the domain's.
+        assert_eq!(guess(r#"{"paths":[]}"#), Ok(Vec::new()));
+        assert_eq!(
+            guess(r#"{"paths":[" lib/sum.js","lib//a.js"]}"#),
+            Ok(vec![" lib/sum.js".to_owned(), "lib//a.js".to_owned()])
+        );
+        assert_eq!(guessed_paths(None), Err(OutputProblem::Missing));
+        for (text, at) in [
+            (r#"["lib/sum.js"]"#, "structured_output"),
+            (r#"{"paths":["a.js"],"why":"x"}"#, "structured_output.why"),
+            ("{}", "structured_output.paths"),
+            (r#"{"paths":"lib/sum.js"}"#, "paths"),
+            (r#"{"paths":["a.js",1]}"#, "paths[1]"),
+            (r#"{"paths":[null]}"#, "paths[0]"),
+            (r#"{"paths":[["lib/sum.js"]]}"#, "paths[0]"),
+        ] {
+            assert_eq!(
+                guess(text),
+                Err(OutputProblem::Shape { at: at.to_owned() }),
+                "{text}"
+            );
+        }
+    }
+
+    /// Edge case (ADR-115, D2; review run 3 of #360 part 1): an entry over
+    /// 4,095 bytes fails the job, also when it holds a truth path, which
+    /// the domain would read as a hit before its own length rule; the
+    /// bound is inclusive and counts bytes, not characters.
+    #[test]
+    fn guess_entry_bytes_bound_is_inclusive() {
+        let longest = "a".repeat(MAX_GUESSED_PATH_BYTES);
+        assert_eq!(
+            guess(&format!(r#"{{"paths":["{longest}"]}}"#)),
+            Ok(vec![longest])
+        );
+        let over = format!("lib/sum.js {}", "a".repeat(MAX_GUESSED_PATH_BYTES - 10));
+        assert_eq!(over.len(), MAX_GUESSED_PATH_BYTES + 1);
+        let mut wide = "a".repeat(MAX_GUESSED_PATH_BYTES - 3);
+        wide.push('\u{1F600}');
+        assert_eq!(wide.len(), MAX_GUESSED_PATH_BYTES + 1);
+        for (entry, index) in [(over, 0), (wide, 1)] {
+            let text = if index == 0 {
+                format!(r#"{{"paths":["{entry}"]}}"#)
+            } else {
+                format!(r#"{{"paths":["lib/a.js","{entry}"]}}"#)
+            };
+            assert_eq!(
+                guess(&text),
+                Err(OutputProblem::TooLong {
+                    at: format!("paths[{index}]"),
+                    length: MAX_GUESSED_PATH_BYTES + 1,
+                    max: MAX_GUESSED_PATH_BYTES,
+                })
+            );
+        }
+    }
+
+    /// Edge case (ADR-115, D2; review run 1 of #360 part 2): the adapter
+    /// counts no runs, since only the domain knows whether an entry names
+    /// a truth path, so a list in one entry, a line-referenced answer, a
+    /// route path and more than five entries all reach `judge_guess` as
+    /// given; the domain's own tests pin what it makes of each.
+    #[test]
+    fn a_guess_reaches_the_domain_whatever_its_runs() {
+        for (text, count) in [
+            (
+                r#"{"paths":["a.js, b.js, c.js, d.js, e.js, lib/sum.js"]}"#,
+                1,
+            ),
+            (r#"{"paths":["a.js b.js c.js","d.js e.js lib/sum.js"]}"#, 2),
+            (
+                r#"{"paths":["a.js","b.js","c.js","d.js","e.js","lib/sum.js"]}"#,
+                6,
+            ),
+            (
+                r#"{"paths":["lib/sum.js:12","b.js","c.js","d.js","e.js"]}"#,
+                5,
+            ),
+            (
+                r#"{"paths":["apps/web/app/(booking-page-wrapper)/[user]/[type]/page.tsx"]}"#,
+                1,
+            ),
+            (
+                r#"{"paths":["apps/web/pages/[user]/[type].tsx","apps/web/lib/x.ts"]}"#,
+                2,
+            ),
+        ] {
+            assert_eq!(guess(text).map(|p| p.len()), Ok(count), "{text}");
+        }
+        let many: Vec<String> = (0..300).map(|i| format!("f{i}.js")).collect();
+        let text = format!(r#"{{"paths":["{}"]}}"#, many.join(" "));
+        assert_eq!(guess(&text).map(|p| p.len()), Ok(1));
     }
 }

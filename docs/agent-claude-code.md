@@ -5,7 +5,8 @@
 one fresh pod and one `claude -p` process per job (ADR-053), the pod
 its own or the replica's (ADR-098, "Jobs in replica pods"), and the
 environment builder's job the same way (`ClaudeCodeBuilder`, ADR-072
-D11; below). This guide
+D11; below), and the contamination probe's job too
+(`ClaudeCodeGuesser`, ADR-115 D6; below). This guide
 covers what the adapter needs, the pinned binary, what a job can and
 cannot write, the environment the adapter owns and what playbooks can
 rely on, the token, and the live test. The design and the reasons for
@@ -217,6 +218,38 @@ templates for) and gives the agent another attempt. An answer the
 adapter refuses, or one that holds the token or a playbook text, fails
 the job, which ends the build. The report names the job's transcript,
 and the build log keeps that reference with the proposal.
+
+## The contamination probe's job
+
+`ClaudeCodeGuesser` implements the `ContaminationAgent` port: one job
+per case of a probe run (ADR-115). It takes the parts of the
+environment builder but the repository (`GuesserConfig`): the probe job
+never sees one. Its pod is always its own (`Pods::Own`) and its
+workspace is empty: no `Git` call, no checkout. The tool is `Read`
+alone.
+
+`/tmp/boneli/request.json` (format `boneli-guess-request 1`) holds
+`job` (`guess_paths`) and `ticket` (`source`, `key`, `title`, `body`),
+the key `CASE-1` whatever the case: no case id, base, commit or hidden
+value.
+
+The answer is the structured output of `GUESS_SCHEMA`: an object with
+exactly `paths`, 1 to 5 strings of 1 to 1,023 characters. The adapter
+checks it again and fails the job when an entry is over 4,095 bytes,
+when a path holds the token or a playbook text, and when the result's
+`modelUsage` does not have exactly one key, equal to `--model` byte for
+byte: the probe runs under the one exact model id its records name,
+never an alias and never a second model (ADR-115, D5 and D6). The job
+sets `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` and
+`CLAUDE_CODE_NO_MODEL_FALLBACK=1`, so claude does not go on under
+another model after a refusal or when its model is not available; the
+other jobs do not set them. The guesser's `model()` is that id, and
+`ProbeCases` refuses a run whose model is another. The paths go to the
+domain's rule as given, which judges a hit, a miss or a refusal, and
+counts a list in one entry toward the cap of 5 only when no entry names
+a truth path; the report names the job's transcript.
+`docs/cases.md`, "Probing a case set by hand", has the by-hand and the
+live probe.
 
 ## The token
 

@@ -52,6 +52,24 @@ pub struct RigPorts<'a> {
     pub log: &'a Log,
 }
 
+/// The agent of one rig and the models it reports: what
+/// [`CaseRig::reported_models`] returns for the rig (ADR-115, D6), so an
+/// agent of this program cannot be wired into a rig without saying which
+/// models its jobs ran under.
+pub trait RigAgent: Agent {
+    /// The model ids the agent reported in its usage for the jobs it ran,
+    /// each once (the `modelUsage` keys of a Claude Code job); empty for
+    /// an agent that runs no model.
+    fn reported_models(&self) -> Vec<String>;
+}
+
+/// A scripted agent runs no model, so it reports none.
+impl RigAgent for MemoryAgent {
+    fn reported_models(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
 /// Where the agent of each rig comes from.
 pub trait RigAgents {
     /// The agent of the rig on `view` at `base`: a control's answers when
@@ -61,11 +79,12 @@ pub trait RigAgents {
         view: &CaseView,
         base: &CommitSha,
         control: Option<ControlAnswers>,
-    ) -> Box<dyn Agent + '_>;
+    ) -> Box<dyn RigAgent + '_>;
 }
 
 /// The agents of a build, which asks none (ADR-100, D6): each answers
-/// nothing, so a job fails without a call of anything.
+/// nothing, so a job fails without a call of anything, and runs no model,
+/// so it reports none.
 #[derive(Clone, Copy, Debug)]
 pub struct NoAgent;
 
@@ -75,7 +94,7 @@ impl RigAgents for NoAgent {
         _: &CaseView,
         _: &CommitSha,
         control: Option<ControlAnswers>,
-    ) -> Box<dyn Agent + '_> {
+    ) -> Box<dyn RigAgent + '_> {
         let script = control.map_or_else(AgentScript::default, |c| control_script(&c));
         Box::new(MemoryAgent::new(script))
     }
@@ -348,7 +367,7 @@ struct CliRig<'s> {
     index: usize,
     prepared: PreparedId,
     verifier: Timed<'s>,
-    agent: Box<dyn Agent + 's>,
+    agent: Box<dyn RigAgent + 's>,
     forge: MemoryForge,
 }
 
@@ -363,6 +382,11 @@ impl CaseRig for CliRig<'_> {
 
     fn forge(&self) -> &dyn Forge {
         &self.forge
+    }
+
+    /// What the rig's agent reports ([`RigAgent::reported_models`]).
+    fn reported_models(&self) -> Vec<String> {
+        self.agent.reported_models()
     }
 
     fn close(self: Box<Self>) {
