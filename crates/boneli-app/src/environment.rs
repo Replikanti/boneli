@@ -173,14 +173,15 @@ pub struct GuardTemplates {
     /// its case (#397). Node then exits with its own code, so neither a
     /// replaced `process.reallyExit` or `process.exit` nor an `exit`
     /// handler added before the file loads (STOP 2 of #349) changes how
-    /// jest-worker sees the death. That does not close known limit 4 of
-    /// ADR-105: a setup file that keeps the real `reallyExit` and calls it
-    /// with 0 from an `uncaughtExceptionMonitor` listener, from a
-    /// `nextTick` it replaces between the file's load and the first
-    /// `beforeAll`, or from a `setUncaughtExceptionCaptureCallback` still
-    /// recodes the death; the thirteenth P3 run of #397's second PR must
-    /// refuse those. The guard's answer is a
-    /// report of the file's own failure.
+    /// jest-worker sees the death. Known limit 4 of ADR-105 stays open:
+    /// setup code that controls a method the plant calls or a hook Node
+    /// runs before it exits still recodes the death. Known examples, not
+    /// a complete list: a no-op `removeAllListeners` with an `exit`
+    /// handler; the real `reallyExit` called with 0 from an
+    /// `uncaughtExceptionMonitor` listener, a replaced `nextTick`, a
+    /// `setUncaughtExceptionCaptureCallback` or a replaced `emit`; an
+    /// accessor on `_exiting`. The guard's answer is a report of the
+    /// file's own failure.
     pub crash: &'static str,
     /// `-idle`: the idle case, armed in R4 and, by its name, in R11: its
     /// rejection follows the worker's next message from jest that is not

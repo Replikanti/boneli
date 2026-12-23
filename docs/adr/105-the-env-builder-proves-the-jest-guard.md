@@ -22,7 +22,9 @@ process, and the offer after it, are #397 (operator at STOP 2 of part 2).
 first gives the crash plant a death by Node's own code, which a
 replaced `reallyExit` or `exit` does not recode, and has R3, R6 and R10
 take only a crash's evidence (D1, D3, known limit 4), the second proves
-rule (2) and closes known limit 4, the third offers `JEST`.
+rule (2), the third offers `JEST`. Known limit 4 stays open after the
+first PR, and how it gets closed is open for the operator before the
+second (Accept when).
 
 ## Context
 
@@ -241,8 +243,7 @@ code, which a replaced `reallyExit` or `exit` does not give back and an
 `exit` handler does not rewrite, since none is left. That is not a
 death no setup can recode: a setup that controls a method the plant
 calls on the real process, or a hook Node runs before it exits, still
-can (known limit 4, which the plant does not close; R13 in #397's
-second PR does). Measured 2026-12-23 in
+can (known limit 4, which stays open). Measured 2026-12-23 in
 `node:22-slim`, no network, jest 29.7.0 and jest-junit 17.0.0, with the
 guard short of (3a), R1, R3, R6 and R10 one sequence each, beside one
 repository file that exits with 1 once inside its case and one that
@@ -661,6 +662,15 @@ a host.
   `fork_parent_in_band`, `send_proxy_in_band` and
   `really_exit_hides_rerun_until_before_all` (D6). No run, observation
   or bound changed.
+- Review runs 1 and 2 of #397's first PR: the uncaught-error plant dies
+  after the first global `beforeAll`, not as its file loads (D1). Setup
+  code that controls a method the plant calls or a hook Node runs before
+  it exits still recodes its death. A thirteenth run that exits inside
+  its case does not close that, since one setup can hide both deaths.
+  Known limit 4 now names the class and its known examples and stays
+  open, and Accept when no longer takes the thirteenth run for its
+  closure. How to close the limit is open for the operator before the
+  second PR. No run, observation or bound changed.
 
 ## Consequences
 
@@ -727,8 +737,7 @@ Known limits:
    major the route may stop working; the worker case then fails and
    sound configurations are refused (fail closed). Other jest and
    jest-worker versions are refused by the guard itself.
-4. **Both a no-op `removeAllListeners` and an `exit` handler hide the
-   crash plant.** Up to #397 the plant exited through
+4. **A setup file can still recode the crash plant's death.** Up to #397 the plant exited through
    `process.reallyExit(1)`, and a setup file that replaced `reallyExit`
    (a writable property) with one that exits with 0 from the file's
    load to the first `beforeAll`, to `afterAll` or for good hid it from
@@ -741,23 +750,36 @@ Known limits:
    Node exits with by its own code, so none of those replacements
    recodes it (D1, measured), and R3, R6 and R10 refuse a run that left
    no report, which is what a replaced exit or a parent that recodes
-   the death gives (D3). The new plant does not close this limit on its
-   own. A setup file that keeps the real `reallyExit` recodes its death
-   to 0 in four shapes: it makes `removeAllListeners` a no-op and adds
-   an `exit` handler that rewrites the code (measured by hand,
-   2026-12-23); or it calls the real `reallyExit` with 0 from an
-   `uncaughtExceptionMonitor` listener, from a `nextTick` it replaces
-   between the file's load and the first `beforeAll`, or from a
-   `setUncaughtExceptionCaptureCallback` (review run 1 of #397's first
-   PR, by hand in `node:22-slim` with jest 29.7.0: the worker exits with
-   0, the file is not run again, and the report shows the file's own
-   failure, which R3, R6 and R10 accept). The thirteenth run of P3 that
-   #397's second PR adds, a plant that ends its worker with
-   `reallyExit(1)` inside its case, is what closes the limit. That PR
-   must refuse all four shapes behind a guard short of (3a). None of
-   them touches `reallyExit` inside a case, and `reallyExit` runs no
-   handler (inferred, not run yet). Hiding both deaths needs both kinds
-   of replacement at once, and until that PR this limit stands. A native addon's
+   the death gives (D3). The new plant does not close this limit. Any
+   setup that controls a method the plant calls on the real process or
+   a hook Node runs before it exits can recode its death to 0 (D1).
+   These are examples that are known to hide it, not a complete list:
+   - `removeAllListeners` made a no-op and an `exit` handler that
+     rewrites the code (measured by hand, 2026-12-23);
+   - the real `reallyExit` called with 0 from an
+     `uncaughtExceptionMonitor` listener, from a `nextTick` replaced
+     between the file's load and the first `beforeAll`, or from a
+     `setUncaughtExceptionCaptureCallback` (review run 1 of #397's first
+     PR);
+   - a replaced `emit` that calls the real `reallyExit` with 0 when Node
+     emits `uncaughtExceptionMonitor` for an `uncaughtException`
+     (review run 2 of #397's first PR, in jest);
+   - an accessor on `_exiting` whose setter exits with 0, since Node
+     sets `_exiting` before it emits `exit` (review run 2, in plain
+     node only).
+
+   All but the `_exiting` accessor were run by hand in `node:22-slim`
+   with jest 29.7.0 behind a guard short of (3a). There the worker exits with 0, the file is not
+   run again, and the report shows the file's own failure, which R3, R6
+   and R10 accept. A thirteenth run of P3 that ends its worker with
+   `reallyExit(1)` inside its case, as planned for #397's second PR,
+   does not close the limit on its own. One setup file that replaces
+   `reallyExit` with 0 for good and also calls the real `reallyExit(0)`
+   from an `uncaughtExceptionMonitor` listener gave the sound guard's
+   answers on R1 to R12 and on a stand-in for that run (review run 2,
+   by hand, a lab approximation of J11, not `boneli` end to end). How
+   this limit gets closed is open for the operator before #397's second
+   PR, and until then it stands. A native addon's
    call of `exit` keeps its code as well (derived from jest-worker's
    `_onExit`, not run). A crash run proves one window of its command,
    since the first death ends the file. A replacement keyed on the plant
@@ -785,6 +807,10 @@ Known limits:
 
 #397 puts `JEST` into `PLANT_TEMPLATES`, once it has closed both known
 limit 3, by evidence from outside the test's process, and known limit 4,
-by a thirteenth run of P3 or by a crash plant no replacement hides, and
-after `agent::env_builder::jest_fixture` with these rows is green on both
-`oci-acceptance` legs. Part 2 (#389) does not.
+by evidence that refuses every setup that recodes the crash plant's
+death, the class of known limit 4 and not only its listed examples. A
+thirteenth run of P3 that ends its worker with `reallyExit(1)` inside
+its case does not meet this on its own (review run 2 of #397's first
+PR). `JEST` also waits until `agent::env_builder::jest_fixture` with
+these rows is green on both `oci-acceptance` legs. Part 2 (#389) does
+not.

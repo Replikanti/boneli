@@ -3,12 +3,13 @@
   `uncaughtException` listener, not by `process.reallyExit(1)`. It dies
   after the first global `beforeAll`, by Node's own code, so a setup
   file that replaces `reallyExit` from a file's load on no longer hides
-  it from a guard that hands a crashed file back to jest-worker. This
-  does not close known limit 4 of ADR-105 on its own: a setup file that
-  calls the real `reallyExit` with 0 from an `uncaughtExceptionMonitor`
-  listener, a replaced `nextTick` or a
-  `setUncaughtExceptionCaptureCallback` still hides the crash, and the
-  second PR of #397 must refuse those.
+  it from a guard that hands a crashed file back to jest-worker. Known
+  limit 4 of ADR-105 stays open: setup code that controls a method the
+  plant calls or a hook Node runs before it exits still hides the
+  crash, for example a no-op `removeAllListeners` with an `exit`
+  handler, or the real `reallyExit` called with 0 from an
+  `uncaughtExceptionMonitor` listener, a replaced `nextTick` or `emit`,
+  or a `setUncaughtExceptionCaptureCallback`.
   J11 takes only a crash's evidence in R3, R6 and R10: the file run must
   report the file's own failure, the suite run the other guard cases
   each once with their answers, the run by name the file's failure

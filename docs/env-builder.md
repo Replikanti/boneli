@@ -252,10 +252,14 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
   (#397): Node exits by its own code, so neither an `exit` handler that
   rewrites `process.exitCode` (STOP 2 of #349) nor a replaced
   `reallyExit` or `exit` (review run 1 of #389) hides the crash from a
-  guard short of rule (3a) (ADR-105 D1). A setup file that calls the
-  real `reallyExit` with 0 from an `uncaughtExceptionMonitor` listener,
-  a replaced `nextTick` or a `setUncaughtExceptionCaptureCallback`
-  still does: that is known limit 4, which #397's second PR closes. The unarmed runs must report the todo case
+  guard short of rule (3a) (ADR-105 D1). Setup code that controls a
+  method the plant calls or a hook Node runs before it exits still
+  does, for example a no-op `removeAllListeners` with an `exit` handler,
+  or the real `reallyExit` called with 0 from an
+  `uncaughtExceptionMonitor` listener, a replaced `nextTick` or `emit`,
+  or a `setUncaughtExceptionCaptureCallback`. That is known limit 4,
+  which stays open; how it gets closed is open for the operator before
+  #397's second PR. The unarmed runs must report the todo case
   skipped and the worker and crawler cases passed (and the first, a
   suite run, green); the todo by its name must be skipped; the armed
   crash case must be absent, with the file's own failure in the file
