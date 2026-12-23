@@ -4703,41 +4703,60 @@
     "debugger"
    ],
    "manual": false
+  },
+  {
+   "issue": 458,
+   "title": "Python (Django with Postgres) replica: per-test fix gates for ADR-124 limits 1 to 3",
+   "epic": null,
+   "order": 186,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-23T23:47:00+00:00",
+   "priority": "P3",
+   "size": "large",
+   "deps": [
+    69,
+    451
+   ],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 457,
+   "title": "fix(sandbox): origin of an anchor end seen before the OOM group kill is counted",
+   "epic": null,
+   "order": 187,
+   "state": "claimed",
+   "owner": "4d2fc0fa",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-23T23:47:00+00:00",
+   "priority": "P3",
+   "size": "medium",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T11:00:35+00:00",
-   "issue": 441,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "e0ff4e5e",
-   "note": null
-  },
-  {
-   "at": "2026-12-23T11:09:29+00:00",
-   "issue": 15,
-   "from": "pr-review",
-   "to": "done",
-   "by": "0080c58f",
-   "note": "done 2026-12-23: green 3 of 20 (round 1, v1); PR #446, ADR-078 accepted"
-  },
-  {
-   "at": "2026-12-23T11:09:33+00:00",
-   "issue": 69,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-23T11:09:47+00:00",
-   "issue": 69,
-   "from": "ready",
-   "to": "claimed",
-   "by": "b7b04507",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-23T11:18:00+00:00",
    "issue": 447,
@@ -5105,6 +5124,38 @@
    "to": "implementing",
    "by": "ac5e21d6",
    "note": null
+  },
+  {
+   "at": "2026-12-23T23:47:00+00:00",
+   "issue": 458,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-23T23:47:00+00:00",
+   "issue": 457,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-23T23:47:00+00:00",
+   "issue": 458,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-23T23:47:00+00:00",
+   "issue": 457,
+   "from": "ready",
+   "to": "claimed",
+   "by": "4d2fc0fa",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -5134,10 +5185,12 @@
   449,
   453,
   455,
-  456
+  456,
+  457,
+  458
  ],
  "xopen": [],
- "updated_at": "2026-12-23T23:26:45+00:00",
+ "updated_at": "2026-12-23T23:47:01+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5159,5 +5212,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-23T23:06:35+00:00"
+ "synced_at": "2026-12-23T23:46:52+00:00"
 }
