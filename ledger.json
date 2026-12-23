@@ -4319,8 +4319,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 433,
-   "note": "STOP 2 answered: working-tree limit → follow-up issue; mutants, probe, cost table, QA wait for #15's 'bench done'",
-   "updated_at": "2026-12-23T10:23:39+00:00",
+   "note": "bench done: mutants, churn probe, cost table running; then QA and merge; follow-up #445 filed",
+   "updated_at": "2026-12-23T10:50:28+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4579,14 +4579,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T20:31:24+00:00",
-   "issue": 359,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "43009c1c",
-   "note": null
-  },
   {
    "at": "2026-12-22T22:15:40+00:00",
    "issue": 359,
@@ -4978,6 +4970,14 @@
    "to": "implementing",
    "by": "0080c58f",
    "note": "rows done: green 3 of 20; closing qualification narrowly missed (370.7 s vs 365), operator: record it; next PR D"
+  },
+  {
+   "at": "2026-12-23T10:50:28+00:00",
+   "issue": 418,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "3199736c",
+   "note": "bench done: mutants, churn probe, cost table running; then QA and merge; follow-up #445 filed"
   }
  ],
  "open": [
@@ -5012,7 +5012,7 @@
   445
  ],
  "xopen": [],
- "updated_at": "2026-12-23T10:50:01+00:00",
+ "updated_at": "2026-12-23T10:50:28+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
