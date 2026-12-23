@@ -122,6 +122,16 @@ impl ModelUsage {
     }
 }
 
+/// Whether a job with this `modelUsage` was answered by `model` alone: one
+/// entry, named `model` byte for byte. An alias is reported under the id
+/// claude resolved it to, and after a fallback a second model stands beside
+/// the first, so either fails; so does a usage that names no model. The one
+/// rule for a job whose result counts for one model: the contamination
+/// probe's (ADR-115, D6) and those of a benchmark round (ADR-119, D8).
+pub fn only_model(usage: &[ModelUsage], model: &str) -> bool {
+    matches!(usage, [only] if only.model == model)
+}
+
 /// The result message: the last line of a complete transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResultMessage {
@@ -142,7 +152,14 @@ pub struct ResultMessage {
     pub structured_output: Option<Value>,
     /// `errors`, its string elements.
     pub errors: Vec<String>,
+    /// `api_error_status`, if an unsigned integer: the HTTP status of the
+    /// API error that ended the turn.
+    pub api_error_status: Option<u64>,
 }
+
+/// The model an assistant message names when claude wrote it itself, for
+/// example to show an API error.
+const SYNTHETIC_MODEL: &str = "<synthetic>";
 
 /// The subtype whose costs may be zeroed (ADR-053, D1): its cost is
 /// unknown.
@@ -215,6 +232,7 @@ impl ResultMessage {
                         .collect()
                 })
                 .unwrap_or_default(),
+            api_error_status: unsigned(value, "api_error_status"),
         })
     }
 }
@@ -234,6 +252,9 @@ pub struct Transcript {
     pub lines: Vec<u8>,
     /// The result message, redacted, if a line held one.
     pub result: Option<ResultMessage>,
+    /// Whether a line before the first broken one is an assistant message
+    /// of a model.
+    pub model_answered: bool,
     /// The first line that broke a rule.
     pub problem: Option<LineProblem>,
     /// Whether the token occurred in stdout: as raw bytes, or in a decoded
@@ -268,6 +289,7 @@ pub fn read_transcript(stdout: &[u8], limits: &Limits, redactor: &Redactor) -> T
     let mut transcript = Transcript {
         lines: Vec::new(),
         result: None,
+        model_answered: false,
         problem: None,
         credential_seen: redactor.contains_token(stdout),
         max_line_values: 0,
@@ -338,6 +360,12 @@ fn read_line(
         return Err(LineFault::Placeholder);
     }
     let is_result = kind == "result";
+    transcript.model_answered |= kind == "assistant"
+        && value
+            .get("message")
+            .and_then(|message| message.get("model"))
+            .and_then(Value::as_str)
+            .is_some_and(|model| model != SYNTHETIC_MODEL);
     if transcript.result.is_some() {
         return Err(if is_result {
             LineFault::SecondResult
@@ -530,6 +558,33 @@ mod tests {
             }
         );
         assert_eq!(transcript.lines, stream(&[INIT, ASSISTANT, &result]));
+    }
+
+    #[test]
+    fn only_the_named_model_alone_passes() {
+        let usage = |models: &[&str]| -> Vec<ModelUsage> {
+            let members: Vec<String> = models
+                .iter()
+                .map(|m| format!(r#""{m}":{{"inputTokens":1}}"#))
+                .collect();
+            let line = format!(
+                r#"{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0,"modelUsage":{{{}}},"permission_denials":[]}}"#,
+                members.join(",")
+            );
+            let read = read(&stream(&[INIT, ASSISTANT, &line]));
+            read.result.expect("result").model_usage
+        };
+        assert!(only_model(&usage(&["model-a"]), "model-a"));
+        for models in [
+            &[][..],
+            &["model-b"],
+            &["model-a-20260101"],
+            &["Model-a"],
+            &["model-a", "model-b"],
+            &["model-b", "model-a"],
+        ] {
+            assert!(!only_model(&usage(models), "model-a"), "{models:?}");
+        }
     }
 
     #[test]

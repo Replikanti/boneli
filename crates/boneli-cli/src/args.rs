@@ -1,10 +1,10 @@
 //! The command line (ADR-093, D2), in the style of the egress proxy's
 //! (ADR-006, D1): the form `--flag value`, each flag once, and a value is
 //! taken as it is, whatever bytes it has, also when it looks like a flag.
-//! The one switch, `--dry-run` of `debug`, takes no value: given twice or
-//! with `=` it is refused (ADR-114, D8, which amends ADR-093 D2). An error
-//! names the flag and never the value, which an operator may have pasted
-//! from anywhere.
+//! The one switch, `--dry-run` of `debug` and `bench`, takes no value: given
+//! twice or with `=` it is refused (ADR-114, D8, which amends ADR-093 D2;
+//! ADR-119, D2). An error names the flag and never the value, which an
+//! operator may have pasted from anywhere.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -31,6 +31,8 @@ usage: boneli check --config <file>
                       [--replica <file>]
        boneli case build --config <file> --cases <dir> --out <dir>
                          [--case <id>]
+       boneli bench --config <file> --cases <dir> --round <file> --out <dir>
+                    [--dry-run]
        boneli trust refresh --config <file> [--root sigstore|github]
        boneli --help
 
@@ -54,6 +56,14 @@ commands:
                   names, on real pods: two new branches per case in its own
                   local repository and a build record beside it; no model
                   and no forge is reached
+  bench           one round over the built cases of --cases: the oracle on
+                  every case (the calibration), the controls the round file
+                  asks for, then the measured agent; only numbers and names
+                  of this program's own are printed. The round's cost limit
+                  is checked once, before the first paid job, against the
+                  calibrated cases times one case's budget plus one job's
+                  cap; claude checks its own cap between model turns, so a
+                  round can cost up to one model turn per case more
   trust refresh   refresh trusted_root.json of every configured TUF root
                   through TUF, sigstore first, or of the one --root names;
                   a root that fails does not stop the other
@@ -66,22 +76,28 @@ options:
   --base <sha>      debug only: the full commit SHA to debug at
   --previous <run>  debug only: the run whose triage questions the ticket
                     now answers
-  --dry-run         debug only: no GitHub App and no token; the pull
-                    request or the questions stay in memory
+  --dry-run         debug: no GitHub App and no token; the pull request or
+                    the questions stay in memory
+                    bench: the calibration, the controls and the round's
+                    limit only; no token is read and no model is reached
   --repository <url> onboard only: the repository, https:// only
   --commit <sha>    onboard only: the commit, 40 hex digits
-  --cases <dir>     case build only: the case set, absolute, mode 0700
-  --out <dir>       case build only: where the private report goes, absolute,
-                    mode 0700, never in a clone of this project
+  --cases <dir>     case build and bench: the case set, absolute, mode 0700
+  --out <dir>       case build and bench: where the private files go,
+                    absolute, mode 0700, never in a clone of this project
+  --round <file>    bench only: the round file (docs/bench.md)
   --case <id>       case build only: build this one case
   --root <name>     trust refresh only: sigstore or github
   --help            this text
 
 exit codes:
-  0   done (debug: delivered, or triage asked questions)
+  0   done (debug: delivered, or triage asked questions; bench: every
+      round asked for ran to its end)
   1   a check, a run or an onboarding did not hold (a root that did not
       refresh, a debug run that ended in any other way, a build that did
-      not end ready, a case that was not built)
+      not end ready, a case that was not built, a benchmark round that did
+      not start, ended early, measured nothing or is no measurement: another
+      model answered, the API failed, a repository was refused)
   2   the command line, the configuration or the host was refused
 
 The log goes to standard error, one JSON object per line.
@@ -145,6 +161,20 @@ pub enum Invocation {
         /// `--case`; `None` means every case of the set.
         case: Option<CaseId>,
     },
+    /// `bench`: one benchmark round over a built case set (ADR-119).
+    Bench {
+        /// `--config`.
+        config: PathBuf,
+        /// `--cases`.
+        cases: PathBuf,
+        /// `--round`.
+        round: PathBuf,
+        /// `--out`.
+        out: PathBuf,
+        /// `--dry-run`: the calibration, the controls and the round's
+        /// limit, without a token.
+        dry_run: bool,
+    },
     /// `trust refresh`: refresh the configured TUF roots (ADR-095).
     TrustRefresh {
         /// `--config`.
@@ -171,17 +201,18 @@ fn refused(message: impl Into<String>) -> UsageError {
 }
 
 /// The commands, as the words that name them.
-const COMMANDS: [&[&[u8]]; 6] = [
+const COMMANDS: [&[&[u8]]; 7] = [
     &[b"check"],
     &[b"run"],
     &[b"debug"],
     &[b"onboard"],
     &[b"case", b"build"],
+    &[b"bench"],
     &[b"trust", b"refresh"],
 ];
 
 /// The flags that take a value.
-const FLAGS: [&str; 11] = [
+const FLAGS: [&str; 12] = [
     "--config",
     "--replica",
     "--ticket",
@@ -193,6 +224,7 @@ const FLAGS: [&str; 11] = [
     "--cases",
     "--out",
     "--case",
+    "--round",
 ];
 
 /// The one switch: a flag that takes no value.
@@ -203,7 +235,7 @@ const DRY_RUN: &str = "--dry-run";
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, UsageError> {
     let mut args = args.into_iter().enumerate();
     let mut words: Vec<&[u8]> = Vec::new();
-    let mut values: [Option<OsString>; 11] = Default::default();
+    let mut values: [Option<OsString>; 12] = Default::default();
     let mut dry_run = false;
     while let Some((at, arg)) = args.next() {
         match arg.as_bytes() {
@@ -276,6 +308,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
         cases,
         out,
         case,
+        round,
     ] = values;
     let path = |value: Option<OsString>, name: &str| {
         value
@@ -304,7 +337,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
     let debug_flags = |command: &str| {
         foreign(base.is_some(), "--base", "debug")
             .and_then(|()| foreign(previous.is_some(), "--previous", "debug"))
-            .and_then(|()| foreign(dry_run, DRY_RUN, "debug"))
+            .map_err(|e| refused(format!("{e}, not to {command}")))
+    };
+    let switch = |command: &str| {
+        foreign(dry_run, DRY_RUN, "debug and bench")
             .map_err(|e| refused(format!("{e}, not to {command}")))
     };
     let onboard_flags = |command: &str| {
@@ -313,9 +349,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             .map_err(|e| refused(format!("{e}, not to {command}")))
     };
     let case_flags = |command: &str| {
-        foreign(cases.is_some(), "--cases", "case build")
-            .and_then(|()| foreign(out.is_some(), "--out", "case build"))
+        foreign(cases.is_some(), "--cases", "case build and bench")
+            .and_then(|()| foreign(out.is_some(), "--out", "case build and bench"))
             .and_then(|()| foreign(case.is_some(), "--case", "case build"))
+            .and_then(|()| foreign(round.is_some(), "--round", "bench"))
             .map_err(|e| refused(format!("{e}, not to {command}")))
     };
     match words[..] {
@@ -324,6 +361,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             foreign(root.is_some(), "--root", "trust refresh")?;
             run_flags("check")?;
             debug_flags("check")?;
+            switch("check")?;
             onboard_flags("check")?;
             case_flags("check")?;
             Ok(Invocation::Check {
@@ -333,6 +371,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
         [b"run"] => {
             foreign(root.is_some(), "--root", "trust refresh")?;
             debug_flags("run")?;
+            switch("run")?;
             onboard_flags("run")?;
             case_flags("run")?;
             Ok(Invocation::Run {
@@ -373,6 +412,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
         [b"onboard"] => {
             foreign(root.is_some(), "--root", "trust refresh")?;
             debug_flags("onboard")?;
+            switch("onboard")?;
             case_flags("onboard")?;
             foreign(ticket.is_some(), "--ticket", "run and debug")
                 .map_err(|e| refused(format!("{e}, not to onboard")))?;
@@ -399,7 +439,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             foreign(root.is_some(), "--root", "trust refresh")?;
             run_flags("case build")?;
             debug_flags("case build")?;
+            switch("case build")?;
             onboard_flags("case build")?;
+            foreign(round.is_some(), "--round", "bench")
+                .map_err(|e| refused(format!("{e}, not to case build")))?;
             let id = match case.as_ref() {
                 None => None,
                 Some(id) => Some(
@@ -420,12 +463,28 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
                 case: id,
             })
         }
+        [b"bench"] => {
+            foreign(root.is_some(), "--root", "trust refresh")?;
+            run_flags("bench")?;
+            debug_flags("bench")?;
+            onboard_flags("bench")?;
+            foreign(case.is_some(), "--case", "case build")
+                .map_err(|e| refused(format!("{e}, not to bench")))?;
+            Ok(Invocation::Bench {
+                config: path(config, "--config")?,
+                cases: path(cases.clone(), "--cases")?,
+                round: path(round.clone(), "--round")?,
+                out: path(out.clone(), "--out")?,
+                dry_run,
+            })
+        }
         [b"trust"] => Err(refused(
             "trust needs its command, refresh (--help lists it)",
         )),
         _ => {
             run_flags("trust refresh")?;
             debug_flags("trust refresh")?;
+            switch("trust refresh")?;
             onboard_flags("trust refresh")?;
             case_flags("trust refresh")?;
             let root = match root.as_ref().map(|r| r.as_bytes()) {
@@ -674,11 +733,15 @@ mod tests {
             &["onboard"],
             &["trust", "refresh"],
         ] {
-            for flag in ["--cases", "--out", "--case"] {
+            for (flag, of) in [
+                ("--cases", "case build and bench"),
+                ("--out", "case build and bench"),
+                ("--case", "case build"),
+            ] {
                 let mut args = command.to_vec();
                 args.extend(["--config", "/c", flag, "/x"]);
                 let why = why(&args);
-                let want = format!("{flag} belongs to case build, not to {}", command.join(" "));
+                let want = format!("{flag} belongs to {of}, not to {}", command.join(" "));
                 assert_eq!(why, want);
             }
         }
@@ -693,7 +756,7 @@ mod tests {
         for (more, want) in [
             (
                 &["--dry-run"][..],
-                "--dry-run belongs to debug, not to case build",
+                "--dry-run belongs to debug and bench, not to case build",
             ),
             (&["--dry-run", "--dry-run"], "--dry-run is given twice"),
             (&["--dry-run=1"], "--dry-run is given with '='"),
@@ -937,6 +1000,107 @@ mod tests {
         assert!(said.starts_with("unknown flag --dry-runs"), "{said}");
     }
 
+    /// `bench` (ADR-119): its flags, in any order, the switch, and every
+    /// flag that is another command's.
+    #[test]
+    fn bench_takes_its_flags() {
+        let all = [
+            "bench", "--config", "/c", "--cases", "/s", "--round", "/r", "--out", "/o",
+        ];
+        let want = |dry_run| Invocation::Bench {
+            config: PathBuf::from("/c"),
+            cases: PathBuf::from("/s"),
+            round: PathBuf::from("/r"),
+            out: PathBuf::from("/o"),
+            dry_run,
+        };
+        let with = |more: &[&'static str]| -> Vec<&'static str> {
+            all.iter().chain(more).copied().collect()
+        };
+        assert_eq!(parse_text(&all), Ok(want(false)));
+        assert_eq!(parse_text(&with(&["--dry-run"])), Ok(want(true)));
+        assert_eq!(
+            parse_text(&[
+                "--dry-run",
+                "--round",
+                "/r",
+                "--out",
+                "/o",
+                "bench",
+                "--cases",
+                "/s",
+                "--config",
+                "/c",
+            ]),
+            Ok(want(true))
+        );
+        for (args, want) in [
+            (&["bench"][..], "--config is missing"),
+            (&["bench", "--config", "/c"], "--cases is missing"),
+            (
+                &["bench", "--config", "/c", "--cases", "/s", "--out", "/o"],
+                "--round is missing",
+            ),
+            (
+                &["bench", "--config", "/c", "--cases", "/s", "--round", "/r"],
+                "--out is missing",
+            ),
+            (&["bench", "--round"], "--round needs a value"),
+            (&["bench", "--round=/r"], "--round is given with '='"),
+            (&["bench", "build"], "argument 2 is no command"),
+        ] {
+            let why = why(args);
+            assert!(why.starts_with(want), "{args:?}: {why}");
+        }
+        for (more, want) in [
+            (&["--round", "/r"][..], "--round is given twice"),
+            (
+                &["--case", "case-0001"],
+                "--case belongs to case build, not to bench",
+            ),
+            (&["--root", "github"], "--root belongs to trust refresh"),
+            (
+                &["--replica", "/r"],
+                "--replica belongs to run, debug and onboard, not to bench",
+            ),
+            (&["--base", SHA], "--base belongs to debug, not to bench"),
+            (
+                &["--commit", SHA],
+                "--commit belongs to onboard, not to bench",
+            ),
+            (&["--dry-run", "--dry-run"], "--dry-run is given twice"),
+            (&["--dry-run=1"], "--dry-run is given with '='"),
+        ] {
+            let why = why(&with(more));
+            assert!(why.starts_with(want), "{more:?}: {why}");
+        }
+        for command in [
+            &["check"][..],
+            &["run"],
+            &["debug"],
+            &["onboard"],
+            &["case", "build"],
+            &["trust", "refresh"],
+        ] {
+            let mut args = command.to_vec();
+            args.extend(["--config", "/c", "--round", "/r"]);
+            assert_eq!(
+                why(&args),
+                format!("--round belongs to bench, not to {}", command.join(" "))
+            );
+        }
+    }
+
+    /// `--help` states what a round can cost beyond its limit (ADR-119, D5).
+    #[test]
+    fn help_states_the_one_turn_overshoot() {
+        let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help.contains("a round can cost up to one model turn per case more"),
+            "{help}"
+        );
+    }
+
     /// The plan's edge case: `--base`, `--previous` and `--dry-run` belong
     /// to `debug`, and `--replica` and `--ticket` to `run` and `debug`.
     #[test]
@@ -946,15 +1110,15 @@ mod tests {
             ("run", &["run", "--replica", "/r", "--ticket", "/t"]),
             ("trust refresh", &["trust", "refresh"]),
         ] {
-            for (flag, extra) in [
-                ("--base", &["--base", SHA][..]),
-                ("--previous", &["--previous", "run-1"]),
-                ("--dry-run", &["--dry-run"]),
+            for (flag, of, extra) in [
+                ("--base", "debug", &["--base", SHA][..]),
+                ("--previous", "debug", &["--previous", "run-1"]),
+                ("--dry-run", "debug and bench", &["--dry-run"]),
             ] {
                 let args = [words, &["--config", "/c"], extra].concat();
                 assert_eq!(
                     why(&args),
-                    format!("{flag} belongs to debug, not to {command}"),
+                    format!("{flag} belongs to {of}, not to {command}"),
                     "{args:?}"
                 );
             }

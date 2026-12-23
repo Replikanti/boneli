@@ -72,14 +72,17 @@ impl RigAgent for MemoryAgent {
 
 /// Where the agent of each rig comes from.
 pub trait RigAgents {
-    /// The agent of the rig on `view` at `base`: a control's answers when
-    /// `control` holds them, else the command's own.
+    /// The agent of the rig on `view` at `base`, whose replica is the layer
+    /// `prepared`: a control's answers when `control` holds them, else the
+    /// command's own. An error is a rig that did not open: the layer is
+    /// released and nothing was paid for.
     fn agent(
         &self,
         view: &CaseView,
         base: &CommitSha,
+        prepared: &PreparedId,
         control: Option<ControlAnswers>,
-    ) -> Box<dyn RigAgent + '_>;
+    ) -> Result<Box<dyn RigAgent + '_>, RigFailure>;
 }
 
 /// The agents of a build, which asks none (ADR-100, D6): each answers
@@ -93,10 +96,11 @@ impl RigAgents for NoAgent {
         &self,
         _: &CaseView,
         _: &CommitSha,
+        _: &PreparedId,
         control: Option<ControlAnswers>,
-    ) -> Box<dyn RigAgent + '_> {
+    ) -> Result<Box<dyn RigAgent + '_>, RigFailure> {
         let script = control.map_or_else(AgentScript::default, |c| control_script(&c));
-        Box::new(MemoryAgent::new(script))
+        Ok(Box::new(MemoryAgent::new(script)))
     }
 }
 
@@ -167,9 +171,9 @@ pub struct RigEntry {
 
 /// The egress sessions of the rigs, counting those that could not be
 /// ended.
-struct Watched<'a> {
-    inner: &'a dyn Sessions,
-    left: &'a Cell<usize>,
+pub(crate) struct Watched<'a> {
+    pub(crate) inner: &'a dyn Sessions,
+    pub(crate) left: &'a Cell<usize>,
 }
 
 impl Sessions for Watched<'_> {
@@ -346,6 +350,17 @@ impl CaseRigs for CliCaseRigs<'_> {
             entries.len() - 1
         };
         let prepared = prepared?;
+        let agent = match self.agents.agent(view, base, &prepared, control) {
+            Ok(agent) => agent,
+            Err(failure) => {
+                let released = self.release(&prepared);
+                self.with(index, |entry| {
+                    entry.failed = Some(failure.clone());
+                    entry.released = Some(released);
+                });
+                return Err(failure);
+            }
+        };
         Ok(Box::new(CliRig {
             rigs: self,
             index,
@@ -354,7 +369,7 @@ impl CaseRigs for CliCaseRigs<'_> {
                 clock: self.ports.clock,
                 calls: RefCell::new(Vec::new()),
             },
-            agent: self.agents.agent(view, base, control),
+            agent,
             forge: MemoryForge::new(),
             prepared,
         }))

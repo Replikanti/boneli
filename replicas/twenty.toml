@@ -458,6 +458,16 @@ runner_paths = ["packages/twenty-server/jest.config.mjs", "packages/twenty-serve
 # and one failure is no evidence for an exclusion on one. Re-open #398 at
 # a second baseline that fails this file on either leg: get the failure's
 # message first, then decide between an exclusion and a fix here.
+#
+# Not excluded either (#359): in `local.driver.spec.ts` the case
+# "LocalDriver builds the stored dependency pair and matches the Lambda
+# component output" failed once in a baseline (replica-acceptance run
+# 51234978695, attempt 1, x86_64: 15,926 passed, 1 failed); attempt 2 was
+# green. From 2026-12-18 to 2026-12-23, over every attempt, 173 `twenty`
+# jobs on x86_64 and 174 on arm64 ended with success or failure, and no
+# other failed one names this file. The cause is unknown. Re-open at a
+# second baseline that fails this file: get the failure's message first,
+# then decide.
 [[tests.suite]]
 name = "unit"
 suffixes = [".spec.ts"]

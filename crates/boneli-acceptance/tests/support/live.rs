@@ -408,6 +408,7 @@ pub fn config(
         proxy_port: DEFAULT_PROXY_PORT,
         shim_path: SHIM_PATH.to_owned(),
         model: MODEL.to_owned(),
+        one_model: false,
         max_turns: MAX_TURNS,
         job_limits: JobLimits {
             triage: limits,

@@ -31,7 +31,7 @@ use std::io::Write;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use boneli_agent_claude_code::{Access, ClaudeCodeAgent, Playbooks};
+use boneli_agent_claude_code::{Access, ClaudeCodeAgent, ClaudeCodeConfig, Playbooks};
 use boneli_app::{
     DataSnapshot, Evidence, Forge, Git, Ids, ImageStore, JobFailure, PreparedId, Replica, RepoUrl,
     Sandbox,
@@ -242,18 +242,22 @@ impl JobAgent for ClaudeCodeAgent<'_> {
     }
 }
 
-/// The Claude Code adapter of each job of a debug run.
-struct ClaudeJobAgents<'a> {
-    git: &'a dyn Git,
-    sandbox: &'a dyn Sandbox,
-    evidence: &'a dyn Evidence,
-    access: &'a Access,
-    playbooks: &'a Playbooks,
-    claude: &'a ClaudeCode,
+/// The Claude Code adapter of each job of a debug run or of a round.
+pub(crate) struct ClaudeJobAgents<'a> {
+    pub(crate) git: &'a dyn Git,
+    pub(crate) sandbox: &'a dyn Sandbox,
+    pub(crate) evidence: &'a dyn Evidence,
+    pub(crate) access: &'a Access,
+    pub(crate) playbooks: &'a Playbooks,
+    pub(crate) claude: &'a ClaudeCode,
+    /// `ClaudeCodeConfig::one_model`: a round's jobs keep their model, those
+    /// of a debug run take claude as it is.
+    pub(crate) one_model: bool,
 }
 
-impl JobAgents for ClaudeJobAgents<'_> {
-    fn agent<'s>(&'s self, session: JobSession<'_>) -> Result<Box<dyn JobAgent + 's>, String> {
+impl ClaudeJobAgents<'_> {
+    /// The adapter's configuration for the job of `session`.
+    pub(crate) fn config(&self, session: JobSession<'_>) -> ClaudeCodeConfig {
         let config = agent_config(
             self.claude,
             session.repo,
@@ -263,6 +267,16 @@ impl JobAgents for ClaudeJobAgents<'_> {
             session.binary,
             session.egress_socket,
         );
+        ClaudeCodeConfig {
+            one_model: self.one_model,
+            ..config
+        }
+    }
+}
+
+impl JobAgents for ClaudeJobAgents<'_> {
+    fn agent<'s>(&'s self, session: JobSession<'_>) -> Result<Box<dyn JobAgent + 's>, String> {
+        let config = self.config(session);
         ClaudeCodeAgent::new(config, self.git, self.sandbox, self.evidence)
             .map(|agent| Box::new(agent) as Box<dyn JobAgent + 's>)
             .map_err(|e| e.to_string())
@@ -431,6 +445,7 @@ fn wired(
         access: &inputs.access,
         playbooks: &inputs.playbooks,
         claude: &inputs.claude,
+        one_model: false,
     };
     let clock = Monotonic::new();
     let run_ids = FirstThen::new(run_id.clone(), Arc::clone(&ids));
