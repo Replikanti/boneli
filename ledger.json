@@ -4576,25 +4576,35 @@
     "bench"
    ],
    "manual": false
+  },
+  {
+   "issue": 447,
+   "title": "docs: split the 40 ADRs and the test-data README over 32,768 bytes so an agent loads each file whole",
+   "epic": null,
+   "order": 181,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-23T11:18:00+00:00",
+   "priority": "P2",
+   "size": "large",
+   "deps": [
+    436
+   ],
+   "xdeps": [],
+   "areas": [
+    "docs"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T23:42:25+00:00",
-   "issue": 418,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "3199736c",
-   "note": "draft, CI green; mutants, churn probe, cost table and QA wait for #15's 'bench done'"
-  },
-  {
-   "at": "2026-12-22T23:46:11+00:00",
-   "issue": 418,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "3199736c",
-   "note": "review run 1 of 3: 3 findings, fix round running; mutants, probe, cost table, QA wait for #15's 'bench done'"
-  },
   {
    "at": "2026-12-22T23:59:48+00:00",
    "issue": 321,
@@ -4978,6 +4988,22 @@
    "to": "claimed",
    "by": "b7b04507",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-23T11:18:00+00:00",
+   "issue": 447,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-23T11:18:00+00:00",
+   "issue": 447,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -5008,10 +5034,11 @@
   438,
   441,
   442,
-  445
+  445,
+  447
  ],
  "xopen": [],
- "updated_at": "2026-12-23T11:10:15+00:00",
+ "updated_at": "2026-12-23T11:18:00+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5033,5 +5060,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-23T11:10:11+00:00"
+ "synced_at": "2026-12-23T11:17:54+00:00"
 }
