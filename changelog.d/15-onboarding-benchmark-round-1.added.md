@@ -1,0 +1,1 @@
+- Onboarding benchmark, round 1 (#15): 3 of 20 TypeScript repositories reached a green baseline with the env builder agent alone (3 of the 18 drawn rows, neither public row), playbook v1; the aggregate, the draw's salt and the host's qualification are recorded in ADR-078, now accepted.
