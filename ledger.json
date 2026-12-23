@@ -4183,7 +4183,7 @@
    "title": "feat(env-builder): prove jest rule (2) from outside the test process before offering JEST",
    "epic": null,
    "order": 165,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "95ee4b75",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4192,7 +4192,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-22T16:49:40+00:00",
+   "updated_at": "2026-12-23T14:27:01+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -4632,14 +4632,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-23T02:54:20+00:00",
-   "issue": 359,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "43009c1c",
-   "note": "PR 2 of 3: fix round after review run 1 of 3; then PR 3 (bench) and the live round"
-  },
-  {
    "at": "2026-12-23T03:31:17+00:00",
    "issue": 439,
    "from": null,
@@ -5030,6 +5022,14 @@
    "to": "implementing",
    "by": "d1d8b99a",
    "note": "plan approved 12-23; PR 1 of 4: measurement + proposed ADR"
+  },
+  {
+   "at": "2026-12-23T14:27:01+00:00",
+   "issue": 397,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "95ee4b75",
+   "note": null
   }
  ],
  "open": [
@@ -5063,7 +5063,7 @@
   449
  ],
  "xopen": [],
- "updated_at": "2026-12-23T14:13:31+00:00",
+ "updated_at": "2026-12-23T14:27:01+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
