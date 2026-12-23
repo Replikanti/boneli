@@ -1,7 +1,7 @@
 //! Boneli application layer.
 //!
 //! Use cases (`BuildEnvironment`, `OnboardRepo`, `DebugTicket`, `BuildCase`,
-//! `RunBench`) and the ports they drive, as synchronous traits. Depends only
+//! `RunBench`, `ProbeCases`) and the ports they drive, as synchronous traits. Depends only
 //! on `boneli-domain`; adapters implement the ports in their own crates.
 //! The crate is `#![no_std]` with `alloc` (ADR-001).
 //!
@@ -20,7 +20,9 @@
 //! job that proposes a replica configuration, [`Egress`], the proxy
 //! session of a prepare, and [`BuildStore`], the log of a build. The
 //! benchmark (#16, ADR-100) adds [`Cases`], a set of benchmark cases and
-//! the record of each case's build. Paths
+//! the record of each case's build, and the contamination probe (ADR-115)
+//! adds [`ContaminationAgent`], the job that guesses the paths a ticket's
+//! fix changes. Paths
 //! that ports take are [`RelativePath`]s, the citation path rule of the
 //! domain; the paths a tree holds are [`TreePath`]s, which also carry
 //! names an agent cannot cite (ADR-018). An [`ImageRef`] carries who
@@ -40,6 +42,7 @@ pub mod case_rig;
 pub mod cases;
 pub mod check_probe;
 pub mod clock;
+pub mod contamination;
 pub mod contract;
 pub mod data;
 pub mod debug_ticket;
@@ -53,6 +56,7 @@ pub mod image;
 pub mod job;
 pub mod onboard_repo;
 pub mod path;
+pub mod probe_cases;
 pub mod replica;
 pub mod run_bench;
 pub mod sandbox;
@@ -82,8 +86,9 @@ pub use build_store::{BuildLog, BuildStart, BuildStore, replay_build};
 pub use case_rig::{CaseRig, CaseRigs, CaseView, ControlAnswers, RigFailure};
 pub use cases::{
     AllowText, Assembled, Built, CLASS_NAMES, Case, CaseSource, CaseText, Cases, CasesError,
-    KeyProblem, MAX_TRUTH_PATHS, MAX_TRUTH_SPANS, MAX_UPSTREAM_PART, ProbeText, SourceStamp,
-    TruthText, Validation, change_problem, class_name, upstream_form,
+    KeyProblem, MAX_PROBE_MODEL_BYTES, MAX_TRUTH_PATHS, MAX_TRUTH_SPANS, MAX_UPSTREAM_PART,
+    ProbeText, SourceStamp, TruthText, Validation, change_problem, check_probe_record, class_name,
+    probe_model_problem, upstream_form,
 };
 pub use check_probe::{
     Candidates, Family, FixPlace, FixPlaces, PER_FIX_PLACES, PROBE_PLACES, PROBE_READS, Place,
@@ -91,6 +96,7 @@ pub use check_probe::{
     planted_padded, planted_with,
 };
 pub use clock::Clock;
+pub use contamination::{ContaminationAgent, GuessReport, GuessRequest};
 pub use data::{DataError, DataSnapshot, DatabaseCopy, SnapshotId, SnapshotSource};
 pub use debug_ticket::{
     DebugReport, DebugRequest, DebugTicket, DebugTicketError, PreviousRunError, previous_run,
@@ -116,6 +122,10 @@ pub use onboard_repo::{
     OnboardRepo, OnboardRequest, Onboarded, ReadyError, outcome_kind, ready_config,
 };
 pub use path::{RelativePath, TreePath, TreePathProblem, Uncitable};
+pub use probe_cases::{
+    ProbeCases, ProbeCasesError, ProbeEntry, ProbeFailure, ProbeOutcome, ProbeReport, ProbeRun,
+    ProbeSkip, guess_request,
+};
 pub use replica::{
     Adopted, Adoption, AgentPolicy, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome,
     CatalogueImage, CheckCommand, CodeCheck, CodeCheckOutcome, CodeCheckRun, ExcludedFiles,

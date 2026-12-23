@@ -50,7 +50,7 @@ fn every_clause_is_killed() {
 #[test]
 fn mutant_table_covers_every_clause() {
     type SubChecks = &'static [(&'static str, &'static [&'static str])];
-    let suites: [(&str, &[&str], SubChecks); 18] = [
+    let suites: [(&str, &[&str], SubChecks); 19] = [
         ("EventStore", contract::event_store::CLAUSES, &[]),
         ("Evidence", contract::evidence::CLAUSES, &[]),
         ("Clock", contract::clock::CLAUSES, &[]),
@@ -106,6 +106,14 @@ fn mutant_table_covers_every_clause() {
             &[(
                 "silent-failure-detail",
                 contract::environment_agent::OPERATIONS,
+            )],
+        ),
+        (
+            "ContaminationAgent",
+            contract::contamination_agent::CLAUSES,
+            &[(
+                "silent-failure-detail",
+                contract::contamination_agent::OPERATIONS,
             )],
         ),
         ("Egress", contract::egress::CLAUSES, &[]),
@@ -284,12 +292,13 @@ fn vacuous_fixture_hooks_are_violations() {
 
 /// Author hooks that would make a `Cases` clause vacuous (an edit that
 /// changes nothing or another part, one key or a blank key for every
-/// break, a failing write) are `fixture:` violations of the clause whose
-/// guard holds them (ADR-100, D5).
+/// break, a failing write, a raw probe record that stores nothing) are
+/// `fixture:` violations of the clause whose guard holds them (ADR-100,
+/// D5; ADR-115).
 #[test]
 fn vacuous_cases_hooks_are_violations() {
     let rows = cases_fixture_violations();
-    assert_eq!(rows.len(), 8);
+    assert_eq!(rows.len(), 9);
     for (bug, clause, result) in rows {
         let violation = result.expect_err("a vacuous fixture must not pass");
         assert_eq!(

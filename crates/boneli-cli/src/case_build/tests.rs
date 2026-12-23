@@ -204,6 +204,15 @@ impl Cases for FCases {
         }
         self.inner.write_built(id, stamp, built)
     }
+
+    fn write_probe(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        probe: &boneli_domain::Probe,
+    ) -> Result<(), CasesError> {
+        self.inner.write_probe(id, stamp, probe)
+    }
 }
 
 /// Verifiers that confirm every case: the reproduction fails on the base
@@ -924,6 +933,15 @@ impl Cases for Rewrites {
         built: &Built,
     ) -> Result<(), CasesError> {
         self.first.write_built(id, stamp, built)
+    }
+
+    fn write_probe(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        probe: &boneli_domain::Probe,
+    ) -> Result<(), CasesError> {
+        self.first.write_probe(id, stamp, probe)
     }
 }
 

@@ -121,6 +121,15 @@ impl Cases for ReadOnce<'_> {
     ) -> Result<(), CasesError> {
         self.inner.write_built(id, stamp, built)
     }
+
+    fn write_probe(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        probe: &boneli_domain::Probe,
+    ) -> Result<(), CasesError> {
+        self.inner.write_probe(id, stamp, probe)
+    }
 }
 
 /// Reads the case `id` of `cases` once and, when it read and is not built

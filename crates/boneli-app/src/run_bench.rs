@@ -737,12 +737,14 @@ impl RunBench<'_> {
         })
     }
 
-    /// The probe records of `case` for the round's model.
+    /// The probe records of `case` for the round's model: the author's
+    /// and those `ProbeCases` wrote (ADR-115, D3).
     fn probe(&self, round: &Round, case: &Case) -> Probed {
         let mut records = case
             .hidden
             .probes()
             .iter()
+            .chain(case.probes.iter())
             .filter(|p| p.model() == round.model)
             .peekable();
         records.peek()?;

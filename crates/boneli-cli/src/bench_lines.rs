@@ -68,7 +68,10 @@ impl Ended {
                     CasesError::Stale(_) => Ended::Stale,
                     CasesError::UnknownId(_) | CasesError::Invalid { .. } => Ended::Invalid,
                     CasesError::AlreadyBuilt(_) => Ended::Raced,
-                    CasesError::Storage { .. } => Ended::Storage,
+                    // Answers of `write_probe`, which `BuildCase` never calls.
+                    CasesError::Storage { .. }
+                    | CasesError::NotBuilt(_)
+                    | CasesError::AlreadyProbed(_) => Ended::Storage,
                 },
                 BuildCaseError::Refused(r) => Ended::Refused(r.key()),
                 BuildCaseError::Leak(_) => Ended::Leak,

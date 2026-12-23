@@ -81,7 +81,7 @@ A diff whose context lines are longer is regenerated with less context
 | `[base] upstream` | string | the upstream repository's name as a ticket writes it, exactly `owner/name`: each of ASCII letters, digits, `-`, `_` and `.` and 1 to 255 bytes; the owner neither starts nor ends with `.` (a GitLab group, a Gitea or Forgejo owner may hold one inside, `acme.labs/widgets`) and holds none of the forge hosts the `forge-host` rule knows, in any ASCII case, at its start, in its middle or at its end (`github.com/widgets`, `github.com.example/widgets`, `acme.github.com.example/widgets` and `acme.github.io/widgets` are refused: a host written where the owner goes, or a name that cannot be told from one; `forge-host` refuses a ticket that names such an owner anyway); the name not `.` or `..` and not ending in `.git` (in any ASCII case); no scheme, no slash at either end (`acme/widgets`, not `https://github.com/acme/widgets` or `acme/widgets.git`). For a forge whose paths have more levels (`group/subgroup/widgets`) write the last two components (`subgroup/widgets`). A self-hosted forge's host written as the owner (`git.example.org/widgets`) is not refused, and then the canary is that text, so a ticket naming the real `owner/name` is not caught by it: write the owner. A real case must have it, an injected one may. A hidden value: the visible text must not hold it, in any ASCII case, whether or not `[leakage] canaries` lists it; a refusal names `base.upstream` and never shows the value |
 | `[base] commit` | string | the source commit's id |
 | `[base] name`, `email`, `message` | strings | the base commit's author and message; `BuildCase` holds them to the Git port's commit rules |
-| `[replica] file` | string | one file name in the case directory: 1 to 255 bytes, no `/`, not starting with `.`, none of `case.toml`, `ticket.md`, `fix.diff`, `injection.diff`, `built.toml`, `oracle` |
+| `[replica] file` | string | one file name in the case directory: 1 to 255 bytes, no `/`, not starting with `.`, none of `case.toml`, `ticket.md`, `fix.diff`, `injection.diff`, `built.toml`, `oracle`, `probes` |
 | `[oracle] path` | string | where `BuildCase` adds the oracle: the citation path rule, printable ASCII only, no component that starts or ends with a space or holds two spaces in a row |
 | `[oracle] file` | string | the oracle's name in `oracle/`: 1 to 255 bytes, no `/`, not starting with `.` |
 | `fix_commits` | array of strings | a real case only: at least one commit id (40 or 64 lowercase hex digits) |
@@ -89,7 +89,7 @@ A diff whose context lines are longer is regenerated with less context
 | `[[truth]] path`, `lines`, `label` | string, `[start, end]`, string | the root cause's spans: the citation path rule, `1 <= start <= end` (integers up to 4,294,967,295), a label that is not blank; at most 1,000 spans and 25 distinct paths (the patch policy's line and file limits) |
 | `[leakage] canaries` | array of strings | texts the visible text must not hold (ADR-100, D4): not blank, printable ASCII, no space at either end; `[base] upstream` is one too, without being listed |
 | `[[leakage.allow]] class`, `text` | strings | an acknowledged finding (ADR-100, D3): a class that can be acknowledged (`host-like`, `encoded`, `hex-run`, `fix-line` or `oracle-name`) and a text that is not empty |
-| `[[probe]] model`, `probed_on`, `paths`, `hit` | string, date, array of strings, boolean | a probe record (ADR-100, D8, part 5): a model that is not blank, every path under the citation path rule |
+| `[[probe]] model`, `probed_on`, `paths`, `hit` | string, date, array of strings, boolean | a probe record (ADR-100, D8, part 5): a model that is not blank, every path under the citation path rule (after a leading `https://` or `http://`, or else one leading `./` or `/`); `hit` must be what the guess rule gives for `paths` against the current truth (ADR-115, D2 and D3), so a record with no paths is a miss, and a miss whose paths the rule refuses is refused as `probe[i].paths` |
 
 `[leakage]`, `[[truth]]`, `[[leakage.allow]]` and `[[probe]]` may be
 absent. The leak class names are `character`, `url`, `forge-host`,
@@ -136,7 +136,8 @@ in this order, and the first that fails is the error:
    `ticket.source`, the title and the body, `base.repository`,
    `base.upstream` present for a real case, `base.commit`, the fix keys
    for the kind, `truth`'s two caps, each span, each allowance, each probe
-   record, then the hidden part's rules (`fix_commits` not empty,
+   record (its date, model and paths, then its `hit` against the truth
+   and `base.upstream`), then the hidden part's rules (`fix_commits` not empty,
    `oracle.path`, each listed canary, then `base.upstream` under the
    canaries' rules);
 5. the change files: the one the kind does not have must be absent, in
@@ -207,6 +208,56 @@ Exactly two `[[fix_gate]]` entries. Test statuses are `passed`,
 `places` and `probed`). Counts are integers from 1 to 4,294,967,295,
 `missed` at most `places` and `probed` fewer. Unknown keys, a wrong
 `format` and every other break are refused as `built.<key>`.
+
+## Records the program writes: `probes/`
+
+Next to the author's `[[probe]]` entries, the contamination probe
+(`ProbeCases`, ADR-115) writes one record per model it probed a case
+with, through `write_probe`, as `probes/<name>.toml` in the case
+directory. `<name>` is the SHA-256 of the model's bytes in 64 lowercase
+hex digits, so every model, whatever its characters, has one safe name.
+
+```toml
+# Written by write_probe (ADR-115, D3); never edited by hand.
+format = 1
+model = "<the exact model id>"
+probed_on = "2027-04-01"
+paths = ["lib/sum.js", "lib/cart.js"]
+hit = true
+```
+
+Exactly these keys. `model` is not blank, at most 128 bytes and holds no
+control character; `paths` are the model's guess as it gave it, 1 to 5
+paths of at most 4,095 bytes under the citation path rule; `hit` is
+whether one of them names a truth path, as written, in a written form
+ADR-115 D2 reads (quoted, with a line reference, `./`, a diff side or
+header, a forge URL, the case's `owner/name` in front) or holding it
+with no path character next to it. A hit keeps the paths a record can
+hold, a refused one as the truth path it names (ADR-115 D2). Records are outside the stamp: a
+probe leaves the build record and the case's calibrations as they were,
+and so does removing a record.
+
+A read judges every record again against the current truth: a record
+whose `hit` its paths no longer give (the truth was edited and the case
+built again) makes the read fail, naming `probes.hit`; remove the file
+and probe again. A read also refuses, naming `probes`, a `probes` that is
+a link, a file or a mount, a name that is neither a record's nor starts
+with `.` (a writer's temporary file, which is skipped), more than 64
+records, and a record over 65,536 bytes; a record under another model's
+name is `probes.model`, and every other break `probes.<key>`.
+
+`write_probe` checks, in order: the case exists and reads; it has a build
+record; the stamp given is its current one; it has no written record of
+that model, or that record is a miss and the new one a hit; the record
+passes the read's judgement. It writes as
+`write_built` does: to `.probe.toml.tmp-` and 32 random hex digits in
+`probes/` (made at mode 0700 where absent) and synced. A miss is then
+linked to the record's name, which fails when it exists, so a miss never
+replaces a record and gets "already has a probe record of this model";
+a hit is renamed over the name, so it replaces a miss, also one a racing
+writer of the model made after the check, and the record kept is a hit
+whenever a writer saw one. Nothing replaces a hit: to probe a case with a
+model again, remove its record.
 
 ## Building a case
 

@@ -66,6 +66,10 @@ fn errors(id: &str, text: &str) -> Vec<Result<BuildOutcome, BuildCaseError>> {
         Err(BuildCaseError::Cases(CasesError::AlreadyBuilt(
             case.clone(),
         ))),
+        Err(BuildCaseError::Cases(CasesError::NotBuilt(case.clone()))),
+        Err(BuildCaseError::Cases(CasesError::AlreadyProbed(
+            case.clone(),
+        ))),
         Err(BuildCaseError::AlreadyPushed {
             base: branch("base"),
         }),
@@ -134,6 +138,8 @@ fn errors_end_by_their_variant() {
             Ended::Invalid,
             Ended::Storage,
             Ended::Raced,
+            Ended::Storage,
+            Ended::Storage,
             Ended::AlreadyPushed,
             Ended::FixedPushed,
             Ended::Refused("oracle.file"),

@@ -210,9 +210,11 @@ fn set_rule(error: CasesError) -> String {
         CasesError::Invalid { key, detail, .. } | CasesError::Storage { key, detail, .. } => {
             format!("is refused as a case set: {key}: {detail}")
         }
-        CasesError::UnknownId(_) | CasesError::Stale(_) | CasesError::AlreadyBuilt(_) => {
-            String::from("is refused as a case set")
-        }
+        CasesError::UnknownId(_)
+        | CasesError::Stale(_)
+        | CasesError::AlreadyBuilt(_)
+        | CasesError::NotBuilt(_)
+        | CasesError::AlreadyProbed(_) => String::from("is refused as a case set"),
     }
 }
 
