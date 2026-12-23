@@ -839,7 +839,7 @@ impl RunBench<'_> {
         // to hold the round to.
         if round.agent == RoundAgent::Measured
             && !models.is_empty()
-            && !models.iter().any(|m| *m == round.model)
+            && !models.contains(&round.model)
         {
             return Err(RunBenchError::UnreportedModel(case.visible.id().clone()));
         }

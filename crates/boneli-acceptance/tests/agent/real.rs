@@ -38,15 +38,16 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Mutex, PoisonError};
 
 use boneli_agent_claude_code::{
-    Access, BuilderConfig, CONFIG_DIR, ClaudeCodeAgent, ClaudeCodeBuilder, DEFAULT_PROXY_PORT,
-    ENV_INDIRECTION, ENV_INDIRECTION_PATH, ENVIRONMENT_SCHEMA, HOME_DIR, JobKind, JobRecord,
-    Playbook, Playbooks, TOKEN_VARIABLE, VERSION, binary_tree, environment_request_json,
+    Access, BuilderConfig, CONFIG_DIR, ClaudeCodeAgent, ClaudeCodeBuilder, ClaudeCodeGuesser,
+    DEFAULT_PROXY_PORT, ENV_INDIRECTION, ENV_INDIRECTION_PATH, ENVIRONMENT_SCHEMA, GUESS_SCHEMA,
+    GuesserConfig, HOME_DIR, JobKind, JobRecord, Playbook, Playbooks, TOKEN_VARIABLE, VERSION,
+    binary_tree, environment_request_json,
 };
 use boneli_app::{
-    Agent, AgentPolicy, CatalogueImage, Command, EnvironmentAgent, EnvironmentProposal,
-    EnvironmentRequest, ExecResult, ExitStatus, FixRequest, JobFailure, LayerRef, Limits,
-    PodLimits, ProposalReport, RelativePath, Sandbox, SandboxError, SandboxId, SandboxSpec,
-    ServiceRefusals, Written,
+    Agent, AgentPolicy, CatalogueImage, Command, ContaminationAgent, EnvironmentAgent,
+    EnvironmentProposal, EnvironmentRequest, ExecResult, ExitStatus, FixRequest, GuessReport,
+    GuessRequest, JobFailure, LayerRef, Limits, PodLimits, ProposalReport, RelativePath, Sandbox,
+    SandboxError, SandboxId, SandboxSpec, ServiceRefusals, Written,
 };
 use boneli_domain::{
     AttemptFeedback, AttemptRefusal, EvidenceRef, JudgeRule, SuitePlan, Transcript, Unsound,
@@ -3401,4 +3402,181 @@ fn real_claude_in_a_replica_pod() {
     let transcript = rig.transcript(&agent.records()[0]);
     assert!(!transcript.contains(&system));
     assert!(!transcript.contains(&rig.token_text));
+}
+
+// ------------------------------------------------------------ the probe job
+
+/// The rig of the probe job (ADR-115, D1) for `case::probe`: the pinned
+/// binary sealed, the rig's repository its own two files only (the job
+/// never sees it).
+pub(crate) fn probe_rig() -> Rig {
+    let started = std::time::Instant::now();
+    let rig = Rig::with_binary("probe", real_binary(), &this_pin(), &[]);
+    println!(
+        "probe job: sealed the pinned {VERSION} {} binary in {:.1} s",
+        this_pin().platform,
+        started.elapsed().as_secs_f64()
+    );
+    rig
+}
+
+/// What one probe job left on the fake, beside the port's answer.
+pub(crate) struct ProbeSeen {
+    /// The guesser's record of the job, if the claude exec ran.
+    pub(crate) record: Option<JobRecord>,
+    /// Every request body the fake answered, as text.
+    pub(crate) bodies: Vec<String>,
+    /// The tool names of each main-loop request, in order.
+    pub(crate) tools: Vec<Vec<String>>,
+    /// The `model` of each main-loop request.
+    pub(crate) models: Vec<String>,
+    /// The tool results the model got back: `(id, is_error, text)`.
+    pub(crate) results: Vec<(String, bool, String)>,
+    /// The playbook the job ran with, a placeholder carrying the fake's
+    /// marker.
+    pub(crate) playbook: Playbook,
+}
+
+/// One probe job of `ClaudeCodeGuesser` on the pinned binary and the fake
+/// (ADR-115, D1 and D5): under `--model model`, the fake reads the request
+/// file with `Read` and answers `paths` through the structured output.
+/// It checks what every probe job must show: the two scripted main-loop
+/// requests and no other, no connection the fake could not read, no
+/// `CONNECT`, the schema sent as the `StructuredOutput` tool's input
+/// schema, and no request body holding the token.
+pub(crate) fn probe_job(
+    rig: &Rig,
+    tag: &str,
+    model: &str,
+    paths: &[&str],
+    request: &GuessRequest,
+) -> (Result<GuessReport, JobFailure>, ProbeSeen) {
+    let marker = random_marker();
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut answer = boneli_json::Object::new();
+    answer.insert(
+        "paths",
+        boneli_json::Value::Array(paths.iter().map(|p| (*p).into()).collect()),
+    );
+    let fake = FakeApi::new(
+        base.join(format!(
+            "bacc-probe-{tag}-{}-{}",
+            std::process::id(),
+            next()
+        )),
+        marker.clone(),
+        vec![
+            read(REQUEST_FILE),
+            Turn::Tool("StructuredOutput", boneli_json::Value::Object(answer)),
+        ],
+        false,
+    );
+    let playbook = Playbook {
+        id: "guess".to_owned(),
+        version: "1".to_owned(),
+        system: format!(
+            "Placeholder system text for a no-model test, marker {marker}. Answer with the \
+             structured output."
+        ),
+        task: "Placeholder task for a no-model test (guess): follow the scripted turns.".to_owned(),
+    };
+    let debug = rig.config_on(&fake.path, &[]);
+    let config = GuesserConfig {
+        access: debug.access,
+        playbook: playbook.clone(),
+        environment: match debug.pods {
+            boneli_agent_claude_code::Pods::Own(environment) => environment,
+            boneli_agent_claude_code::Pods::Provided(_) => panic!("own pods"),
+        },
+        binary: debug.binary,
+        egress_socket: debug.egress_socket,
+        proxy_port: debug.proxy_port,
+        shim_path: debug.shim_path,
+        model: model.to_owned(),
+        max_turns: 3,
+        limits: Limits {
+            wall_ms: 120_000,
+            output_bytes: 1 << 20,
+        },
+        max_job_cost_micro_usd: debug.max_job_cost_micro_usd,
+    };
+    let observed = Observed::new(&rig.sandbox, live::base_url_env());
+    let guesser = ClaudeCodeGuesser::new(config, &observed, &rig.evidence)
+        .unwrap_or_else(|e| panic!("guesser: {e}"));
+    let answer = guesser.guess_paths(request);
+    let record = guesser.records().last().cloned();
+    let (main, side, statuses) = fake_counts(&fake);
+    println!(
+        "probe job {tag}: {main} main-loop requests, {side} others, statuses {statuses:?}, \
+         outcome {}",
+        match &answer {
+            Ok(report) => format!(
+                "{} paths, {} µUSD",
+                report.paths.len(),
+                report.cost_micro_usd
+            ),
+            Err(f) => format!("failed: {}", f.detail()),
+        }
+    );
+    assert!(fake.broken().is_empty(), "{tag}: {:?}", fake.broken());
+    assert!(fake.connects().is_empty(), "{tag}: {:?}", fake.connects());
+    assert_eq!((main, side), (2, 0), "{tag}: {statuses:?}");
+    let bodies: Vec<String> = fake
+        .exchanges()
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.body).into_owned())
+        .collect();
+    for body in &bodies {
+        assert!(
+            !body.contains(rig.token()),
+            "{tag}: a request body holds the token"
+        );
+    }
+    let schema = boneli_json::parse(
+        GUESS_SCHEMA.as_bytes(),
+        &boneli_json::Limits::new(1 << 16, 16, 1 << 12).expect("limits"),
+    )
+    .expect("the schema");
+    let mut tools = Vec::new();
+    let mut models = Vec::new();
+    for (_, body) in fake.main_requests() {
+        let listed = body
+            .get("tools")
+            .and_then(boneli_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for tool in &listed {
+            if tool.get("name").and_then(boneli_json::Value::as_str) == Some("StructuredOutput") {
+                assert_eq!(
+                    tool.get("input_schema"),
+                    Some(&schema),
+                    "{tag}: the schema as sent"
+                );
+            }
+        }
+        tools.push(
+            listed
+                .iter()
+                .filter_map(|t| t.get("name").and_then(boneli_json::Value::as_str))
+                .map(str::to_owned)
+                .collect(),
+        );
+        models.push(
+            body.get("model")
+                .and_then(boneli_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        );
+    }
+    let seen = ProbeSeen {
+        record,
+        bodies,
+        tools,
+        models,
+        results: fake.tool_results(),
+        playbook,
+    };
+    (answer, seen)
 }
