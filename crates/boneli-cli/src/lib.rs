@@ -43,6 +43,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod args;
+pub mod bench;
 pub mod bench_lines;
 pub mod case_build;
 pub mod case_dirs;
@@ -83,7 +84,8 @@ use crate::log::{Level, Log};
 /// The exit code of a command that did what it was asked.
 pub const EXIT_OK: u8 = 0;
 /// The exit code of a check or a run that did not hold: a TUF root that
-/// did not refresh, a benchmark case that was not built.
+/// did not refresh, a benchmark case that was not built, a benchmark round
+/// that did not start or is no measurement.
 pub const EXIT_FAILED: u8 = 1;
 /// The exit code of a usage or configuration error, a host the selected
 /// sandbox adapter refuses included: nothing was run.
@@ -169,6 +171,22 @@ pub fn run(args: impl IntoIterator<Item = OsString>, out: &mut dyn Write, log: &
                 case: case.as_ref(),
             };
             case_build::wire::command(&args, out, log)
+        }
+        Invocation::Bench {
+            config,
+            cases,
+            round,
+            out: out_dir,
+            dry_run,
+        } => {
+            let args = bench::wire::BenchArgs {
+                config: &config,
+                cases: &cases,
+                round: &round,
+                out: &out_dir,
+                dry_run,
+            };
+            bench::wire::command(&args, out, log)
         }
         Invocation::TrustRefresh { config, root } => trust::command(&config, root, out, log),
     }

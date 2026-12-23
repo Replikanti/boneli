@@ -392,9 +392,10 @@ jobs:
       # which the real fix gate must refuse): each pulls the two images into
       # a store of its own, prepares through the real egress, runs four
       # claude jobs on fake Messages APIs and the real gates' pods, and
-      # prints its stage times; 134 to 347 s each on the dev host. The five
-      # fixture runs, `boneli onboard` and `boneli case build` below among
-      # them, hold one lock, so they run one after another.
+      # prints its stage times; 134 to 347 s each on the dev host. The seven
+      # fixture runs, `boneli onboard`, `boneli case build` and `boneli
+      # bench` below among them, hold one lock, so they run one after
+      # another.
       # ADR-112 D4: `boneli onboard` end to end on the fixture project with the
       # pinned claude proposing the fixture's hand configuration on the fake
       # API (`onboard::onboard_end_to_end_on_the_fake_api`), counted pods on
@@ -402,8 +403,12 @@ jobs:
       # at the check, 60 to 95 s on the dev host. The live
       # onboarding on the real API (`onboard::onboard_live_on_the_fixture`)
       # is run by hand only, so it is skipped here.
-      # ADR-119: `boneli case build` on a synthetic case set and the rounds
-      # over it (`case_build::builds_the_synthetic_set`), with no model.
+      # ADR-119: `boneli case build` on a synthetic case set
+      # (`case_build::builds_the_synthetic_set`) and `boneli bench` over one
+      # (`bench::dry_run_scores_and_controls`, with no model, and
+      # `bench::measured_round_on_the_fake_api`, the pinned claude on fake
+      # Messages APIs). The paid round on the real API
+      # (`bench::measured_live`) is run by hand only, so it is skipped here.
       - name: Run the CLI and its egress adapter
         if: ${{ !cancelled() }}
         run: |
@@ -412,7 +417,8 @@ jobs:
             BONELI_EGRESS_BINARY=target/release/boneli-egress \
             BONELI_CLAUDE_CODE_BINARY="$BONELI_CLAUDE_CODE_BINARY" \
             cargo test -p boneli-cli -p boneli-egress-process -- --ignored --nocapture \
-              --skip trust::trust_refresh_live --skip onboard::onboard_live_on_the_fixture
+              --skip trust::trust_refresh_live --skip onboard::onboard_live_on_the_fixture \
+              --skip bench::measured_live
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times
       # and the targets' SHA-256 are printed. They need no host preparation.

@@ -132,10 +132,11 @@ pub use invocation::{
     BASH_DYNAMIC, BASH_READONLY, CLAUDE_JSON, COMMANDS_HOME, CONFIG_DIR, DEFAULT_PROXY_PORT,
     ENV_INDIRECTION, ENV_INDIRECTION_PATH, EnvironmentProblem, HOME_DIR, InvocationProblem,
     JobKind, KERNEL_MOUNTS, MAX_CHUNK_BYTES, MAX_ENTRY_BYTES, MAX_MODEL_BYTES, MAX_TASK_BYTES,
-    MAX_WORKLOAD_BYTES, MIN_PROXY_PORT, OWNED_ENVIRONMENT_PREFIXES, PathProblem, Playbook,
-    PlaybookField, PlaybookProblem, Playbooks, REQUEST_PATH, Tools, USER_SETTINGS_JSON,
-    WORKLOAD_ENV_PATH, WORKLOAD_HEADER, WRITABLE_MOUNTS, check_path, check_playbook,
-    owned_environment_names, playbook_version, valid_model, workload_entry_cost, workload_env_file,
+    MAX_WORKLOAD_BYTES, MIN_PROXY_PORT, ONE_MODEL_ENVIRONMENT, OWNED_ENVIRONMENT_PREFIXES,
+    PathProblem, Playbook, PlaybookField, PlaybookProblem, Playbooks, REQUEST_PATH, Tools,
+    USER_SETTINGS_JSON, WORKLOAD_ENV_PATH, WORKLOAD_HEADER, WRITABLE_MOUNTS, check_path,
+    check_playbook, owned_environment_names, playbook_version, valid_model, workload_entry_cost,
+    workload_env_file,
 };
 pub use layer::{
     BINARY_DIR, BINARY_PATH, BINARY_PROGRAM, BinaryLayer, BinarySpec, CLAUDE_JSON_PATH,
@@ -156,4 +157,4 @@ pub use request::{
     ENVIRONMENT_REQUEST_FORMAT, GUESS_REQUEST_FORMAT, JobRequest, MAX_FEEDBACK_DETAIL_BYTES,
     REQUEST_FORMAT, RequestProblem, environment_request_json, guess_request_json, request_json,
 };
-pub use stream::ModelUsage;
+pub use stream::{ModelUsage, only_model};

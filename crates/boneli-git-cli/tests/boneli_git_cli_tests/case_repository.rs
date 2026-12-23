@@ -1,6 +1,7 @@
 //! The case repository rule (`boneli_git_cli::case_repository`; ADR-100
-//! D11, ADR-113, ADR-117) on real repositories: the case path itself, what
-//! git resolves at it, and every path a push writes through. The rule on
+//! D11, ADR-113, ADR-117, ADR-120) on real repositories: the case path
+//! itself, what git resolves at it, every path a push writes through, and
+//! single files shared with this repository's git directories. The rule on
 //! bind mounts is `case::files::` of `boneli-acceptance`, which needs a
 //! mount namespace.
 
@@ -198,6 +199,7 @@ fn case_repository_must_be_a_local_file_url() {
         RepoRule::NotGit,
         RepoRule::OtherOwner,
         RepoRule::ThisRepository,
+        RepoRule::SharesFile,
         RepoRule::GitDirUnresolved,
         RepoRule::GitDirUnreadable,
         RepoRule::RefStoreNamed,
@@ -706,6 +708,11 @@ fn case_repository_entry_vanishing_during_the_walk_refuses_no_case() {
         fs::write(&file, b"# pack-refs with: peeled fully-peeled sorted\n").expect("packed-refs");
         (file.clone(), vec![file])
     };
+    let loose = |n: usize| {
+        let file = case(n).join("refs/heads/gone");
+        fs::write(&file, b"").expect("a loose ref");
+        (file.clone(), vec![file])
+    };
     let rows = [
         ("a folder, listed", WalkStep::List, empty(0)),
         ("a folder, stat", WalkStep::Entry, empty(1)),
@@ -713,6 +720,7 @@ fn case_repository_entry_vanishing_during_the_walk_refuses_no_case() {
         ("a link, resolved", WalkStep::Target, link(3)),
         ("a linked file", WalkStep::Linked, reflog(4)),
         ("packed-refs", WalkStep::PackedRefs, packed(5)),
+        ("a file, stat", WalkStep::File, loose(6)),
     ];
     for (n, (what, step, (path, gone))) in rows.into_iter().enumerate() {
         let (mut fired, mut pauses, mut again) = (0, 0, 0);
@@ -875,9 +883,10 @@ fn case_repository_link_into_a_folder_made_here_during_the_walk_is_refused() {
 /// This repository is read again for every walk of the case (#417,
 /// ADR-117 D1): what changed here between two walks and shows in no
 /// ancestor read before is refused too. A new link here to a store no
-/// earlier read saw, which the case links into, and a `packed-refs`
+/// earlier read saw, which the case links into, a `packed-refs`
 /// written anew here (a new inode) that the case's is, by a hard link as
-/// it would be by a bind mount.
+/// it would be by a bind mount, and a reflog made here that a case's is a
+/// hard link of (#418, ADR-120).
 #[test]
 fn case_repository_is_judged_against_this_repository_as_it_is_now() {
     let this = ThisRepo::new("read-again");
@@ -918,6 +927,24 @@ fn case_repository_is_judged_against_this_repository_as_it_is_now() {
     assert_ne!(before, after, "packed-refs: a new inode");
     assert_eq!(rule, Err(RepoRule::ThisRepository), "packed-refs");
     assert_eq!(pauses, 1, "packed-refs: judged by the second walk");
+
+    let case = this.bare("reflog.git").canonicalize().expect("resolve");
+    let gone = case.join("refs/heads/gone");
+    fs::create_dir(&gone).expect("mkdir");
+    fs::create_dir_all(case.join("logs/refs/heads")).expect("mkdir");
+    let new = this.git("logs/refs/heads/new");
+    let mut pauses = 0;
+    let rule = this.watched("reflog.git", &mut |at, read| {
+        if at == WalkStep::List && read == gone {
+            remove(&gone);
+        } else if at == WalkStep::Pause {
+            pauses += 1;
+            fs::write(&new, b"").expect("a reflog");
+            fs::hard_link(&new, case.join("logs/refs/heads/new")).expect("ln");
+        }
+    });
+    assert_eq!(rule, Err(RepoRule::SharesFile), "a reflog");
+    assert_eq!(pauses, 1, "a reflog: judged by the second walk");
 }
 
 /// What keeps vanishing, and what stays gone, is refused after exactly
@@ -1160,6 +1187,243 @@ fn case_repository_walk_is_bounded() {
         MAX_WALKED_DIRS, 100_000,
         "docs/cases.md and ADR-113 D5 name it"
     );
+}
+
+/// The branch the pushes of the single-file tests create.
+const CASE_BRANCH: &str = "boneli/case-c1-base";
+
+/// Hard-links `ours` as the case's reflog of [`CASE_BRANCH`] in the folder
+/// `heads`, which stands for `logs/refs/heads`.
+fn link_reflog(ours: &Path, heads: &Path) {
+    let log = heads.join(CASE_BRANCH);
+    fs::create_dir_all(log.parent().expect("a folder")).expect("mkdir");
+    fs::hard_link(ours, log).expect("ln");
+}
+
+/// A case with a single file of this repository's in its git directories
+/// is refused (#418, ADR-120 D1): a left-over reflog that is a hard link of
+/// one here; a reflog linked to a file elsewhere that is one; one in a
+/// folder beneath the case's `objects/`, or beneath an `objects/` made by
+/// hand in a linked worktree's own git directory, that `logs/refs/heads`
+/// is a link to; a reflog that is a hard link of `objects/info/packs`
+/// here; and `description` alone, which no push writes. Every premise but
+/// the last is measured: the push appends its line to the file here. A
+/// copy in the place of the link passes, the remedy of `docs/cases.md`.
+#[test]
+fn case_repository_sharing_a_single_file_is_refused() {
+    let this = ThisRepo::new("single-file");
+    let ours = this.git("logs/refs/heads/kept");
+    fs::write(&ours, b"").expect("a reflog");
+    let heads = "logs/refs/heads";
+    link_reflog(&ours, &this.bare("reflog.git").join(heads));
+    // A link whose target lies in neither repository.
+    fs::hard_link(&ours, this.path("elsewhere")).expect("ln");
+    let linked = this.bare("linked.git").join(heads).join(CASE_BRANCH);
+    fs::create_dir_all(linked.parent().expect("a folder")).expect("mkdir");
+    symlink(this.path("elsewhere"), &linked).expect("link");
+    // A reflog folder beneath `objects`, whose files are not read there.
+    // Two rows: in one the git directory got its `logs` after `objects`,
+    // in the other `objects` was moved away and back after `logs`, so
+    // that a file system which lists by age gives both orders.
+    for (case, objects_newer) in [("beneath.git", false), ("beneath-2.git", true)] {
+        let git = this.bare(case);
+        link_reflog(&ours, &git.join("objects/l"));
+        fs::create_dir_all(git.join("logs/refs")).expect("mkdir");
+        symlink("../../objects/l", git.join(heads)).expect("link");
+        if objects_newer {
+            fs::rename(git.join("objects"), this.path("aside")).expect("mv");
+            fs::rename(this.path("aside"), git.join("objects")).expect("mv back");
+        }
+    }
+    // The same in a linked worktree, whose own git directory is not its
+    // common one: a folder `objects` there is no object store.
+    let own = linked_worktree(&this, "tree");
+    let common = case_git_dirs(&this.path("tree")).expect("git directories")[1].clone();
+    fs::create_dir(own.join("objects")).expect("mkdir");
+    fs::rename(common.join(heads), own.join("objects/l")).expect("mv");
+    symlink(own.join("objects/l"), common.join(heads)).expect("link");
+    link_reflog(&ours, &own.join("objects/l"));
+    // This repository's `objects` counts whole.
+    fixture_git(&this.path("this"), &["repack", "-adq"]);
+    fixture_git(&this.path("this"), &["update-server-info"]);
+    let packs = this.git("objects/info/packs");
+    link_reflog(&packs, &this.bare("packs.git").join(heads));
+    let rows = [
+        ("reflog.git", &ours),
+        ("linked.git", &ours),
+        ("beneath.git", &ours),
+        ("beneath-2.git", &ours),
+        ("tree", &ours),
+        ("packs.git", &packs),
+    ];
+    for (case, _) in rows {
+        assert_eq!(this.rule(case), Err(RepoRule::SharesFile), "{case}");
+    }
+    for (case, file) in rows {
+        let before = fs::read(file).expect("read");
+        this.push(case, CASE_BRANCH);
+        let after = fs::read(file).expect("read");
+        assert!(
+            after.len() > before.len() && after.starts_with(&before),
+            "{case}: the push appended to this repository's file"
+        );
+    }
+    // A file no push writes is refused by the same rule, and a copy of it
+    // is the case's own.
+    let described = this.bare("described.git").join("description");
+    fs::write(this.git("description"), b"a repository\n").expect("description");
+    let _ = fs::remove_file(&described);
+    fs::hard_link(this.git("description"), &described).expect("ln");
+    assert_eq!(this.rule("described.git"), Err(RepoRule::SharesFile));
+    fs::remove_file(&described).expect("rm");
+    fs::copy(this.git("description"), &described).expect("cp");
+    assert!(this.rule("described.git").is_ok(), "a copy");
+}
+
+/// A file outside both repositories that a link on each side leads to is
+/// shared (ADR-120 D1; review run 1 of PR #433, finding 1): a hook, as a
+/// git template with a linked hook gives every repository made with it,
+/// and a reflog. The hook leaks nothing; the reflog does, which is
+/// measured, and the rule tells no names apart. A link of the case's alone
+/// passes, and so does the remedy of `docs/cases.md`, the link replaced by
+/// a copy of its target.
+#[test]
+fn case_repository_linked_to_a_file_this_one_links_to_is_refused() {
+    let this = ThisRepo::new("same-target");
+    let link = |target: &Path, name: PathBuf| {
+        fs::create_dir_all(name.parent().expect("a folder")).expect("mkdir");
+        let _ = fs::remove_file(&name);
+        symlink(target, name).expect("link");
+    };
+    let script = this.path("shared-hook");
+    fs::write(&script, b"#!/bin/sh\nexit 0\n").expect("a hook");
+    let hook = this.bare("hook.git").join("hooks/pre-commit");
+    link(&script, hook.clone());
+    assert!(this.rule("hook.git").is_ok(), "linked by the case alone");
+    link(&script, this.git("hooks/pre-commit"));
+    assert_eq!(this.rule("hook.git"), Err(RepoRule::SharesFile), "a hook");
+    fs::remove_file(&hook).expect("rm");
+    fs::copy(&script, &hook).expect("cp");
+    assert!(this.rule("hook.git").is_ok(), "a copy of the target");
+
+    let log = this.path("shared-log");
+    fs::write(&log, b"").expect("a reflog");
+    link(&log, this.git("logs/refs/heads/kept"));
+    let heads = this.bare("reflog.git").join("logs/refs/heads");
+    link(&log, heads.join(CASE_BRANCH));
+    assert_eq!(this.rule("reflog.git"), Err(RepoRule::SharesFile), "reflog");
+    this.push("reflog.git", CASE_BRANCH);
+    let ours = fs::read(this.git("logs/refs/heads/kept")).expect("read");
+    assert!(!ours.is_empty(), "the push appended to this one's reflog");
+}
+
+/// Clones of this repository pass (#418, ADR-120 D2): default, which
+/// hard-links the files beneath `objects/`, `--bare`, `--shared` and
+/// `--reference`, after a repack, a split commit-graph and server info
+/// here. The default clone must really share a pack and
+/// `objects/info/packs` with this repository, else the test says nothing.
+/// A linked worktree of an unrelated repository passes too.
+#[test]
+fn clones_of_this_repository_pass() {
+    let this = ThisRepo::new("clones");
+    let dir = this.path("this");
+    fixture_git(&dir, &["repack", "-adq"]);
+    fixture_git(&dir, &["commit-graph", "write", "--reachable", "--split"]);
+    fixture_git(&dir, &["update-server-info"]);
+    let clones: [(&str, &[&str]); 4] = [
+        ("default", &[]),
+        ("bare.git", &["--bare"]),
+        ("shared", &["--shared"]),
+        ("reference", &["--reference", "this"]),
+    ];
+    for (rel, options) in clones {
+        let mut args = vec!["clone", "-q"];
+        args.extend(options);
+        args.extend(["this", rel]);
+        fixture_git(&this.root, &args);
+    }
+    let pack = fs::read_dir(this.git("objects/pack"))
+        .expect("list")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| n.ends_with(".pack"))
+        .expect("a pack");
+    let inode = |path: PathBuf| {
+        let meta = fs::metadata(path).expect("stat");
+        (meta.dev(), meta.ino())
+    };
+    for file in [String::from("info/packs"), format!("pack/{pack}")] {
+        assert_eq!(
+            inode(this.path("default/.git/objects").join(&file)),
+            inode(this.git("objects").join(&file)),
+            "vacuous: the clone does not share {file}"
+        );
+    }
+    linked_worktree(&this, "tree");
+    for case in ["default", "bare.git", "shared", "reference", "tree"] {
+        let rule = this.rule(case);
+        assert!(rule.is_ok(), "{case}: {rule:?}");
+    }
+}
+
+/// A file renamed between its listing and its read is judged under its
+/// new name (#418, ADR-120 D3): a reflog that is a hard link of one here
+/// moves to the top of the case's git directory, whose listing is over, so
+/// only a second walk finds it. Taking it as gone would accept the case.
+#[test]
+fn case_repository_file_renamed_while_walked_is_still_judged() {
+    let this = ThisRepo::new("file-renamed");
+    let ours = this.git("logs/refs/heads/kept");
+    fs::write(&ours, b"").expect("a reflog");
+    let case = this.bare("case.git").canonicalize().expect("resolve");
+    link_reflog(&ours, &case.join("logs/refs/heads"));
+    let log = case.join("logs/refs/heads").join(CASE_BRANCH);
+    let (mut renamed, mut pauses) = (0, 0);
+    let rule = this.watched("case.git", &mut |at, read| {
+        if at == WalkStep::File && read == log {
+            fs::rename(&log, case.join("moved")).expect("mv");
+            renamed += 1;
+        } else if at == WalkStep::Pause {
+            pauses += 1;
+        }
+    });
+    assert_eq!(renamed, 1, "renamed at its step");
+    assert_eq!(rule, Err(RepoRule::SharesFile));
+    assert_eq!(pauses, 1, "judged by the second walk");
+}
+
+/// A folder that can be listed but not searched hides which files it
+/// holds, so it refuses the case (#418, ADR-120 D3): in the case's git
+/// directory after one walk, since only a vanished entry is walked again,
+/// and in this repository's, which takes only a vanished entry as gone.
+#[test]
+fn case_repository_closed_folder_with_files_is_refused() {
+    let this = ThisRepo::new("file-closed");
+    this.bare("plain.git");
+    let case = this.bare("case.git");
+    for (what, rel, git) in [
+        ("the case's", "case.git", case),
+        ("this repository's", "plain.git", this.git("")),
+    ] {
+        assert!(this.rule(rel).is_ok(), "{what}: before");
+        let closed = git.join("refs/closed");
+        fs::create_dir(&closed).expect("mkdir");
+        fs::write(closed.join("file"), b"").expect("a file");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o444)).expect("chmod 444");
+        if closed.join("file").symlink_metadata().is_ok() {
+            // Root searches it all the same: the row says nothing there.
+            println!("skipped: {what} closed folder is searchable to this user");
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).expect("chmod back");
+            continue;
+        }
+        let mut pauses = 0;
+        let rule = this.watched(rel, &mut |at, _| {
+            pauses += u32::from(at == WalkStep::Pause);
+        });
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).expect("chmod back");
+        assert_eq!(rule, Err(RepoRule::GitDirUnreadable), "{what}");
+        assert_eq!(pauses, 0, "{what}: walked once");
+    }
 }
 
 /// A directory with `HEAD` but no `objects/` is no bare repository (B2 of
@@ -1559,6 +1823,7 @@ fn a_home_path_in_the_configuration_is_no_obstacle() {
         "core.excludesFile",
         "core.attributesFile",
         "include.path",
+        "includeIf.gitdir:~/work/.path",
     ] {
         for dir in [&project, &other] {
             fixture_git(dir, &["config", key, "~/mine"]);

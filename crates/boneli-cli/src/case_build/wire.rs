@@ -19,13 +19,14 @@
 use std::cell::Cell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
-use boneli_app::{Cases, CasesError, Git, Sandbox};
+use boneli_app::{Cases, CasesError, Evidence, Git, Sandbox};
 use boneli_cases_toml::TomlCases;
 use boneli_domain::CaseId;
 use boneli_egress_process::EgressProcess;
-use boneli_git_cli::{DEFAULT_MAX_NODES, GitCliConfig, Transports};
+use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
 use boneli_oci::OciImageStore;
 use boneli_replica_toml::{ArtifactFetch, LoadPolicy, Parts};
 use boneli_sandbox_linux::SHIM_PATH;
@@ -40,7 +41,7 @@ use crate::debug::wire::{ReplicaVerifiers, open_git, open_replicas, start_failed
 use crate::egress::{self, Sessions};
 use crate::ids::RandomIds;
 use crate::log::{self, Level, Log};
-use crate::pods::Replicas;
+use crate::pods::{AgentPods, Replicas};
 use crate::rigs::RigPorts;
 use crate::sandbox::{ADAPTERS, Adapter};
 use crate::startup::{self, Runtime};
@@ -79,18 +80,17 @@ pub fn command(args: &CaseBuildArgs<'_>, out: &mut dyn Write, log: &Log) -> u8 {
 /// the directory they all wrote below last.
 pub struct CaseAdapters {
     egress: EgressProcess,
-    replicas: Arc<Replicas>,
-    _sandbox: Arc<dyn Sandbox>,
-    _images: Arc<OciImageStore>,
-    store: FsStore,
-    ids: Arc<RandomIds>,
-    clock: Monotonic,
+    pub(crate) replicas: Arc<Replicas>,
+    pub(crate) sandbox: Arc<dyn Sandbox>,
+    pub(crate) images: Arc<OciImageStore>,
+    pub(crate) ids: Arc<RandomIds>,
+    pub(crate) clock: Monotonic,
     git: PathBuf,
     git_view: Option<GitView>,
     sessions_view: Option<SessionsView>,
     /// How many git roots were made.
     roots: Cell<u32>,
-    log: Log,
+    pub(crate) log: Log,
     work: WorkDir,
 }
 
@@ -104,7 +104,6 @@ impl CaseAdapters {
         log: &Log,
     ) -> Result<CaseAdapters, String> {
         let platform = host_platform()?;
-        let store = FsStore::open(&config.store_root).map_err(|e| format!("store.root: {e}"))?;
         let Runtime {
             sandbox,
             images,
@@ -139,9 +138,8 @@ impl CaseAdapters {
         Ok(CaseAdapters {
             egress: egress::process(&config.egress, &work),
             replicas,
-            _sandbox: sandbox,
-            _images: images,
-            store,
+            sandbox,
+            images,
             ids,
             clock: Monotonic::new(),
             git: seams.git,
@@ -156,12 +154,12 @@ impl CaseAdapters {
     /// Ends the adapters in the order of the fields and removes the
     /// directory they wrote below. When it stays, says so in the log and
     /// gives `false`.
-    fn close(self) -> bool {
+    pub fn close(self) -> bool {
         let CaseAdapters {
             egress,
             replicas,
-            _sandbox: sandbox,
-            _images: images,
+            sandbox,
+            images,
             log,
             work,
             ..
@@ -184,52 +182,94 @@ impl CaseAdapters {
         }
     }
 
-    /// Hands `run` the ports the rigs of every case share.
-    pub fn on_rig_ports<T>(&self, run: impl FnOnce(RigPorts<'_>) -> T) -> T {
+    /// The pods the measured round's jobs run in.
+    pub fn agent_pods(&self) -> Rc<dyn AgentPods> {
+        Rc::new(Arc::clone(&self.replicas))
+    }
+
+    /// Hands `run` the ports the rigs of every case share, with the
+    /// evidence in `evidence`.
+    pub fn on_rig_ports<T>(
+        &self,
+        evidence: &dyn Evidence,
+        run: impl FnOnce(RigPorts<'_>) -> T,
+    ) -> T {
+        self.on_sessions(|sessions| {
+            run(RigPorts {
+                replica: &*self.replicas,
+                sessions,
+                evidence,
+                clock: &self.clock,
+                log: &self.log,
+            })
+        })
+    }
+
+    /// Hands `run` the egress sessions, through the view of [`Seams`].
+    pub(crate) fn on_sessions<T>(&self, run: impl FnOnce(&dyn Sessions) -> T) -> T {
         let view = self.sessions_view.as_ref().map(|view| view(&self.egress));
-        let sessions: &dyn Sessions = view.as_deref().unwrap_or(&self.egress);
-        run(RigPorts {
-            replica: &*self.replicas,
-            sessions,
-            evidence: &self.store,
-            clock: &self.clock,
-            log: &self.log,
+        run(view.as_deref().unwrap_or(&self.egress))
+    }
+}
+
+/// A git root of its own, the git adapter on it and that adapter's
+/// verifiers.
+pub(crate) struct OwnRoot {
+    pub(crate) git: Arc<GitCli>,
+    pub(crate) verifiers: ReplicaVerifiers<GitCli, Replicas, RandomIds>,
+    pub(crate) root: GitRoot,
+}
+
+impl CaseAdapters {
+    /// A new root below the process's work directory, for `file://` and
+    /// HTTPS and with no credentials.
+    pub(crate) fn own_root(&self) -> Result<OwnRoot, String> {
+        let number = self.roots.get() + 1;
+        self.roots.set(number);
+        let path = git_root(self.work.path(), &format!("case-{number}"));
+        let root = GitRoot::new(path, &self.log);
+        let git = open_git(GitCliConfig {
+            git: self.git.clone(),
+            root: root.path().to_path_buf(),
+            transports: Transports::HttpsAndFile,
+            max_workspace_nodes: DEFAULT_MAX_NODES,
+            credentials: None,
+        })?;
+        let verifiers = ReplicaVerifiers {
+            git: Arc::clone(&git),
+            replicas: Arc::clone(&self.replicas),
+            ids: Arc::clone(&self.ids),
+        };
+        Ok(OwnRoot {
+            git,
+            verifiers,
+            root,
         })
     }
 }
 
 impl CaseGits for CaseAdapters {
     fn with(&self, run: &mut dyn FnMut(&dyn Git, &dyn Verifiers)) -> Result<(), CaseGitError> {
-        let number = self.roots.get() + 1;
-        self.roots.set(number);
-        let path = git_root(self.work.path(), &format!("case-{number}"));
-        let root = GitRoot::new(path, &self.log);
+        let OwnRoot {
+            git,
+            verifiers,
+            root,
+        } = self.own_root().map_err(CaseGitError::Open)?;
         {
-            let git = open_git(GitCliConfig {
-                git: self.git.clone(),
-                root: root.path().to_path_buf(),
-                transports: Transports::HttpsAndFile,
-                max_workspace_nodes: DEFAULT_MAX_NODES,
-                credentials: None,
-            })
-            .map_err(CaseGitError::Open)?;
-            let verifiers = ReplicaVerifiers {
-                git: Arc::clone(&git),
-                replicas: Arc::clone(&self.replicas),
-                ids: Arc::clone(&self.ids),
-            };
             let view = self.git_view.as_ref().map(|view| view(&*git));
             let seen: &dyn Git = view.as_deref().unwrap_or(&*git);
             run(seen, &verifiers);
         }
+        drop(verifiers);
+        drop(git);
         root.remove().map_err(CaseGitError::Left)
     }
 }
 
 /// The case set of a command, checked and listed.
-struct CaseSet {
-    dirs: CaseDirs,
-    cases: TomlCases,
+pub(crate) struct CaseSet {
+    pub(crate) dirs: CaseDirs,
+    pub(crate) cases: TomlCases,
     /// The ids to build, ascending.
     ids: Vec<CaseId>,
 }
@@ -250,25 +290,27 @@ fn set_rule(error: CasesError) -> String {
 }
 
 /// Checks both directories, takes the lock of the out directory and lists
-/// the case set.
-fn case_set(
+/// the case set, or its one case `only`.
+pub(crate) fn case_set(
     project: &Project,
     config: &Config,
-    args: &CaseBuildArgs<'_>,
+    cases: &Path,
+    out: &Path,
+    only: Option<&CaseId>,
 ) -> Result<CaseSet, DirRefused> {
     let own: [(&Path, &'static str); 3] = [
         (&config.work, "the program's work directory"),
         (&config.store_root, "the run store"),
         (&config.images.root, "the image store"),
     ];
-    let dirs = project.open_dirs(args.cases, args.out, &own)?;
+    let dirs = project.open_dirs(cases, out, &own)?;
     let refused = |error| DirRefused {
         flag: CASES,
         why: set_rule(error),
     };
     let cases = TomlCases::open(&dirs.cases).map_err(refused)?;
     let mut ids = cases.ids().map_err(refused)?;
-    if let Some(only) = args.case {
+    if let Some(only) = only {
         ids.retain(|id| id == only);
         if ids.is_empty() {
             return Err(DirRefused {
@@ -278,6 +320,14 @@ fn case_set(
         }
     }
     Ok(CaseSet { dirs, cases, ids })
+}
+
+/// Tells a refused directory or case set.
+pub(crate) fn dir_refused(log: &Log, refused: DirRefused) -> u8 {
+    let DirRefused { flag, why } = refused;
+    let fields = [("flag", flag.into()), ("error", why.into())];
+    log.event(Level::Error, "case.refused", fields);
+    EXIT_CONFIG
 }
 
 /// Runs `boneli case build` with the sandbox adapters `adapters` and the
@@ -303,23 +353,23 @@ pub fn with(
         Ok(project) => project,
         Err(why) => return start_failed(log, why),
     };
-    let set = match case_set(&project, &config, args) {
+    let set = match case_set(&project, &config, args.cases, args.out, args.case) {
         Ok(set) => set,
-        Err(DirRefused { flag, why }) => {
-            let fields = [("flag", flag.into()), ("error", why.into())];
-            log.event(Level::Error, "case.refused", fields);
-            return EXIT_CONFIG;
-        }
+        Err(e) => return dir_refused(log, e),
     };
     let repositories = match project.repositories(&set.dirs, &config.work) {
         Ok(repositories) => repositories,
         Err(why) => return start_failed(log, why),
     };
+    let store = match FsStore::open(&config.store_root) {
+        Ok(store) => store,
+        Err(e) => return start_failed(log, format!("store.root: {e}")),
+    };
     let adapters = match CaseAdapters::open(&config, adapters, seams, log) {
         Ok(adapters) => adapters,
         Err(why) => return start_failed(log, why),
     };
-    let code = adapters.on_rig_ports(|rigs| {
+    let code = adapters.on_rig_ports(&store, |rigs| {
         let ports = BuildPorts {
             cases: &set.cases,
             repository: &|url| repositories.check(url),
