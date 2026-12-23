@@ -842,10 +842,15 @@ replica's base links with no change, which must pass
 (`Judge::base_links`, ADR-088), and
 judges what each open wrote into the workspace as
 the gates do (`open_check.rs`, ADR-079, ADR-089): two base opens must add
-the same paths, list the same nodes the export skips and change or
+the same paths, list the same nodes the export skips, make the same
+symlinks (ADR-121) and change or
 remove none, `.git` included, and no listed node may lie at or beneath a
-mount in the workspace; it prints the time of the check, the generated
-folders and the listed nodes, and in the main pod, before any run, each
+mount in the workspace; it then follows every symlink beneath each
+dependency mount (`unseen_links.rs`, ADR-121 D4), prints per mount how many
+lead back into the workspace and to what, and fails when a base link comes
+back through one, or through a link the open made, to a tracked file no
+runner path covers or to a folder that holds one or a link to one; it prints the time of
+the check, the generated folders and the listed nodes, and in the main pod, before any run, each
 absent runner path the configuration lists, made a FIFO and then an
 empty folder, must be refused by the gates' own judgement (R2); before
 each reset of a pod's scratch (ADR-086) it prints what the open left in
@@ -960,8 +965,8 @@ for the failing cases of marked files, which its own marked probe
 checks (`marked_probe_prints_a_count_only`);
 `redact::tests::driver_prints_only_through_out` keeps `driver.rs`,
 `twenty.rs`, `twenty_checks.rs`, `redact.rs`, `open_check.rs`,
-`code_checks.rs`, `snapshot_shapes.rs` and `system_error_shapes.rs` from
-printing or failing another way; on a redacted replica a code check's run
+`code_checks.rs`, `snapshot_shapes.rs`, `system_error_shapes.rs`,
+`execa_shapes.rs` and `unseen_links.rs` from printing or failing another way; on a redacted replica a code check's run
 prints its figures and counts of the marked and the planted files its
 tail names, never the tail (#291). A red
 run is read again by hand on a prepared host with 16 GB or more and
@@ -1022,7 +1027,14 @@ with no run on F) and beside a comment in a code file (refused by pod
 D), and two controls, the real fix beside a file its test does not read,
 which pass with pod D reproducing; each pod checked to be `Verify`,
 without a broker and from the base, the base with the test, the base
-with the fix or pod D's tree. It needs `BONELI_SHIM_BINARY` and `BONELI_EGRESS_BINARY` and prints
+with the fix or pod D's tree. Its `verifier::links_the_checkout_does_not_hold`
+(#321, #325, ADR-121, `tests/verifier/links.rs`) runs the fix gate on the
+same project with runner paths a preload is copied from through sealed
+links, links a setup step makes and base links that lead to a folder
+holding a protected one: eight fixes that send a reader to a file of
+theirs, six refused before any pod (K1, K2) and two at pod F's open with no
+run (R7, R8), and the honest fix, which passes; it prints each case's
+verdict and pods. Both need `BONELI_SHIM_BINARY` and `BONELI_EGRESS_BINARY`, and the first prints
 every open, export, run, close and probe pod with its time and report,
 each gate's total and the ranges ADR-065 D8, ADR-074 D4 and ADR-084 take. Its `pod_order::*`
 tests (#285, ADR-076) measure whether a pod's outcome depends on the

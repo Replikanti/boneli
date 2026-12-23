@@ -43,7 +43,10 @@
 //! judge pod B alike; the gate's own rules on the test and the fix run
 //! inside [`base_rules`] ([`GatePatches`]), each at the point it always
 //! ran, and under the base check the same rules run on the base's own
-//! links ([`Inputs::Base`]).
+//! links ([`Inputs::Base`]). Right after the runner-path rule on the fix,
+//! a fix with a change at a symlink of the base or with an entry where the
+//! base has a folder is a [`JobFailure`] too (ADR-121, K1 and K2): a link
+//! the checkout does not hold may lead the test runner through either.
 //!
 //! With a declared check, B and F come from `Replica::open_checked`, which
 //! runs every declared check at its time: one that needs no setup output
@@ -55,8 +58,9 @@
 //! Every pod's workspace is read back once after its open and before its
 //! first run, and an open that changed the tree under verification, added
 //! a path where the test runner loads code or, in the pods after B, added
-//! a path B's open does not make ends the gate with a [`JobFailure`]
-//! ([`open_writes`], ADR-079); the read-back lists the empty folders,
+//! a path B's open does not make, left other symlinks than B's or lacks a
+//! folder of B's where its checkout tracks an entry (ADR-121) ends the gate
+//! with a [`JobFailure`] ([`open_writes`], ADR-079); the read-back lists the empty folders,
 //! FIFOs, sockets and devices the export skips, and they count as added
 //! paths (ADR-089, D3). The listing of each checkout, which that
 //! check needs, is taken once, next to the checkout's first snapshot
@@ -462,6 +466,10 @@ pub(crate) fn base_rules<G: Git + ?Sized, I: RuleInputs + ?Sized>(
         runner_paths::check("the reproduction test", gate.test_patch, &runner)
             .map_err(input_refused)?;
         runner_paths::check("the fix", gate.fix_patch, &runner).map_err(input_refused)?;
+        // What a link the checkout does not hold could be led by (ADR-121).
+        // The test cannot break it: its shape is one new regular file.
+        runner_paths::check_link_structure("the fix", gate.fix_patch, &runner)
+            .map_err(input_refused)?;
     }
     if let Inputs::Base(Some(links)) = rules {
         refused.extend(runner_paths::check("the base", links, &runner).err());

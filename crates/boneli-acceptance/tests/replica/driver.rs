@@ -77,6 +77,7 @@ use super::redact::{Marked, Out};
 use super::snapshot_shapes;
 use super::system_error_shapes;
 use super::unhandled::{FrameProbe, frame_probe, quiet_block};
+use super::unseen_links;
 use super::{
     EGRESS_BUILD, EGRESS_VAR, Egress, Held, file as whole, image_store, linux_sandbox,
     named_binary, operator, parts, pull_images, run, shim_copy, single,
@@ -2713,6 +2714,8 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     // additions as the gate judges its later pods.
     let added = judge.check(&pod, "the main pod", workspace, &[], Some(&first_added));
     judge.same_paths(&first_added, &added);
+    // Where the links no checkout holds lead (#321, ADR-121).
+    unseen_links::check(&judge, &pod, &added);
     // Every path the main pod's open wrote: the export's additions and the
     // nodes it skips (ADR-089), for the replica's own check.
     let mut written: Vec<TreePath> = added

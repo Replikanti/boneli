@@ -212,7 +212,7 @@ pub struct TreeFiles {
 
 /// What differs between two workspaces, as [`Git::changes_between`] gives
 /// it (ADR-079, D3). Each list is in strictly ascending byte order of the
-/// paths, and no path is in two lists.
+/// paths, and no path is in two of `changed`, `removed` and `added`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkspaceChanges {
     /// Every path both workspaces hold whose entry differs in kind (file,
@@ -222,6 +222,21 @@ pub struct WorkspaceChanges {
     pub removed: Vec<TreePath>,
     /// Every path only the second workspace holds.
     pub added: Vec<TreePath>,
+    /// The paths of `added` that are symlinks, each with its target, in
+    /// strictly ascending byte order of the paths (ADR-121). A path of
+    /// `changed` that became a symlink is not among them.
+    pub added_links: Vec<AddedLink>,
+}
+
+/// A symlink only the second workspace of [`Git::changes_between`] holds
+/// (ADR-121, R7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddedLink {
+    /// Where the link is.
+    pub path: TreePath,
+    /// What it points to: the bytes as the workspace holds them, any at
+    /// all, never normalized and not always UTF-8.
+    pub target: Vec<u8>,
 }
 
 impl WorkspaceChanges {
@@ -291,7 +306,9 @@ pub trait Git {
     /// path whose entry differs in kind or bytes, `removed` every path only
     /// `from` holds and `added` every path only `to` holds, each list in
     /// strictly ascending byte order. A file that became a directory is the
-    /// file removed and the paths beneath it added.
+    /// file removed and the paths beneath it added. `added_links` repeats
+    /// every path of `added` that is a symlink, with its target (ADR-121),
+    /// so a gate can compare where two pods' links lead.
     ///
     /// Nothing is ignored, unlike in [`Git::diff`]: no `.gitignore` applies,
     /// and repository metadata is reported like any other path. A gate

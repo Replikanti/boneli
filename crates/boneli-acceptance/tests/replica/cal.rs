@@ -12,6 +12,7 @@ use boneli_app::{CodeCheck, TestCase};
 use super::code_checks::{CodeCheckProbes, FixProbeCases, GapCases, Guard, LintTool};
 use super::driver::{Checks, DataChecks, Probe, Runner, end_to_end};
 use super::unhandled::FrameProbe;
+use super::{fix_at, postcss_names};
 
 /// The file the unit baseline excludes on both legs (ADR-071, D1): its
 /// helper leaves `vi.waitFor` unawaited, and a late rejection fails a run
@@ -173,4 +174,35 @@ pub(super) fn cal_diy() {
             // Every run loads the configuration.
         },
     );
+}
+
+/// vite, which vitest starts in the root, runs a PostCSS configuration it
+/// finds there (ADR-121, known limit 2). The root has none, so a fix could
+/// add one: every name is refused, each by its own runner path.
+#[test]
+fn cal_diy_lists_the_postcss_names_the_runner_runs() {
+    let names = postcss_names();
+    assert_eq!(names.len(), 16);
+    for name in names {
+        let detail = fix_at("cal-diy", &name).expect_err(&name);
+        assert!(
+            detail.contains(&format!("beneath the runner path {name:?},")),
+            "{name}: {detail}"
+        );
+    }
+}
+
+/// An ordinary fix is not refused, nor one at a listed name in a package's
+/// folder, where the runner does not look.
+#[test]
+fn cal_diy_passes_an_ordinary_fix_beside_the_listed_names() {
+    for path in [
+        "apps/web/postcss.config.mjs",
+        "packages/embeds/embed-core/postcss.config.mjs",
+        "packages/platform/atoms/postcss.config.js",
+        "packages/features/calendars/lib/timezone-conversion.ts",
+        "postcss.config.md",
+    ] {
+        assert_eq!(fix_at("cal-diy", path), Ok(()), "{path}");
+    }
 }

@@ -296,6 +296,7 @@ The aliases of the configuration (`vitest-mocks/...`, the platform
 packages' sources) are loaded by the code under test. The fixture of
 `boneli-acceptance` lists nothing: its runner is the image's `node` with
 a relative glob, and Node 22 reads no configuration file without a flag.
+ADR-121 (known limit 2) adds 16 paths to Cal.diy's list.
 
 **Documenso** (`replicas/documenso.toml`, ADR-068), read the same way
 (vitest 4.1.12, vite 7.3.7, vite-plugin-babel-macros 1.0.6,
@@ -313,6 +314,7 @@ configuration imports no repository file. Lingui's later search places
 (`.mjs`, the `lingui` key of `package.json`, `.linguirc*`) are never
 read while `lingui.config.ts` exists, and removing it is a change of a
 listed path; `package.json` is a dependency file ADR-013 refuses anyway.
+ADR-121 (known limit 2) adds 29 paths to this list.
 
 **Not listed, and no fixed list can hold it:** babel-plugin-macros runs
 in the runner's process too. For every file that uses a macro it looks

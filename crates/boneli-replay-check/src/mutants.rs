@@ -23,8 +23,8 @@ use boneli_app::contract::cases::{
 };
 use boneli_app::contract::{self, SilentFailure, Violation};
 use boneli_app::{
-    Adoption, Agent, AgentPolicy, BranchName, Broker, BrokerName, BuildLog, BuildStart, BuildStore,
-    Built, CODE_CHECK_TAIL_BYTES, Case, CaseFailure, CaseOutcome, Cases, CasesError,
+    AddedLink, Adoption, Agent, AgentPolicy, BranchName, Broker, BrokerName, BuildLog, BuildStart,
+    BuildStore, Built, CODE_CHECK_TAIL_BYTES, Case, CaseFailure, CaseOutcome, Cases, CasesError,
     CatalogueImage, CheckCommand, CheckoutId, Clock, CodeCheck, CodeCheckOutcome, CodeCheckRun,
     Command as SandboxCommand, CommitInfo, ContainerName, ContainerSpec, ContaminationAgent,
     DataError, DataSnapshot, DatabaseCopy, Egress, EgressError, EgressRecord, EgressSession,
@@ -4145,6 +4145,9 @@ enum GitBug {
     /// `changes_between` reads bytes it cannot decode as no change
     /// (ADR-079, D3).
     ChangesUnreadableIsEmpty,
+    /// `changes_between` reports the first added file as an added symlink
+    /// too, so a gate would compare a link no pod holds (ADR-121, R7).
+    ChangesFileAsLink,
     /// `snapshot` of the base adds a tag ref naming the later commit to the
     /// generated repository metadata, as a fetch that kept the source's
     /// tags would (ADR-100, D1).
@@ -4641,6 +4644,18 @@ impl Git for GitMutant {
                 let tree = unpack_tree(to).unwrap_or_default();
                 let end = tree.keys().next_back();
                 changes.removed.retain(|p| end.is_some_and(|end| p < end));
+                Ok(changes)
+            }
+            (GitBug::ChangesFileAsLink, Ok(mut changes)) => {
+                changes.added_links = changes
+                    .added
+                    .first()
+                    .map(|path| AddedLink {
+                        path: path.clone(),
+                        target: Vec::new(),
+                    })
+                    .into_iter()
+                    .collect();
                 Ok(changes)
             }
             (_, got) => got,
@@ -8656,6 +8671,10 @@ pub fn regression_mutants() -> Vec<Mutant> {
         }),
         mutant("Git", "changes-agree-with-patch", || {
             git_suite(GitBug::ChangesKeepRemovedMetadata)
+        }),
+        // #321: a link reported where a file was added.
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesFileAsLink)
         }),
         // #368: an index that names the later commit, which no hook
         // reports, so only the clause's own comparison of the entries

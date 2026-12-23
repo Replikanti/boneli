@@ -702,7 +702,10 @@ Then, in this order (ADR-114 D2):
 3. **debug**: triage, reproduction, root cause and fix, each in an
    egress session of its own allowing `api.anthropic.com:443` and in job
    pods of its own, under the gates and the budget of `[debug]`, ending
-   in a pull request or in triage questions posted on the ticket.
+   in a pull request or in triage questions posted on the ticket. The fix
+   gate cannot verify every fix: one that changes a symlink of the base or
+   replaces a folder by a file or a symlink ends the run as a failed job
+   (ADR-121), as one that touches a runner path does.
 4. Every job pod is closed, the prepared and the binary's layers are
    released, the git directory is removed and the summary is stored.
 

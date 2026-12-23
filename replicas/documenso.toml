@@ -233,7 +233,24 @@ failure_exit = 1
 #   found from the working directory, the workspace root, in that order:
 #   `.ts` is there, and an added `.js` or `.cjs` would replace it;
 # - `packages/lib/constants/locales.ts`: the one repository file
-#   `lingui.config.ts` imports (it imports only `zod` itself);
+#   `lingui.config.ts` imports (it imports only `zod` itself), and
+#   `locales`, `locales.js`, `locales.mjs`, `locales.cjs` beside it: the
+#   import names no extension, and `@lingui/conf` with jiti 2.6.1 loads
+#   any of the four, once added, instead of `locales.ts` (ADR-121, known
+#   limit 2);
+# - `packages/lib/constants/node_modules`, `packages/node_modules`: the
+#   folders a lookup of `zod` from `locales.ts` tries before the sealed
+#   root one that a fix could add; the second also comes before it for the
+#   packages `vitest.config.ts` imports. A folder here covers every path
+#   beneath it. `packages/lib/node_modules`, between the two, is sealed
+#   and mounted over whatever a fix puts there;
+# - `.config.json` to `.config.mjs`: cosmiconfig 8.3.6, with which
+#   `@lingui/conf` finds the Lingui configuration, first reads options of
+#   its own from these names in the root, and they can name another file
+#   as the Lingui configuration; a script among them runs at once;
+# - `.postcssrc` to `postcss.config.mjs`: vite looks for a PostCSS
+#   configuration in the root at every start, since the configuration sets
+#   no `css.postcss`, and runs it and the plugins it names;
 # - `.env`, `.env.local`, `.env.test`, `.env.test.local`: vite reads
 #   them for vitest's mode `test` from the root, and vitest copies their
 #   `VITE_` variables into `process.env`.
@@ -244,7 +261,7 @@ failure_exit = 1
 # files a test may import as a macro, which run in the runner's process;
 # no fixed list holds them (ADR-065, D2). The runner itself,
 # `node_modules/vitest/vitest.mjs`, comes from the suite commands.
-runner_paths = ["packages/lib/vitest.config.ts", "lingui.config.js", "lingui.config.cjs", "lingui.config.ts", "packages/lib/constants/locales.ts", ".env", ".env.local", ".env.test", ".env.test.local"]
+runner_paths = ["packages/lib/vitest.config.ts", "lingui.config.js", "lingui.config.cjs", "lingui.config.ts", "packages/lib/constants/locales.ts", "packages/lib/constants/locales", "packages/lib/constants/locales.js", "packages/lib/constants/locales.mjs", "packages/lib/constants/locales.cjs", "packages/lib/constants/node_modules", "packages/node_modules", ".config.json", ".config.yaml", ".config.yml", ".config.js", ".config.ts", ".config.cjs", ".config.mjs", ".postcssrc", ".postcssrc.json", ".postcssrc.yaml", ".postcssrc.yml", ".postcssrc.ts", ".postcssrc.cts", ".postcssrc.mts", ".postcssrc.js", ".postcssrc.cjs", ".postcssrc.mjs", "postcss.config.ts", "postcss.config.cts", "postcss.config.mts", "postcss.config.js", "postcss.config.cjs", "postcss.config.mjs", ".env", ".env.local", ".env.test", ".env.test.local"]
 
 # The vitest suite of `packages/lib` (its config's `include` is
 # `**/*.test.ts`), run from the workspace root so that the report's

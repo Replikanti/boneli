@@ -29,6 +29,7 @@ use boneli_git_cli::GitCli;
 use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig};
 
 use super::driver::{Checks, DataChecks, GateCheck, PodCheck, Pods, Runner, end_to_end};
+use super::{fix_at, postcss_names};
 use crate::verifier::{GateIds, diff_of};
 
 /// A test file that loads the skia-canvas binary (excluded by ADR-068 D2,
@@ -698,4 +699,96 @@ pub(super) fn documenso() {
             gates: Some(gates),
         },
     );
+}
+
+/// `lingui.config.ts` runs in the runner's process and imports
+/// `packages/lib/constants/locales` with no extension, and that file
+/// imports `zod`: every name that would be loaded instead is refused
+/// (ADR-121, known limit 2), by the runner path that covers it.
+#[test]
+fn documenso_lists_what_would_replace_the_lingui_imports() {
+    let constants = "packages/lib/constants";
+    for (path, runner) in [
+        ("locales.ts", "locales.ts"),
+        ("locales", "locales"),
+        ("locales.js", "locales.js"),
+        ("locales.mjs", "locales.mjs"),
+        ("locales.cjs", "locales.cjs"),
+        // The folder covers what is beneath it, and its own name.
+        ("node_modules", "node_modules"),
+        ("node_modules/zod.js", "node_modules"),
+        ("node_modules/zod/index.js", "node_modules"),
+        ("node_modules/zod/package.json", "node_modules"),
+    ]
+    .map(|(path, runner)| {
+        (
+            format!("{constants}/{path}"),
+            format!("{constants}/{runner}"),
+        )
+    })
+    .into_iter()
+    .chain(
+        [
+            "packages/node_modules",
+            "packages/node_modules/zod/index.js",
+            "packages/node_modules/vite-plugin-babel-macros/index.js",
+            "packages/node_modules/vitest/config.js",
+        ]
+        .map(|path| (path.to_owned(), "packages/node_modules".to_owned())),
+    ) {
+        let detail = fix_at("documenso", &path).expect_err(&path);
+        assert!(
+            detail.contains(&format!("beneath the runner path {runner:?},")),
+            "{path}: {detail}"
+        );
+    }
+    // Two other ways to send the imports elsewhere, refused by name on
+    // every replica: `exports`, and `paths` or `baseUrl`.
+    for path in [
+        "packages/lib/package.json",
+        "packages/lib/constants/package.json",
+        "tsconfig.json",
+        "packages/lib/tsconfig.json",
+        "packages/lib/constants/tsconfig.json",
+    ] {
+        let detail = fix_at("documenso", path).expect_err(path);
+        assert!(detail.contains("configuration name"), "{path}: {detail}");
+    }
+}
+
+/// The names in the root that cosmiconfig and vite read before or beside
+/// the configurations and run code from (ADR-121, known limit 2) are
+/// refused, each by its own runner path.
+#[test]
+fn documenso_lists_the_root_configuration_names_the_runner_runs() {
+    let cosmiconfig = ["json", "yaml", "yml", "js", "ts", "cjs", "mjs"];
+    let names: Vec<String> = cosmiconfig
+        .iter()
+        .map(|e| format!(".config.{e}"))
+        .chain(postcss_names())
+        .collect();
+    assert_eq!(names.len(), 23);
+    for name in names {
+        let detail = fix_at("documenso", &name).expect_err(&name);
+        assert!(
+            detail.contains(&format!("beneath the runner path {name:?},")),
+            "{name}: {detail}"
+        );
+    }
+}
+
+/// An ordinary fix beside `locales.ts` is not refused, nor one at a name
+/// that only starts like a listed one.
+#[test]
+fn documenso_passes_an_ordinary_fix_beside_the_listed_names() {
+    for path in [
+        "packages/lib/constants/date-formats.ts",
+        "packages/lib/constants/locales-extra.ts",
+        "packages/lib/constants/locales.test.ts",
+        "packages/lib/utils/i18n.ts",
+        "packages/email/preview/postcss.config.cjs",
+        "packages/ui/primitives/button.tsx",
+    ] {
+        assert_eq!(fix_at("documenso", path), Ok(()), "{path}");
+    }
 }
