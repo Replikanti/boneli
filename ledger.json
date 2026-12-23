@@ -4660,7 +4660,7 @@
    "title": "Paid benchmark round test: check calibration before paying, allow a retry in the same directory, run without git",
    "epic": null,
    "order": 184,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "4056111e",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4669,7 +4669,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-23T23:05:44+00:00",
+   "updated_at": "2026-12-23T23:11:03+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4706,14 +4706,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T10:50:01+00:00",
-   "issue": 15,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "0080c58f",
-   "note": "rows done: green 3 of 20; closing qualification narrowly missed (370.7 s vs 365), operator: record it; next PR D"
-  },
   {
    "at": "2026-12-23T10:50:28+00:00",
    "issue": 418,
@@ -5105,6 +5097,14 @@
    "to": "claimed",
    "by": "4056111e",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-23T23:11:03+00:00",
+   "issue": 456,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "4056111e",
+   "note": null
   }
  ],
  "open": [
@@ -5137,7 +5137,7 @@
   456
  ],
  "xopen": [],
- "updated_at": "2026-12-23T23:06:41+00:00",
+ "updated_at": "2026-12-23T23:11:03+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
