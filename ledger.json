@@ -4532,7 +4532,7 @@
    "title": "Contamination probe: path-count gaps left by the #435 review",
    "epic": null,
    "order": 179,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "0fe93f55",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4541,7 +4541,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-23T17:47:29+00:00",
+   "updated_at": "2026-12-23T17:54:12+00:00",
    "priority": "P?",
    "size": "small",
    "deps": [
@@ -4631,14 +4631,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T06:08:43+00:00",
-   "issue": 437,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "b1af0ffb",
-   "note": null
-  },
   {
    "at": "2026-12-23T06:18:59+00:00",
    "issue": 437,
@@ -5030,6 +5022,14 @@
    "to": "claimed",
    "by": "0fe93f55",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-23T17:54:12+00:00",
+   "issue": 442,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "0fe93f55",
+   "note": null
   }
  ],
  "open": [
@@ -5061,7 +5061,7 @@
   449
  ],
  "xopen": [],
- "updated_at": "2026-12-23T17:51:45+00:00",
+ "updated_at": "2026-12-23T17:54:12+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
