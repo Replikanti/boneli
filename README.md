@@ -15,6 +15,10 @@ In development, with no release yet: no version has been tagged. The parts of th
 - **Evidence over claims:** reproduction tests, citations verified against the analyzed commit, and fixes verified in a clean sandbox.
 - **The runner is open source**, so you can read exactly what runs in your network.
 
+## Security
+
+Report a vulnerability privately, not in a public issue. [SECURITY.md](SECURITY.md) says how and what counts.
+
 ## Name
 
 The Boneli Reflex-Arc Test appears in Philip K. Dick's novel *Do Androids Dream of Electric Sheep?* as an alternative to the Voigt-Kampff test for telling androids from humans. Boneli does the same for fixes: it tells a real one from a fake.

@@ -3863,6 +3863,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   judgement whose write was refused kept as `Unwritten`, counts-only
   `ProbeReport::render`); `RunBench` reads the written records
   beside the author's. `docs/cases.md`, "Records the program writes".
+- `SECURITY.md`: private vulnerability reporting and what counts as a vulnerability.
 
 ### Changed
 
