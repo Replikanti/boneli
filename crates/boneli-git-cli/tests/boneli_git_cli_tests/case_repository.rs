@@ -1314,15 +1314,15 @@ fn project(root: &Path) -> (PathBuf, CommitSha) {
 }
 
 fn holds(dir: &Path, commit: &CommitSha) -> Result<bool, NoAnswer> {
-    case_repository::holds_commit(&host_git(), dir, commit)
+    case_repository::holds_one_of(&host_git(), dir, std::slice::from_ref(commit))
 }
 
-/// `holds_commit` finds the commit wherever its object is: in any form of
+/// `holds_one_of` finds the commit wherever its object is: in any form of
 /// clone, on a ref or not, behind a replace ref that cuts the history, and
 /// in an alternate object store. A repository of another history lacks it,
 /// and so does one without a commit.
 #[test]
-fn holds_commit_finds_the_object_without_a_ref() {
+fn holds_one_of_finds_the_object_without_a_ref() {
     let base = Scratch::private("holds");
     let root = base.path("").canonicalize().expect("resolve");
     let (project, first) = project(&root);
@@ -1380,7 +1380,7 @@ fn holds_commit_finds_the_object_without_a_ref() {
 /// A shallow repository and a partial clone give no answer, whatever they
 /// hold; completed, a shallow clone is told as a clone.
 #[test]
-fn holds_commit_never_reads_a_cut_history() {
+fn holds_one_of_never_reads_a_cut_history() {
     let base = Scratch::private("holds-cut");
     let root = base.path("").canonicalize().expect("resolve");
     let (project, first) = project(&root);
@@ -1426,7 +1426,7 @@ fn holds_commit_never_reads_a_cut_history() {
 /// prints something else, an object or an object store git cannot read,
 /// and a directory that is no repository itself.
 #[test]
-fn holds_commit_refuses_what_git_cannot_answer() {
+fn holds_one_of_refuses_what_git_cannot_answer() {
     let base = Scratch::private("holds-fails");
     let root = base.path("").canonicalize().expect("resolve");
     let (project, first) = project(&root);
@@ -1451,7 +1451,8 @@ fn holds_commit_refuses_what_git_cannot_answer() {
     assert_eq!(holds(&other, &first), unreadable);
     fs::remove_file(&alternates).expect("rm");
 
-    let with = |git: &Path| case_repository::holds_commit(git, &other, &first);
+    let with =
+        |git: &Path| case_repository::holds_one_of(git, &other, std::slice::from_ref(&first));
     assert_eq!(with(Path::new("/nonexistent/git")), unreadable);
     // A git that answers the two questions before the lookup, and then
     // `lookup`: only the exact answer in silence and with success counts.
@@ -1499,11 +1500,86 @@ fn holds_commit_refuses_what_git_cannot_answer() {
     }
 }
 
+/// Any one of several commits is enough, wherever it stands in the list,
+/// and "none" needs git's answer for each.
+#[test]
+fn holds_one_of_asks_for_every_commit() {
+    let base = Scratch::private("holds-several");
+    let root = base.path("").canonicalize().expect("resolve");
+    let (project, first) = project(&root);
+    let (second, its) = repository(&root, "second");
+    let (other, _) = repository(&root, "other");
+    let both = [first.clone(), its.clone()];
+    let ask = |dir: &Path, commits: &[CommitSha]| {
+        case_repository::holds_one_of(&host_git(), dir, commits)
+    };
+    assert_eq!(ask(&project, &both), Ok(true));
+    assert_eq!(ask(&second, &both), Ok(true));
+    assert_eq!(ask(&other, &both), Ok(false));
+    assert_eq!(ask(&other, &[]), Err(NoAnswer::Unreadable));
+
+    let stub = root.join("stub-git");
+    let missing = |c: &CommitSha| format!("echo {} missing", c.as_str());
+    let (one, two) = (missing(&first), missing(&its));
+    for (lookup, want) in [
+        (format!("{one}; {two}"), Ok(false)),
+        (one.clone(), Err(NoAnswer::Unreadable)),
+        (format!("{two}; {one}"), Err(NoAnswer::Unreadable)),
+        (format!("{one}; {one}"), Err(NoAnswer::Unreadable)),
+        (format!("{one}; {two}; {two}"), Err(NoAnswer::Unreadable)),
+        (
+            format!("echo {} blob 3; {two}", first.as_str()),
+            Err(NoAnswer::Unreadable),
+        ),
+    ] {
+        write_executable(
+            &stub,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*--is-shallow-repository) echo false ;;\n\
+                 *--get-regexp*) exit 1 ;;\n*) cat >/dev/null; {lookup} ;;\nesac\n"
+            )
+            .as_bytes(),
+        );
+        let ended = case_repository::holds_one_of(&stub, &other, &both);
+        assert_eq!(ended, want, "{lookup}");
+    }
+}
+
+/// A private repository's own configuration may name paths in the user's
+/// home. git needs a home to read such a key at all, so every question
+/// here is answered as without the key.
+#[test]
+fn a_home_path_in_the_configuration_is_no_obstacle() {
+    let base = Scratch::private("home-path");
+    let root = base.path("").canonicalize().expect("resolve");
+    let (project, first) = project(&root);
+    let (other, _) = repository(&root, "other");
+    for key in [
+        "core.hooksPath",
+        "core.excludesFile",
+        "core.attributesFile",
+        "include.path",
+    ] {
+        for dir in [&project, &other] {
+            fixture_git(dir, &["config", key, "~/mine"]);
+        }
+        assert_eq!(holds(&project, &first), Ok(true), "{key}");
+        assert_eq!(holds(&other, &first), Ok(false), "{key}");
+        let git_dir = other.join(".git");
+        assert_eq!(git_dirs(&other), Ok(vec![git_dir.clone()]), "{key}");
+        assert_eq!(case_git_dirs(&other), Some(vec![git_dir; 2]), "{key}");
+        assert_eq!(working_tree_root(&other), Ok(Some(other.clone())), "{key}");
+        for dir in [&project, &other] {
+            fixture_git(dir, &["config", "--unset", key]);
+        }
+    }
+}
+
 /// Set in the child of [`exported_git_variables_steer_nothing`].
 const EXPORTED_CHILD: &str = "BONELI_GIT_CLI_TEST_EXPORTED";
 
 /// Nothing this module asks git follows a `GIT_DIR` or its relatives the
-/// program inherited. They exist only in a child, since `set_var` is
+/// program inherited, nor its `HOME`. They exist only in a child, since `set_var` is
 /// `unsafe`.
 #[test]
 fn exported_git_variables_steer_nothing() {
@@ -1533,6 +1609,10 @@ fn exported_git_variables_steer_nothing() {
         assert_eq!(holds(&project, &first), Ok(true));
         assert_eq!(holds(&other, &first), Ok(false));
         assert!(holds(&plain, &first).is_err());
+        // Nor does an include read the user's home.
+        let include = ["config", "include.path", "~/mine"];
+        fixture_git(&other, &include);
+        assert_eq!(holds(&other, &first), Ok(false));
         println!("steered by nothing");
         return;
     }
@@ -1540,6 +1620,12 @@ fn exported_git_variables_steer_nothing() {
     let root = base.path("").canonicalize().expect("resolve");
     let (decoy, _) = repository(&root, "decoy");
     let git_dir = decoy.join(".git");
+    let home = root.join("home");
+    fs::create_dir(&home).expect("mkdir");
+    // Read, it would make a partial clone of every repository.
+    for file in ["mine", ".gitconfig"] {
+        fs::write(home.join(file), "[remote \"x\"]\n\tpromisor = true\n").expect("a file");
+    }
     let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
         .args([
             "--exact",
@@ -1547,6 +1633,7 @@ fn exported_git_variables_steer_nothing() {
             "--nocapture",
         ])
         .env(EXPORTED_CHILD, &git_dir)
+        .env("HOME", &home)
         .env("GIT_DIR", &git_dir)
         .env("GIT_COMMON_DIR", &git_dir)
         .env("GIT_WORK_TREE", &decoy)

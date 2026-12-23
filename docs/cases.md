@@ -400,21 +400,47 @@ before a pod or a fetch. The rules both directories share are
 **This project's repository** is two things (ADR-119, D3): the checkout
 the program was built from, when it still exists, with all its working
 trees, its git directories and the build's output; and any clone of this
-project, told by the project's root commit among its objects, on a branch
-or not. So no `git add -A` in a clone can stage a case. A case set in a
-private repository of your own is fine, and so is standing in it: the
-working directory is never read. Three kinds of private repository are
-refused all the same:
+project, told by one of the project's root commits among its objects, on a
+branch or not (two are listed: `main`'s and the `ledger` branch's). So no
+`git add -A` in a clone can stage a case. A case set in a private
+repository of your own is fine, and so is standing in it: the working
+directory is never read. Four kinds of private repository are refused all
+the same:
 
-- one that ever fetched this project, since it has that commit. Use another
-  repository;
+- one that ever fetched this project, since it has such a commit. Use
+  another repository;
 - a shallow one, which cannot show what it is a clone of: complete it with
   `git fetch --unshallow`;
 - a partial clone (`git clone --filter=...`), for the same reason: use a
-  full clone.
+  full clone;
+- one git warns about or cannot read ("lies in a repository git cannot
+  read", "whose history git cannot read", or "its history cannot be read"
+  for a case repository). Any word of git on
+  standard error counts, a warning for a deprecated configuration key
+  included. The refusal does not repeat git's text, since it may hold a
+  path. To see it, ask git what the command asks:
 
-A copy of this project's files without its history is not recognised; keep
+  ```
+  plain() {
+    env -i PATH="$PATH" HOME=/dev/null/home LC_ALL=C GIT_CONFIG_NOSYSTEM=1 \
+      GIT_CONFIG_GLOBAL=/dev/null git -C <repository> "$@"
+  }
+  plain rev-parse --is-shallow-repository
+  echo ef1af3178e71d6be9ad78b7a17741188f19507cf | plain cat-file --batch-check
+  ```
+
+  The first must print `false` and the second end in `missing`, both with
+  nothing else. Remove what git names (the deprecated key, say) or repair
+  the repository (`git fsck`), then start the command again.
+
+A copy of this project's files without its history is not recognised, nor
+is a clone of a single branch with a root commit that is not listed; keep
 private cases out of those yourself.
+
+When the checkout the program was built from is still there but the user
+cannot read it, or another user owns it, every `case build` ends with 2:
+run it as the user who built the program, or use a program whose build
+checkout is not on the host.
 
 The case set's root must exist, be owned by the user and have no group
 or other permission bit, and sit on a file system with hard links, which
@@ -429,7 +455,7 @@ case's `[base] repository` must be `file:///<absolute path>`, else
 the case is refused before any fetch, so no case touches a forge. There
 must be a git repository there, bare or with a working tree, owned by
 the user and resolved outside the case set, the out directory and the
-program's work directory. It may not have this project's root commit ("a
+program's work directory. It may not have a root commit of this project ("a
 clone of this project"), and it must be able to show that: a shallow
 repository ("a shallow repository: complete its history with git fetch
 --unshallow") and a partial clone ("a partial clone: use a full clone")

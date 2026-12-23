@@ -13,11 +13,11 @@
 //!   binary's build path does not exist on an operator's host, and then
 //!   this part says nothing;
 //! - **any clone of this project**: a repository that has the object of
-//!   the project's root commit ([`ROOT_COMMIT`]), on a ref or not. It is
-//!   asked of each case repository and of the working tree, if there is
-//!   one, that a directory lies in, so no `git add -A` in any clone stages
-//!   a case. A shallow repository or a partial clone may lack the object
-//!   and be a clone all the same, so it is refused.
+//!   one of the project's root commits ([`ROOT_COMMITS`]), on a ref or
+//!   not. It is asked of each case repository and of the working tree, if
+//!   there is one, that a directory lies in, so no `git add -A` in any
+//!   clone stages a case. A shallow repository or a partial clone may
+//!   lack the object and be a clone all the same, so it is refused.
 //!
 //! The process's working directory is never read: an operator may well
 //! stand in the private repository that holds the case set, which stays
@@ -33,16 +33,22 @@ use std::path::{Path, PathBuf};
 use boneli_app::RepoUrl;
 use boneli_domain::CommitSha;
 use boneli_git_cli::case_repository::{
-    NoAnswer, Outside, RepoRule, holds_commit, repository_rule, working_tree_root, working_trees,
+    NoAnswer, Outside, RepoRule, holds_one_of, repository_rule, working_tree_root, working_trees,
 };
 use boneli_private_dir::existing::{Existing, ExistingError, open_existing};
 use boneli_private_dir::lock::FileLock;
 
-/// This project's one root commit, whose object every full clone has.
-/// Checked by hand (ADR-119, D3): the output of
-/// `git rev-list --max-parents=0 main`, since the checkout CI tests in has
-/// one commit only.
-pub const ROOT_COMMIT: &str = "ef1af3178e71d6be9ad78b7a17741188f19507cf";
+/// This project's root commits: the first of `main` and every branch from
+/// it, the second of the branch `ledger`, a history of its own. A clone of
+/// one branch has the object of that branch's root only. Checked by hand
+/// (ADR-119, D3): the output of
+/// `git rev-list --max-parents=0 --remotes=origin` with every branch
+/// fetched, since the checkout CI tests in has one commit only. A branch
+/// with a new root needs that root here.
+pub const ROOT_COMMITS: [&str; 2] = [
+    "ef1af3178e71d6be9ad78b7a17741188f19507cf",
+    "76ff5dd4d9e328918794193a1906ae32b03dbb01",
+];
 
 /// The flag of the case set.
 pub const CASES: &str = "--cases";
@@ -56,13 +62,13 @@ pub enum CaseRepoRule {
     Rule(RepoRule),
     /// Inside the out directory.
     InsideOut,
-    /// It has this project's root commit.
+    /// It has one of this project's root commits.
     Clone,
     /// It is shallow, so what it lacks says nothing.
     Shallow,
     /// It is a partial clone, so what it lacks says nothing.
     Partial,
-    /// git cannot tell whether it has the root commit.
+    /// git cannot tell whether it has one of the root commits.
     HistoryUnreadable,
 }
 
@@ -115,7 +121,7 @@ struct BuiltFrom {
 #[derive(Clone, Debug)]
 pub struct Project {
     git: PathBuf,
-    root_commit: CommitSha,
+    root_commits: Vec<CommitSha>,
     /// The running program.
     program: PathBuf,
     built: Option<BuiltFrom>,
@@ -136,20 +142,23 @@ impl Project {
     /// The project of the running program, asked with `git`, the git
     /// program's absolute path.
     pub fn of_this_program(git: &Path) -> Result<Project, String> {
-        let root = CommitSha::parse(ROOT_COMMIT).map_err(|e| format!("the root commit: {e:?}"))?;
+        let roots = ROOT_COMMITS
+            .iter()
+            .map(|root| CommitSha::parse(root).map_err(|e| format!("a root commit: {e:?}")))
+            .collect::<Result<Vec<_>, _>>()?;
         let program = std::env::current_exe()
             .map_err(|e| format!("the running program's path: {}", e.kind()))?;
-        Project::new(git, Path::new(env!("CARGO_MANIFEST_DIR")), &program, root)
+        Project::new(git, Path::new(env!("CARGO_MANIFEST_DIR")), &program, roots)
     }
 
-    /// The project whose root commit is `root_commit` and whose program
+    /// The project whose root commits are `root_commits` and whose program
     /// `program` was built from the package directory `package`, which may
     /// be gone.
     pub fn new(
         git: &Path,
         package: &Path,
         program: &Path,
-        root_commit: CommitSha,
+        root_commits: Vec<CommitSha>,
     ) -> Result<Project, String> {
         let told = |why: &str| format!("the checkout this program was built from: {why}");
         let built = match fs::metadata(package) {
@@ -165,7 +174,7 @@ impl Project {
         };
         Ok(Project {
             git: git.to_path_buf(),
-            root_commit,
+            root_commits,
             program: program.to_path_buf(),
             built,
         })
@@ -208,7 +217,7 @@ impl Project {
         let tree = working_tree_root(&self.git, dir.path())
             .map_err(|_| refused(String::from("lies in a repository git cannot read")))?;
         if let Some(tree) = tree {
-            let why = match holds_commit(&self.git, &tree, &self.root_commit) {
+            let why = match holds_one_of(&self.git, &tree, &self.root_commits) {
                 Ok(false) => return Ok(dir),
                 Ok(true) => "lies inside a clone of this project",
                 Err(NoAnswer::Shallow) => {
@@ -284,7 +293,7 @@ impl Project {
         };
         Ok(Repositories {
             git: self.git.clone(),
-            root_commit: self.root_commit.clone(),
+            root_commits: self.root_commits.clone(),
             outside,
             out: dirs.out.clone(),
         })
@@ -297,7 +306,7 @@ impl Project {
 #[derive(Clone, Debug)]
 pub struct Repositories {
     git: PathBuf,
-    root_commit: CommitSha,
+    root_commits: Vec<CommitSha>,
     outside: Outside,
     out: PathBuf,
 }
@@ -310,7 +319,7 @@ impl Repositories {
         if path.starts_with(&self.out) {
             return Err(CaseRepoRule::InsideOut);
         }
-        match holds_commit(&self.git, &path, &self.root_commit) {
+        match holds_one_of(&self.git, &path, &self.root_commits) {
             Ok(false) => Ok(path),
             Ok(true) => Err(CaseRepoRule::Clone),
             Err(NoAnswer::Shallow) => Err(CaseRepoRule::Shallow),

@@ -7,7 +7,7 @@
 //!
 //! [`repository_rule`] judges a case's URL against [`Outside`], the
 //! directories a case must lie outside of; [`working_trees`] gives the
-//! checkouts among them. [`working_tree_root`] and [`holds_commit`] are
+//! checkouts among them. [`working_tree_root`] and [`holds_one_of`] are
 //! what a caller needs to know another clone of a project (ADR-119, D3).
 //! Every function that asks git takes the program's
 //! absolute path, as [`crate::GitCliConfig::git`] is given; none searches
@@ -331,14 +331,21 @@ fn case_git(git: &Path, dir: &Path) -> Command {
     git
 }
 
+/// A home directory that cannot exist, since `/dev/null` is no directory.
+const NO_HOME: &str = "/dev/null/home";
+
 /// git at `dir` in a plain environment: no inherited `GIT_*`, no user or
-/// system configuration, messages in English.
+/// system configuration, messages in English. The home is one that cannot
+/// exist: without any, git dies on a `~/` path in the repository's own
+/// configuration, and with the user's it would read what such a path
+/// names.
 fn plain_git(git: &Path, dir: &Path) -> Command {
     let mut git = Command::new(git);
     git.arg("-C")
         .arg(dir)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", NO_HOME)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("LC_ALL", "C")
@@ -348,8 +355,8 @@ fn plain_git(git: &Path, dir: &Path) -> Command {
     git
 }
 
-/// Why a repository cannot be asked whether it holds a commit
-/// ([`holds_commit`]).
+/// Why a repository cannot be asked which commits it holds
+/// ([`holds_one_of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoAnswer {
     /// It is shallow: its history was cut, so an object it lacks may lie
@@ -363,15 +370,16 @@ pub enum NoAnswer {
     Unreadable,
 }
 
-/// Whether the repository at `dir` has the object of `commit`, reachable
-/// from a ref or not: a fetch that made no ref, a history cut by a replace
-/// ref and an alternate object store count. Asked of `dir` alone in the
-/// plain environment of [`case_git_dirs`]. A shallow repository and a
-/// partial clone are [`NoAnswer`] whatever they hold, and are told before
-/// the object is looked up, so the lookup never asks a remote for it.
-/// "Not there" is one answer only, `<commit> missing` from
-/// `cat-file --batch-check` with no word on standard error.
-pub fn holds_commit(git: &Path, dir: &Path, commit: &CommitSha) -> Result<bool, NoAnswer> {
+/// Whether the repository at `dir` has the object of one of `commits`,
+/// reachable from a ref or not: a fetch that made no ref, a history cut by
+/// a replace ref and an alternate object store count. Asked of `dir` alone
+/// in the plain environment of [`case_git_dirs`]. A shallow repository and
+/// a partial clone are [`NoAnswer`] whatever they hold, and are told before
+/// the objects are looked up, so the lookup never asks a remote for them.
+/// "None there" is one answer only, `<commit> missing` for each of them
+/// from `cat-file --batch-check` with no word on standard error. No
+/// commits to ask for is no answer.
+pub fn holds_one_of(git: &Path, dir: &Path, commits: &[CommitSha]) -> Result<bool, NoAnswer> {
     let shallow = case_git(git, dir)
         .args(["rev-parse", "--is-shallow-repository"])
         .output()
@@ -405,22 +413,33 @@ pub fn holds_commit(git: &Path, dir: &Path, commit: &CommitSha) -> Result<bool, 
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| NoAnswer::Unreadable)?;
-    // One line, which fits the pipe; closed when this statement ends.
+    // A line per commit, which fit the pipe; closed when this statement
+    // ends.
+    let lines: String = commits
+        .iter()
+        .map(|c| format!("{}\n", c.as_str()))
+        .collect();
     let asked = lookup
         .stdin
         .take()
-        .is_some_and(|mut input| writeln!(input, "{}", commit.as_str()).is_ok());
+        .is_some_and(|mut input| input.write_all(lines.as_bytes()).is_ok());
     let out = lookup
         .wait_with_output()
         .map_err(|_| NoAnswer::Unreadable)?;
-    let answer = out
-        .stdout
-        .strip_prefix(commit.as_str().as_bytes())
-        .ok_or(NoAnswer::Unreadable)?;
-    if answer.starts_with(b" commit ") {
-        return Ok(true);
+    let mut answers = out.stdout.split_inclusive(|b| *b == b'\n');
+    let mut missing = 0;
+    for commit in commits {
+        let answer = answers
+            .next()
+            .and_then(|line| line.strip_prefix(commit.as_str().as_bytes()))
+            .unwrap_or_default();
+        if answer.starts_with(b" commit ") {
+            return Ok(true);
+        }
+        missing += usize::from(answer == b" missing\n");
     }
-    if answer == b" missing\n" && asked && out.status.success() && out.stderr.is_empty() {
+    let none = missing == commits.len() && missing > 0 && answers.next().is_none();
+    if none && asked && out.status.success() && out.stderr.is_empty() {
         Ok(false)
     } else {
         Err(NoAnswer::Unreadable)

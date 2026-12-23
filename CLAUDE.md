@@ -1304,7 +1304,7 @@ the private report in `--out` maps each case's number to its id. The code
 is `boneli-cli`'s `case_build` (the loop, and `case_build::wire`), `rigs`
 (the one `CaseRigs` on real adapters), `case_dirs` (which directories and
 repositories a case may live in: none in this repository, told by the
-checkout the program was built from and by the root commit),
+checkout the program was built from and by the root commits),
 `bench_lines` and `private_report`; the rules it takes from library crates
 are `boneli_git_cli::case_repository` and `boneli_private_dir::existing`.
 All of it runs on in-memory adapters in every `cargo test`, with a fault

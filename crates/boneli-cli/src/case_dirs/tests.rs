@@ -72,6 +72,8 @@ struct World {
     /// `target/debug/boneli` the program.
     checkout: PathBuf,
     root: CommitSha,
+    /// The root of the checkout's second branch, a history of its own.
+    second: CommitSha,
     cases: PathBuf,
     out: PathBuf,
     work: PathBuf,
@@ -85,11 +87,15 @@ impl World {
         let checkout = repository(&at, "project", "the root");
         let root = git(&checkout, &["rev-list", "--max-parents=0", "HEAD"]);
         git(&checkout, &["commit", "-q", "--allow-empty", "-m", "later"]);
+        let tree = git(&checkout, &["rev-parse", "HEAD^{tree}"]);
+        let second = git(&checkout, &["commit-tree", "-m", "a ledger", tree.trim()]);
+        git(&checkout, &["branch", "second", second.trim()]);
         dir(&checkout, "crates/cli", 0o700);
         dir(&checkout, "target/debug", 0o700);
         fs::write(checkout.join("target/debug/boneli"), b"").expect("a program");
         World {
             root: CommitSha::parse(root.trim()).expect("a sha"),
+            second: CommitSha::parse(second.trim()).expect("a sha"),
             checkout,
             cases: dir(&at, "kase", 0o700),
             out: dir(&at, "aus", 0o700),
@@ -101,6 +107,11 @@ impl World {
 
     fn at(&self) -> &Path {
         self.base.path()
+    }
+
+    /// The project's root commits, in the order of [`ROOT_COMMITS`].
+    fn roots(&self) -> Vec<CommitSha> {
+        vec![self.root.clone(), self.second.clone()]
     }
 
     /// The project as the program built from the checkout sees it.
@@ -120,7 +131,7 @@ impl World {
             Path::new(GIT_BINARY),
             package,
             &self.checkout.join("target/debug/boneli"),
-            self.root.clone(),
+            self.roots(),
         )
         .expect("the project is told")
     }
@@ -270,7 +281,7 @@ fn a_build_directory_of_its_own_is_refused() {
         Path::new(GIT_BINARY),
         &w.checkout.join("crates/cli"),
         &target.join("boneli"),
-        w.root.clone(),
+        w.roots(),
     )
     .expect("the project");
     let within = dir(&target, "deps-of", 0o700);
@@ -385,9 +396,21 @@ fn clones_are_refused(w: &World, project: &Project) {
     git(w.at(), &["clone", "-q", "--no-hardlinks", from, "cut"]);
     let cut = w.at().join("cut");
     git(&cut, &["replace", "--graft", "HEAD"]);
+    // One branch with a root of its own: nothing of the other history.
+    // Through a URL, since a clone of a path takes every object along.
+    let from = format!("file://{from}");
+    let args = ["clone", "-q", "--single-branch", "--branch", "second"];
+    git(
+        w.at(),
+        &[&args[..], &[from.as_str(), "ledger-only"]].concat(),
+    );
+    let single = w.at().join("ledger-only");
+    let objects = ["cat-file", "--batch-all-objects", "--batch-check"];
+    let objects = git(&single, &objects);
+    assert!(objects.contains(w.second.as_str()) && !objects.contains(w.root.as_str()));
     let dirs = w.open(project, &w.cases, &w.out).expect("the dirs");
     let rule = project.repositories(&dirs, &w.work).expect("the rule");
-    for clone in [&fork, &bare, &side, &fetched, &cut] {
+    for clone in [&fork, &bare, &side, &fetched, &cut, &single] {
         assert_eq!(
             rule.check(&url(clone)),
             Err(CaseRepoRule::Clone),
@@ -395,7 +418,7 @@ fn clones_are_refused(w: &World, project: &Project) {
             clone.display()
         );
     }
-    for clone in [&fetched, &cut] {
+    for clone in [&fetched, &cut, &single] {
         assert_eq!(
             w.refused(project, &dir(clone, "of-mine", 0o700)),
             "lies inside a clone of this project"
@@ -600,7 +623,7 @@ fn an_unreadable_build_checkout_is_an_error() {
         Path::new(GIT_BINARY),
         &w.checkout.join("crates/cli"),
         &w.checkout.join("target/debug/boneli"),
-        w.root.clone(),
+        w.roots(),
     );
     let why = project.expect_err("refused");
     assert!(
@@ -627,7 +650,7 @@ fn what_git_cannot_answer_is_refused() {
         Path::new("/nonexistent/git"),
         &w.at().join("gone"),
         &w.checkout.join("target/debug/boneli"),
-        w.root.clone(),
+        w.roots(),
     )
     .expect("no checkout is asked about");
     let e = w.open(&no_git, &w.cases, &w.out).expect_err("refused");
@@ -637,16 +660,25 @@ fn what_git_cannot_answer_is_refused() {
     );
 }
 
-/// The constant is a commit's full name, and a full clone's own root when
-/// the tests run in one (CI's checkout holds one commit only).
+/// The constants are full names of commits. When the tests run in a full
+/// clone they are the roots of its branches (CI's checkout holds one
+/// commit only): `main`'s is there, and no remote branch has another one.
 #[test]
-fn root_commit_is_this_projects() {
-    let root = CommitSha::parse(ROOT_COMMIT).expect("a full sha");
+fn root_commits_are_this_projects() {
+    let roots = ROOT_COMMITS.map(|root| CommitSha::parse(root).expect("a full sha"));
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let git_program = Path::new(GIT_BINARY);
     if let Ok(Some(tree)) = working_tree_root(git_program, here)
         && git(&tree, &["rev-parse", "--is-shallow-repository"]).trim() == "false"
     {
-        assert_eq!(holds_commit(git_program, &tree, &root), Ok(true));
+        let main = std::slice::from_ref(&roots[0]);
+        assert_eq!(holds_one_of(git_program, &tree, main), Ok(true));
+        let found = git(&tree, &["rev-list", "--max-parents=0", "--remotes=origin"]);
+        for root in found.lines() {
+            assert!(
+                ROOT_COMMITS.contains(&root),
+                "a branch of origin has another root: add {root} to ROOT_COMMITS"
+            );
+        }
     }
 }
