@@ -523,7 +523,7 @@ fn acl_problem(file: &fs::File) -> Option<String> {
     use std::os::fd::AsFd;
     acl_verdict(
         boneli_sys::fs::file_system_type(file.as_fd()).map_err(|e| e.to_string()),
-        crate::places::mount_type(file),
+        boneli_sys::places::mount_type(file),
         boneli_sys::fs::acl_names(file.as_fd()).map_err(|e| e.to_string()),
     )
 }

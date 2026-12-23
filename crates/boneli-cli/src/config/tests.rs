@@ -922,7 +922,7 @@ fn trust_base_is_apart() {
 /// as apart.
 #[test]
 fn an_unknown_place_is_refused() {
-    use crate::places::tests::TABLE_OVERRIDE;
+    use boneli_sys::places::TABLE_OVERRIDE;
     let at = |table: &[u8]| {
         TABLE_OVERRIDE.with(|t| *t.borrow_mut() = Some(table.to_vec()));
         let got = problems(LEAST);

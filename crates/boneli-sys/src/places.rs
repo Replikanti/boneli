@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 /// The mount table this process sees, as far as a place needs it.
 #[derive(Debug)]
-pub(crate) struct Mounts {
+pub struct Mounts {
     lines: Vec<Line>,
     /// Why a line has no mount id that can be read: such a line could be
     /// any mount's, so while there is one no place is told.
@@ -54,23 +54,34 @@ struct Mount {
 
 /// A directory's file system and its path in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Place {
+pub struct Place {
     device: Vec<u8>,
     path: PathBuf,
 }
 
 impl Place {
     /// Whether `inner` is this directory or lies in it.
-    pub(crate) fn holds(&self, inner: &Place) -> bool {
+    pub fn holds(&self, inner: &Place) -> bool {
         self.device == inner.device && inner.path.starts_with(&self.path)
     }
 }
 
+#[cfg(any(test, feature = "test-seam"))]
+thread_local! {
+    /// A mount table [`Mounts::read`] gives on this thread instead of this
+    /// process's, for the cases no real one shows. Built for this crate's
+    /// tests and, through the `test-seam` feature, which only
+    /// `[dev-dependencies]` enable, for the tests of its callers (ADR-095,
+    /// D5).
+    pub static TABLE_OVERRIDE: std::cell::RefCell<Option<Vec<u8>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl Mounts {
     /// This process's mount table.
-    pub(crate) fn read() -> Result<Mounts, String> {
-        #[cfg(test)]
-        if let Some(text) = tests::TABLE_OVERRIDE.with(|t| t.borrow().clone()) {
+    pub fn read() -> Result<Mounts, String> {
+        #[cfg(any(test, feature = "test-seam"))]
+        if let Some(text) = TABLE_OVERRIDE.with(|t| t.borrow().clone()) {
             return Mounts::parse(&text);
         }
         let file = "/proc/self/mountinfo";
@@ -82,7 +93,7 @@ impl Mounts {
     /// does not understand fails only the places on its own mount: an nsfs
     /// bind (`ip netns add`, a container runtime) has `net:[N]` as its
     /// root, and says nothing about a directory on another mount.
-    pub(crate) fn parse(text: &[u8]) -> Result<Mounts, String> {
+    pub fn parse(text: &[u8]) -> Result<Mounts, String> {
         let mut lines = Vec::new();
         let mut no_id = None;
         for (n, line) in text.split(|&b| b == b'\n').enumerate() {
@@ -125,9 +136,9 @@ impl Mounts {
     }
 
     /// The place of `existing`, a resolved directory that exists on the
-    /// mount `id` (`boneli_sys::fs::mount_id`), with `missing`, the names
+    /// mount `id` (`crate::fs::mount_id`), with `missing`, the names
     /// still to be made below it, appended.
-    pub(crate) fn place(&self, existing: &Path, id: u64, missing: &Path) -> Result<Place, String> {
+    fn place(&self, existing: &Path, id: u64, missing: &Path) -> Result<Place, String> {
         let mount = self
             .mount(id)
             .map_err(|why| format!("{}: {why}", existing.display()))?;
@@ -151,13 +162,13 @@ impl Mounts {
 
     /// The place of `dir`, resolved where it exists: its deepest existing
     /// ancestor (itself, if it is there) is asked for its mount.
-    pub(crate) fn locate(&self, dir: &Path) -> Result<Place, String> {
+    pub fn locate(&self, dir: &Path) -> Result<Place, String> {
         let existing = dir
             .ancestors()
             .find(|a| fs::symlink_metadata(a).is_ok())
             .unwrap_or(Path::new("/"));
         let missing = dir.strip_prefix(existing).unwrap_or(Path::new(""));
-        let id = boneli_sys::fs::mount_id(existing)
+        let id = crate::fs::mount_id(existing)
             .map_err(|e| format!("{}: its mount: {e}", existing.display()))?;
         self.place(existing, id, missing)
     }
@@ -168,7 +179,7 @@ impl Mounts {
 /// and not by a path. A stacking file system can pass its lower one's
 /// `statfs` through (shiftfs under LXD did, ADR-110 D8), so the number
 /// `fstatfs` gives is not enough to know one.
-pub(crate) fn mount_type(file: &fs::File) -> Result<Vec<u8>, String> {
+pub fn mount_type(file: &fs::File) -> Result<Vec<u8>, String> {
     let info = format!("/proc/self/fdinfo/{}", file.as_raw_fd());
     let text = fs::read_to_string(&info).map_err(|e| format!("{info}: {e}"))?;
     let id = text
@@ -242,15 +253,8 @@ fn unescape(field: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-
-    thread_local! {
-        /// A mount table [`Mounts::read`] gives on this thread instead of
-        /// this process's, for the cases no real one shows.
-        pub(crate) static TABLE_OVERRIDE: std::cell::RefCell<Option<Vec<u8>>> =
-            const { std::cell::RefCell::new(None) };
-    }
 
     const TABLE: &[u8] = b"\
 24 1 0:21 / / rw,relatime shared:1 - btrfs /dev/vda rw,subvol=/root
