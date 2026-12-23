@@ -4410,16 +4410,16 @@
    "title": "changelog: one entry file per PR, assembled at release, so open PRs stop conflicting in CHANGELOG.md",
    "epic": null,
    "order": 174,
-   "state": "pr-review",
-   "owner": "7270a989",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 443,
    "note": "PR #443 open",
-   "updated_at": "2026-12-23T08:08:43+00:00",
+   "updated_at": "2026-12-23T09:25:39+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -4553,14 +4553,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T16:49:31+00:00",
-   "issue": 321,
-   "from": "claimed",
-   "to": "claimed",
-   "by": "dispatch",
-   "note": "parked: one large task too many for its holder's profile; opens again when there is a place"
-  },
   {
    "at": "2026-12-22T16:49:35+00:00",
    "issue": 292,
@@ -4952,6 +4944,14 @@
    "to": "implementing",
    "by": "43009c1c",
    "note": "PR 1, 2 of 3 merged (#431, #432); PR 3 bench in work, then one approved live round"
+  },
+  {
+   "at": "2026-12-23T09:25:39+00:00",
+   "issue": 439,
+   "from": "pr-review",
+   "to": "done",
+   "by": "7270a989",
+   "note": null
   }
  ],
  "open": [
@@ -4981,12 +4981,11 @@
   427,
   436,
   438,
-  439,
   441,
   442
  ],
  "xopen": [],
- "updated_at": "2026-12-23T09:08:57+00:00",
+ "updated_at": "2026-12-23T09:25:43+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
