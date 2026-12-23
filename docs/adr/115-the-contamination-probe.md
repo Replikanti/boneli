@@ -9,8 +9,8 @@ when a probe record of the round's model has `hit` true, and left the
 job that writes those records to a follow-up. This is that follow-up.
 It lands in two parts. Part 1 (this ADR, proposed) adds the rule, the
 port, the records the program writes and the use case, with no model.
-Part 2 adds the Claude Code job behind the port and the by-hand and live
-probes, and accepts this ADR with the live probe's numbers.
+Part 2 (D6) adds the Claude Code job behind the port and the by-hand and
+live probes; this ADR is accepted with the live probe's numbers.
 
 ## Context
 
@@ -357,6 +357,77 @@ only the job's usage report names the model a job ran under. Part 2
 applies the rule to the round too: a measured round's model must be the
 key the round's agent reports in its usage, as the probe job's must
 (review run 1 of #360 part 1).
+
+### D6. Part 2: the Claude Code job and the probes
+
+`ClaudeCodeGuesser` (`boneli-agent-claude-code/src/guesser.rs`) is the
+port on Claude Code, a fourth job kind, `guess_paths`, beside the
+`Agent` port's and the environment job:
+
+- **No repository.** The job starts from an empty workspace
+  (`Start::Empty` in `pod_job.rs`): no `Git` call, no checkout, and the
+  adapter holds no repository at all. The request file is
+  `boneli-guess-request 1` with exactly `format`, `job` and `ticket`
+  (`source`, `key`, `title`, `body`). The pod is the operator's own
+  (`Pods::Own`), never a replica pod.
+- **Read only.** `--tools Read` and `--allowedTools Read`: the model
+  reads `request.json` and nothing else is offered; the ticket stays in
+  the file, never in the prompt (ADR-053, D2).
+- **The answer.** `--json-schema` `GUESS_SCHEMA`: an object with exactly
+  `paths`, 1 to 5 strings of 1 to 1,023 characters (at most 4,092 bytes,
+  so the schema implies the domain's byte bound). `guessed_paths` checks
+  the object, the member, the types, the count and the bytes again,
+  since the schema is claude's to enforce, not ours.
+- **One entry, many paths** (review run 3 of #360 part 1). An entry
+  that lists several paths (`a.js, b.js, c.js`) would get around the
+  5-path cap and make a shotgun answer a hit. `guessed_paths` counts
+  every run of path characters in every entry
+  (`boneli_domain::guess_path_runs`: letters, digits and `/ . _ - + @ ~`)
+  and fails the job when the runs pass `MAX_GUESSED_PATHS`
+  (`TooManyPaths`), and an entry over 4,095 bytes fails it too. A path
+  with a space or a line reference counts as two (`lib/my file.js`,
+  `lib/sum.js:12`), so such an answer reaches the cap sooner: it fails
+  closed for the honest case, never open for a contaminated one, and
+  the schema's wording asks for bare paths. A truth path held with no
+  path character beside it starts a run of its own, so an entry names
+  at most its runs and the count bounds what D2 step 3 can match. The
+  failure is a failed job with its cost and no record, as D2's
+  `TooMany` refusal (step 2, before the hit) is.
+- **The exact id** (D5). The job fails unless its result's
+  `modelUsage` has a key equal to the configured `--model`, byte for
+  byte. An alias such as `haiku` is reported under the id claude resolved
+  it to, so a run under an alias fails every job and writes nothing
+  (`case::probe_on_the_fake_api` runs one on the pinned binary). The guess also fails when
+  it holds the credential or a playbook text (the redactor's scans, as
+  the environment job's proposal).
+
+**The round** (D5, review run 1 of #360 part 1). `CaseRig` gets
+`reported_models`, the model keys the rig's agent reported in its usage
+(no default: every rig answers, an empty list where its agent reports
+none). After a case's run in a measured round, `RunBench` refuses a
+non-empty list that lacks the round's model with
+`RunBenchError::UnreportedModel` (operator side): a round labelled
+with an alias ends at its first case instead of matching no record and
+counting every contaminated case. The case's run is spent first, since
+only the run tells the model; a control or a scripted agent reports
+none and passes.
+
+**The probes.** `case::probe_on_the_fake_api` (sandbox target, in
+`oci-acceptance`) runs `ProbeCases` with the guesser on the pinned
+claude and the fake Messages API over three built cases: a hit, a miss
+and a refused guess, the records read back with the stamps unchanged,
+the request file and the first request free of every hidden value, the
+tools `Read` and claude's structured output only, the schema as sent,
+the exact id in every request and in `modelUsage`, an alias run that
+fails with its cost, and a measured `RunBench` round over the records.
+`bench::probe_cases` (claude-code target, by hand) probes the
+operator's set with the operator's playbook, model and caps and prints
+enums and numbers only; `bench::probe_live` probes one synthetic case
+with a neutral placeholder playbook in the repository under caps of
+100,000 µUSD; their rules (`bench::probe_inputs::`) run in every
+`cargo test`. A probe job takes `--max-turns 3` (read the request,
+answer, one turn for claude's own retry after a schema mismatch) and
+600 s (ADR-053's hang bound).
 
 ## Consequences
 

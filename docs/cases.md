@@ -621,6 +621,125 @@ gates of up to 2,425.5 s each (ADR-100, D6), about 82 minutes beyond the
 prepare. No step has a deadline of its own: every pod command is bounded
 by its configuration's limits.
 
+## Probing a case set by hand
+
+The contamination probe (ADR-115) asks a model which files a case's fix
+changes, from the ticket alone, and writes what it guessed as the case's
+record of that model (`probes/`, above). `boneli-acceptance`'s
+`bench::probe_cases` runs it over the operator's set: `ProbeCases` with
+`ClaudeCodeGuesser` (ADR-115, D6) on the pinned claude in `node:22`
+pods, through the static shim and the real `boneli-egress` with
+`api.anthropic.com:443` as its only allowed host, on the real API with
+the operator's subscription token. It is an ignored test that no
+workflow runs and it costs money; its rules (`bench::probe_inputs::`)
+run in every `cargo test`.
+
+Only built, current cases are probed; a case that holds a record of the
+model is skipped, and so is every case once the set cap leaves no room
+for another job (ADR-115, D4). A probe job sees the ticket under the key
+`CASE-1` in `/tmp/boneli/request.json` and nothing else: an empty
+workspace, the `Read` tool only, no repository, commit or hidden value.
+It takes `--max-turns 3` and at most 600 s. It fails, and writes no
+record, when its answer is no list of at most 5 paths (counted by their
+runs of path characters, so `a.js, b.js` in one entry counts two), when
+it holds the token or a playbook text, and when claude's usage report
+does not name the exact model the run names: an alias such as `haiku`
+fails every job.
+
+### Probe inputs
+
+| Variable | What | Rules |
+|----------|------|-------|
+| `BONELI_BENCH_PROBE_MODEL` | the model the records name | the exact model id, never an alias (ADR-115, D5): 1 to 128 bytes of printable ASCII without a blank, not starting with `-` |
+| `BONELI_BENCH_PROBE_JOB_MICRO_USD` | the most one job may cost | decimal digits only, from 1; claude's `--max-budget-usd` |
+| `BONELI_BENCH_PROBE_SET_MICRO_USD` | the most the run may charge | decimal digits only, at least the job cap; a job starts only while the charges so far plus the job cap stay within it |
+| `BONELI_BENCH_PROBE_PLAYBOOK_DIR` | the probe job's playbook | absolute; `system.md` and `task.md`, each a regular file of mode 0600 or 0400 owned by the user, at most 131,071 bytes, UTF-8, under `check_playbook` for `guess_paths`. No playbook text is part of this repository |
+| `BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE` | the subscription token | the file rules of `docs/agent-claude-code.md` |
+| `BONELI_BENCH_CASES`, `BONELI_BENCH_WORK`, `BONELI_BENCH_CASE` | the case set, the work directory, one case | as for the build above, the work directory's lock included |
+| `BONELI_CLAUDE_CODE_BINARY`, `BONELI_EGRESS_BINARY`, `BONELI_SHIM_BINARY` | the pinned claude, the egress proxy, the static shim | as for the pod tests (`CLAUDE.md`): a relative path is taken from the workspace root |
+
+The model and the caps are checked first, then the form of the playbook
+directory and the token file, then the case set, the work directory and
+the case id, before any file is read. A refusal names the variable and
+the rule, never the value. The record's date is the run's UTC day at its
+start.
+
+### What the probe prints and writes
+
+One line per case, from enums and numbers only:
+`probe case <k> of <n>: <outcome> <seconds> s <charge> micro-USD`, the
+outcome one of `hit`, `miss`, `unwritten-hit (<why>)`,
+`unwritten-miss (<why>)`, `failed-job`, `refused (...)` and
+`skipped (not-built | stale | already-probed | over-budget)`; then
+`ProbeReport::render`'s counts and total charge, and the egress records
+by host. The run fails when the proxy allowed a connection to any other
+host or refused one.
+
+The private report `probe-<n>.txt` (mode 0600, `n` one above the highest
+there) in the work directory maps each `k` to its case id, its outcome,
+its charge, every path the model gave (quoted) and its transcript's
+reference; each stored transcript goes beside it as
+`probe-<n>.case-<k>.transcript` (mode 0600). They name the cases and what
+the model guessed, so they are never published.
+
+### The probe's command
+
+Run from the workspace root, after the two `cargo build` lines of the
+build's command above:
+
+```sh
+systemd-run --user --scope -q -p Delegate=yes --unit=boneli-case-probe \
+  env BONELI_SYS_TEST_CGROUP=self \
+  BONELI_BENCH_CASES=<case set, absolute> \
+  BONELI_BENCH_WORK=<work directory, absolute> \
+  BONELI_BENCH_PROBE_MODEL=<exact model id> \
+  BONELI_BENCH_PROBE_JOB_MICRO_USD=<per-job cap> \
+  BONELI_BENCH_PROBE_SET_MICRO_USD=<per-set cap> \
+  BONELI_BENCH_PROBE_PLAYBOOK_DIR=<playbook directory, absolute> \
+  BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE=<token file, absolute> \
+  BONELI_CLAUDE_CODE_BINARY=<the pinned claude> \
+  BONELI_SHIM_BINARY="$PWD/target/x86_64-unknown-linux-musl/release/boneli-shim" \
+  BONELI_EGRESS_BINARY="$PWD/target/release/boneli-egress" \
+  cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
+  -- --ignored --nocapture --exact bench::probe_cases
+```
+
+A killed run's pods end with `systemctl --user stop
+boneli-case-probe.scope`. A set's total is at most the set cap plus one
+job's overshoot past its cap (ADR-115, known limit 4).
+
+### The live probe
+
+`bench::probe_live` is the probe on one synthetic case it writes into a
+scratch root at run time (an injected set B case whose truth is
+`lib/sum.js`), with a neutral placeholder playbook from this repository,
+the model `BONELI_LIVE_PROBE_MODEL` (an exact id) and caps of 100,000
+micro-USD per job and per set. It needs the token file and the three
+binaries above and prints one block of measurements between two marker
+lines: the case line, the counts, the record's model, date, path count
+and hit, each job's status, turns, charge and `modelUsage` keys, and the
+egress records. It fails unless the record reads back in `Case::probes`
+with the stamp unchanged, the job's cost is known, and every egress
+record is the API host, allowed, with none refused. ADR-115 is accepted
+on its numbers.
+
+```sh
+systemd-run --user --scope -q -p Delegate=yes \
+  env BONELI_SYS_TEST_CGROUP=self \
+  BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE=<token file, absolute> \
+  BONELI_LIVE_PROBE_MODEL=<exact model id> \
+  BONELI_CLAUDE_CODE_BINARY=<the pinned claude> \
+  BONELI_SHIM_BINARY="$PWD/target/x86_64-unknown-linux-musl/release/boneli-shim" \
+  BONELI_EGRESS_BINARY="$PWD/target/release/boneli-egress" \
+  cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
+  -- --ignored --nocapture --exact bench::probe_live
+```
+
+On the fake Messages API, with no model and no credential, the same job
+runs in the sandbox target's `case::probe_on_the_fake_api` in
+`oci-acceptance`: three cases (a hit, a miss and a refused guess), an
+alias run that fails, and a measured round over the records.
+
 ## Example
 
 A made-up project, `acme/ledger`, whose `sum` skips the last element of a

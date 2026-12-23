@@ -377,7 +377,10 @@ fn egress_allows_the_api_host_only() {
     assert!(egress_problems(&[], &[]).is_empty());
     let other = String::from("registry.npmjs.org:443");
     assert_eq!(egress_problems(&[api.clone(), other.clone()], &[]).len(), 1);
-    assert_eq!(egress_problems(&[api.clone()], &[other.clone()]).len(), 1);
+    assert_eq!(
+        egress_problems(std::slice::from_ref(&api), std::slice::from_ref(&other)).len(),
+        1
+    );
     assert_eq!(
         egress_lines(&[api.clone(), api.clone()], &[other]),
         [

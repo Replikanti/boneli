@@ -5,7 +5,8 @@
 one fresh pod and one `claude -p` process per job (ADR-053), the pod
 its own or the replica's (ADR-098, "Jobs in replica pods"), and the
 environment builder's job the same way (`ClaudeCodeBuilder`, ADR-072
-D11; below). This guide
+D11; below), and the contamination probe's job too
+(`ClaudeCodeGuesser`, ADR-115 D6; below). This guide
 covers what the adapter needs, the pinned binary, what a job can and
 cannot write, the environment the adapter owns and what playbooks can
 rely on, the token, and the live test. The design and the reasons for
@@ -217,6 +218,33 @@ templates for) and gives the agent another attempt. An answer the
 adapter refuses, or one that holds the token or a playbook text, fails
 the job, which ends the build. The report names the job's transcript,
 and the build log keeps that reference with the proposal.
+
+## The contamination probe's job
+
+`ClaudeCodeGuesser` implements the `ContaminationAgent` port: one job
+per case of a probe run (ADR-115). It takes the parts of the
+environment builder but the repository (`GuesserConfig`): the probe job
+never sees one. Its pod is always its own (`Pods::Own`) and its
+workspace is empty: no `Git` call, no checkout. The tool is `Read`
+alone.
+
+`/tmp/boneli/request.json` (format `boneli-guess-request 1`) holds
+`job` (`guess_paths`) and `ticket` (`source`, `key`, `title`, `body`),
+the key `CASE-1` whatever the case: no case id, base, commit or hidden
+value.
+
+The answer is the structured output of `GUESS_SCHEMA`: an object with
+exactly `paths`, 1 to 5 strings of 1 to 1,023 characters. The adapter
+checks it again and fails the job when an entry is over 4,095 bytes or
+the entries hold more than 5 runs of path characters in all (letters,
+digits and `/ . _ - + @ ~`; `a.js, b.js` in one entry is two), when a
+path holds the token or a playbook text, and when the result's
+`modelUsage` has no key equal to `--model`, byte for byte: the probe
+runs under the exact model id its records name, never an alias
+(ADR-115, D5). The paths go to the domain's rule as given, which judges
+a hit, a miss or a refusal; the report names the job's transcript.
+`docs/cases.md`, "Probing a case set by hand", has the by-hand and the
+live probe.
 
 ## The token
 
