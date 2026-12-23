@@ -678,6 +678,29 @@ pub fn host_git() -> PathBuf {
         .expect("git on PATH")
 }
 
+/// Writes the script `text` to `file` with mode 0755 through a child
+/// process, so the test process never holds it open for writing: a child
+/// another test thread forks holds a copy of every descriptor until it
+/// execs, and running a file some process has open for writing fails with
+/// "Text file busy". As `boneli-git-cli`'s tests write theirs.
+pub fn write_executable(file: &Path, text: &str) {
+    use std::io::Write;
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(file)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start the writer");
+    child
+        .stdin
+        .take()
+        .expect("the writer's stdin")
+        .write_all(text.as_bytes())
+        .expect("feed the writer");
+    let status = child.wait().expect("wait for the writer");
+    assert!(status.success(), "writing the script: {status}");
+}
+
 /// The test's own git, with a cleared environment and fixed identities.
 pub fn fixture_git(cwd: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new(host_git())

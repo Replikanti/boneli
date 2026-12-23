@@ -56,7 +56,7 @@ use crate::support::bench::{
     AgentSettings, DRAW_COMMITMENTS, HostClass, HostSettings, Salt, SaltError, commitment_of,
     public_repositories, row_policy, salted_hash,
 };
-use crate::support::{Scratch, fixture_git, hex, sha256};
+use crate::support::{Scratch, fixture_git, hex, sha256, write_executable};
 
 // ------------------------------------------------------------ fixtures
 
@@ -4028,16 +4028,14 @@ fn listed_bounds_stop_before_the_pack() {
     let store = store_of(&host_git(), git.root(), commit.as_str()).expect("the store");
     let log = scratch.path("git.log");
     let logging = scratch.path("logging-git");
-    fs::write(
+    write_executable(
         &logging,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
             log.display(),
             host_git().display()
         ),
-    )
-    .expect("the logging git");
-    fs::set_permissions(&logging, fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
     let page = 4096;
     // The listing's sums: two files of 5 and 1 pages.
     let over = listed_bounds_under(&logging, &store, commit.as_str(), page, 5 * page)
