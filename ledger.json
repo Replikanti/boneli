@@ -4628,25 +4628,35 @@
     "debugger"
    ],
    "manual": false
+  },
+  {
+   "issue": 453,
+   "title": "Case repository rule: refuse a case whose core.worktree names a working tree of this repository",
+   "epic": null,
+   "order": 183,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-23T20:25:04+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [
+    445
+   ],
+   "xdeps": [],
+   "areas": [
+    "bench"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T08:08:43+00:00",
-   "issue": 439,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #443 open"
-  },
-  {
-   "at": "2026-12-23T09:08:57+00:00",
-   "issue": 359,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "43009c1c",
-   "note": "PR 1, 2 of 3 merged (#431, #432); PR 3 bench in work, then one approved live round"
-  },
   {
    "at": "2026-12-23T09:25:39+00:00",
    "issue": 439,
@@ -5030,6 +5040,22 @@
    "to": "implementing",
    "by": "4bb96855",
    "note": null
+  },
+  {
+   "at": "2026-12-23T20:25:04+00:00",
+   "issue": 453,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-23T20:25:04+00:00",
+   "issue": 453,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -5057,10 +5083,11 @@
   442,
   445,
   447,
-  449
+  449,
+  453
  ],
  "xopen": [],
- "updated_at": "2026-12-23T20:23:28+00:00",
+ "updated_at": "2026-12-23T20:25:04+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5082,5 +5109,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-23T19:00:40+00:00"
+ "synced_at": "2026-12-23T20:24:57+00:00"
 }
