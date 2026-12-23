@@ -47,9 +47,9 @@ const BINARY_LAYER: &str = "layer-binary";
 
 /// The agent side of the replica adapter: an `Agent` open with the
 /// brokers, and an environment.
-struct FakePods {
-    replica: Rc<FReplica>,
-    f: Rc<Faults>,
+pub(crate) struct FakePods {
+    pub(crate) replica: Rc<FReplica>,
+    pub(crate) f: Rc<Faults>,
 }
 
 impl AgentPods for FakePods {
@@ -198,9 +198,9 @@ impl RunHost for FHost {
     }
 }
 
-struct FEvents {
-    inner: MemoryEventStore,
-    f: Rc<Faults>,
+pub(crate) struct FEvents {
+    pub(crate) inner: MemoryEventStore,
+    pub(crate) f: Rc<Faults>,
 }
 
 fn store_error() -> StoreError {
@@ -418,6 +418,8 @@ impl FakeJob<'_> {
             subtype: None,
             num_turns: Some(3),
             model_usage: Vec::new(),
+            model_answered: false,
+            api_error_status: None,
             permission_denials: 0,
             refusals: Refusals::none(),
             max_line_values: 0,

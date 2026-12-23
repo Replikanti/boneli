@@ -580,6 +580,7 @@ fn only_local_case_repositories() {
         "git@github.com:acme/widgets.git",
         "http://localhost/x",
         "file://host/srv/x",
+        "FILE:///srv/x",
         "/srv/x",
         "",
     ] {
@@ -662,7 +663,9 @@ fn what_git_cannot_answer_is_refused() {
 
 /// The constants are full names of commits. When the tests run in a full
 /// clone they are the roots of its branches (CI's checkout holds one
-/// commit only): `main`'s is there, and no remote branch has another one.
+/// commit only, and a partial clone may lack a root): `main`'s is there,
+/// and no branch of this project's remote has another one. A fork's own
+/// branches are not this project's, so their roots are not asked about.
 #[test]
 fn root_commits_are_this_projects() {
     let roots = ROOT_COMMITS.map(|root| CommitSha::parse(root).expect("a full sha"));
@@ -672,7 +675,16 @@ fn root_commits_are_this_projects() {
         && git(&tree, &["rev-parse", "--is-shallow-repository"]).trim() == "false"
     {
         let main = std::slice::from_ref(&roots[0]);
-        assert_eq!(holds_one_of(git_program, &tree, main), Ok(true));
+        match holds_one_of(git_program, &tree, main) {
+            Err(NoAnswer::Partial) => return,
+            held => assert_eq!(held, Ok(true)),
+        }
+        let remote = ["config", "--default", "", "--get", "remote.origin.url"];
+        let remote = git(&tree, &remote).trim().to_ascii_lowercase();
+        let remote = remote.trim_end_matches('/').trim_end_matches(".git");
+        if !remote.ends_with("replikanti/boneli") {
+            return;
+        }
         let found = git(&tree, &["rev-list", "--max-parents=0", "--remotes=origin"]);
         for root in found.lines() {
             assert!(

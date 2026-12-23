@@ -343,8 +343,11 @@ fn case_git(git: &Path, dir: &Path) -> Command {
     git
 }
 
-/// A home directory that cannot exist, since `/dev/null` is no directory.
-const NO_HOME: &str = "/dev/null/home";
+/// A home directory that cannot exist: nobody can make a name in `/proc`.
+/// Not one beneath a file such as `/dev/null`: git resolves the home for
+/// `includeIf "gitdir:~/..."` and ends on the "Not a directory" it gets
+/// there, while a missing last name is a condition that does not hold.
+const NO_HOME: &str = "/proc/no-home";
 
 /// git at `dir` in a plain environment: no inherited `GIT_*`, no user or
 /// system configuration, messages in English. The home is one that cannot

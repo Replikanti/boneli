@@ -6,102 +6,180 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use boneli_agent_claude_code::{BINARY_PROGRAM, BinaryLayer, JobKind, JobRecord, ModelUsage};
 use boneli_app::{
-    Agent, CaseView, ControlAnswers, FixRequest, JobFailure, ReproductionRequest, RootCauseReport,
-    RootCauseRequest, TriageReport, TriageRequest, Written,
+    Agent, CaseView, Cases, ContainerName, Evidence, FixRequest, Git, JobFailure, LayerRef,
+    Refusals, ReproductionRequest, RigFailure, RootCauseReport, RootCauseRequest, TriageReport,
+    TriageRequest, Written,
 };
-use boneli_cli::rigs::{RigAgent, RigAgents, control_script};
+use boneli_cli::bench::agent::{CasePod, MeasuredHost, MeasuredJobs};
+use boneli_cli::debug::agent::{JobAgent, JobAgents, JobSession};
 use boneli_domain::CommitSha;
 use boneli_memory::{AgentRequest, AgentScript, MemoryAgent, Response};
 
 /// The script of a measured agent on a case and its base.
-pub(super) type Measured<'m> = dyn Fn(&CaseView, &CommitSha) -> AgentScript + 'm;
+pub(crate) type Measured<'m> = dyn Fn(&CaseView, &CommitSha) -> AgentScript + 'm;
 
-/// One rig's agent: the case it ran on, what it was scripted to write and
-/// what it was asked.
-pub(super) struct AgentRun {
-    pub(super) case: String,
-    pub(super) wrote: Wrote,
+/// One case's measured agent: the case it ran on, what it was scripted to
+/// write and what it was asked.
+pub(crate) struct AgentRun {
+    pub(crate) case: String,
+    pub(crate) wrote: Wrote,
     agent: MemoryAgent,
-    /// What the agent reports it ran under: the measured agent's model,
-    /// none for a control or no agent.
-    models: Vec<String>,
 }
 
-/// The agents of a round, each kept for the checks: a control's answers,
-/// or `measured`'s script, or none. A measured agent reports `model` as
-/// the model its jobs ran under (ADR-115, D6), as a Claude Code agent
-/// reports its jobs' `modelUsage` keys.
-pub(super) struct Scripted<'m> {
-    measured: Option<&'m Measured<'m>>,
+/// The measured round's agents in place of claude: `measured`'s script per
+/// case, and per job a record that names `model`. Each case's agent is kept
+/// for the checks. No job opens a pod.
+pub(crate) struct Scripted<'m> {
     model: &'m str,
+    cases: &'m dyn Cases,
+    measured: &'m Measured<'m>,
     runs: RefCell<Vec<Rc<AgentRun>>>,
 }
 
 impl<'m> Scripted<'m> {
-    pub(super) fn new(measured: Option<&'m Measured<'m>>, model: &'m str) -> Scripted<'m> {
+    pub(crate) fn new(
+        model: &'m str,
+        cases: &'m dyn Cases,
+        measured: &'m Measured<'m>,
+    ) -> Scripted<'m> {
         Scripted {
-            measured,
             model,
+            cases,
+            measured,
             runs: RefCell::new(Vec::new()),
         }
     }
 
-    /// Every agent made so far, in the order of its rig.
-    pub(super) fn runs(&self) -> Vec<Rc<AgentRun>> {
+    /// Every agent made so far, in the order of its case's run.
+    pub(crate) fn runs(&self) -> Vec<Rc<AgentRun>> {
         self.runs.borrow().clone()
     }
 }
 
-impl RigAgents for Scripted<'_> {
-    fn agent(
-        &self,
-        view: &CaseView,
-        base: &CommitSha,
-        control: Option<ControlAnswers>,
-    ) -> Box<dyn RigAgent + '_> {
-        let (script, models) = match (control, self.measured) {
-            (Some(answers), _) => (control_script(&answers), Vec::new()),
-            (None, Some(measured)) => (measured(view, base), vec![self.model.to_owned()]),
-            (None, None) => (AgentScript::default(), Vec::new()),
-        };
-        let run = Rc::new(AgentRun {
-            case: view.visible().id().as_str().to_owned(),
+impl MeasuredHost for Scripted<'_> {
+    fn case_pod(&self, view: &CaseView) -> Result<CasePod, RigFailure> {
+        let id = view.visible().id();
+        let base = self
+            .cases
+            .read(id)
+            .ok()
+            .and_then(|case| case.built)
+            .map(|built| built.base)
+            .expect("a built case");
+        let script = (self.measured)(view, &base);
+        self.runs.borrow_mut().push(Rc::new(AgentRun {
+            case: id.as_str().to_owned(),
             wrote: Wrote::of(&script),
             agent: MemoryAgent::new(script),
-            models,
+        }));
+        Ok(CasePod {
+            first: ContainerName::parse("app").expect("a container name"),
+            image_env: Vec::new(),
+            binary: BinaryLayer {
+                layer: LayerRef::new(String::from("claude")),
+                program: String::from(BINARY_PROGRAM),
+            },
+        })
+    }
+}
+
+impl MeasuredJobs for Scripted<'_> {
+    fn agents<'s>(
+        &'s self,
+        _git: &'s dyn Git,
+        _evidence: &'s dyn Evidence,
+    ) -> Box<dyn JobAgents + 's> {
+        Box::new(Jobs {
+            model: self.model,
+            runs: &self.runs,
+        })
+    }
+}
+
+struct Jobs<'a> {
+    model: &'a str,
+    runs: &'a RefCell<Vec<Rc<AgentRun>>>,
+}
+
+impl JobAgents for Jobs<'_> {
+    fn agent<'s>(&'s self, _session: JobSession<'_>) -> Result<Box<dyn JobAgent + 's>, String> {
+        let run = self.runs.borrow().last().map(Rc::clone);
+        Ok(Box::new(Job {
+            run: run.ok_or("a job before its case's pod")?,
+            model: self.model,
+            records: RefCell::new(Vec::new()),
+        }))
+    }
+}
+
+/// One job on the case's agent, with claude's record of it.
+struct Job<'a> {
+    run: Rc<AgentRun>,
+    model: &'a str,
+    records: RefCell<Vec<JobRecord>>,
+}
+
+impl Job<'_> {
+    fn answered(&self, job: JobKind) -> &MemoryAgent {
+        self.records.borrow_mut().push(JobRecord {
+            job,
+            playbook_id: String::from("scripted"),
+            playbook_version: "a".repeat(64),
+            transcript: None,
+            status: String::from("success"),
+            charged_micro_usd: 10,
+            cost_known: true,
+            subtype: None,
+            num_turns: Some(1),
+            model_usage: vec![ModelUsage {
+                model: self.model.to_owned(),
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+                web_search_requests: None,
+                cost_usd: None,
+                cost_basis: None,
+            }],
+            model_answered: true,
+            api_error_status: None,
+            permission_denials: 0,
+            refusals: Refusals::none(),
+            max_line_values: 0,
+            playbook_lines_withheld: 0,
         });
-        self.runs.borrow_mut().push(Rc::clone(&run));
-        Box::new(Shared(run))
+        &self.run.agent
     }
 }
 
-struct Shared(Rc<AgentRun>);
-
-impl RigAgent for Shared {
-    fn reported_models(&self) -> Vec<String> {
-        self.0.models.clone()
-    }
-}
-
-impl Agent for Shared {
+impl Agent for Job<'_> {
     fn triage(&self, request: &TriageRequest) -> Result<TriageReport, JobFailure> {
-        self.0.agent.triage(request)
+        self.answered(JobKind::Triage).triage(request)
     }
 
     fn write_reproduction(&self, request: &ReproductionRequest) -> Result<Written, JobFailure> {
-        self.0.agent.write_reproduction(request)
+        self.answered(JobKind::Reproduction)
+            .write_reproduction(request)
     }
 
     fn analyze_root_cause(
         &self,
         request: &RootCauseRequest,
     ) -> Result<RootCauseReport, JobFailure> {
-        self.0.agent.analyze_root_cause(request)
+        self.answered(JobKind::RootCause)
+            .analyze_root_cause(request)
     }
 
     fn write_fix(&self, request: &FixRequest) -> Result<Written, JobFailure> {
-        self.0.agent.write_fix(request)
+        self.answered(JobKind::Fix).write_fix(request)
+    }
+}
+
+impl JobAgent for Job<'_> {
+    fn records(&self) -> Vec<JobRecord> {
+        self.records.borrow().clone()
     }
 }
 
@@ -109,7 +187,7 @@ impl Agent for Shared {
 /// case in a field the runner wrote, that every ticket key is neutral,
 /// and that what a request carries back of the agent's own answers is
 /// byte for byte what the agent wrote ([`leak`]).
-pub(super) fn requests_hold_nothing_hidden(
+pub(crate) fn requests_hold_nothing_hidden(
     runs: &[Rc<AgentRun>],
     hidden: &BTreeMap<String, Vec<Vec<u8>>>,
 ) {
@@ -130,17 +208,17 @@ pub(super) fn requests_hold_nothing_hidden(
 /// the bytes the agent got (no `Debug` form, which escapes `"`, `\\`, tab
 /// and line breaks and so would hide a value holding one).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Request {
+pub(crate) struct Request {
     /// The job: `triage`, `reproduction`, `root cause` or `fix`.
-    pub(super) job: &'static str,
+    pub(crate) job: &'static str,
     /// What the runner wrote, field by field: the ticket's key, title and
     /// body, the base's id and, for a triage after questions, the previous
     /// run's id, its outcome and each question it asked, which the runner
     /// hands back.
-    pub(super) runner: Vec<(&'static str, Vec<u8>)>,
+    pub(crate) runner: Vec<(&'static str, Vec<u8>)>,
     /// What the request carries back of the agent's own earlier answers:
     /// the test, then the analysis.
-    pub(super) echoed: Vec<(&'static str, Vec<u8>)>,
+    pub(crate) echoed: Vec<(&'static str, Vec<u8>)>,
 }
 
 /// The ticket and base fields of a request, as the agent got them.
@@ -158,7 +236,7 @@ fn runner_fields(ticket: &boneli_domain::Ticket, base: &CommitSha) -> Vec<(&'sta
 /// outcome: the questions comment's reference, raw, for the
 /// `NeedsInformation` outcome the port always hands over, and the
 /// outcome's `Debug` form for any other.
-pub(super) fn request(r: &AgentRequest) -> Request {
+pub(crate) fn request(r: &AgentRequest) -> Request {
     match r {
         AgentRequest::Triage(q) => {
             let mut runner = runner_fields(&q.ticket, &q.base);
@@ -205,13 +283,13 @@ pub(super) fn request(r: &AgentRequest) -> Request {
 /// What a rig's agent was scripted to write: its first test and first
 /// analysis, empty when it has none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Wrote {
-    pub(super) test: Vec<u8>,
-    pub(super) analysis: Vec<u8>,
+pub(crate) struct Wrote {
+    pub(crate) test: Vec<u8>,
+    pub(crate) analysis: Vec<u8>,
 }
 
 impl Wrote {
-    pub(super) fn of(script: &AgentScript) -> Wrote {
+    pub(crate) fn of(script: &AgentScript) -> Wrote {
         let test = script
             .write_reproduction
             .iter()
@@ -239,7 +317,7 @@ impl Wrote {
 /// agent wrote (`wrote`), so the runner can hand back nothing but the
 /// agent's own text. The text names the field and the job, never the
 /// value.
-pub(super) fn leak(request: &Request, hidden: &[Vec<u8>], wrote: &Wrote) -> Option<String> {
+pub(crate) fn leak(request: &Request, hidden: &[Vec<u8>], wrote: &Wrote) -> Option<String> {
     let holds = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
     for (field, bytes) in &request.runner {
         if let Some(i) = hidden.iter().position(|v| !v.is_empty() && holds(bytes, v)) {

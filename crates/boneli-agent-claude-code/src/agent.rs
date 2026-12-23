@@ -115,6 +115,11 @@ pub struct ClaudeCodeConfig {
     pub shim_path: String,
     /// `--model`.
     pub model: String,
+    /// Keep claude on `model`: a job sets [`ONE_MODEL_ENVIRONMENT`], so it
+    /// ends where claude would else go on under another model.
+    ///
+    /// [`ONE_MODEL_ENVIRONMENT`]: crate::ONE_MODEL_ENVIRONMENT
+    pub one_model: bool,
     /// `--max-turns`.
     pub max_turns: u32,
     /// The limits of each job's exec.
@@ -187,6 +192,12 @@ pub struct JobRecord {
     pub num_turns: Option<u64>,
     /// The result's `modelUsage`.
     pub model_usage: Vec<ModelUsage>,
+    /// Whether a model answered: the transcript holds an assistant message
+    /// of one, also when the exec ended before its result.
+    pub model_answered: bool,
+    /// The result's `api_error_status`: the HTTP status of the API error
+    /// that ended the job, if claude names one.
+    pub api_error_status: Option<u64>,
     /// How many entries the result's `permission_denials` has.
     pub permission_denials: usize,
     /// The calls the sandbox refused the claude exec and its tree.
@@ -241,6 +252,7 @@ impl<'a> ClaudeCodeAgent<'a> {
                 proxy_port: config.proxy_port,
                 shim_path: &config.shim_path,
                 model: &config.model,
+                one_model: config.one_model,
                 max_turns: config.max_turns,
                 max_job_cost_micro_usd: config.max_job_cost_micro_usd,
             },
@@ -766,6 +778,7 @@ pub(crate) mod tests {
             proxy_port: crate::invocation::DEFAULT_PROXY_PORT,
             shim_path: "/run/boneli/shim".to_owned(),
             model: "haiku".to_owned(),
+            one_model: false,
             max_turns: 10,
             job_limits: JobLimits {
                 triage: limits(),
@@ -1668,6 +1681,69 @@ pub(crate) mod tests {
                 .starts_with("killed by signal 9; transcript ")
         );
         assert_eq!(failure.cost_micro_usd(), CAP);
+    }
+
+    /// A record tells a job that ended at a cap of its own from one no
+    /// model answered: neither has a `modelUsage` (review run 1 of #359
+    /// part 3).
+    #[test]
+    fn a_record_says_whether_a_model_answered() {
+        const ANSWER: &str = r#"{"type":"assistant","message":{"model":"claude-haiku","content":[{"type":"text","text":"Reading."}]}}"#;
+        const API_ERROR: &str = r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error"}]}}"#;
+        let ended = |status: &str, usage: &str| {
+            format!(
+                r#"{{"type":"result","subtype":"success","is_error":true,"num_turns":1,"total_cost_usd":0,"modelUsage":{usage},"permission_denials":[],"api_error_status":{status}}}"#
+            )
+        };
+        let usage = r#"{"claude-haiku":{"inputTokens":1,"outputTokens":1}}"#;
+        let late = WALL_MS + 1;
+        for (what, lines, runs_ms, answered, api_error) in [
+            ("a slow model", vec![ANSWER.to_owned()], late, true, None),
+            ("a silent API", Vec::new(), late, false, None),
+            (
+                "an outage",
+                vec![API_ERROR.to_owned(), ended("529", "{}")],
+                1,
+                false,
+                Some(529),
+            ),
+            (
+                "a usage limit after a turn",
+                vec![ANSWER.to_owned(), API_ERROR.to_owned(), ended("429", usage)],
+                1,
+                true,
+                Some(429),
+            ),
+            (
+                "an error without a status",
+                vec![ANSWER.to_owned(), ended("null", usage)],
+                1,
+                true,
+                None,
+            ),
+            (
+                "more output than the cap",
+                vec!["x".repeat(OUTPUT_BYTES as usize + 1)],
+                1,
+                true,
+                None,
+            ),
+        ] {
+            let world = scripted(|kind| Claude {
+                stdout: lines.iter().flat_map(|l| line(l)).collect(),
+                runs_ms,
+                ..succeeding(kind)
+            });
+            let agent = world.agent();
+            triage(&agent).expect_err(what);
+            let records = agent.records();
+            assert_eq!(records.len(), 1, "{what}");
+            assert_eq!(
+                (records[0].model_answered, records[0].api_error_status),
+                (answered, api_error),
+                "{what}"
+            );
+        }
     }
 
     #[test]
@@ -2970,6 +3046,7 @@ pub(crate) mod tests {
             claude_path: BINARY_PROGRAM,
             proxy_port: crate::invocation::DEFAULT_PROXY_PORT,
             model: "haiku",
+            one_model: false,
             max_turns: 10,
             budget_micro_usd: CAP,
             access: &access,

@@ -1823,6 +1823,7 @@ fn a_home_path_in_the_configuration_is_no_obstacle() {
         "core.excludesFile",
         "core.attributesFile",
         "include.path",
+        "includeIf.gitdir:~/work/.path",
     ] {
         for dir in [&project, &other] {
             fixture_git(dir, &["config", key, "~/mine"]);
