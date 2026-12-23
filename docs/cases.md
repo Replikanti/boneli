@@ -508,10 +508,19 @@ file outside both repositories as this repository does, which a git template
 with a linked hook gives every repository made with it. `cp -a` keeps
 links, so there replace the link in the case by a copy of its target:
 `cp --remove-destination "$(readlink -f <link>)" <link>`. This
-repository's working trees are not compared: never link or mount a file
-or a folder of one into a case's git directories, since a push appends to
-a file that stands for a reflog and creates files in a folder that stands
-for `logs/refs/heads`. A case whose configuration names where git keeps its refs
+repository's working trees, the main checkout and every linked worktree,
+are kept out of a push too: it appends to a file that stands for a reflog
+and creates files in a folder that stands for `logs/refs/heads`. A case
+whose git directories reach into one, by a link or a bind mount, or that
+has a git directory in one, is refused with "a path in its git directories
+leads into a working tree of this repository"; replace a link by a copy of
+its target as above, or take the mount off. A file that is a hard link of
+one in a working tree is refused as a shared file, and a copy of the case
+repository made with `cp -a` passes. "cannot be compared with this
+repository's working trees" means that the mount table does not say where a
+path lies, or that the case has a file with a second name and the working
+trees could not be searched for it: a folder there cannot be read, or they
+have more than 100,000 folders. For the second, `cp -a` helps as well. A case whose configuration names where git keeps its refs
 (`extensions.refStorage` with a path, read by git with includes) is
 refused too ("its configuration names where git keeps its refs"),
 whatever the path. A case repository whose store is a link of its own

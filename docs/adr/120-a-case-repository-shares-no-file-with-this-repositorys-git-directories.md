@@ -305,6 +305,7 @@ Known limits:
   nor beneath one. #445 is the follow-up for all of these. Each needs a
   link or mount made by hand. What lands in the checkout is a changed file, which `git status` shows when it is
   tracked, or a new one, which it shows as untracked unless ignored.
+  ADR-127 closes this limit.
 - **A program whose build checkout is gone compares nothing.** ADR-119 D3
   gives a released binary no "this repository" to read, so neither this
   comparison nor ADR-113's has anything to compare with (by reading). A

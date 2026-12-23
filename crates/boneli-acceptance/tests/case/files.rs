@@ -29,13 +29,16 @@
 //!   (#418, ADR-120) on a bind mount of one reflog, loose ref or
 //!   `info/refs` of this repository over a case's, which no hard link
 //!   count and no listing shows.
+//! - [`a_bind_mount_of_a_working_tree_is_refused`]: the rule's bind mounts of
+//!   this repository's working trees (#445, ADR-127), of a file, a folder, a
+//!   whole checkout and into one, each with the push it lets through.
 //! - [`vanishing_files_of_this_repository_refuse_no_case`]: files of this
 //!   repository created and removed while the rule reads them (ADR-120),
 //!   on tmpfs, where a strict read met one gone in 27 % of the walks.
 
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -544,6 +547,184 @@ fn a_bind_mounted_single_file_is_refused() {
         "the push appended to this repository's reflog"
     );
     run("umount", &[&theirs]);
+}
+
+/// A bind mount through which a push to a case reaches a working tree of
+/// this repository is refused (#445, ADR-127 D2), told by the mount table:
+/// one file bound over the case's reflog, which has one link; a folder over
+/// its `logs/refs/heads`; a link of the case to a bound folder, and through
+/// a bind mount of the whole checkout; the case itself beneath a bound
+/// folder; and a mount inside the checkout whose source the case links to,
+/// or whose parent it links to. Each premise is measured by a push, but for
+/// the case beneath a bound folder, which itself lies there; and each mount
+/// taken off again, the case passes. Last, a file outside that is bound
+/// over a file of the checkout and has a hard link in the case: no listing
+/// of the checkout shows its inode number, so the mount point's own `stat`
+/// tells it.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_bind_mount_of_a_working_tree_is_refused() {
+    if !in_own_root("case::files::a_bind_mount_of_a_working_tree_is_refused") {
+        return;
+    }
+    let outside = two_repositories();
+    for dir in [
+        "/checkout/docs",
+        "/checkout/shared",
+        "/checkout/in",
+        "/view",
+    ] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    fs::write("/checkout/notes", b"notes\n").expect("write");
+    let heads = "/case.git/logs/refs/heads";
+    let reflog = "/case.git/logs/refs/heads/main";
+    let refused = Err(RepoRule::LeadsIntoWorkingTree);
+    let bind = |source: &str, at: &str| run("mount", &["--bind", source, at]);
+    let off = |at: &str| run("umount", &[at]);
+    let commit = || {
+        fixture_git(
+            Path::new("/src"),
+            &["commit", "-q", "--allow-empty", "-m", "case"],
+        );
+    };
+    // A push of a branch of the case's prefix creates its reflog.
+    let push_creates = |what: &str, new: &str| {
+        assert!(!Path::new(new).exists(), "{what}: {new} is there before");
+        fixture_git(
+            Path::new("/src"),
+            &["push", "-q", "/case.git", "HEAD:refs/heads/boneli/case"],
+        );
+        assert!(Path::new(new).is_file(), "{what}: the push created {new}");
+        fixture_git(
+            Path::new("/case.git"),
+            &["update-ref", "-d", "refs/heads/boneli/case"],
+        );
+    };
+    assert_eq!(case_rule(&outside), Ok(()), "the case alone");
+
+    assert_eq!(fs::metadata("/checkout/notes").expect("stat").nlink(), 1);
+    bind("/checkout/notes", reflog);
+    assert_eq!(case_rule(&outside), refused, "a file over the reflog");
+    commit();
+    push_main("/case.git");
+    let notes = fs::read("/checkout/notes").expect("read");
+    assert!(
+        notes.len() > 6 && notes.starts_with(b"notes\n"),
+        "the push appended to the file of the checkout"
+    );
+    off(reflog);
+    assert_eq!(case_rule(&outside), Ok(()), "the file taken off");
+
+    bind("/checkout/docs", heads);
+    assert_eq!(
+        case_rule(&outside),
+        refused,
+        "a folder over logs/refs/heads"
+    );
+    push_creates("a folder", "/checkout/docs/boneli/case");
+    off(heads);
+    assert_eq!(case_rule(&outside), Ok(()), "the folder taken off");
+
+    // From here on `logs/refs/heads` is a link.
+    fs::rename(heads, "/heads").expect("mv");
+    let link = |target: &str| {
+        let _ = fs::remove_file(heads);
+        symlink(target, heads).expect("link");
+    };
+    for (what, source, at, target, new) in [
+        (
+            "a link to a bound folder",
+            "/checkout/docs",
+            "/view",
+            "/view",
+            "/checkout/docs/boneli/case",
+        ),
+        (
+            "a link through a mount of the checkout",
+            "/checkout",
+            "/view",
+            "/view/docs",
+            "/checkout/docs/boneli/case",
+        ),
+        (
+            "a link to a folder shown in the checkout",
+            "/hold",
+            "/checkout/shared",
+            "/hold",
+            "/checkout/shared/boneli/case",
+        ),
+        (
+            "a link above a folder shown in the checkout",
+            "/hold/boneli",
+            "/checkout/shared",
+            "/hold",
+            "/checkout/shared/case",
+        ),
+    ] {
+        // Deleting the branch of the row before removes its empty folders.
+        for dir in ["/view/docs", "/hold/boneli"] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+        let _ = fs::remove_dir_all("/checkout/docs/boneli");
+        link(target);
+        assert_eq!(case_rule(&outside), Ok(()), "{what}: before");
+        bind(source, at);
+        assert_eq!(case_rule(&outside), refused, "{what}");
+        push_creates(what, new);
+        off(at);
+        assert_eq!(case_rule(&outside), Ok(()), "{what}: taken off");
+    }
+    fs::remove_file(heads).expect("rm");
+    fs::rename("/heads", heads).expect("mv back");
+
+    // The case beneath a bound folder: its path lies outside.
+    fixture_git(
+        Path::new("/"),
+        &["init", "-q", "--bare", "--template=", "/checkout/in/x.git"],
+    );
+    fixture_git(
+        Path::new("/"),
+        &["init", "-q", "--bare", "--template=", "/plain/x.git"],
+    );
+    let beneath = || {
+        repository_rule(
+            &host_git(),
+            &RepoUrl::new(String::from("file:///view/x.git")),
+            &outside,
+        )
+        .map(|_| ())
+    };
+    bind("/checkout/in", "/view");
+    assert_eq!(beneath(), refused, "the case beneath a bound folder");
+    off("/view");
+    bind("/plain", "/view");
+    assert_eq!(beneath(), Ok(()), "beneath a folder beside the checkout");
+    off("/view");
+
+    // A file outside with a hard link in the case, bound over a file of
+    // the checkout.
+    fs::write("/log", b"").expect("write");
+    let left = "/case.git/logs/refs/heads/left";
+    fs::hard_link("/log", left).expect("ln");
+    assert_eq!(case_rule(&outside), Ok(()), "a second name outside");
+    bind("/log", "/checkout/notes");
+    assert_eq!(
+        case_rule(&outside),
+        Err(RepoRule::SharesFile),
+        "shown inside"
+    );
+    commit();
+    fixture_git(
+        Path::new("/src"),
+        &["push", "-q", "/case.git", "HEAD:refs/heads/left"],
+    );
+    assert!(
+        !fs::read("/checkout/notes").expect("read").is_empty(),
+        "the push wrote what the checkout shows"
+    );
+    off("/checkout/notes");
+    assert_eq!(case_rule(&outside), Ok(()), "taken off");
 }
 
 /// Files of this repository that vanish while the rule reads them refuse

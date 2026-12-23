@@ -5,6 +5,7 @@
 //! bind mounts is `case::files::` of `boneli-acceptance`, which needs a
 //! mount namespace.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -13,9 +14,10 @@ use std::time::{Duration, Instant};
 use boneli_app::RepoUrl;
 use boneli_domain::CommitSha;
 use boneli_git_cli::case_repository::{
-    self, MAX_WALKED_DIRS, NoAnswer, Outside, RepoRule, WALK_ATTEMPTS, WalkStep, WritePaths,
-    directory_ids,
+    self, MAX_WALKED_DIRS, NoAnswer, Outside, RepoRule, Unreadable, WALK_ATTEMPTS, WalkStep,
+    WritePaths, directory_ids, tree_has_file,
 };
+use boneli_sys::places::TABLE_OVERRIDE;
 
 use crate::support::{fgit as fixture_git, host_git, write_executable};
 
@@ -191,6 +193,17 @@ fn case_repository_must_be_a_local_file_url() {
             "{expected:?}"
         );
     }
+    // The target directory lies in the checkout as a rule: a case there
+    // is named by it, not by the working tree nor by where its own git
+    // directory lies (#445).
+    let mut usual = outside.clone();
+    usual.target = dirs.checkout.path("target");
+    let built = usual.target.join("repo");
+    git(&built);
+    assert_eq!(
+        repository_rule(&url(format!("file://{}", built.display())), &usual),
+        Err(RepoRule::InsideTarget)
+    );
     // Every rule has a fixed name of its own.
     let mut names: Vec<&str> = Vec::new();
     for rule in [
@@ -200,6 +213,8 @@ fn case_repository_must_be_a_local_file_url() {
         RepoRule::OtherOwner,
         RepoRule::ThisRepository,
         RepoRule::SharesFile,
+        RepoRule::LeadsIntoWorkingTree,
+        RepoRule::TreesUncompared,
         RepoRule::GitDirUnresolved,
         RepoRule::GitDirUnreadable,
         RepoRule::RefStoreNamed,
@@ -303,7 +318,7 @@ fn case_repository_is_never_this_repositorys_git_directory() {
 /// so it has a `packed-refs`, and a clone `src` of it to push from. The
 /// rule's other inputs come from `dirs`.
 struct ThisRepo {
-    _dirs: Dirs,
+    dirs: Dirs,
     _layouts: Scratch,
     root: PathBuf,
     outside: Outside,
@@ -328,7 +343,7 @@ impl ThisRepo {
         );
         let outside = dirs.outside(&root.join("this"));
         ThisRepo {
-            _dirs: dirs,
+            dirs,
             _layouts: layouts,
             root,
             outside,
@@ -1359,10 +1374,478 @@ fn clones_of_this_repository_pass() {
             "vacuous: the clone does not share {file}"
         );
     }
+    // A default clone whose `objects` is moved out and linked back (QA of
+    // PR #433): what lies beneath the link is still its object store.
+    fixture_git(&this.root, &["clone", "-q", "this", "moved"]);
+    let (objects, store) = (this.path("moved/.git/objects"), this.path("objects-store"));
+    fs::rename(&objects, &store).expect("mv");
+    symlink(&store, &objects).expect("link");
+    assert_eq!(
+        inode(store.join("pack").join(&pack)),
+        inode(this.git("objects/pack").join(&pack)),
+        "vacuous: the store shares no pack"
+    );
     linked_worktree(&this, "tree");
-    for case in ["default", "bare.git", "shared", "reference", "tree"] {
+    for case in [
+        "default",
+        "bare.git",
+        "shared",
+        "reference",
+        "moved",
+        "tree",
+    ] {
         let rule = this.rule(case);
         assert!(rule.is_ok(), "{case}: {rule:?}");
+    }
+}
+
+/// The folder of a case's branch reflogs.
+const HEADS: &str = "logs/refs/heads";
+
+impl ThisRepo {
+    /// Commits the file `rel` to `this`; gives its path.
+    fn tracked(&self, rel: &str) -> PathBuf {
+        let file = self.path("this").join(rel);
+        fs::create_dir_all(file.parent().expect("a folder")).expect("mkdir");
+        fs::write(&file, b"tracked\n").expect("write");
+        fixture_git(&self.path("this"), &["add", rel]);
+        fixture_git(&self.path("this"), &["commit", "-q", "-m", "a file"]);
+        file
+    }
+
+    /// Adds a linked worktree of `this` at `rel` and reads this
+    /// repository's directories again.
+    fn worktree(&mut self, rel: &str) -> PathBuf {
+        let tree = self.path(rel);
+        let name = tree.display().to_string();
+        fixture_git(
+            &self.path("this"),
+            &["worktree", "add", "-q", "--detach", &name],
+        );
+        self.built_from("this");
+        tree
+    }
+
+    /// The rule of a program built from the checkout `rel`.
+    fn built_from(&mut self, rel: &str) {
+        self.outside = self.dirs.outside(&self.path(rel));
+    }
+
+    /// A bare case that keeps reflogs, with the folder above
+    /// [`HEADS`] made.
+    fn logging(&self, rel: &str) -> PathBuf {
+        let case = self.bare(rel);
+        fixture_git(&case, &["config", "core.logAllRefUpdates", "always"]);
+        fs::create_dir_all(case.join("logs/refs")).expect("mkdir");
+        case
+    }
+
+    /// A case whose reflog of [`CASE_BRANCH`] is a link to `target`.
+    fn linked_log(&self, rel: &str, target: &Path) {
+        let log = self.logging(rel).join(HEADS).join(CASE_BRANCH);
+        fs::create_dir_all(log.parent().expect("a folder")).expect("mkdir");
+        symlink(target, log).expect("link");
+    }
+
+    /// A case whose [`HEADS`] is a link to `target`.
+    fn linked_heads(&self, rel: &str, target: &Path) {
+        symlink(target, self.logging(rel).join(HEADS)).expect("link");
+    }
+
+    /// A push of [`CASE_BRANCH`] to the case `rel` appends to `file`.
+    fn push_appends(&self, rel: &str, file: &Path) {
+        let before = fs::read(file).expect("read");
+        self.push(rel, CASE_BRANCH);
+        let after = fs::read(file).expect("read");
+        assert!(
+            after.len() > before.len() && after.starts_with(&before),
+            "{rel}: the push appended to {}",
+            file.display()
+        );
+    }
+
+    /// A push of [`CASE_BRANCH`] to the case `rel` creates the file `new`.
+    fn push_creates(&self, rel: &str, new: &Path) {
+        assert!(!new.exists(), "{rel}: {} is there before", new.display());
+        self.push(rel, CASE_BRANCH);
+        assert!(new.is_file(), "{rel}: the push created {}", new.display());
+    }
+}
+
+/// A case with a link into a working tree of this repository is refused
+/// (#445, ADR-127 D1): its reflog a link to a tracked file, and its
+/// `logs/refs/heads` a link to a folder, of the main and of a linked
+/// worktree, for a program built from either. The premises are measured:
+/// the push appends to the file and creates one in the folder.
+#[test]
+fn case_repository_linked_into_a_working_tree_is_refused() {
+    let mut this = ThisRepo::new("into-tree");
+    this.tracked("docs/notes.txt");
+    this.worktree("wt");
+    for from in ["this", "wt"] {
+        this.built_from(from);
+        for tree in ["this", "wt"] {
+            let docs = this.path(tree).join("docs");
+            let file = format!("file-{from}-{tree}.git");
+            this.linked_log(&file, &docs.join("notes.txt"));
+            let folder = format!("folder-{from}-{tree}.git");
+            this.linked_heads(&folder, &docs);
+            for case in [&file, &folder] {
+                assert_eq!(
+                    this.rule(case),
+                    Err(RepoRule::LeadsIntoWorkingTree),
+                    "{case}"
+                );
+            }
+            this.push_appends(&file, &docs.join("notes.txt"));
+            this.push_creates(&folder, &docs.join(CASE_BRANCH));
+            fs::remove_dir_all(docs.join("boneli")).expect("rm");
+        }
+    }
+}
+
+/// A link to the root of a working tree is refused, and so is one to the
+/// folder above a worktree named `boneli` (#445, ADR-127 D1): the case's
+/// branch begins with `boneli/`, so the push creates its reflog in that
+/// worktree, though the link leads into none. The root of the main one
+/// holds the git directory, so it is refused as this repository's, as
+/// before.
+#[test]
+fn case_repository_linked_to_or_above_a_working_tree_is_refused() {
+    let mut this = ThisRepo::new("above-tree");
+    fs::create_dir(this.path("holder")).expect("mkdir");
+    let below = this.worktree("holder/boneli");
+    let main = this.path("this");
+    this.linked_heads("root.git", &below);
+    this.linked_heads("above.git", &this.path("holder"));
+    this.linked_heads("main.git", &main);
+    for (case, expected) in [
+        ("root.git", RepoRule::LeadsIntoWorkingTree),
+        ("above.git", RepoRule::LeadsIntoWorkingTree),
+        ("main.git", RepoRule::ThisRepository),
+    ] {
+        assert_eq!(this.rule(case), Err(expected), "{case}");
+    }
+    this.push_creates("root.git", &below.join(CASE_BRANCH));
+    this.push_creates("above.git", &below.join("case-c1-base"));
+    this.push_creates("main.git", &main.join(CASE_BRANCH));
+}
+
+/// A link that leads beside every working tree passes (#445, criterion
+/// 5): into a folder whose name starts with the checkout's, and to a file
+/// outside every checkout.
+#[test]
+fn case_repository_linked_beside_the_working_trees_passes() {
+    let mut this = ThisRepo::new("beside-tree");
+    this.worktree("wt");
+    let other = this.path("this-other");
+    fs::create_dir(&other).expect("mkdir");
+    this.linked_heads("sibling.git", &other);
+    fs::write(this.path("log"), b"").expect("write");
+    this.linked_log("file.git", &this.path("log"));
+    for case in ["sibling.git", "file.git"] {
+        assert_eq!(this.rule(case).err(), None, "{case}");
+    }
+    this.push_creates("sibling.git", &other.join(CASE_BRANCH));
+    this.push_appends("file.git", &this.path("log"));
+}
+
+/// A case whose `.git` file names a bare repository in a working tree of
+/// this repository is refused (#445): the case path lies outside, the git
+/// directory a push writes into does not. One beside the checkout passes.
+#[test]
+fn case_repository_whose_git_directory_lies_in_a_working_tree_is_refused() {
+    let this = ThisRepo::new("git-in-tree");
+    for (case, git, expected) in [
+        (
+            "inside",
+            "this/inner.git",
+            Some(RepoRule::LeadsIntoWorkingTree),
+        ),
+        ("beside", "beside.git", None),
+    ] {
+        let git = this.bare(git);
+        fs::create_dir(this.path(case)).expect("mkdir");
+        fs::write(
+            this.path(case).join(".git"),
+            format!("gitdir: {}\n", git.display()),
+        )
+        .expect("a gitfile");
+        assert_eq!(this.rule(case).err(), expected, "{case}");
+        this.push_creates(case, &git.join("refs/heads").join(CASE_BRANCH));
+    }
+}
+
+/// A hard link of a file of a working tree is refused as a shared file
+/// (#445, ADR-127 D3): of a tracked file, of an ignored one, of one in a
+/// linked worktree, and a link to a third name of one. The premise is
+/// measured: the push appends to it. A `cp -a` of the case, the remedy of
+/// `docs/cases.md`, passes, and a push to it leaves the file alone.
+#[test]
+fn case_repository_hard_linked_to_a_working_tree_file_is_refused() {
+    let mut this = ThisRepo::new("tree-file");
+    let tracked = this.tracked("docs/notes.txt");
+    this.tracked(".gitignore");
+    let main = this.path("this");
+    fs::write(main.join(".gitignore"), b"out/\n").expect("write");
+    let ignored = main.join("out/a/log");
+    fs::create_dir_all(main.join("out/a")).expect("mkdir");
+    fs::write(&ignored, b"built\n").expect("write");
+    let listed = fixture_git(&main, &["status", "--porcelain", "--untracked-files=all"]);
+    assert!(!listed.contains("out/"), "ignored: {listed}");
+    let linked = this.worktree("wt").join("docs/notes.txt");
+    let third = this.path("third");
+    fs::hard_link(&tracked, &third).expect("ln");
+    let hard = [
+        ("tracked", &tracked),
+        ("ignored", &ignored),
+        ("linked", &linked),
+    ];
+    for (case, file) in hard {
+        link_reflog(file, &this.logging(case).join(HEADS));
+        assert_eq!(this.rule(case), Err(RepoRule::SharesFile), "{case}");
+        this.push_appends(case, file);
+        let copy = format!("{case}-copy");
+        let status = std::process::Command::new("cp")
+            .arg("-a")
+            .args([this.path(case), this.path(&copy)])
+            .status()
+            .expect("run cp");
+        assert!(status.success(), "cp -a: {status}");
+        assert_eq!(this.rule(&copy).err(), None, "{copy}");
+        let before = fs::read(file).expect("read");
+        this.push(&copy, "boneli/case-c1-fix");
+        fixture_git(
+            &this.path("src"),
+            &["commit", "-q", "--allow-empty", "-m", "more"],
+        );
+        this.push(&copy, CASE_BRANCH);
+        assert_eq!(
+            fs::read(file).expect("read"),
+            before,
+            "{copy}: its own file"
+        );
+    }
+    this.linked_log("third.git", &third);
+    assert_eq!(this.rule("third.git"), Err(RepoRule::SharesFile), "third");
+    this.push_appends("third.git", &tracked);
+}
+
+/// A file of the case with a second name passes when that name is in no
+/// working tree (#445, ADR-127 D3), also when a link in the checkout
+/// leads to it or to its folder: the file is not the checkout's. So does a
+/// file of the checkout beneath the case's own `objects/`, where git
+/// writes none in place (ADR-120 D2).
+#[test]
+fn case_repository_file_named_outside_the_working_trees_passes() {
+    let this = ThisRepo::new("second-name");
+    let tracked = this.tracked("docs/notes.txt");
+    let store = this.path("store");
+    fs::create_dir(&store).expect("mkdir");
+    fs::write(store.join("log"), b"").expect("write");
+    link_reflog(&store.join("log"), &this.logging("outside.git").join(HEADS));
+    symlink(&store, this.path("this/store")).expect("link");
+    symlink(store.join("log"), this.path("this/log")).expect("link");
+    let objects = this.bare("objects.git").join("objects");
+    fs::hard_link(&tracked, objects.join("kept")).expect("ln");
+    for case in ["outside.git", "objects.git"] {
+        assert_eq!(this.rule(case).err(), None, "{case}");
+    }
+}
+
+/// The working trees are searched only for a case with a file of more
+/// than one name (#445, ADR-127 D3): with a folder of the checkout that
+/// cannot be listed a plain case passes, and one with such a file is
+/// refused, since the folder may hold the other name.
+#[test]
+fn working_trees_are_searched_only_for_a_file_with_a_second_name() {
+    let this = ThisRepo::new("tree-closed");
+    this.bare("plain.git");
+    fs::write(this.path("log"), b"").expect("write");
+    link_reflog(&this.path("log"), &this.logging("two.git").join(HEADS));
+    let rules = || ["plain.git", "two.git"].map(|case| this.rule(case).err());
+    assert_eq!(rules(), [None, None], "before");
+    let closed = this.path("this/closed");
+    fs::create_dir(&closed).expect("mkdir");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    if fs::read_dir(&closed).is_ok() {
+        // Root lists it all the same: the test says nothing there.
+        println!("skipped: the closed directory is readable to this user");
+        return;
+    }
+    let got = rules();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).expect("chmod back");
+    assert_eq!(got, [None, Some(RepoRule::TreesUncompared)]);
+}
+
+/// A worktree this repository still lists but whose folder is gone
+/// refuses no case, one with a file of two names neither (#445): gone
+/// before this repository's directories were read, and gone since.
+#[test]
+fn a_working_tree_that_is_gone_refuses_no_case() {
+    let mut this = ThisRepo::new("tree-gone");
+    fs::write(this.path("log"), b"").expect("write");
+    link_reflog(&this.path("log"), &this.logging("two.git").join(HEADS));
+    let tree = this.worktree("wt");
+    assert!(this.outside.trees.contains(&tree), "listed");
+    fs::remove_dir_all(&tree).expect("rm");
+    assert_eq!(this.rule("two.git").err(), None, "gone since");
+    this.built_from("this");
+    assert!(this.outside.trees.contains(&tree), "still listed");
+    assert_eq!(this.rule("two.git").err(), None, "gone before");
+}
+
+/// The search of the working trees stops at its budget of directories: a
+/// tree of 4 is read on a budget of 4, also when one of its folders is
+/// given as a tree of its own, and is unreadable on one of 3 (#445,
+/// ADR-127 D3). A git directory left out costs nothing.
+#[test]
+fn working_tree_search_is_bounded() {
+    let scratch = Scratch::private("search-budget");
+    let tree = scratch.path("tree");
+    fs::create_dir_all(tree.join("a/b/c")).expect("mkdir");
+    fs::write(tree.join("a/b/c/file"), b"").expect("write");
+    let meta = fs::metadata(tree.join("a/b/c/file")).expect("stat");
+    let wanted = BTreeSet::from([(meta.dev(), meta.ino())]);
+    let none = BTreeSet::from([(meta.dev(), u64::MAX)]);
+    let trees = [tree.clone(), tree.join("a")];
+    let search = |wanted, skip: &[PathBuf], budget| tree_has_file(&trees, skip, wanted, budget);
+    assert_eq!(search(&wanted, &[], 4), Ok(true));
+    assert_eq!(search(&none, &[], 4), Ok(false), "at the budget");
+    assert_eq!(search(&none, &[], 3), Err(Unreadable), "over it");
+    assert_eq!(
+        search(&wanted, &[tree.join("a/b")], 2),
+        Ok(false),
+        "left out"
+    );
+    // The same number on another device is another file.
+    let other = BTreeSet::from([(meta.dev() + 1, meta.ino())]);
+    assert_eq!(search(&other, &[], 4), Ok(false));
+}
+
+/// Runs `f` with `table` as the mount table the rule reads.
+fn with_mounts<T>(table: &[u8], f: impl FnOnce() -> T) -> T {
+    TABLE_OVERRIDE.with(|t| *t.borrow_mut() = Some(table.to_vec()));
+    let got = f();
+    TABLE_OVERRIDE.with(|t| *t.borrow_mut() = None);
+    got
+}
+
+/// A mount table that tells nothing refuses a case beside this
+/// repository's working trees (#445, ADR-127 D2): one with no line for
+/// their mount, one no line of which can be read, and one with a line
+/// beneath the checkout that names no directory. The same line elsewhere
+/// says nothing. A program with no checkout to compare with (a released
+/// one) passes the case, and a link into the checkout itself is told by
+/// identity, with no table.
+#[test]
+fn a_mount_table_that_tells_nothing_refuses_beside_working_trees_only() {
+    let mut this = ThisRepo::new("no-table");
+    let notes = this.tracked("docs/notes.txt");
+    this.bare("plain.git");
+    this.linked_heads("folder.git", notes.parent().expect("a folder"));
+    this.linked_log("file.git", &notes);
+    let own = fs::read("/proc/self/mountinfo").expect("mountinfo");
+    let nsfs = |point: PathBuf| {
+        let line = format!(
+            "4294967295 1 0:4 net:[1] {} rw - nsfs nsfs rw\n",
+            point.display()
+        );
+        [own.as_slice(), line.as_bytes()].concat()
+    };
+    let silent = [
+        b"4294967295 1 0:1 / /elsewhere rw - t t rw\n".to_vec(),
+        b"not a table\n".to_vec(),
+        nsfs(this.path("this/ns")),
+    ];
+    let rule =
+        |this: &ThisRepo, table: &[u8], case: &str| with_mounts(table, || this.rule(case)).err();
+    for table in &silent {
+        let said = String::from_utf8_lossy(&table[table.len().saturating_sub(80)..]);
+        assert_eq!(
+            rule(&this, table, "plain.git"),
+            Some(RepoRule::TreesUncompared),
+            "{said}"
+        );
+        for linked in ["folder.git", "file.git"] {
+            assert_eq!(
+                rule(&this, table, linked),
+                Some(RepoRule::LeadsIntoWorkingTree),
+                "{linked}: {said}"
+            );
+        }
+    }
+    let elsewhere = nsfs(this.path("this-ns"));
+    assert_eq!(rule(&this, &elsewhere, "plain.git"), None, "elsewhere");
+    this.outside.trees.clear();
+    for table in &silent {
+        assert_eq!(rule(&this, table, "plain.git"), None, "no working trees");
+    }
+}
+
+/// What the mount table says of a bind mount refuses the case (#445,
+/// ADR-127 D2), here with lines no real mount stands behind, so that it
+/// needs no mount namespace; `case::files::` of `boneli-acceptance` has the
+/// real ones. A folder and a file of the checkout over the case's, a
+/// folder outside shown inside the checkout that the case links to, links
+/// into or links above, and the case's own git directory shown there. The
+/// same mounts of a folder beside them pass.
+#[test]
+fn case_repository_beside_a_mount_of_a_working_tree_is_refused() {
+    let this = ThisRepo::new("mount-lines");
+    this.tracked("docs/notes.txt");
+    this.bare("plain.git");
+    let shared = this.path("hold/shared");
+    fs::create_dir_all(shared.join("in")).expect("mkdir");
+    this.linked_heads("to.git", &shared);
+    this.linked_heads("into.git", &shared.join("in"));
+    this.linked_heads("above.git", &this.path("hold"));
+    let own = fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+    // The line of the mount the fixture is on: the last one of the longest
+    // mount point above it.
+    let root = this.root.canonicalize().expect("resolve");
+    let (device, mount_root, point) = own
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ').skip(2);
+            Some((fields.next()?, fields.next()?, fields.next()?))
+        })
+        .filter(|(_, _, point)| root.starts_with(point))
+        .max_by_key(|(_, _, point)| point.len())
+        .expect("the fixture's mount");
+    let bound = |source: &str, at: &str| {
+        let below = this.path(source);
+        let below = below.strip_prefix(point).expect("on the mount");
+        let source = Path::new(mount_root).join(below);
+        let line = format!(
+            "4294967295 1 {device} {} {} rw - t t rw\n",
+            source.display(),
+            this.path(at).display()
+        );
+        [own.as_bytes(), line.as_bytes()].concat()
+    };
+    let refused = Some(RepoRule::LeadsIntoWorkingTree);
+    for (source, at, case, expected) in [
+        ("this/docs", "plain.git/refs/heads", "plain.git", refused),
+        (
+            "this/docs/notes.txt",
+            "plain.git/HEAD",
+            "plain.git",
+            refused,
+        ),
+        ("hold", "plain.git/refs/heads", "plain.git", None),
+        ("hold/shared", "this/shared", "to.git", refused),
+        ("hold/shared", "this/shared", "into.git", refused),
+        ("hold/shared", "this/shared", "above.git", refused),
+        ("plain.git", "this/shared", "plain.git", refused),
+        ("hold/shared", "this/shared", "plain.git", None),
+        ("hold/shared", "this-other", "to.git", None),
+    ] {
+        let got = with_mounts(&bound(source, at), || this.rule(case)).err();
+        assert_eq!(got, expected, "{source} at {at}, {case}");
+    }
+    for case in ["plain.git", "to.git", "into.git", "above.git"] {
+        assert_eq!(this.rule(case).err(), None, "{case}: no mount");
     }
 }
 

@@ -36,6 +36,9 @@ pub struct Mounts {
 struct Line {
     /// Field 1, the number `statx` gives as `stx_mnt_id`.
     id: u64,
+    /// Field 5, unescaped, read apart from the rest: where a mount is says
+    /// whom a line that cannot be read concerns ([`Mounts::beneath`]).
+    point: Result<PathBuf, String>,
     mount: Result<Mount, String>,
 }
 
@@ -111,8 +114,11 @@ impl Mounts {
                 no_id.get_or_insert_with(|| bad("no mount id that is a number"));
                 continue;
             };
+            // The fields 2 to 4 stand between the id and the mount point.
+            let point = fields.clone().nth(3).ok_or("no mount point".into());
             lines.push(Line {
                 id,
+                point: point.and_then(absolute).map_err(|what| bad(&what)),
                 mount: Mount::parse(fields).map_err(|what| bad(&what)),
             });
         }
@@ -158,6 +164,37 @@ impl Mounts {
             device: mount.device.clone(),
             path,
         })
+    }
+
+    /// Every mount at `dir`, a resolved directory, or beneath it: its mount
+    /// point, and the place of what it shows (#445). A path beneath `dir`
+    /// can lie on one, elsewhere than its name says. A line beneath `dir`
+    /// that cannot be read is an error, and so is one that could be there,
+    /// its mount point or its id unreadable; any other says nothing here.
+    pub fn beneath(&self, dir: &Path) -> Result<Vec<(PathBuf, Place)>, String> {
+        if let Some(why) = &self.no_id {
+            return Err(format!("mountinfo has a line with {why}"));
+        }
+        let mut found = Vec::new();
+        for line in &self.lines {
+            let point = line
+                .point
+                .as_ref()
+                .map_err(|why| format!("a mount's line cannot be read: {why}"))?;
+            if !point.starts_with(dir) {
+                continue;
+            }
+            let mount = line
+                .mount
+                .as_ref()
+                .map_err(|why| format!("{}: its line cannot be read: {why}", point.display()))?;
+            let place = Place {
+                device: mount.device.clone(),
+                path: mount.root.clone(),
+            };
+            found.push((point.clone(), place));
+        }
+        Ok(found)
     }
 
     /// The place of `dir`, resolved where it exists: its deepest existing
@@ -213,20 +250,22 @@ impl Mount {
             .nth(1)
             .filter(|t| !t.is_empty())
             .map(<[u8]>::to_vec);
-        let path = |field: &[u8]| -> Result<PathBuf, String> {
-            let bytes = unescape(field).ok_or("a path with a broken escape")?;
-            if bytes.first() != Some(&b'/') {
-                return Err(String::from("a path that is not absolute"));
-            }
-            Ok(PathBuf::from(OsStr::from_bytes(&bytes)))
-        };
         Ok(Mount {
             device: device.to_vec(),
-            root: path(root)?,
-            point: path(point)?,
+            root: absolute(root)?,
+            point: absolute(point)?,
             fs_type,
         })
     }
+}
+
+/// A mountinfo path field as a path, which must be absolute.
+fn absolute(field: &[u8]) -> Result<PathBuf, String> {
+    let bytes = unescape(field).ok_or("a path with a broken escape")?;
+    if bytes.first() != Some(&b'/') {
+        return Err(String::from("a path that is not absolute"));
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(&bytes)))
 }
 
 /// A mountinfo path field without the kernel's escapes: `\` and three
@@ -348,6 +387,59 @@ mod tests {
             assert!(why.contains("no mount id"), "{said}: {why}");
         }
         assert_eq!(unescape(b"/a\\011\\012\\134"), Some(b"/a\t\n\\".to_vec()));
+    }
+
+    /// The mounts at a directory and beneath it, each where it is mounted
+    /// and the place of what it shows (#445): not one whose name only
+    /// starts with the directory's. A line that shows no directory (an nsfs
+    /// bind) is an error beneath it and says nothing elsewhere; a line
+    /// whose mount point or id cannot be read could be anywhere. A root the
+    /// kernel marks `//deleted`, its source removed since, stays where it
+    /// was.
+    #[test]
+    fn mounts_beneath_a_directory_are_listed() {
+        let beneath = |more: &[u8], dir: &str| {
+            Mounts::parse(&[TABLE, more].concat())
+                .expect("a table")
+                .beneath(Path::new(dir))
+        };
+        let at =
+            |point: &str, device: &str, path: &str| (PathBuf::from(point), place(device, path));
+        assert_eq!(
+            beneath(b"", "/mnt/s"),
+            Ok(vec![at("/mnt/s", "0:21", "/home/u/data/work/p-1-1")])
+        );
+        assert_eq!(
+            beneath(b"", "/tmp"),
+            Ok(vec![
+                at("/tmp", "0:30", "/"),
+                at("/tmp/c\\d", "0:30", "/a b")
+            ])
+        );
+        assert_eq!(beneath(b"", "/tmp/c"), Ok(Vec::new()));
+        assert_eq!(beneath(b"", "/mnt/s/x"), Ok(Vec::new()));
+        assert_eq!(beneath(b"", "/").map(|all| all.len()), Ok(5));
+        let nsfs = b"90 24 0:4 net:[4026533716] /run/netns/x rw - nsfs nsfs rw\n";
+        assert_eq!(beneath(nsfs, "/run/netns-2"), Ok(Vec::new()));
+        let why = beneath(nsfs, "/run").expect_err("nsfs beneath");
+        assert!(why.contains("/run/netns/x"), "{why}");
+        for line in [
+            &b"90 24 0:4 / /\\08a rw - t t rw\n"[..],
+            b"90 24 0:4 / here rw - t t rw\n",
+            b"90 24 0:4 /\n",
+            b"x 24 0:4 / /elsewhere rw - t t rw\n",
+        ] {
+            let said = String::from_utf8_lossy(line);
+            beneath(line, "/home/u").expect_err(&said);
+        }
+        // A broken device is one mount's matter, wherever that is told.
+        let device = b"90 24 04 / /srv rw - t t rw\n";
+        assert_eq!(beneath(device, "/home/u"), Ok(Vec::new()));
+        beneath(device, "/srv").expect_err("a broken device beneath");
+        let gone =
+            beneath(b"90 24 0:30 /src//deleted /opt/x rw - t t rw\n", "/opt").expect("a table");
+        assert_eq!(gone.len(), 1);
+        assert!(place("0:30", "/src").holds(&gone[0].1));
     }
 
     /// The type name follows the separator, whatever optional fields stand

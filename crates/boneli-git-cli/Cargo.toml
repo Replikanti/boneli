@@ -11,9 +11,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# Adapter crate: the domain, the application and two support crates
-# (ADR-010, ADR-024, ADR-042). No external edge; git is a process, not a
-# dependency.
+# Adapter crate: the domain, the application and three support crates
+# (ADR-010, ADR-024, ADR-042, ADR-127). No external edge; git is a process,
+# not a dependency.
 [dependencies]
 # `CitationProblem`, the reason the path rule gives when a workspace path
 # is refused, and `CommitSha`, the base `fetch_base` takes.
@@ -30,9 +30,17 @@ boneli-private-dir.workspace = true
 # sandbox adapter shares, under the tree path rule this crate passes in
 # (ADR-042, D1). A support crate, no external edge.
 boneli-workspace.workspace = true
+# The mount table reader `places` and `mount_id` (ADR-095, D5), which tell
+# the case repository rule where a bind mount lies (ADR-127, D2). A support
+# crate, no `unsafe` here.
+boneli-sys.workspace = true
 
 [dev-dependencies]
 # The same crate with its test seam, `Workspace::insert`, which the unit
 # tests of `patch_between` build small workspaces with. Dev-only, so normal
 # builds never see the feature (resolver 3).
 boneli-workspace = { workspace = true, features = ["test-seam"] }
+# The same crate with its test seam, `places::TABLE_OVERRIDE`, the mount
+# tables the tests of the case repository rule give (ADR-127, D2).
+# Dev-only as above.
+boneli-sys = { workspace = true, features = ["test-seam"] }
