@@ -1,5 +1,5 @@
 //! What Twenty's integration suite needs in a real `Verify` pod (#292,
-//! ADR-124): the measurement behind the decision that a suite may declare
+//! ADR-125): the measurement behind the decision that a suite may declare
 //! the files of its baseline. The suite's PostgreSQL is the pod's one
 //! declared, locked server; Redis and ClickHouse are started by the
 //! suite's own command, fresh in each run
@@ -24,7 +24,9 @@
 //!   baselines in each of two pods, as a gate runs them.
 //!
 //! Twenty's own output is never printed (ADR-077, D7): a path, a time and
-//! counts for an unmarked file, a count for the marked ones.
+//! counts for an unmarked file, a count for the marked ones. An error, an
+//! output or a report becomes a line only through [`Out::measuring`] and
+//! the functions here that keep numbers and words of a fixed list.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -44,7 +46,7 @@ use boneli_replica_toml::template::Values;
 use boneli_replica_toml::{LoadPolicy, ReplicaPods, load};
 
 use super::driver::{self, Seen, Shipped, exec_in, pod_cgroups, sh_in_pod, shipped_text};
-use super::redact::Out;
+use super::redact::{Out, codes};
 use super::twenty_checks::{Memory, sampled};
 use super::{
     Held, Pods, Scratch, image_store, linux_sandbox, operator, parts, platform, shim_copy,
@@ -230,8 +232,11 @@ impl<S: Sandbox> Servers<'_, S> {
             run.memory.events,
             run.got.throttled
         ));
-        for line in run.errors().lines() {
-            out.say(format!("  stderr: {line}"));
+        for line in own_lines(&run.got.stderr) {
+            out.say(format!("  {line}"));
+        }
+        if !run.got.stderr.is_empty() {
+            out.say(format!("  stderr: {}", codes(&run.errors())));
         }
         let refusals = &run.got.refusals;
         if !refusals.complete {
@@ -257,9 +262,9 @@ impl<S: Sandbox> Servers<'_, S> {
     fn wants(&self, what: &str, run: &Run, status: ExitStatus) {
         self.holds(run.got.status == status, || {
             format!(
-                "{what}: {:?}, not {status:?}\n{}",
+                "{what}: {:?}, not {status:?}; {}",
                 run.got.status,
-                run.printed()
+                codes(&run.printed())
             )
         });
     }
@@ -332,8 +337,7 @@ fn servers(out: &Out) {
             "exec sh {SERVICES} sh -c '\
              sleep 10; id -u; for p in /proc/[0-9]*; do case $(cat $p/comm) in \
              boneli-*) grep -E \"^(Name|RssAnon|Threads)\" $p/status | tr \"\\n\\t\" \"  \"; \
-             echo;; esac; done; du -sk /tmp/boneli-services.*; \
-             cat /tmp/boneli-services.*/*.err /tmp/boneli-services.*/*.out | cut -c1-240 | head -n 40'"
+             echo;; esac; done; du -sk /tmp/boneli-services.*'"
         );
         let run = pod.run(&what, true, &script);
         out.say(run.printed());
@@ -632,47 +636,77 @@ fn part_problem(out: &Out, files: &[String]) -> Option<String> {
     (foreign > 0).then(|| format!("{foreign} file(s) of the part are not of the suite"))
 }
 
-/// The error codes a withheld output holds, each with its count: what
-/// failed, without a word of Twenty's.
-fn codes(text: &str) -> String {
-    const KNOWN: &[&str] = &[
-        "EACCES",
-        "EADDRINUSE",
-        "EAI_AGAIN",
-        "ECONNREFUSED",
-        "ECONNRESET",
-        "EMFILE",
-        "ENOENT",
-        "ENOMEM",
-        "ENOSPC",
-        "ENOTFOUND",
-        "EPERM",
-        "EROFS",
-        "ETIMEDOUT",
-        "MODULE_NOT_FOUND",
-        "ERR_REQUIRE_ESM",
-        "SyntaxError",
-        "TypeError",
-        "ReferenceError",
-        "permission denied",
-        "must be superuser",
-        "must be owner",
-        "already exists",
-        "does not exist",
-        "heap out of memory",
-        "Exceeded timeout",
-        "Cannot find module",
-        "boneli services:",
-        "boneli app:",
-        "boneli:",
+/// The lines of our own helpers in a command's standard error, each as the
+/// phrase it starts with and the numbers after it: no other word of it.
+fn own_lines(stderr: &[u8]) -> Vec<String> {
+    const OWN: &[&str] = &[
+        "boneli services: up in ",
+        "boneli services: the server on port ",
+        "boneli app: up in ",
+        "boneli app: closed in ",
+        "boneli app: the app did not close",
     ];
-    let found: Vec<String> = KNOWN
-        .iter()
-        .map(|k| (k, text.matches(k).count()))
-        .filter(|(_, n)| *n > 0)
-        .map(|(k, n)| format!("{k:?} x {n}"))
-        .collect();
-    format!("{} B, {}", text.len(), found.join(", "))
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .filter_map(|line| {
+            let own = OWN.iter().find(|own| line.starts_with(**own))?;
+            let numbers: Vec<&str> = line[own.len()..]
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|n| !n.is_empty())
+                .collect();
+            Some(format!("{own}{}", numbers.join(", ")))
+        })
+        .collect()
+}
+
+/// `text` with every word that is neither a number nor one of `words` as
+/// `?`.
+fn figures(text: &str, words: &[&str]) -> String {
+    let shown = |word: &str| {
+        let number = !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '%' || c == '-');
+        if number || words.contains(&word) {
+            word.to_owned()
+        } else {
+            "?".to_owned()
+        }
+    };
+    text.lines()
+        .map(|line| {
+            let words: Vec<String> = line.split_whitespace().map(shown).collect();
+            words.join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The overlay's cases by name, in the order the script prints them, each
+/// with whether it holds; `None` for output of any other shape.
+fn overlay_results(printed: &str) -> Option<Vec<(&'static str, bool)>> {
+    const CASES: [&str; 7] = [
+        "no final newline",
+        "CRLF",
+        "the key twice",
+        "a dollar and a quote",
+        "a hash",
+        "no ClickHouse",
+        "the file after the runs",
+    ];
+    let lines: Vec<&str> = printed.lines().collect();
+    if lines.len() != CASES.len() {
+        return None;
+    }
+    CASES
+        .into_iter()
+        .zip(lines)
+        .map(|(case, line)| match line.strip_prefix(case)? {
+            ": ok" => Some((case, true)),
+            ": NOT OK" => Some((case, false)),
+            _ => None,
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -699,7 +733,7 @@ struct Pod<'a> {
 
 impl Suited {
     fn prepare() -> Suited {
-        let out = Arc::new(Out::redacted());
+        let out = Arc::new(Out::measuring());
         let total = Instant::now();
         let shipped = shipped_text(
             &integration_config(&out),
@@ -779,10 +813,6 @@ impl Suited {
             )
         });
         self.windows(mark);
-        if let Err(e) = &opened {
-            self.out
-                .say(format!("the open failed with {}", codes(&e.to_string())));
-        }
         let id = self.out.must_replica(opened, "open");
         held.open.push(id.clone());
         let pod = Pod { of: self, id };
@@ -796,7 +826,19 @@ impl Suited {
         ));
         self.out.say(format!(
             "in the pod after the open:\n{}",
-            pod.sh("du -skx packages/twenty-server/dist /tmp 2>/dev/null; df -k /workspace /tmp | tail -n 2; grep -E '^(anon|shmem|kernel) ' /sys/fs/cgroup/memory.stat 2>/dev/null; exit 0", &[]).trim()
+            figures(
+                &pod.sh("du -skx packages/twenty-server/dist /tmp 2>/dev/null; df -k /workspace /tmp | tail -n 2; grep -E '^(anon|shmem|kernel) ' /sys/fs/cgroup/memory.stat 2>/dev/null; exit 0", &[]),
+                &[
+                    "packages/twenty-server/dist",
+                    "/workspace",
+                    "/tmp",
+                    "tmpfs",
+                    "overlay",
+                    "anon",
+                    "shmem",
+                    "kernel",
+                ],
+            )
         ));
         pod
     }
@@ -899,7 +941,7 @@ impl Suited {
         );
         if let Some((report, file)) = report.as_ref().zip(files.first()) {
             let path = self.out.must(
-                RelativePath::parse(file).map_err(|e| format!("{e:?}")),
+                RelativePath::parse(file).map_err(|_| "not a canonical path"),
                 "a test file's path",
             );
             pod.port("one file", "file", &Selection::File { file: path.clone() });
@@ -1003,7 +1045,9 @@ impl Suited {
                     files.len()
                 ));
                 red += usize::from(!green);
-                for (f, row) in pod.times() {
+                let times = pod.times();
+                // A path the reporter wrote is printed only if we listed it.
+                for (f, row) in times.iter().filter(|(f, _)| files.contains(f)) {
                     if !row.green() || (p, r) == (1, 1) {
                         self.out
                             .say(format!("file {f}: {}/{:?}", row.ms, row.cases()));
@@ -1076,7 +1120,11 @@ impl Pod<'_> {
     /// What the reporter wrote, marked files included: the caller names none.
     fn times(&self) -> BTreeMap<String, Row> {
         let text = self.sh(&format!("cat {TIMES} 2>/dev/null; exit 0"), &[]);
-        self.of.out.must(rows(&text), "the reporter's rows")
+        match rows(&text) {
+            Ok(rows) => rows,
+            // Our own words and a line's number.
+            Err(own) => self.of.out.fail(own),
+        }
     }
 
     /// The run's database, and how long its copy took and how large it is.
@@ -1101,6 +1149,7 @@ impl Pod<'_> {
                 "SELECT pg_database_size(current_database())",
             ],
         );
+        let size = out.must(size.parse::<u64>(), "the database's size");
         out.say(format!(
             "the run's database: copied in {copied:.2} s, {size} B"
         ));
@@ -1170,21 +1219,10 @@ impl Pod<'_> {
         rows
     }
 
-    /// The lines of our own helpers in a run's output, by their digits: the
-    /// text around them is fixed.
+    /// The lines of our own helpers in a run's output, and its refusals.
     fn ours(&self, got: &ExecResult) {
-        let text = String::from_utf8_lossy(&got.stderr);
-        for line in text.lines() {
-            let known = [
-                "boneli services: up in ",
-                "boneli services: the server on port ",
-                "boneli app: up in ",
-                "boneli app: closed in ",
-                "boneli app: the app did not close",
-            ];
-            if known.iter().any(|k| line.starts_with(k)) && line.len() < 100 {
-                self.of.out.say(format!("  {line}"));
-            }
+        for line in own_lines(&got.stderr) {
+            self.of.out.say(format!("  {line}"));
         }
         let refusals: Vec<String> = got
             .refusals
@@ -1269,9 +1307,8 @@ impl Pod<'_> {
             }
             Err(e) => {
                 out.say(format!(
-                    "{what} through the port: {} after {seconds:.1} s, {}",
-                    out.error(&e),
-                    codes(&e.to_string())
+                    "{what} through the port: {} after {seconds:.1} s",
+                    out.error(&e)
                 ));
                 None
             }
@@ -1285,15 +1322,17 @@ impl Pod<'_> {
     /// checkout's after the runs (`the_overlay_writes_nothing`).
     fn overlay(&self) {
         let out = &self.of.out;
-        let got = self.sh(OVERLAY, &[ENV_TEST]);
-        let lines: Vec<&str> = got.lines().collect();
-        for line in &lines {
-            out.say(format!("overlay {line}"));
+        let got = overlay_results(&self.sh(OVERLAY, &[ENV_TEST]));
+        let got = out.some(got, "the overlay's seven results");
+        for (case, holds) in &got {
+            out.say(format!(
+                "overlay {case}: {}",
+                if *holds { "ok" } else { "NOT OK" }
+            ));
         }
-        out.check(
-            lines.len() == 7 && lines.iter().all(|l| l.ends_with(": ok")),
-            || "the overlay does not hold".to_owned(),
-        );
+        out.check(got.iter().all(|(_, holds)| *holds), || {
+            "the overlay does not hold".to_owned()
+        });
     }
 }
 
@@ -1324,7 +1363,7 @@ cmp -s "$file" /tmp/env.before && echo 'the file after the runs: ok' || echo 'th
 
 /// What `BONELI_TWENTY_MEASURE` names.
 pub(super) fn measure() {
-    let out = Out::plain();
+    let out = Out::measuring();
     let mode = out.must(std::env::var(MODE), MODE);
     match mode.as_str() {
         "servers" => servers(&out),
@@ -1373,6 +1412,23 @@ fn integration_config_loads() {
     equal(&out, &suites, &["unit", SUITE]);
     equal(&out, &config.services.len(), &1);
     equal(&out, &config.prepare.artifacts.len(), &2);
+    // The suite runs in the server's folder, and jest-junit names a file by
+    // its path from there, so the prefix makes it the workspace's path,
+    // which a selection's file is compared with.
+    let prefix = |suite: &Suite| {
+        let mut of = suite.environment.0.iter();
+        let (_, value) = of.find(|(k, _)| k == "JEST_JUNIT_FILE_PATH_PREFIX")?;
+        value.render(&Values::default()).ok()
+    };
+    let prefixes: Vec<Option<String>> = config.tests.suites.iter().map(prefix).collect();
+    equal(
+        &out,
+        &prefixes,
+        &[
+            Some("./".to_owned()),
+            Some("packages/twenty-server".to_owned()),
+        ],
+    );
 }
 
 #[test]
@@ -1424,9 +1480,43 @@ fn the_part_names_no_marked_file() {
     }
 }
 
+/// Each function that turns an output into a line keeps no word of it.
 #[test]
-fn codes_hold_no_text_of_the_output() {
+fn lines_are_built_of_known_words() {
     let out = Out::plain();
-    let got = codes("secret name: connect ECONNREFUSED 127.0.0.1\nTypeError: secret");
-    equal(&out, &got, &"61 B, \"ECONNREFUSED\" x 1, \"TypeError\" x 1");
+    let title = "SumService adds the seat price";
+    equal(
+        &out,
+        &own_lines(
+            format!(
+                "boneli services: up in 124 ms, 20 {title}\n{title}\n  boneli app: up in 3 ms\n\
+                 boneli app: the app did not close\n"
+            )
+            .as_bytes(),
+        ),
+        &[
+            "boneli services: up in 124, 20",
+            "boneli app: the app did not close",
+        ],
+    );
+    equal(
+        &out,
+        &figures(
+            &format!("12\t/tmp\n{title}\ntmpfs 5% -\n"),
+            &["/tmp", "tmpfs"],
+        ),
+        &"12 /tmp\n? ? ? ? ?\ntmpfs 5% -",
+    );
+    let good = "no final newline: ok\nCRLF: ok\nthe key twice: ok\na dollar and a quote: ok\n\
+                a hash: NOT OK\nno ClickHouse: ok\nthe file after the runs: ok\n";
+    let got = out.some(overlay_results(good), "seven results");
+    equal(&out, &got.iter().filter(|(_, ok)| *ok).count(), &6);
+    for wrong in [
+        "",
+        &good.replace("CRLF: ok", title),
+        &good.replace("CRLF: ok", &format!("CRLF: ok {title}")),
+        &format!("{good}{title}\n"),
+    ] {
+        equal(&out, &overlay_results(wrong), &None);
+    }
 }

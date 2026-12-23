@@ -1,6 +1,6 @@
 name: twenty-integration-measure
 
-# Temporary (#292, ADR-124): measures Twenty's integration suite in real
+# Temporary (#292, ADR-125): measures Twenty's integration suite in real
 # `Verify` pods on GitHub-hosted runners, both architectures, through
 # `replica::twenty_integration_measure`. The last commit of the pull
 # request that adds this file deletes it; the ADR keeps the run ids.

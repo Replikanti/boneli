@@ -1789,7 +1789,7 @@ fn twenty() {
 }
 
 /// What Twenty's integration suite needs in a real `Verify` pod (#292,
-/// ADR-124, `twenty_integration.rs`): a measurement, run by hand with
+/// ADR-125, `twenty_integration.rs`): a measurement, run by hand with
 /// `BONELI_TWENTY_MEASURE` naming the part. No scheduled workflow runs
 /// it, and `oci-acceptance` skips it by name.
 #[test]

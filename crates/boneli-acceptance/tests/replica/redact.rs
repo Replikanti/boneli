@@ -16,6 +16,10 @@
 //! `system_error_shapes.rs`, `execa_shapes.rs` and `unseen_links.rs` for
 //! every other way to print or fail (R5).
 //!
+//! A measurement (`twenty_integration.rs`, #292) runs in a third mode,
+//! [`Out::measuring`]: an error, a panic's included, is its kind and how
+//! often each of a fixed list of codes stands in it, never its text.
+//!
 //! The marked files come from the checkout itself, before anything runs:
 //! every file whose bytes hold [`LICENCE_MARK`].
 
@@ -161,10 +165,66 @@ pub(crate) fn kind(error: &ReplicaError) -> &'static str {
     }
 }
 
+/// How often each of a fixed list of error codes and of our own phrases
+/// stands in a withheld text, and its length: what failed, without a word
+/// of the text itself.
+pub(crate) fn codes(text: &str) -> String {
+    const KNOWN: &[&str] = &[
+        "EACCES",
+        "EADDRINUSE",
+        "EAI_AGAIN",
+        "ECONNREFUSED",
+        "ECONNRESET",
+        "EMFILE",
+        "ENOENT",
+        "ENOMEM",
+        "ENOSPC",
+        "ENOTFOUND",
+        "EPERM",
+        "EROFS",
+        "ETIMEDOUT",
+        "MODULE_NOT_FOUND",
+        "ERR_REQUIRE_ESM",
+        "SyntaxError",
+        "TypeError",
+        "ReferenceError",
+        "permission denied",
+        "must be superuser",
+        "must be owner",
+        "already exists",
+        "does not exist",
+        "heap out of memory",
+        "Exceeded timeout",
+        "Cannot find module",
+        "os error",
+        "boneli services:",
+        "boneli app:",
+        "boneli:",
+        // The adapter's own words for what it refused.
+        "the placement deadline",
+        "the report holds the case",
+        "holds no case",
+        "another file",
+        "a case named after the file",
+        "the suite left no report",
+    ];
+    let mut shown = format!("{} B", text.len());
+    for known in KNOWN {
+        let n = text.matches(known).count();
+        if n > 0 {
+            shown.push_str(&format!(", {known:?} x {n}"));
+        }
+    }
+    shown
+}
+
 /// Where the printed lines go.
 pub(crate) struct Out {
     /// `Some` in redacted mode: what the screen withholds.
     marked: Option<Mutex<Marked>>,
+    /// No word of an error or of a command's output, of an unmarked file
+    /// neither: [`codes`] in its place ([`Out::measuring`]).
+    counts_only: bool,
     /// While [`Out::capture`] runs: the lines, instead of stdout.
     capture: Mutex<Option<Vec<String>>>,
 }
@@ -174,6 +234,7 @@ impl Out {
     pub(crate) fn plain() -> Out {
         Out {
             marked: None,
+            counts_only: false,
             capture: Mutex::new(None),
         }
     }
@@ -182,8 +243,32 @@ impl Out {
     pub(crate) fn redacted() -> Out {
         Out {
             marked: Some(Mutex::new(Marked::default())),
+            counts_only: false,
             capture: Mutex::new(None),
         }
+    }
+
+    /// As [`Out::redacted`], and every error is its kind and [`codes`],
+    /// whoever's it is: a measurement (#292) runs files no one has read the
+    /// output of, and an error may name a case of an unmarked file, which
+    /// the screen lets through.
+    pub(crate) fn measuring() -> Out {
+        Out {
+            counts_only: true,
+            ..Out::redacted()
+        }
+    }
+
+    /// Whether this is [`Out::measuring`].
+    pub(crate) fn is_measuring(&self) -> bool {
+        self.counts_only
+    }
+
+    /// An error or an output as it may be printed: [`codes`] of it in a
+    /// measurement, else itself, for the screen.
+    pub(crate) fn detail(&self, text: &impl Display) -> String {
+        let text = text.to_string();
+        if self.counts_only { codes(&text) } else { text }
     }
 
     pub(crate) fn is_redacted(&self) -> bool {
@@ -218,6 +303,9 @@ impl Out {
     pub(crate) fn error(&self, error: &ReplicaError) -> String {
         if !self.is_redacted() {
             return error.to_string();
+        }
+        if self.counts_only {
+            return format!("{} ({})", kind(error), codes(&error.to_string()));
         }
         match error {
             ReplicaError::Setup { .. }
@@ -261,7 +349,7 @@ impl Out {
     pub(crate) fn must<T, E: Display>(&self, result: Result<T, E>, what: &str) -> T {
         match result {
             Ok(v) => v,
-            Err(e) => self.fail(format!("{what}: {e}")),
+            Err(e) => self.fail(format!("{what}: {}", self.detail(&e))),
         }
     }
 

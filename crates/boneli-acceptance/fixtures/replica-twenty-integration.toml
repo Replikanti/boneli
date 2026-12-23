@@ -1,4 +1,4 @@
-# Twenty's integration suite as a prototype (#292, ADR-124): what a
+# Twenty's integration suite as a prototype (#292, ADR-125): what a
 # measurement of the suite in a real `Verify` pod adds to
 # `replicas/twenty.toml`. `replica::twenty_integration_measure` joins the
 # two files and sets the pod limits it names (`twenty_integration.rs`), so
@@ -408,6 +408,8 @@ environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = 
 # at 6 GB: a restart for memory would boot the app again, so the limit
 # for one lies above that bound. `BONELI_APP_WORKER` gives that worker 10 s
 # to close the app at the end (the guard).
+# jest runs in the server's folder, so the report's paths get that folder
+# in front: a selection names a file from the workspace root.
 [[tests.suite]]
 name = "integration"
 suffixes = [".integration-spec.ts"]
@@ -416,4 +418,4 @@ single = ["/bin/sh", "-c", "f=/workspace/$1 q=$2; shift 2; case $q in '^ '*) q=\
 wall_ms = 7200000
 output_bytes = 4194304
 min_passed = 1
-environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", JEST_SUITE_NAME = "jest tests", JEST_JUNIT_OUTPUT_DIR = "/tmp", JEST_JUNIT_OUTPUT_NAME = "junit.xml", JEST_JUNIT_OUTPUT_FILE = "{junit}", JEST_JUNIT_UNIQUE_OUTPUT_NAME = "false", JEST_JUNIT_CLASSNAME = "{{classname}} {{title}}", JEST_JUNIT_TITLE = "{{classname}} {{title}}", JEST_JUNIT_SUITE_NAME = "{{filepath}}", JEST_JUNIT_ANCESTOR_SEPARATOR = " ", JEST_JUNIT_ADD_FILE_ATTRIBUTE = "true", JEST_JUNIT_FILE_PATH_PREFIX = "./", JEST_JUNIT_INCLUDE_CONSOLE_OUTPUT = "false", JEST_JUNIT_INCLUDE_SHORT_CONSOLE_OUTPUT = "false", JEST_JUNIT_REPORT_TEST_SUITE_ERRORS = "true", JEST_JUNIT_NO_STACK_TRACE = "false", JEST_USE_PATH_FOR_SUITE_NAME = "false", JEST_JUNIT_TEST_CASE_PROPERTIES_JSON_FILE = "junitTestCaseProperties.js", JEST_JUNIT_TEST_CASE_PROPERTIES_DIR = "/workspace/boneli-tools/node_modules", JEST_JUNIT_TEST_SUITE_PROPERTIES_JSON_FILE = "junitProperties.js", JEST_JUNIT_TEST_SUITE_PROPERTIES_DIR = "/workspace/boneli-tools/node_modules", TS_NODE_TRANSPILE_ONLY = "true", BONELI_APP_WORKER = "1", PG_DATABASE_URL = "{database_url}", NODE_ENV = "test", NODE_OPTIONS = "--max-old-space-size=6144 --require /workspace/boneli-tools/node_modules/boneli-env-file.js", REDIS_URL = "redis://127.0.0.1:6379", CLICKHOUSE_URL = "http://default@127.0.0.1:8123/twenty", ANALYTICS_ENABLED = "true" }
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", JEST_SUITE_NAME = "jest tests", JEST_JUNIT_OUTPUT_DIR = "/tmp", JEST_JUNIT_OUTPUT_NAME = "junit.xml", JEST_JUNIT_OUTPUT_FILE = "{junit}", JEST_JUNIT_UNIQUE_OUTPUT_NAME = "false", JEST_JUNIT_CLASSNAME = "{{classname}} {{title}}", JEST_JUNIT_TITLE = "{{classname}} {{title}}", JEST_JUNIT_SUITE_NAME = "{{filepath}}", JEST_JUNIT_ANCESTOR_SEPARATOR = " ", JEST_JUNIT_ADD_FILE_ATTRIBUTE = "true", JEST_JUNIT_FILE_PATH_PREFIX = "packages/twenty-server", JEST_JUNIT_INCLUDE_CONSOLE_OUTPUT = "false", JEST_JUNIT_INCLUDE_SHORT_CONSOLE_OUTPUT = "false", JEST_JUNIT_REPORT_TEST_SUITE_ERRORS = "true", JEST_JUNIT_NO_STACK_TRACE = "false", JEST_USE_PATH_FOR_SUITE_NAME = "false", JEST_JUNIT_TEST_CASE_PROPERTIES_JSON_FILE = "junitTestCaseProperties.js", JEST_JUNIT_TEST_CASE_PROPERTIES_DIR = "/workspace/boneli-tools/node_modules", JEST_JUNIT_TEST_SUITE_PROPERTIES_JSON_FILE = "junitProperties.js", JEST_JUNIT_TEST_SUITE_PROPERTIES_DIR = "/workspace/boneli-tools/node_modules", TS_NODE_TRANSPILE_ONLY = "true", BONELI_APP_WORKER = "1", PG_DATABASE_URL = "{database_url}", NODE_ENV = "test", NODE_OPTIONS = "--max-old-space-size=6144 --require /workspace/boneli-tools/node_modules/boneli-env-file.js", REDIS_URL = "redis://127.0.0.1:6379", CLICKHOUSE_URL = "http://default@127.0.0.1:8123/twenty", ANALYTICS_ENABLED = "true" }

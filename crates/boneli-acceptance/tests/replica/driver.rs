@@ -1210,7 +1210,7 @@ impl Recorder {
                 out.status,
                 Recorder::tail(&out.stderr)
             )),
-            Err(e) => printer.fail(format!("listing the scratch: {e}")),
+            Err(e) => printer.fail(format!("listing the scratch: {}", printer.detail(&e))),
         };
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         printer.check(text.ends_with("end\n"), || {
@@ -1382,7 +1382,7 @@ impl Sandbox for Recorder {
                 what,
                 data_step,
                 millis,
-                status: format!("error: {e}"),
+                status: format!("error: {}", self.out.detail(e)),
                 stdout: 0,
                 stderr: 0,
                 pod_peak: pod_peak(),
@@ -1425,10 +1425,15 @@ impl Sandbox for Recorder {
             let notice = String::from_utf8_lossy(&got.stderr)
                 .matches(JEST_FORCE_EXIT)
                 .count();
+            let kinds = if self.out.is_measuring() {
+                kinds.values().sum::<usize>().to_string()
+            } else {
+                format!("{kinds:?}")
+            };
             self.out.say(format!(
                 "{}: workers the guard counted force-exited {}, restarted for memory {}, \
                  the slowest exit in a restart and at the end {:?} ms, jest's force-exit \
-                 notice {notice} time(s), guard messages by kind {kinds:?}",
+                 notice {notice} time(s), guard messages by kind {kinds}",
                 seen.what, counts.forced, counts.restarted, counts.slowest
             ));
             self.forced
@@ -1445,8 +1450,8 @@ impl Sandbox for Recorder {
             self.out.say(format!(
                 "--- stdout tail of {}\n{}\n--- stderr tail\n{}",
                 seen.what,
-                Recorder::tail(&got.stdout),
-                Recorder::tail(&got.stderr)
+                self.out.detail(&Recorder::tail(&got.stdout)),
+                self.out.detail(&Recorder::tail(&got.stderr))
             ));
         }
         if let Ok(got) = &result
@@ -2363,10 +2368,8 @@ pub(crate) fn shipped_text(
             // The egress's side of a failed install: its connection log and
             // its stderr, whole.
             for file in ["egress.log", "egress.err"] {
-                out.say(format!(
-                    "--- {file}\n{}",
-                    fs::read_to_string(scratch.path(file)).unwrap_or_default()
-                ));
+                let text = fs::read_to_string(scratch.path(file)).unwrap_or_default();
+                out.say(format!("--- {file}\n{}", out.detail(&text)));
             }
             out.say(format!(
                 "artifact placement so far: {}",
