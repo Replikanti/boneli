@@ -172,8 +172,13 @@ are (ADR-117 D1).
 `MAX_WALKED_DIRS` (100,000) stays the hang bound, and files get no bound
 of their own. They do cost: an attempt takes about 1.7 times the CPU time
 it took without them on this repository, and 2.7 times near the bound (see
-Cost). But the walk ends with the files that are there, and a second bound
-could only refuse a legitimate repository earlier. `WALK_ATTEMPTS` (50)
+Cost). `MAX_WALKED_DIRS` does not bound them: a linked folder of 300,000
+files counts as one directory, and a call with it took 2.8 s against 0.39 s
+before this change (measured by QA of PR #433). A bound on files would cut
+such a walk short, at the price of a second limit that a large legitimate
+repository can meet. It is left out because such a folder needs a link made
+by hand, and the walk still ends with the files that are there: it is slow,
+and accepts nothing it should refuse. `WALK_ATTEMPTS` (50)
 and the pause of 100 ms stay as ADR-117 D3 derived them: with file reads
 no call of the churn below took more than 4 walks.
 
@@ -275,9 +280,10 @@ ADR-117 D3 accepts.
   the remedy.
 - Every case costs one `lstat` per file outside its `objects/` and one per
   file of this repository, for each walk (see Cost).
-- A folder in either side's git directories that can be listed but not
-  searched refuses the case once it holds a file, where it did so before
-  only for a folder or link in it.
+- A folder that can be listed but not searched refuses the case once it
+  holds a file, where it did so before only for a folder or link in it.
+  This holds in the case's git directories outside its `objects/`, whose
+  files are not read, and anywhere in this repository's.
 - The host tests of the bind mounts run in `oci-acceptance`, which is no
   required check.
 
@@ -296,8 +302,8 @@ Known limits:
   `boneli/case-c1-base` in that folder (run by review run 2 of PR #433),
   and the rule accepts the case, before this change as after it (by
   reading), because the folder is neither one of the git directories'
-  nor beneath one. #445 is the follow-up for all of these. Each needs a link or mount made by hand. What lands in
-  the checkout is a changed file, which `git status` shows when it is
+  nor beneath one. #445 is the follow-up for all of these. Each needs a
+  link or mount made by hand. What lands in the checkout is a changed file, which `git status` shows when it is
   tracked, or a new one, which it shows as untracked unless ignored.
 - **A program whose build checkout is gone compares nothing.** ADR-119 D3
   gives a released binary no "this repository" to read, so neither this

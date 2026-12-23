@@ -517,7 +517,7 @@ time touched there, as through the hard-linked objects of a local
 nothing or loops, a directory the rule cannot list, or more than 100,000
 directories in them is refused too ("a path git writes in a git
 directory cannot be read"), never skipped, and so is a folder it can list
-but not search once it holds a file. When a folder or a file vanishes while
+but not search once it holds a file outside the case's `objects/`. When a folder or a file vanishes while
 the rule reads it, the rule walks the whole case again, up to 50 times
 100 ms apart (ADR-117): the build's push cannot switch off the case
 repository's own background gc, and a repository over git's `gc.auto`
