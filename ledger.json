@@ -3860,8 +3860,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 444,
-   "note": "PR 3 #444: QA has no open finding; review run 2 of 3 left only the paid round's test; fix round 2 running, then dry run and one approved live round",
-   "updated_at": "2026-12-23T16:18:10+00:00",
+   "note": "PR 3 #444: rebased over #435 and #433, CI and dry run green on 18de4edc; review run 3 of 3 running, then the one approved live round and merge",
+   "updated_at": "2026-12-23T21:58:55+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4658,14 +4658,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-23T09:26:26+00:00",
-   "issue": 418,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "3199736c",
-   "note": "review run 2: approve; rebase over #432/#443 + doc points running; mutants, probe, cost table, QA wait for #15's 'bench done'"
-  },
-  {
    "at": "2026-12-23T10:23:39+00:00",
    "issue": 418,
    "from": "pr-review",
@@ -5056,6 +5048,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #454 open"
+  },
+  {
+   "at": "2026-12-23T21:58:55+00:00",
+   "issue": 359,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "43009c1c",
+   "note": "PR 3 #444: rebased over #435 and #433, CI and dry run green on 18de4edc; review run 3 of 3 running, then the one approved live round and merge"
   }
  ],
  "open": [
@@ -5087,7 +5087,7 @@
   453
  ],
  "xopen": [],
- "updated_at": "2026-12-23T21:15:23+00:00",
+ "updated_at": "2026-12-23T21:58:55+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
