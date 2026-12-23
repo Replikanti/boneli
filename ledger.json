@@ -3860,8 +3860,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 444,
-   "note": "PR #444 open",
-   "updated_at": "2026-12-23T10:47:33+00:00",
+   "note": "PR 1, 2 of 3 merged (#431, #432); PR 3 #444 in review, then one approved live round",
+   "updated_at": "2026-12-23T13:05:51+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4606,14 +4606,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-23T00:29:40+00:00",
-   "issue": 418,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "3199736c",
-   "note": "review run 2: approve, two doc points A+B to fix; waiting for #15's 'bench done', then mutants, probe, cost table, QA; STOP 2: working-tree limit (files and linked folders)"
-  },
-  {
    "at": "2026-12-23T00:35:50+00:00",
    "issue": 360,
    "from": "pr-review",
@@ -5004,6 +4996,14 @@
    "to": "done",
    "by": "sync",
    "note": "closed on GitHub"
+  },
+  {
+   "at": "2026-12-23T13:05:51+00:00",
+   "issue": 359,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "43009c1c",
+   "note": "PR 1, 2 of 3 merged (#431, #432); PR 3 #444 in review, then one approved live round"
   }
  ],
  "open": [
@@ -5036,7 +5036,7 @@
   447
  ],
  "xopen": [],
- "updated_at": "2026-12-23T12:53:18+00:00",
+ "updated_at": "2026-12-23T13:05:51+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
