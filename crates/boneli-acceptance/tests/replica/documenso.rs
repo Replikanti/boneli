@@ -14,7 +14,6 @@
 //! (ADR-118) and the planted expectations of #375 (ADR-108) run on test
 //! files of ours ([`gates`]).
 
-use std::path::Path;
 use std::sync::Arc;
 
 use boneli_app::{
@@ -23,15 +22,14 @@ use boneli_app::{
 };
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::{
-    Change, CheckStatus, CodeCheckStatus, Entry, EntryKind, FixCheck, FixChecks, GateFailure,
-    GateOutcome, NotConfiguredReason, Patch, TestStatus,
+    CheckStatus, CodeCheckStatus, FixCheck, FixChecks, GateFailure, GateOutcome,
+    NotConfiguredReason, TestStatus,
 };
 use boneli_git_cli::GitCli;
-use boneli_replica_toml::{LoadPolicy, load};
-use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig, runner_paths};
+use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig};
 
 use super::driver::{Checks, DataChecks, GateCheck, PodCheck, Pods, Runner, end_to_end};
-use super::operator;
+use super::{fix_at, postcss_names};
 use crate::verifier::{GateIds, diff_of};
 
 /// A test file that loads the skia-canvas binary (excluded by ADR-068 D2,
@@ -703,28 +701,6 @@ pub(super) fn documenso() {
     );
 }
 
-/// What the gates say of a fix that adds or changes a file at `path`, with
-/// the runner paths of the shipped configuration. Documenso holds no
-/// symlink, so the base has none.
-fn fix_at(path: &str) -> Result<(), String> {
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../replicas/documenso.toml");
-    let text = std::fs::read_to_string(file).expect("documenso.toml");
-    let config = load(&operator(&text), &LoadPolicy::default()).expect("documenso.toml loads");
-    let patch = Patch {
-        changes: vec![Change {
-            path: path.to_owned(),
-            before: None,
-            after: Some(Entry {
-                kind: EntryKind::File,
-                data: b"module.exports = {};\n".to_vec(),
-            }),
-        }],
-        base_links: Vec::new(),
-    };
-    runner_paths::check("the fix", &patch, &config.tests.runner_paths())
-        .map_err(|f| f.detail().to_owned())
-}
-
 /// `lingui.config.ts` runs in the runner's process and imports
 /// `packages/lib/constants/locales` with no extension, and that file
 /// imports `zod`: every name that would be loaded instead is refused
@@ -760,7 +736,7 @@ fn documenso_lists_what_would_replace_the_lingui_imports() {
         ]
         .map(|path| (path.to_owned(), "packages/node_modules".to_owned())),
     ) {
-        let detail = fix_at(&path).expect_err(&path);
+        let detail = fix_at("documenso", &path).expect_err(&path);
         assert!(
             detail.contains(&format!("beneath the runner path {runner:?},")),
             "{path}: {detail}"
@@ -775,7 +751,7 @@ fn documenso_lists_what_would_replace_the_lingui_imports() {
         "packages/lib/tsconfig.json",
         "packages/lib/constants/tsconfig.json",
     ] {
-        let detail = fix_at(path).expect_err(path);
+        let detail = fix_at("documenso", path).expect_err(path);
         assert!(detail.contains("configuration name"), "{path}: {detail}");
     }
 }
@@ -786,18 +762,14 @@ fn documenso_lists_what_would_replace_the_lingui_imports() {
 #[test]
 fn documenso_lists_the_root_configuration_names_the_runner_runs() {
     let cosmiconfig = ["json", "yaml", "yml", "js", "ts", "cjs", "mjs"];
-    let postcss = ["ts", "cts", "mts", "js", "cjs", "mjs"];
     let names: Vec<String> = cosmiconfig
         .iter()
         .map(|e| format!(".config.{e}"))
-        .chain([".postcssrc".to_owned()])
-        .chain(["json", "yaml", "yml"].map(|e| format!(".postcssrc.{e}")))
-        .chain(postcss.iter().map(|e| format!(".postcssrc.{e}")))
-        .chain(postcss.iter().map(|e| format!("postcss.config.{e}")))
+        .chain(postcss_names())
         .collect();
     assert_eq!(names.len(), 23);
     for name in names {
-        let detail = fix_at(&name).expect_err(&name);
+        let detail = fix_at("documenso", &name).expect_err(&name);
         assert!(
             detail.contains(&format!("beneath the runner path {name:?},")),
             "{name}: {detail}"
@@ -817,6 +789,6 @@ fn documenso_passes_an_ordinary_fix_beside_the_listed_names() {
         "packages/email/preview/postcss.config.cjs",
         "packages/ui/primitives/button.tsx",
     ] {
-        assert_eq!(fix_at(path), Ok(()), "{path}");
+        assert_eq!(fix_at("documenso", path), Ok(()), "{path}");
     }
 }

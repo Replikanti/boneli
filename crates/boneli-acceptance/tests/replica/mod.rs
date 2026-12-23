@@ -61,7 +61,7 @@ use boneli_app::{
 };
 use boneli_data_postgres::{PostgresConfig, PostgresData};
 use boneli_domain::build_judge::PLANT_UNHANDLED;
-use boneli_domain::{RunId, TestStatus};
+use boneli_domain::{Change, Entry, EntryKind, Patch, RunId, TestStatus};
 use boneli_https::{Dial, Sha256, Stream};
 use boneli_oci::{OciImageStore, SignaturePolicy, StoreConfig};
 use boneli_replica_toml::artifact::ArtifactTimeouts;
@@ -72,7 +72,7 @@ use boneli_sandbox_linux::{
     DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides, LinuxSandbox,
     LinuxSandboxConfig, SHIM_PATH,
 };
-use boneli_verifier_replica::outcome::file_status;
+use boneli_verifier_replica::{outcome::file_status, runner_paths};
 
 mod cal;
 mod check_probe;
@@ -122,6 +122,40 @@ pub(crate) fn operator(text: &str) -> ReplicaConfig {
         bytes: text.as_bytes().to_vec(),
         origin: ImageOrigin::Operator,
     }
+}
+
+/// What the gates say of a fix that adds a file at `path`, with the runner
+/// paths `replicas/<replica>.toml` ships. No base link is given; the
+/// replica's own acceptance judges those.
+fn fix_at(replica: &str, path: &str) -> Result<(), String> {
+    let file = format!("../../replicas/{replica}.toml");
+    let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(&file)).expect(&file);
+    let config = load(&operator(&text), &LoadPolicy::default()).expect(&file);
+    let patch = Patch {
+        changes: vec![Change {
+            path: path.to_owned(),
+            before: None,
+            after: Some(Entry {
+                kind: EntryKind::File,
+                data: b"module.exports = {};\n".to_vec(),
+            }),
+        }],
+        base_links: Vec::new(),
+    };
+    runner_paths::check("the fix", &patch, &config.tests.runner_paths())
+        .map_err(|f| f.detail().to_owned())
+}
+
+/// The names vite's loader looks for a PostCSS configuration at, in the
+/// folder vitest starts in (ADR-121, known limit 2).
+fn postcss_names() -> Vec<String> {
+    let scripts = ["ts", "cts", "mts", "js", "cjs", "mjs"];
+    [".postcssrc".to_owned()]
+        .into_iter()
+        .chain(["json", "yaml", "yml"].map(|e| format!(".postcssrc.{e}")))
+        .chain(scripts.map(|e| format!(".postcssrc.{e}")))
+        .chain(scripts.map(|e| format!("postcss.config.{e}")))
+        .collect()
 }
 
 /// The fixture's configuration with its baseline running `files` instead.

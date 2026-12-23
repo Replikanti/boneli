@@ -171,10 +171,25 @@ covered, not only one: the link does not show which of them the runner
 loads. A link beneath the folder, of the base or of the open, is followed
 too, and so on, since the reader may take it: a sealed `nm/cfg -> ../real`
 with the base link `real/entry.js -> ../lib/entry.js` needs
-`lib/entry.js` covered. The remedy is a runner path for the folder or for each file, which
-refuses fixes there; no shipped replica has such a link. Two opens of the
-base must add the same links, or every gate on the replica would fail by
-R7. On Twenty it prints counts only (ADR-077 D7).
+`lib/entry.js` covered. The remedy is a runner path for the folder or for
+each file, which refuses fixes there; no shipped replica has such a link.
+Two opens of the base must add the same links, or every gate on the replica
+would fail by R7. On Twenty it prints counts only (ADR-077 D7).
+
+**A limit of the step:** the walk ends where it comes into a mount again. A
+sealed link further on is not followed, so what it leads to is not counted.
+With the base links `tools/cfg -> ../nm/cfg` and `real/pkg -> ../nm/pkg` and
+the sealed links `nm/cfg -> ../real` and
+`nm/pkg/entry.js -> ../../lib/entry.js`, `tools/cfg/pkg/entry.js` is
+`lib/entry.js`, and the step is green without a runner path for it. The
+gates do not depend on the step: K1, K2, R7 and R8 hold for this shape as
+for any other, and what is lost is the hint that `lib/entry.js` may have to
+be listed. The step names `nm/pkg/entry.js` among the sealed links that lead
+back, unless the output is redacted. Going on inside a mount was rejected: a
+base link to a whole `node_modules` folder would then need every file of
+every workspace package covered, which no list can do without refusing the
+fixes themselves. The shipped replicas have no base link through a mount
+(below), so for them nothing is missed.
 
 ## Cost
 
@@ -285,9 +300,13 @@ this gap than for its most expensive existing check.
      (older than this ADR). `lingui.config.ts` imports
      `@documenso/lib/constants/locales` with no extension, through the
      sealed link `node_modules/@documenso/lib`, and that file imports `zod`.
-     Each row was planted on a copy of the layout with the versions the
-     lockfile pins, and a trace of the run's file lookups gave the names to
-     plant (2026-12-23, run 51273862468, on a branch deleted since):
+     Each row was planted on a copy of the layout, and a trace of the run's
+     file lookups gave the names to plant (2026-12-23, run 51273862468, on a
+     branch deleted since). The copy had the lockfile's versions of the
+     packages that choose the names (`@lingui/conf` 5.9.5, jiti 2.6.1, vitest
+     4.1.12, vite 7.3.7 and the macro plugins), but `@lingui/core` 5.9.5
+     where the lockfile gives `packages/lib` 5.6.0, and Node 22.24 where the
+     replica has Node 24:
 
      | Added by a fix | What happened | Now refused by |
      |---|---|---|
@@ -305,7 +324,12 @@ this gap than for its most expensive existing check.
      and its three variants) or ran no planted code: `.pnp.*`, `lerna.json`,
      `pnpm-workspace.yaml`, `public`, `.browserslistrc` and `browserslist`.
      The last two can name a package, but only one in a `node_modules`
-     folder, and the root one is sealed.
+     folder, and the root one is sealed. One more did run planted code, the
+     snapshot file of the test (`__snapshots__/<test>.snap`): vitest
+     evaluates it, for a test that takes no snapshot too, but in the worker
+     that runs the test and not in the runner's own process (run
+     51299529982). A fix's code runs in that worker anyway, so the file is
+     no runner path.
 
      The cost: 0 of Documenso's 1,287 fix commits up to the pin (3,799
      non-merge commits) touch one of the 29 paths, by the method of the
@@ -313,8 +337,41 @@ this gap than for its most expensive existing check.
 
      **What stays open.** The trace holds for the versions pinned today and
      for one test file with a macro, not for a later base. What the code
-     under test loads is not the runner's (ADR-065 D2). Cal.diy and Twenty
-     were not checked for cosmiconfig's and PostCSS's names.
+     under test loads is not the runner's (ADR-065 D2).
+
+     **Closed on Cal.diy by 16 more runner paths**, the same PostCSS names.
+     Its `vitest.config.mts` sets no `css.postcss` and the root holds no
+     PostCSS configuration, so a fix could add one (older than this ADR; the
+     operator decided on 2026-12-23 to close it here). Each name was planted
+     in the root of the real repository at the replica's pin, installed from
+     its lockfile as the replica installs it (vitest 4.1.8, vite 6.4.2,
+     `yaml` 2.8.3, jiti 2.6.1) in the replica's image (Node 22.23.5), with
+     the unit suite's vitest options on one test file (2026-12-23, run 51300396500,
+     on a branch deleted since). All 16 ran planted code in the runner's own
+     process while the 22 cases stayed green: the twelve scripts themselves,
+     the four data files through a plugin they name. The controls did not:
+     the seven `.config.*` names in the root, and a PostCSS configuration in
+     `packages`, in `packages/features` or beside the test. So those names
+     are not listed. In the same run's trace the absent names in the root
+     were the 16, the seven listed before and `lerna.json`,
+     `pnpm-workspace.yaml`, `public` and `workspace`, and code planted at
+     these four did not run (run 51301346222). The packages
+     `setupVitest.ts` imports are looked up in absent `node_modules` folders
+     too, and ADR-075's name rule refuses a fix there, since Cal.diy has code
+     checks.
+
+     The cost: 0 of the 4,986 fix commits of the corpus above touch one of
+     the 16 names, and 3 of all 16,072 commits do, each at
+     `postcss.config.js` (one-sided 95 % upper bound for a fix 0.060 %,
+     derived; run 51299529982). The list was to go back to the operator above
+     0.1 %, a line set before the count. The number is a choice: a tenth of
+     the 1 % line above, and about as low as this corpus can show, since
+     even 0 hits leave a bound of 0.060 %.
+
+     **Twenty needed nothing.** Its list already holds 96 PostCSS names and
+     14 `.config.*` names, traced for ADR-077 D6, and the trace of its
+     acceptance finds no absent name that is not covered, on x86_64 and
+     arm64 (run 51274520145).
   3. **Unchanged.** Links made while the tests run (ADR-065 known limit 2)
      and the contents of generated files (ADR-079 known limit 2).
 

@@ -248,12 +248,16 @@ failure_exit = 1
 #   variable that is not set yet into `process.env`;
 # - `.env.test`, `.env.test.local`: vitest's own mode files; vite reads
 #   them with the two above, and vitest copies their `VITE_` variables
-#   into `process.env`.
+#   into `process.env`;
+# - `.postcssrc` to `postcss.config.mjs`: absent here, but vite looks for a
+#   PostCSS configuration in the root at every start, since the
+#   configuration sets no `css.postcss`, and runs it and the plugins it
+#   names. One in a package's folder is not read.
 # No `globalSetup`, no repository-local reporter, and the configuration
 # imports no repository file. `vitest.workspace.ts` is not listed: vitest
 # 4 reads only `vitest.config.*` and `vite.config.*`. The runner itself,
 # `node_modules/vitest/vitest.mjs`, comes from the suite commands.
-runner_paths = ["vitest.config.ts", "vitest.config.mts", "packages/testing/src/setupVitest.ts", ".env", ".env.local", ".env.", ".env..local", ".env.test", ".env.test.local"]
+runner_paths = ["vitest.config.ts", "vitest.config.mts", "packages/testing/src/setupVitest.ts", ".env", ".env.local", ".env.", ".env..local", ".env.test", ".env.test.local", ".postcssrc", ".postcssrc.json", ".postcssrc.yaml", ".postcssrc.yml", ".postcssrc.ts", ".postcssrc.cts", ".postcssrc.mts", ".postcssrc.js", ".postcssrc.cjs", ".postcssrc.mjs", "postcss.config.ts", "postcss.config.cts", "postcss.config.mts", "postcss.config.js", "postcss.config.cjs", "postcss.config.mjs"]
 
 # The suites of Cal.diy's own CI (unit job: `yarn test` and its timezone
 # run; integration job), without Playwright and without the
