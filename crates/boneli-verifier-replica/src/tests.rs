@@ -5899,8 +5899,9 @@ fn child_failed_without_its_words_is_no_assertion() {
 /// helper puts it (review run 3). Anywhere else, inside a sentence with no
 /// colon before it, after another error's name, in another case or
 /// without its colon and space it stays an assertion: a product's
-/// `Command failed for 2 workspace(s)` and execa's `Command failed with
-/// exit code 1: ` are not Node's prefix.
+/// `Command failed for 2 workspace(s)` is not Node's prefix. Nor is execa's
+/// `Command failed with exit code 1: `, which is read by a rule of its own
+/// (#396, `execa_forms_are_no_assertion`).
 #[test]
 fn child_failed_prefix_is_anchored() {
     let with = |text: &str| failure(Some("AssertionError"), Some("expected 1 to be 2"), text);
@@ -5950,7 +5951,6 @@ fn child_failed_prefix_is_anchored() {
         "'Command failed : cat x'",
         "'Command failed for 2 workspace(s)'",
         "Command failed for 2 workspace(s). See the workspace errors above.",
-        "Command failed with exit code 1: cat x",
         "'Command failed'",
         "Command failed",
     ] {
@@ -6078,9 +6078,9 @@ fn child_failed_inside_a_sentence_is_no_assertion() {
 /// #374, review run 2, measured controls: a product's sentences that hold
 /// the words without Node's form stay assertions under vitest, the
 /// reviewer's run 2 vectors aside (`Deploy Command failed: x` as a value,
-/// a product's `Command failed for 2 workspace(s)` that `toThrow`
-/// expected with another count, and a thrown error in execa's form, whose
-/// prefix is not read: ADR-109 D5). A value that starts with the prefix
+/// and a product's `Command failed for 2 workspace(s)` that `toThrow`
+/// expected with another count). The third of them, a thrown error in
+/// execa's form, was one too until #396 (ADR-118) and reads "other". A value that starts with the prefix
 /// reads "other", failing closed: 0 such tests in D4's corpus.
 #[test]
 fn child_failed_controls() {
@@ -6104,15 +6104,6 @@ fn child_failed_controls() {
                 "prefix-for.test.ts:14:105",
             ),
         ),
-        (
-            "execa's form, thrown",
-            failure(
-                Some("Error"),
-                Some("Command failed with exit code 1: cat fixture.txt"),
-                "\nError: Command failed with exit code 1: cat fixture.txt\n \u{276f} \
-                 child.test.js:20:38\n            ",
-            ),
-        ),
     ] {
         assert_eq!(failure_ended(&control), Ended::Assertion, "{what}");
         assert_eq!(
@@ -6127,6 +6118,1613 @@ fn child_failed_controls() {
         "prefix-value.test.ts:14:62",
     );
     assert_eq!(failure_ended(&value), Ended::Other);
+    let execa = failure(
+        Some("Error"),
+        Some("Command failed with exit code 1: cat fixture.txt"),
+        "\nError: Command failed with exit code 1: cat fixture.txt\n \u{276f} \
+         child.test.js:20:38\n            ",
+    );
+    assert_eq!(failure_ended(&execa), Ended::Other, "execa's form, thrown");
+}
+
+// #396: a child run through execa whose standard error never reaches the
+// error leaves execa's own sentence alone in the failure (ADR-118, D1). The
+// vectors are real ones, as the reader gives them, from the reports of the
+// shape files of `tests/replica/execa_shapes.rs`, each on `cat` of a missing
+// fixture, a missing tool, or a child killed, past its timeout or canceled;
+// stacks are cut to the shape file's frames, and an error's printed
+// properties to its sentence.
+
+/// vitest 4.1.12 on node:24 with execa 5.1.1.
+fn execa_vitest() -> Vec<(&'static str, CaseFailure)> {
+    vec![
+        (
+            "vitest, execa 5: thrown",
+            failure(
+                Some("Error"),
+                Some("Command failed with exit code 1: cat boneli-absent.txt"),
+                "\nError: Command failed with exit code 1: cat boneli-absent.txt\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:49:3\n\n\u{23af}\u{23af}\u{23af}\
+                 \u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\
+                 \u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\
+                 \u{23af}\u{23af}\u{23af}\u{23af}\u{23af}\nSerialized Error: { \
+                 shortMessage: 'Command failed with exit code 1: cat boneli-absent.txt', \
+                 command: 'cat boneli-absent.txt', escapedCommand: 'cat boneli-absent.txt', \
+                 exitCode: 1, signal: undefined, signalDescription: undefined, \
+                 stdout: undefined, stderr: undefined, failed: true, timedOut: \
+                 false, isCanceled: false, killed: false }\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: not.toThrow",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected [Function s] to not throw an error but 'Error: Command \
+                 failed with exit code \u{2026}' was thrown",
+                ),
+                "\nAssertionError: expected [Function s] to not throw an error \
+                 but 'Error: Command failed with exit code \u{2026}' was thrown\n\n- \
+                 Expected:\nundefined\n\n+ Received:\n\"Error: Command failed with \
+                 exit code 1: cat boneli-absent.txt\"\n\n \u{276f} packages/lib/boneli-scratch/execa-0-5.\
+                 1.1.test.ts:57:17\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: toThrow",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected [Function s] to throw error including 'Invalid' but got \
+                 'Command failed with exit code 1: cat \u{2026}'",
+                ),
+                "\nAssertionError: expected [Function s] to throw error including \
+                 'Invalid' but got 'Command failed with exit code 1: cat \u{2026}'\n\nExpected: \
+                 \"Invalid\"\nReceived: \"Command failed with exit code 1: cat \
+                 boneli-absent.txt\"\n\n \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:61:13\
+                 \n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: resolves",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "promise rejected \"Error: Command failed with exit code 1: c\u{2026} \
+                 { \u{2026}(12) }\" instead of resolving",
+                ),
+                "\nAssertionError: promise rejected \"Error: Command failed with \
+                 exit code 1: c\u{2026} { \u{2026}(12) }\" instead of resolving\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:65:20\n\nCaused \
+                 by: Error: Command failed with exit code 1: cat boneli-absent.txt\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:65:3\n\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: rejects.toThrow",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected [Function] to throw error including 'Invalid' but got \
+                 'Command failed with exit code 1: cat \u{2026}'",
+                ),
+                "\nAssertionError: expected [Function] to throw error including \
+                 'Invalid' but got 'Command failed with exit code 1: cat \u{2026}'\n\nExpected: \
+                 \"Invalid\"\nReceived: \"Command failed with exit code 1: cat \
+                 boneli-absent.txt\"\n\n \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:69:20\
+                 \n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: assert.doesNotThrow",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "Got unwanted exception. Actual message: \"Command failed with \
+                 exit code 1: cat boneli-absent.txt\"",
+                ),
+                "\nAssertionError: Got unwanted exception.\nActual message: \"Command \
+                 failed with exit code 1: cat boneli-absent.txt\"\n\nsimple\n\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:73:10\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: assert.rejects",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "The input did not match the regular expression /Invalid/. Input:  \
+                 'Error: Command failed with exit code 1: cat boneli-absent.txt' ",
+                ),
+                "\nAssertionError: The input did not match the regular expression \
+                 /Invalid/. Input:\n\n'Error: Command failed with exit code 1: \
+                 cat boneli-absent.txt'\n\n\n- Expected:\n/Invalid/\n\n+ Received:\nError \
+                 {\n  \"message\": \"Command failed with exit code 1: cat boneli-absent.txt\",\n  \
+                 \"shortMessage\": \"Command failed with exit code 1: cat boneli-absent.txt\",\n}\n\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:77:3\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: the error is undefined",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected Error: Command failed with exit code 1: c\u{2026} { \u{2026}(12) \
+                 } to be undefined",
+                ),
+                "\nAssertionError: expected Error: Command failed with exit code \
+                 1: c\u{2026} { \u{2026}(12) } to be undefined\n\n- Expected:\nundefined\n\n+ \
+                 Received:\nError {\n  \"message\": \"Command failed with exit \
+                 code 1: cat boneli-absent.txt\",\n  \"shortMessage\": \"Command \
+                 failed with exit code 1: cat boneli-absent.txt\",\n}\n\n \u{276f} \
+                 packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:81:26\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: the error as a string",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected 'Error: Command failed with exit code \u{2026}' to be \
+                 '2' // Object.is equality",
+                ),
+                "\nAssertionError: expected 'Error: Command failed with exit code \
+                 \u{2026}' to be '2' // Object.is equality\n\nExpected: \"2\"\nReceived: \
+                 \"Error: Command failed with exit code 1: cat boneli-absent.txt\"\n\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:85:34\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: the message in a value of three lines",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected 'a\\nCommand failed with exit code 1: c\u{2026}' to be \
+                 'a\\n2\\nb' // Object.is equality",
+                ),
+                "\nAssertionError: expected 'a\\nCommand failed with exit code \
+                 1: c\u{2026}' to be 'a\\n2\\nb' // Object.is equality\n\n- Expected\n+ \
+                 Received\n\n  a\n- 2\n+ Command failed with exit code 1: cat boneli-absent.txt\n  \
+                 b\n\n \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:89:47\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: rethrown after a dash",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected [Function] to not throw an error but 'Error: fixture \
+                 step failed - Command \u{2026}' was thrown",
+                ),
+                "\nAssertionError: expected [Function] to not throw an error but \
+                 'Error: fixture step failed - Command \u{2026}' was thrown\n\n- \
+                 Expected:\nundefined\n\n+ Received:\n\"Error: fixture step failed \
+                 - Command failed with exit code 1: cat boneli-absent.txt\"\n\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:93:77\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: rethrown in parentheses",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected [Function] to not throw an error but 'Error: fixture \
+                 step failed (Command f\u{2026}' was thrown",
+                ),
+                "\nAssertionError: expected [Function] to not throw an error but \
+                 'Error: fixture step failed (Command f\u{2026}' was thrown\n\n- \
+                 Expected:\nundefined\n\n+ Received:\n\"Error: fixture step failed \
+                 (Command failed with exit code 1: cat boneli-absent.txt)\"\n\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:97:77\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: rethrown by a class of its own",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected [Function] to not throw an error but 'StepError: Command \
+                 failed with exit c\u{2026}' was thrown",
+                ),
+                "\nAssertionError: expected [Function] to not throw an error but \
+                 'StepError: Command failed with exit c\u{2026}' was thrown\n\n- \
+                 Expected:\nundefined\n\n+ Received:\n\"StepError: Command failed \
+                 with exit code 1: cat boneli-absent.txt\"\n\n \u{276f} packages/lib/boneli-scratch/execa\
+                 -0-5.1.1.test.ts:101:54\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: the result object of reject: false",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected Error: Command failed with exit code 1: c\u{2026} { \u{2026}(12) \
+                 } to match object { exitCode: +0 } (11 matching properties omitted \
+                 from actual)",
+                ),
+                "\nAssertionError: expected Error: Command failed with exit code \
+                 1: c\u{2026} { \u{2026}(12) } to match object { exitCode: +0 }\n(11 \
+                 matching properties omitted from actual)\n\n- Expected\n+ Received\n\n- \
+                 {\n-   \"exitCode\": 0,\n+ Error {\n+   \"exitCode\": 1,\n  }\n\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:105:24\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: a missing tool through the shell",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "promise rejected \"Error: Command failed with exit code 127:\u{2026} \
+                 { \u{2026}(12) }\" instead of resolving",
+                ),
+                "\nAssertionError: promise rejected \"Error: Command failed with \
+                 exit code 127:\u{2026} { \u{2026}(12) }\" instead of resolving\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:109:77\n\nCaused \
+                 by: Error: Command failed with exit code 127: ./boneli-absent-tool\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:109:3\n\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: a killed child",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "promise rejected \"Error: Command was killed with SIGKILL (F\u{2026} \
+                 { \u{2026}(12) }\" instead of resolving",
+                ),
+                "\nAssertionError: promise rejected \"Error: Command was killed \
+                 with SIGKILL (F\u{2026} { \u{2026}(12) }\" instead of resolving\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:113:51\n\nCaused \
+                 by: Error: Command was killed with SIGKILL (Forced termination): \
+                 sh -c cat boneli-absent.txt || kill -KILL $$\n \u{276f} packages/lib/boneli-scratch/exec\
+                 a-0-5.1.1.test.ts:113:3\n\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: a child past its timeout",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "promise rejected \"Error: Command timed out after 300 millis\u{2026} \
+                 { \u{2026}(13) }\" instead of resolving",
+                ),
+                "\nAssertionError: promise rejected \"Error: Command timed out \
+                 after 300 millis\u{2026} { \u{2026}(13) }\" instead of resolving\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:117:71\n\nCaused \
+                 by: Error: Command timed out after 300 milliseconds: sh -c until \
+                 [ -f boneli-absent.txt ]; do sleep 0.05; done\nTimed out\n\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: a canceled child",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "promise rejected \"Error: Command was canceled: sh -c until \u{2026} \
+                 { \u{2026}(12) }\" instead of resolving",
+                ),
+                "\nAssertionError: promise rejected \"Error: Command was canceled: \
+                 sh -c until \u{2026} { \u{2026}(12) }\" instead of resolving\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:121:27\n\nCaused \
+                 by: Error: Command was canceled: sh -c until [ -f boneli-absent.txt \
+                 ]; do sleep 0.05; done\n \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:121:\
+                 3\n\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 5: assert.doesNotReject",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "Got unwanted rejection. Actual message: \"Command failed with \
+                 exit code 1: cat boneli-absent.txt\"",
+                ),
+                "\nAssertionError: Got unwanted rejection.\nActual message: \"Command \
+                 failed with exit code 1: cat boneli-absent.txt\"\n\nsimple\n\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:129:3\n            ",
+            ),
+        ),
+    ]
+}
+
+/// vitest 4.1.8 on node:22 with execa 9.3.0, whose errors have a name of
+/// their own.
+fn execa_named_vitest() -> Vec<(&'static str, CaseFailure)> {
+    vec![
+        (
+            "vitest, execa 9: not.toThrow",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected [Function s] to not throw an error but 'ExecaSyncError: \
+                 Command failed with e\u{2026}' was thrown",
+                ),
+                "\nAssertionError: expected [Function s] to not throw an error \
+                 but 'ExecaSyncError: Command failed with e\u{2026}' was thrown\n\n- \
+                 Expected:\nundefined\n\n+ Received:\n\"ExecaSyncError: Command \
+                 failed with exit code 1: cat boneli-absent.txt\"\n\n \u{276f} \
+                 packages/lib/boneli-scratch/execa-0-9.3.0.test.ts:57:17\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 9: resolves",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "promise rejected \"ExecaError: Command failed with exit code\u{2026} \
+                 { \u{2026}(16) }\" instead of resolving",
+                ),
+                "\nAssertionError: promise rejected \"ExecaError: Command failed \
+                 with exit code\u{2026} { \u{2026}(16) }\" instead of resolving\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-9.3.0.test.ts:65:20\n\nCaused \
+                 by: ExecaError: Command failed with exit code 1: cat boneli-absent.txt\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-9.3.0.test.ts:65:3\n\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 9: assert.rejects",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "The input did not match the regular expression /Invalid/. Input:  \
+                 'ExecaError: Command failed with exit code 1: cat boneli-absent.txt' ",
+                ),
+                "\nAssertionError: The input did not match the regular expression \
+                 /Invalid/. Input:\n\n'ExecaError: Command failed with exit code \
+                 1: cat boneli-absent.txt'\n\n\n- Expected:\n/Invalid/\n\n+ Received:\nExecaError \
+                 {\n  \"message\": \"Command failed with exit code 1: cat boneli-absent.txt\",\n  \
+                 \"shortMessage\": \"Command failed with exit code 1: cat boneli-absent.txt\",\n}\n\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-9.3.0.test.ts:77:3\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 9: the error is undefined",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected ExecaError: Command failed with exit code\u{2026} { \u{2026}(16) \
+                 } to be undefined",
+                ),
+                "\nAssertionError: expected ExecaError: Command failed with exit \
+                 code\u{2026} { \u{2026}(16) } to be undefined\n\n- Expected:\nundefined\n\n+ \
+                 Received:\nExecaError {\n  \"message\": \"Command failed with \
+                 exit code 1: cat boneli-absent.txt\",\n  \"shortMessage\": \"Command \
+                 failed with exit code 1: cat boneli-absent.txt\",\n}\n\n \u{276f} \
+                 packages/lib/boneli-scratch/execa-0-9.3.0.test.ts:81:26\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 9: the error as a string",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected 'ExecaError: Command failed with exit \u{2026}' to be \
+                 '2' // Object.is equality",
+                ),
+                "\nAssertionError: expected 'ExecaError: Command failed with exit \
+                 \u{2026}' to be '2' // Object.is equality\n\nExpected: \"2\"\nReceived: \
+                 \"ExecaError: Command failed with exit code 1: cat boneli-absent.txt\"\n\n \
+                 \u{276f} packages/lib/boneli-scratch/execa-0-9.3.0.test.ts:85:34\n            ",
+            ),
+        ),
+        (
+            "vitest, execa 9: the result object of reject: false",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected ExecaError: Command failed with exit code\u{2026} { \u{2026}(16) \
+                 } to match object { exitCode: +0 } (15 matching properties omitted \
+                 from actual)",
+                ),
+                "\nAssertionError: expected ExecaError: Command failed with exit \
+                 code\u{2026} { \u{2026}(16) } to match object { exitCode: +0 }\n(15 \
+                 matching properties omitted from actual)\n\n- Expected\n+ Received\n\n- \
+                 {\n-   \"exitCode\": 0,\n+ ExecaError {\n+   \"exitCode\": 1,\n  \
+                 }\n\n \u{276f} packages/lib/boneli-scratch/execa-0-9.3.0.test.ts:105:24\n            ",
+            ),
+        ),
+    ]
+}
+
+/// jest 29.7.0 with jest-junit 17.0.0 and execa 5.1.1, on node:22.
+fn execa_jest() -> Vec<(&'static str, CaseFailure)> {
+    vec![
+        (
+            "jest, execa 5: not.toThrow",
+            failure(
+                None,
+                None,
+                "Error: expect(received).not.toThrow()\n\nError name:    \"Error\"\nError \
+                 message: \"Command failed with exit code 1: cat boneli-absent.txt\"\n\n       \
+                 9 | const KILLED = \"cat boneli-absent.txt || kill -KILL $$\";\n      \
+                 10 | const p = () => run(\"cat\", [\"boneli-absent.txt\"], inherit);\n    \
+                 > 11 | const s = () => sync(\"cat\", [\"boneli-absent.txt\"], \
+                 inherit);\n         |                 ^\n      12 | const kept \
+                 = () => run(\"cat\", [\"boneli-absent.txt\"], { ...inherit, reject: \
+                 false });\n      13 | const caught = async () => {\n      14 |   \
+                 try {\n\n      at sync (scratch/execa.test.js:11:17)\n      at \
+                 Object.toThrow (scratch/execa.test.js:50:17)\n    at Object.toThrow \
+                 (/workspace/scratch/execa.test.js:50:17)",
+            ),
+        ),
+        (
+            "jest, execa 5: toThrow",
+            failure(
+                None,
+                None,
+                "Error: expect(received).toThrow(expected)\n\nExpected substring: \
+                 \"Invalid\"\nReceived message:   \"Command failed with exit code \
+                 1: cat boneli-absent.txt\"\n\n       9 | const KILLED = \"cat \
+                 boneli-absent.txt || kill -KILL $$\";\n      10 | const p = () \
+                 => run(\"cat\", [\"boneli-absent.txt\"], inherit);\n    > 11 | \
+                 const s = () => sync(\"cat\", [\"boneli-absent.txt\"], inherit);\n         \
+                 |                 ^\n      12 | const kept = () => run(\"cat\", \
+                 [\"boneli-absent.txt\"], { ...inherit, reject: false });\n      \
+                 13 | const caught = async () => {\n      14 |   try {\n\n      \
+                 at sync (scratch/execa.test.js:11:17)\n      at Object.toThrow \
+                 (scratch/execa.test.js:54:13)\n    at Object.toThrow (/workspace/scratch/execa.test.js:5\
+                 4:13)",
+            ),
+        ),
+        (
+            "jest, execa 5: resolves",
+            failure(
+                None,
+                None,
+                "Error: expect(received).resolves.toBe()\n\nReceived promise rejected \
+                 instead of resolved\nRejected to value: [Error: Command failed \
+                 with exit code 1: cat boneli-absent.txt]\n    at Object.expect \
+                 (/workspace/scratch/execa.test.js:58:9)",
+            ),
+        ),
+        (
+            "jest, execa 5: rejects.toThrow",
+            failure(
+                None,
+                None,
+                "Error: expect(received).rejects.toThrow(expected)\n\nExpected \
+                 substring: \"Invalid\"\nReceived message:   \"Command failed with \
+                 exit code 1: cat boneli-absent.txt\"\n\n      60 |\n      61 | \
+                 test(\"rejects.toThrow\", async () => {\n    > 62 |   await expect(p()).rejects.toThrow(\
+                 \"Invalid\");\n         |   ^\n      63 | });\n      64 |\n      \
+                 65 | test(\"assert.doesNotThrow\", async () => {\n\n      at Object.<anonymous> \
+                 (scratch/execa.test.js:62:3)\n    at Object.toThrow (/workspace/scratch/execa.test.js:62\
+                 :29)",
+            ),
+        ),
+        (
+            "jest, execa 5: the error is undefined",
+            failure(
+                None,
+                None,
+                "Error: expect(received).toBeUndefined()\n\nReceived: [Error: Command \
+                 failed with exit code 1: cat boneli-absent.txt]\n    at Object.toBeUndefined \
+                 (/workspace/scratch/execa.test.js:74:26)",
+            ),
+        ),
+        (
+            "jest, execa 5: the error as a string",
+            failure(
+                None,
+                None,
+                "Error: expect(received).toBe(expected) // Object.is equality\n\nExpected: \
+                 \"2\"\nReceived: \"Error: Command failed with exit code 1: cat \
+                 boneli-absent.txt\"\n    at Object.toBe (/workspace/scratch/execa.test.js:78:34)",
+            ),
+        ),
+        (
+            "jest, execa 5: the message in a value of three lines",
+            failure(
+                None,
+                None,
+                "Error: expect(received).toBe(expected) // Object.is equality\n\n- \
+                 Expected  - 1\n+ Received  + 1\n\n  a\n- 2\n+ Command failed with \
+                 exit code 1: cat boneli-absent.txt\n  b\n    at Object.toBe (/workspace/scratch/execa.te\
+                 st.js:82:47)",
+            ),
+        ),
+        (
+            "jest, execa 5: rethrown after a dash",
+            failure(
+                None,
+                None,
+                "Error: expect(received).not.toThrow()\n\nError name:    \"Error\"\nError \
+                 message: \"fixture step failed - Command failed with exit code \
+                 1: cat boneli-absent.txt\"\n\n      84 |\n      85 | test(\"rethrown \
+                 after a dash\", async () => {\n    > 86 |   expect(() => rethrow((m) \
+                 => new Error(`fixture step failed - ${m}`))).not.toThrow();\n         \
+                 |                               ^\n      87 | });\n      88 |\n      \
+                 89 | test(\"rethrown in parentheses\", async () => {\n\n      \
+                 at scratch/execa.test.js:86:31\n      at as (scratch/execa.test.js:24:11)\n      \
+                 at rethrow (scratch/execa.test.js:86:16)\n      at Object.toThrow \
+                 (scratch/execa.test.js:86:77)\n    at Object.toThrow (/workspace/scratch/execa.test.js:8\
+                 6:77)",
+            ),
+        ),
+        (
+            "jest, execa 5: rethrown in parentheses",
+            failure(
+                None,
+                None,
+                "Error: expect(received).not.toThrow()\n\nError name:    \"Error\"\nError \
+                 message: \"fixture step failed (Command failed with exit code \
+                 1: cat boneli-absent.txt)\"\n\n      88 |\n      89 | test(\"rethrown \
+                 in parentheses\", async () => {\n    > 90 |   expect(() => rethrow((m) \
+                 => new Error(`fixture step failed (${m})`))).not.toThrow();\n         \
+                 |                               ^\n      91 | });\n      92 |\n      \
+                 93 | test(\"rethrown by a class of its own\", async () => {\n\n      \
+                 at scratch/execa.test.js:90:31\n      at as (scratch/execa.test.js:24:11)\n      \
+                 at rethrow (scratch/execa.test.js:90:16)\n      at Object.toThrow \
+                 (scratch/execa.test.js:90:77)\n    at Object.toThrow (/workspace/scratch/execa.test.js:9\
+                 0:77)",
+            ),
+        ),
+        (
+            "jest, execa 5: rethrown by a class of its own",
+            failure(
+                None,
+                None,
+                "Error: expect(received).not.toThrow()\n\nError name:    \"StepError\"\nError \
+                 message: \"Command failed with exit code 1: cat boneli-absent.txt\"\n\n      \
+                 92 |\n      93 | test(\"rethrown by a class of its own\", async \
+                 () => {\n    > 94 |   expect(() => rethrow((m) => new StepError(m))).not.toThrow();\n         \
+                 |                               ^\n      95 | });\n      96 |\n      \
+                 97 | test(\"the result object of reject: false\", async () => \
+                 {\n\n      at scratch/execa.test.js:94:31\n      at as (scratch/execa.test.js:24:11)\n      \
+                 at rethrow (scratch/execa.test.js:94:16)\n      at Object.toThrow \
+                 (scratch/execa.test.js:94:54)\n    at Object.toThrow (/workspace/scratch/execa.test.js:9\
+                 4:54)",
+            ),
+        ),
+        (
+            "jest, execa 5: a missing tool through the shell",
+            failure(
+                None,
+                None,
+                "Error: expect(received).resolves.toBe()\n\nReceived promise rejected \
+                 instead of resolved\nRejected to value: [Error: Command failed \
+                 with exit code 127: ./boneli-absent-tool]\n    at Object.expect \
+                 (/workspace/scratch/execa.test.js:102:9)",
+            ),
+        ),
+        (
+            "jest, execa 5: a killed child",
+            failure(
+                None,
+                None,
+                "Error: expect(received).resolves.toBe()\n\nReceived promise rejected \
+                 instead of resolved\nRejected to value: [Error: Command was killed \
+                 with SIGKILL (Forced termination): sh -c cat boneli-absent.txt \
+                 || kill -KILL $$]\n    at Object.expect (/workspace/scratch/execa.test.js:106:9)",
+            ),
+        ),
+        (
+            "jest, execa 5: a child past its timeout",
+            failure(
+                None,
+                None,
+                "Error: expect(received).resolves.toBe()\n\nReceived promise rejected \
+                 instead of resolved\nRejected to value: [Error: Command was killed \
+                 with SIGTERM (Termination): sh -c until [ -f boneli-absent.txt \
+                 ]; do sleep 0.05; done]\n    at Object.expect (/workspace/scratch/execa.test.\
+                 js:110:9)",
+            ),
+        ),
+        (
+            "jest, execa 5: a canceled child",
+            failure(
+                None,
+                None,
+                "Error: expect(received).resolves.toBe()\n\nReceived promise rejected \
+                 instead of resolved\nRejected to value: [Error: Command was canceled: \
+                 sh -c until [ -f boneli-absent.txt ]; do sleep 0.05; done]\n    \
+                 at Object.expect (/workspace/scratch/execa.test.js:114:9)",
+            ),
+        ),
+    ]
+}
+
+/// Node 22's own runner with execa 5.1.1.
+fn execa_node() -> Vec<(&'static str, CaseFailure)> {
+    vec![
+        (
+            "Node, execa 5: assert.doesNotThrow",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Got unwanted exception.Actual message: &quot;Command failed with \
+                 exit code 1: cat boneli-absent.txt&quot;",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: Got unwanted exception.\nActual message: \
+                 \"Command failed with exit code 1: cat boneli-absent.txt\"] {\n  \
+                 code: 'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  \
+                 cause: AssertionError [ERR_ASSERTION]: Got unwanted exception.\n  \
+                 Actual message: \"Command failed with exit code 1: cat boneli-absent.txt\"\n      \
+                 at TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:54:10)\n    \
+                 generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: \
+                 Error: Command failed with exit code 1: cat boneli-absent.txt\n        \
+                 at s (file:///workspace/scratch/execa.nodetest.mjs:15:17)\n        \
+                 at TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:54:10)\n    \
+                 expected: undefined,\n    operator: 'doesNotThrow',\n    diff: \
+                 'simple'\n  }\n}\n\t\t",
+            ),
+        ),
+        (
+            "Node, execa 5: assert.doesNotReject",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Got unwanted rejection.Actual message: &quot;Command failed with \
+                 exit code 1: cat boneli-absent.txt&quot;",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: Got unwanted rejection.\nActual message: \
+                 \"Command failed with exit code 1: cat boneli-absent.txt\"] {\n  \
+                 code: 'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  \
+                 cause: AssertionError [ERR_ASSERTION]: Got unwanted rejection.\n  \
+                 Actual message: \"Command failed with exit code 1: cat boneli-absent.txt\"\n      \
+                 at async TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:58:3)\n    \
+                 generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: \
+                 Error: Command failed with exit code 1: cat boneli-absent.txt\n        \
+                 at async TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:58:3)\n    \
+                 expected: undefined,\n    operator: 'doesNotReject',\n    diff: \
+                 'simple'\n  }\n}\n\t\t",
+            ),
+        ),
+        (
+            "Node, execa 5: assert.rejects",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "The input did not match the regular expression /Invalid/. Input:'Error: \
+                 Command failed with exit code 1: cat boneli-absent.txt'",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: The input did not match the regular \
+                 expression /Invalid/. Input:\n\n'Error: Command failed with exit \
+                 code 1: cat boneli-absent.txt'\n] {\n  code: 'ERR_TEST_FAILURE',\n  \
+                 failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: \
+                 The input did not match the regular expression /Invalid/. Input:\n  \
+                 \n  'Error: Command failed with exit code 1: cat boneli-absent.txt'\n  \
+                 \n      at async TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:6\
+                 2:3)\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    \
+                 actual: Error: Command failed with exit code 1: cat boneli-absent.txt\n        \
+                 at async TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:62:3)\n    \
+                 expected: /Invalid/,\n    operator: 'rejects',\n    diff: 'simple'\n  \
+                 }\n}\n\t\t",
+            ),
+        ),
+        (
+            "Node, execa 5: assert.ifError",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "ifError got unwanted exception: Command failed with exit code \
+                 1: cat boneli-absent.txt",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: ifError got unwanted exception: Command \
+                 failed with exit code 1: cat boneli-absent.txt] {\n  code: 'ERR_TEST_FAILURE',\n  \
+                 failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: \
+                 ifError got unwanted exception: Command failed with exit code \
+                 1: cat boneli-absent.txt\n      at TestContext.<anonymous> (file:///workspace/scratch/ex\
+                 eca.nodetest.mjs:66:10)\n      at async caught (file:///workspace/scratch/execa.nodetest\
+                 .mjs:19:5)\n      at async TestContext.<anonymous> (file:///workspace/scratch/execa.node\
+                 test.mjs:66:18)\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    \
+                 actual: Error: Command failed with exit code 1: cat boneli-absent.txt\n        \
+                 at async caught (file:///workspace/scratch/execa.nodetest.mjs:19:5)\n        \
+                 at async TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:66:18)\n    \
+                 expected: null,\n    operator: 'ifError',\n    diff: 'simple'\n  \
+                 }\n}\n\t\t",
+            ),
+        ),
+        (
+            "Node, execa 5: the error is undefined",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Expected values to be strictly equal:+ actual - expected+ Error: \
+                 Command failed with exit code 1: cat boneli-absent.txt+   shortMessage: \
+                 'Command failed with exit code 1: cat boneli-absent.txt',+ }- \
+                 undefined",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: Expected values to be strictly equal:\n+ \
+                 actual - expected\n\n+ Error: Command failed with exit code 1: \
+                 cat boneli-absent.txt\n+     at async caught (file:///workspace/scratch/execa.nodetest.m\
+                 js:19:5)\n+     at async TestContext.<anonymous> (file:///workspace/scratch/execa.nodete\
+                 st.mjs:70:22)\n+   shortMessage: 'Command failed with exit code \
+                 1: cat boneli-absent.txt',\n+ }\n- undefined\n] {\n  code: 'ERR_TEST_FAILURE',\n  \
+                 failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: \
+                 Expected values to be strictly equal:\n  + actual - expected\n  \
+                 \n  + Error: Command failed with exit code 1: cat boneli-absent.txt\n  \
+                 +     at async caught (file:///workspace/scratch/execa.nodetest.mjs:19:5)\n  \
+                 +     at async TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:70:\
+                 22)\n  +   shortMessage: 'Command failed with exit code 1: cat \
+                 boneli-absent.txt',\n  + }\n  - undefined\n  \n      at TestContext.<anonymous> \
+                 (file:///workspace/scratch/execa.nodetest.mjs:70:10)\n    generatedMessage: \
+                 true,\n    code: 'ERR_ASSERTION',\n    actual: Error: Command \
+                 failed with exit code 1: cat boneli-absent.txt\n        at async \
+                 caught (file:///workspace/scratch/execa.nodetest.mjs:19:5)\n        \
+                 at async TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:70:22)\n    \
+                 expected: undefined,\n    operator: 'strictEqual',\n    diff: \
+                 'simple'\n  }\n}\n\t\t",
+            ),
+        ),
+        (
+            "Node, execa 5: the error as a string",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Expected values to be strictly equal:+ actual - expected+ 'Error: \
+                 Command failed with exit code 1: cat boneli-absent.txt'- '2'",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: Expected values to be strictly equal:\n+ \
+                 actual - expected\n\n+ 'Error: Command failed with exit code 1: \
+                 cat boneli-absent.txt'\n- '2'\n] {\n  code: 'ERR_TEST_FAILURE',\n  \
+                 failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: \
+                 Expected values to be strictly equal:\n  + actual - expected\n  \
+                 \n  + 'Error: Command failed with exit code 1: cat boneli-absent.txt'\n  \
+                 - '2'\n  \n      at TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mj\
+                 s:74:10)\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    \
+                 actual: 'Error: Command failed with exit code 1: cat boneli-absent.txt',\n    \
+                 expected: '2',\n    operator: 'strictEqual',\n    diff: 'simple'\n  \
+                 }\n}\n\t\t",
+            ),
+        ),
+        (
+            "Node, execa 5: the message in a value of three lines",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Expected values to be strictly equal:+ actual - expected+ 'a\\nCommand \
+                 failed with exit code 1: cat boneli-absent.txt\\nb'- 'a\\n2\\nb'      \
+                 ^",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: Expected values to be strictly equal:\n+ \
+                 actual - expected\n\n+ 'a\\nCommand failed with exit code 1: cat \
+                 boneli-absent.txt\\nb'\n- 'a\\n2\\nb'\n      ^\n] {\n  code: 'ERR_TEST_FAILURE',\n  \
+                 failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: \
+                 Expected values to be strictly equal:\n  + actual - expected\n  \
+                 \n  + 'a\\nCommand failed with exit code 1: cat boneli-absent.txt\\nb'\n  \
+                 - 'a\\n2\\nb'\n        ^\n  \n      at TestContext.<anonymous> \
+                 (file:///workspace/scratch/execa.nodetest.mjs:78:10)\n    generatedMessage: \
+                 true,\n    code: 'ERR_ASSERTION',\n    actual: 'a\\nCommand failed \
+                 with exit code 1: cat boneli-absent.txt\\nb',\n    expected: 'a\\n2\\nb',\n    \
+                 operator: 'strictEqual',\n    diff: 'simple'\n  }\n}\n\t\t",
+            ),
+        ),
+        (
+            "Node, execa 5: rethrown after a dash",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Got unwanted exception.Actual message: &quot;fixture step failed \
+                 - Command failed with exit code 1: cat boneli-absent.txt&quot;",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: Got unwanted exception.\nActual message: \
+                 \"fixture step failed - Command failed with exit code 1: cat boneli-absent.txt\"] \
+                 {\n  code: 'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  \
+                 cause: AssertionError [ERR_ASSERTION]: Got unwanted exception.\n  \
+                 Actual message: \"fixture step failed - Command failed with exit \
+                 code 1: cat boneli-absent.txt\"\n      at TestContext.<anonymous> \
+                 (file:///workspace/scratch/execa.nodetest.mjs:82:10)\n    generatedMessage: \
+                 false,\n    code: 'ERR_ASSERTION',\n    actual: Error: fixture \
+                 step failed - Command failed with exit code 1: cat boneli-absent.txt\n        \
+                 at file:///workspace/scratch/execa.nodetest.mjs:82:44\n        \
+                 at rethrow (file:///workspace/scratch/execa.nodetest.mjs:28:11)\n        \
+                 at file:///workspace/scratch/execa.nodetest.mjs:82:29\n        \
+                 at TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:82:10)\n    \
+                 expected: undefined,\n    operator: 'doesNotThrow',\n    diff: \
+                 'simple'\n  }\n}\n\t\t",
+            ),
+        ),
+        (
+            "Node, execa 5: rethrown by a class of its own",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Got unwanted exception.Actual message: &quot;Command failed with \
+                 exit code 1: cat boneli-absent.txt&quot;",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: Got unwanted exception.\nActual message: \
+                 \"Command failed with exit code 1: cat boneli-absent.txt\"] {\n  \
+                 code: 'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  \
+                 cause: AssertionError [ERR_ASSERTION]: Got unwanted exception.\n  \
+                 Actual message: \"Command failed with exit code 1: cat boneli-absent.txt\"\n      \
+                 at TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:86:10)\n    \
+                 generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: \
+                 StepError: Command failed with exit code 1: cat boneli-absent.txt\n        \
+                 at file:///workspace/scratch/execa.nodetest.mjs:86:44\n        \
+                 at rethrow (file:///workspace/scratch/execa.nodetest.mjs:28:11)\n        \
+                 at file:///workspace/scratch/execa.nodetest.mjs:86:29\n        \
+                 at TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:86:10)\n    \
+                 expected: undefined,\n    operator: 'doesNotThrow',\n    diff: \
+                 'simple'\n  }\n}\n\t\t",
+            ),
+        ),
+        (
+            "Node, execa 5: a missing tool through the shell",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Got unwanted rejection.Actual message: &quot;Command failed with \
+                 exit code 127: ./boneli-absent-tool&quot;",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: Got unwanted rejection.\nActual message: \
+                 \"Command failed with exit code 127: ./boneli-absent-tool\"] {\n  \
+                 code: 'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  \
+                 cause: AssertionError [ERR_ASSERTION]: Got unwanted rejection.\n  \
+                 Actual message: \"Command failed with exit code 127: ./boneli-absent-tool\"\n      \
+                 at async TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:90:3)\n    \
+                 generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: \
+                 Error: Command failed with exit code 127: ./boneli-absent-tool\n        \
+                 at async TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:90:3)\n    \
+                 expected: undefined,\n    operator: 'doesNotReject',\n    diff: \
+                 'simple'\n  }\n}\n\t\t",
+            ),
+        ),
+        (
+            "Node, execa 5: a killed child",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Got unwanted rejection.Actual message: &quot;Command was killed \
+                 with SIGKILL (Forced termination): sh -c cat boneli-absent.txt \
+                 || kill -KILL $$&quot;",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: Got unwanted rejection.\nActual message: \
+                 \"Command was killed with SIGKILL (Forced termination): sh -c \
+                 cat boneli-absent.txt || kill -KILL $$\"] {\n  code: 'ERR_TEST_FAILURE',\n  \
+                 failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: \
+                 Got unwanted rejection.\n  Actual message: \"Command was killed \
+                 with SIGKILL (Forced termination): sh -c cat boneli-absent.txt \
+                 || kill -KILL $$\"\n      at async TestContext.<anonymous> (file:///workspace/scratch/ex\
+                 eca.nodetest.mjs:94:3)\n    generatedMessage: false,\n    code: \
+                 'ERR_ASSERTION',\n    actual: Error: Command was killed with SIGKILL \
+                 (Forced termination): sh -c cat boneli-absent.txt || kill -KILL \
+                 $$\n        at async TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.m\
+                 js:94:3)\n    expected: undefined,\n    operator: 'doesNotReject',\n    \
+                 diff: 'simple'\n  }\n}\n\t\t",
+            ),
+        ),
+        (
+            "Node, execa 5: a child past its timeout",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Got unwanted rejection.Actual message: &quot;Command timed out \
+                 after 300 milliseconds: sh -c until [ -f boneli-absent.txt ]; \
+                 do sleep 0.05; doneTimed out&quot;",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: Got unwanted rejection.\nActual message: \
+                 \"Command timed out after 300 milliseconds: sh -c until [ -f boneli-absent.txt \
+                 ]; do sleep 0.05; done\nTimed out\"] {\n  code: 'ERR_TEST_FAILURE',\n  \
+                 failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: \
+                 Got unwanted rejection.\n  Actual message: \"Command timed out \
+                 after 300 milliseconds: sh -c until [ -f boneli-absent.txt ]; \
+                 do sleep 0.05; done\n  Timed out\"\n      at async TestContext.<anonymous> \
+                 (file:///workspace/scratch/execa.nodetest.mjs:98:3)\n    generatedMessage: \
+                 false,\n    code: 'ERR_ASSERTION',\n    actual: Error: Command \
+                 timed out after 300 milliseconds: sh -c until [ -f boneli-absent.txt \
+                 ]; do sleep 0.05; done\n    Timed out\n    expected: undefined,\n    \
+                 operator: 'doesNotReject',\n    diff: 'simple'\n  }\n}\n\t\t",
+            ),
+        ),
+        (
+            "Node, execa 5: a canceled child",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Got unwanted rejection.Actual message: &quot;Command was canceled: \
+                 sh -c until [ -f boneli-absent.txt ]; do sleep 0.05; done&quot;",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: Got unwanted rejection.\nActual message: \
+                 \"Command was canceled: sh -c until [ -f boneli-absent.txt ]; \
+                 do sleep 0.05; done\"] {\n  code: 'ERR_TEST_FAILURE',\n  failureType: \
+                 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: Got \
+                 unwanted rejection.\n  Actual message: \"Command was canceled: \
+                 sh -c until [ -f boneli-absent.txt ]; do sleep 0.05; done\"\n      \
+                 at async TestContext.<anonymous> (file:///workspace/scratch/execa.nodetest.mjs:102:3)\n    \
+                 generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: \
+                 Error: Command was canceled: sh -c until [ -f boneli-absent.txt \
+                 ]; do sleep 0.05; done\n        at async TestContext.<anonymous> \
+                 (file:///workspace/scratch/execa.nodetest.mjs:102:3)\n    expected: \
+                 undefined,\n    operator: 'doesNotReject',\n    diff: 'simple'\n  \
+                 }\n}\n\t\t",
+            ),
+        ),
+    ]
+}
+
+/// Every measured failure only execa's own sentence can read "other".
+fn execa_errors() -> Vec<(&'static str, CaseFailure)> {
+    [
+        execa_vitest(),
+        execa_named_vitest(),
+        execa_jest(),
+        execa_node(),
+    ]
+    .concat()
+}
+
+/// #396: a child that failed through execa, thrown or caught by a matcher
+/// or an `assert`, with its standard error out of the message, holds no
+/// code and no word of ADR-109's rule and no Node prefix, only execa's own
+/// sentence; it reads "other" under every runner, so its file is
+/// `Errored`, and R and C that hold it judge no fix even when A and A'
+/// pass: a fix made of the test and the script or the fixture no longer
+/// passes.
+#[test]
+fn execa_forms_are_no_assertion() {
+    let p = rel(REPRO);
+    let passed = report(
+        ExitStatus::Code(0),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+        ],
+    );
+    let all = execa_errors();
+    assert_eq!(all.len(), 19 + 6 + 14 + 13);
+    for (what, failure) in all {
+        let held = |s: &str| {
+            failure.text.contains(s) || failure.message.as_deref().is_some_and(|m| m.contains(s))
+        };
+        assert!(
+            !SYSTEM_ERROR_CODES
+                .iter()
+                .chain(SYSTEM_ERROR_PHRASES.iter())
+                .chain([&"Command failed: "])
+                .any(|w| held(w)),
+            "{what}: holds a code, a word or Node's prefix"
+        );
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        let r = one_failure(failure);
+        assert_eq!(file_status(&r, &p), TestStatus::Errored, "{what}");
+        assert_eq!(
+            fix_status(&r, &r, FixRuns::Ran(&passed, &passed), &p),
+            TestStatus::Unknown,
+            "{what}"
+        );
+    }
+}
+
+/// A failed `expect` whose text is `text`: an assertion unless a rule on
+/// the text says otherwise.
+fn execa_probe(text: &str) -> Ended {
+    failure_ended(&failure(
+        Some("AssertionError"),
+        Some("expected 1 to be 2"),
+        text,
+    ))
+}
+
+/// #396: execa's sentences as its published sources write them (execa 2 to
+/// 10), and near misses of each part. A sentence needs its colon and the
+/// space before the command, its number, its code in capitals, its signal
+/// and its closed parentheses; whatever is not one stays an assertion, and
+/// no text makes the rule panic.
+#[test]
+fn execa_grammar_is_exact() {
+    let longest = "n".repeat(100);
+    let refused = [
+        String::from("Command failed with exit code 1: "),
+        String::from("Command failed with exit code 0: cat x"),
+        String::from("Command failed with exit code 127: ./tool"),
+        String::from("Command failed with exit code 255: x"),
+        String::from("Command failed with exit code 3221225477: x"),
+        String::from("Command failed with exit code 1 (EPIPE): cat x"),
+        String::from("Command failed with exit code 127 (Unknown system error -127): x"),
+        String::from("Command failed with exit code 1 (n): x"),
+        format!("Command failed with exit code 1 ({longest}): x"),
+        String::from("Command failed with ETIMEDOUT: x"),
+        String::from("Command failed with EPIPE: x"),
+        String::from("Command failed with ERR_INVALID_ARG_TYPE: x"),
+        String::from("Command failed with E2BIG: x"),
+        String::from("Command failed with ABORT_ERR: x"),
+        String::from("Command was killed with SIGTERM: x"),
+        String::from("Command was killed with SIGUSR1 (User-defined signal): x"),
+        String::from("Command was killed with SIGKILL (Forced termination): sh -c x"),
+        format!("Command was killed with SIGTERM ({longest}): x"),
+        String::from("Command timed out after 300 milliseconds: x"),
+        String::from("Command timed out after 300.5 milliseconds: x"),
+        String::from("Command was canceled: x"),
+        String::from("Command was gracefully canceled: x"),
+        String::from("Command was gracefully canceled with exit code 0: x"),
+        String::from("Command was gracefully canceled with SIGTERM (Termination): x"),
+        String::from(
+            "Command timed out after 300 milliseconds and was forcefully terminated after 200 \
+             milliseconds: x",
+        ),
+        String::from(
+            "Command was canceled and was forcefully terminated after 0.5 milliseconds: x",
+        ),
+        String::from(
+            "Command was killed with SIGKILL (Forced termination) and was forcefully terminated \
+             after 5000 milliseconds: x",
+        ),
+        String::from(
+            "Command was gracefully canceled and was forcefully terminated after 200 \
+             milliseconds: x",
+        ),
+        String::from(
+            "Command failed with ECONNRESET and was forcefully terminated after 200 \
+             milliseconds: x",
+        ),
+    ];
+    for text in &refused {
+        assert!(
+            !SYSTEM_ERROR_CODES
+                .iter()
+                .chain(SYSTEM_ERROR_PHRASES.iter())
+                .any(|w| text.contains(w)),
+            "{text:?} holds a word of ADR-109's rule"
+        );
+        assert_eq!(execa_probe(text), Ended::Other, "{text:?}");
+    }
+    let kept = [
+        String::new(),
+        String::from("Command"),
+        String::from("Command "),
+        String::from("x Command "),
+        String::from("Command failed"),
+        String::from("Command failed with "),
+        String::from("Command failed with exit code "),
+        String::from("Command failed with exit code 1"),
+        String::from("Command failed with exit code 1:"),
+        String::from("Command failed with exit code: 3"),
+        String::from("Command failed with exit code : x"),
+        String::from("Command failed with exit code  (n): x"),
+        String::from("Command failed with exit code 1:x"),
+        String::from("Command failed with exit code 1:\tx"),
+        String::from("Command failed with exit code 1 : x"),
+        String::from("Command failed with exit code 1. See: x"),
+        String::from("Command failed with exit code x: x"),
+        String::from("Command failed with exit code -1: x"),
+        String::from("Command failed with exit code 1.5: x"),
+        String::from("Command failed with exit code 1 (): x"),
+        format!("Command failed with exit code 1 ({longest}n): x"),
+        String::from("Command failed with exit code 1 (a (b)): x"),
+        String::from("Command failed with exit code 1 (a\nb): x"),
+        String::from("Command failed with exit code 1 (a: x"),
+        String::from("Command failed with exit code 1 (EPIPE)x: x"),
+        String::from("Command failed with exit code 1(EPIPE): x"),
+        String::from("Command failed with status 3: x"),
+        String::from("Command failed with Error: x"),
+        String::from("Command failed with E: x"),
+        String::from("Command failed with _EPIPE: x"),
+        String::from("Command failed with EPIPE (broken): x"),
+        String::from("Command failed with 3: x"),
+        String::from("Command failed for 2 workspace(s): x"),
+        String::from("Command was killed: x"),
+        String::from("Command was killed with SIG: x"),
+        String::from("Command was killed with TERM: x"),
+        String::from("Command was killed with SIGTERM (): x"),
+        String::from("Command was killed with SIGTERM by the user: x"),
+        format!("Command was killed with SIGTERM ({longest}n): x"),
+        String::from("Command was canceled"),
+        String::from("Command was canceled by the user: x"),
+        String::from("Command was cancelled: x"),
+        String::from("Command timed out: x"),
+        String::from("Command timed out after 5 seconds: x"),
+        String::from("Command timed out after milliseconds: x"),
+        String::from("Command timed out after . milliseconds: x"),
+        String::from("Command timed out after 300milliseconds: x"),
+        String::from("Command was gracefully canceled with exit code: x"),
+        String::from("Command was gracefully canceled with exit code : x"),
+        String::from("Command was gracefully canceled with SIGTERM: x"),
+        String::from("Command was gracefully stopped: x"),
+        String::from("Command was canceled and was forcefully terminated: x"),
+        String::from("Command was canceled and was forcefully terminated after x milliseconds: x"),
+        String::from("Command was canceled and was forcefully terminated after 5 seconds: x"),
+        String::from("Command  failed with exit code 1: x"),
+        String::from("Command failed  with exit code 1: x"),
+        String::from("Command\u{e9}failed with exit code 1: x"),
+        String::from("Command failed with exit code 1\u{e9}: x"),
+        String::from("Command failed with exit code \u{661}: x"),
+        String::from("Command failed with exit code 1 (\u{e9}"),
+    ];
+    for text in &kept {
+        assert_eq!(execa_probe(text), Ended::Assertion, "{text:?}");
+    }
+    // Every prefix of a sentence, cut at any character, is read without a
+    // panic, and none but the whole of one is one.
+    let whole = "Command was killed with SIGUSR1 (\u{e9}) and was forcefully terminated after 1.5 \
+                 milliseconds: ";
+    for (at, _) in whole.char_indices() {
+        let cut = &whole[..at];
+        assert_eq!(execa_probe(cut), Ended::Assertion, "{cut:?}");
+    }
+    assert_eq!(execa_probe(whole), Ended::Other);
+}
+
+/// #396: the sentence counts wherever it stands as a whole word on its
+/// left: after white space, a quote, a bracket or any byte that is no ASCII
+/// letter, digit or `_`, right after another error's name included, where
+/// ADR-109's prefix does not. Forms execa never writes (another case,
+/// letters of another script, another space) do not count.
+#[test]
+fn execa_words_are_whole() {
+    let form = "Command failed with exit code 1: cat x";
+    for before in [
+        "",
+        " ",
+        "Deploy ",
+        "(",
+        "`",
+        "'",
+        "\"",
+        "+ ",
+        "- ",
+        "\t",
+        "\r\n",
+        "\u{e9}",
+        "\u{a0}",
+        ":",
+        "/",
+        "Error: ",
+        "ExecaError: ",
+        "AssertionError: ",
+        "StepError: ",
+        "_Error: ",
+        "fixture step failed - ",
+        "SubCommand failed with exit code 1: x, ",
+        "Command failed with exit code 1. ",
+        "Command Command ",
+    ] {
+        let text = format!("{before}{form}");
+        assert_eq!(execa_probe(&text), Ended::Other, "{text:?}");
+    }
+    for text in [
+        "SubCommand failed with exit code 1: x",
+        "_Command failed with exit code 1: x",
+        "9Command failed with exit code 1: x",
+        "nCommand failed with exit code 1: x",
+        "command failed with exit code 1: x",
+        "COMMAND FAILED WITH EXIT CODE 1: x",
+        "Command Failed With Exit Code 1: x",
+        "\u{421}ommand failed with exit code 1: x",
+        "\u{ff23}ommand failed with exit code 1: x",
+        "Comm\u{200b}and failed with exit code 1: x",
+        "Command\u{a0}failed with exit code 1: x",
+        "Command failed with exit\u{a0}code 1: x",
+        "Command failed with exit code 1\u{ff1a} x",
+        "Command failed with exit code 1:\u{a0}x",
+        "Commands failed with exit code 1: x",
+    ] {
+        assert_eq!(execa_probe(text), Ended::Assertion, "{text:?}");
+    }
+}
+
+/// #396: the names execa 9 and 10 give their errors, before the start of
+/// their own message, count with no more of it read; a longer name, the
+/// name with other words after it, and a matcher's own words about the
+/// class do not.
+#[test]
+fn execa_errors_by_name() {
+    for text in [
+        "ExecaError: Command failed with exit code\u{2026} { \u{2026}(16) }",
+        "expected 'ExecaSyncError: Command failed with exi\u{2026}' to be 'ok'",
+        "ExecaError: Command x",
+        "ExecaSyncError: Command ",
+        "[ExecaError: Command failed\u{2026}]",
+        "MyExecaError: x ExecaError: Command x",
+        // After an escaped line break or tab, as `inspect` writes one.
+        "expected 'step:\\nExecaError: Command failed wit\u{2026}' to include 'ok'",
+        "expected 'step:\\nExecaSyncError: Command failed\u{2026}' to include 'ok'",
+        "expected 'step:\\tExecaError: Command failed wit\u{2026}' to include 'ok'",
+        "expected 'step:\\tExecaSyncError: Command failed\u{2026}' to include 'ok'",
+    ] {
+        assert_eq!(execa_probe(text), Ended::Other, "{text:?}");
+    }
+    for text in [
+        "MyExecaError: Command x",
+        "_ExecaError: Command x",
+        "9ExecaSyncError: Command x",
+        "nExecaError: Command x",
+        "tExecaSyncError: Command x",
+        "a\\rExecaError: Command x",
+        "ExecaError: x",
+        "ExecaError: command x",
+        "ExecaError:Command x",
+        "ExecaError: Command",
+        "ExecaError",
+        "execaError: Command x",
+        "expected Error: boom to be an instance of ExecaError",
+    ] {
+        assert_eq!(execa_probe(text), Ended::Assertion, "{text:?}");
+    }
+}
+
+/// #396: vitest shows a value it names in a message as 40 characters: 34
+/// of an error's message after `Error: `, 30 when the error is a string,
+/// and `…` for the rest. That may leave the colon without its space, or cut
+/// the sentence before the colon. In an ordinary failure the diff or the
+/// serialized error holds the sentence once more, but `toMatchObject` on
+/// the result object of `reject: false` prints the compared properties
+/// alone, and chai's own `include` and `match` print no diff, so the cut
+/// sentence is then all there is (#428's review run 1). It counts after
+/// `Error: ` as a whole word, once its fixed words are there and only what
+/// the sentence has at that place comes before the `…`; three full stops
+/// are no cut.
+#[test]
+fn execa_form_cut_by_vitest() {
+    let longest = "n".repeat(100);
+    for text in [
+        "expected Error: Command failed with exit code 127:\u{2026} { \u{2026}(12) } to be 2",
+        "Command failed with exit code 1:\u{2026}",
+        "Command was canceled:\u{2026}",
+        // The result object, as vitest 4.1.8 prints it.
+        "expected Error: Command timed out after 300 millis\u{2026} { \u{2026}(13) } to match \
+         object { exitCode: +0 }",
+        "expected Error: Command timed out after 600000 mil\u{2026} { \u{2026}(13) } to match \
+         object { exitCode: +0 }",
+        "expected Error: Command was killed with SIGTERM (T\u{2026} { \u{2026}(12) } to match \
+         object { exitCode: +0 }",
+        "expected Error: Command failed with exit code 1 (E\u{2026} { \u{2026}(9) } to have \
+         property 'exitCode' of +0, but got 1",
+        // The error as a string under chai's `include` and `match`.
+        "expected 'Error: Command failed with exit code \u{2026}' to include 'ok'",
+        "expected 'Error: Command was killed with SIGKIL\u{2026}' to match /ok/",
+        "expected 'Error: Command timed out after 300 mi\u{2026}' to include 'ok'",
+        "expected 'Error: Command failed with ENAMETOOLO\u{2026}' to include 'ok'",
+        "expected 'step:\\nError: Command timed out after 5\u{2026}' to include 'ok'",
+        "expected 'step:\\tError: Command timed out after \u{2026}' to include 'ok'",
+        // Every other place after the fixed words.
+        "Error: Command failed with exit code\u{2026}",
+        "Error: Command failed with exit code 1\u{2026}",
+        "Error: Command failed with exit code 127 \u{2026}",
+        "Error: Command failed with exit code 127 (\u{2026}",
+        "Error: Command failed with exit code 1 (EPIPE)\u{2026}",
+        "Error: Command failed with ERR_INVALID_AR\u{2026}",
+        "Error: Command was killed with\u{2026}",
+        "Error: Command was killed with \u{2026}",
+        "Error: Command was killed with SI\u{2026}",
+        "Error: Command was killed with SIG\u{2026}",
+        "Error: Command was killed with SIGTERM \u{2026}",
+        "Error: Command was killed with SIGTERM (Termination)\u{2026}",
+        "Error: Command timed out after\u{2026}",
+        "Error: Command timed out after 300\u{2026}",
+        "Error: Command timed out after 300.5 \u{2026}",
+        "Error: Command timed out after 300 milliseconds\u{2026}",
+        &format!("Error: Command was killed with SIGTERM ({longest}\u{2026}"),
+        "Error: Command timed out after a while, Error: Command timed out after 5\u{2026}",
+    ] {
+        assert_eq!(execa_probe(text), Ended::Other, "{text:?}");
+    }
+    for text in [
+        // No `Error: ` as a whole word: a limit for the message alone.
+        "expected 'Command timed out after 300 milliseco\u{2026}' to match /ok/",
+        "expected 'Command was killed with SIGTERM (Term\u{2026}' to match /ok/",
+        "Command failed with exit code 1\u{2026}",
+        "Command failed with exit code 127 (Unk\u{2026}",
+        "StepError: Command timed out after 300\u{2026}",
+        "AssertionError: Command timed out after 300\u{2026}",
+        // A wrong argument: execa keeps the name of Node's error.
+        "expected TypeError: Command failed with ERR_INVALI\u{2026} { \u{2026}(15) } to be 2",
+        "_Error: Command timed out after 300\u{2026}",
+        "nError: Command timed out after 300\u{2026}",
+        "error: Command timed out after 300\u{2026}",
+        "Error:Command timed out after 300\u{2026}",
+        "Error:  Command timed out after 300\u{2026}",
+        // Not what the sentence has at that place.
+        "Error: Command timed out after a long wait\u{2026}",
+        "Error: Command timed out after 5 minutes\u{2026}",
+        "Error: Command timed out after .\u{2026}",
+        "Error: Command timed out after 300 milliseconds of waiting\u{2026}",
+        "Error: Command timed out after300\u{2026}",
+        "Error: Command timed out afterwards\u{2026}",
+        "Error: Command failed with exit code x\u{2026}",
+        "Error: Command failed with exit codes\u{2026}",
+        "Error: Command failed with exit code: \u{2026}",
+        "Error: Command failed with exit code  (n\u{2026}",
+        "Error: Command failed with exit code 1 of\u{2026}",
+        "Error: Command failed with exit code 1 (a (b\u{2026}",
+        "Error: Command failed with exit code 1 (EPIPE) for\u{2026}",
+        "Error: Command was killed with TERM\u{2026}",
+        "Error: Command was killed with SIGTERM by the user\u{2026}",
+        "Error: Command was killed with a hammer\u{2026}",
+        "Error: Command failed with status\u{2026}",
+        "Error: Command failed with E\u{2026}",
+        "Error: Command failed with ERR_INVALID x\u{2026}",
+        &format!("Error: Command was killed with SIGTERM ({longest}n\u{2026}"),
+        // A cut inside the fixed words, which a product's sentence may share.
+        "Error: Command\u{2026}",
+        "Error: Command \u{2026}",
+        "Error: Command failed\u{2026}",
+        "Error: Command failed with exit\u{2026}",
+        "Error: Command was killed\u{2026}",
+        "Error: Command timed out\u{2026}",
+        "Error: Command was gracefully cancele\u{2026}",
+        // Another line, three full stops, or nothing.
+        "Error: Command was killed with SIGTERM (Term\n\u{2026}",
+        "Error: Command was killed with SIGTERM (Term\r\u{2026}",
+        "Error: Command timed out after 300\n\u{2026}",
+        "Error: Command failed with exit code 1...",
+        "Error: Command timed out after 300 millis...",
+        "Error: Command timed out after 300 millis",
+        "Error: Command was killed with SIGTERM (Term",
+        "Command failed with exit code 1:...",
+        "Command failed with exit code 1...",
+    ] {
+        assert_eq!(execa_probe(text), Ended::Assertion, "{text:?}");
+    }
+}
+
+/// #396 (#428's review run 1): the raw failures whose only copy of execa's
+/// sentence is cut, on execa 5.1.1 under vitest 4.1.8, read "other", so the
+/// file is `Errored` and no fix is judged on it.
+#[test]
+fn execa_result_cut_by_vitest_is_no_assertion() {
+    // The message, what follows it, the diff and the place of the call.
+    let vitest_cut = |head: &str, omitted: &str, diff: &str, at: &str| {
+        let (space, line) = if omitted.is_empty() {
+            ("", "")
+        } else {
+            (" ", "\n")
+        };
+        failure(
+            Some("AssertionError"),
+            Some(&format!("{head}{space}{omitted}")),
+            &format!(
+                "\nAssertionError: {head}{line}{omitted}{diff}\n \u{276f} \
+                 packages/lib/boneli-scratch/execa-0-5.1.1.test.ts:{at}\n            "
+            ),
+        )
+    };
+    for (what, cut) in [
+        (
+            "the result object of a child past its timeout",
+            vitest_cut(
+                "expected Error: Command timed out after 300 millis\u{2026} { \u{2026}(13) } to match \
+                 object { exitCode: +0 }",
+                "(12 matching properties omitted from actual)",
+                "\n\n- Expected\n+ Received\n\n- {\n-   \"exitCode\": 0,\n+ Error {\n+   \
+                 \"exitCode\": undefined,\n  }\n",
+                "145:87",
+            ),
+        ),
+        (
+            "the result object of a killed child",
+            vitest_cut(
+                "expected Error: Command was killed with SIGKILL (F\u{2026} { \u{2026}(12) } to match \
+                 object { exitCode: +0 }",
+                "(11 matching properties omitted from actual)",
+                "\n\n- Expected\n+ Received\n\n- {\n-   \"exitCode\": 0,\n+ Error {\n+   \
+                 \"exitCode\": undefined,\n  }\n",
+                "149:74",
+            ),
+        ),
+        (
+            "the error as a string under include",
+            vitest_cut(
+                "expected 'Error: Command failed with exit code \u{2026}' to include 'ok'",
+                "",
+                "",
+                "153:37",
+            ),
+        ),
+    ] {
+        assert_eq!(failure_ended(&cut), Ended::Other, "{what}");
+        assert_eq!(
+            file_status(&one_failure(cut), &rel(REPRO)),
+            TestStatus::Errored,
+            "{what}"
+        );
+    }
+}
+
+/// #396: a product's own sentence with an exit code but no colon is not
+/// execa's, but vitest cuts its string right after `exit code `, where the
+/// two are the same, so an honest reproduction reads "other" and is refused
+/// (ADR-118 D3, accepted: it fails closed). Uncut, as a shorter value or
+/// in a message that holds it whole, it stays an assertion. The cut failure
+/// and the short one are vitest 4.1.8's.
+#[test]
+fn execa_cut_of_a_products_own_sentence() {
+    let vitest = |shown: &str, received: &str| {
+        let message = format!("expected '{shown}' to be 'ok' // Object.is equality");
+        failure(
+            Some("AssertionError"),
+            Some(&message),
+            &format!(
+                "\nAssertionError: {message}\n\nExpected: \"ok\"\nReceived: \
+                 \"{received}\"\n\n \u{276f} s/p.test.ts:3:83\n            "
+            ),
+        )
+    };
+    let whole = "Error: Command failed with exit code 3. See the log";
+    let short = "Error: Command failed with exit code 3";
+    let cut = vitest("Error: Command failed with exit code \u{2026}", whole);
+    assert_eq!(failure_ended(&cut), Ended::Other);
+    assert_eq!(
+        file_status(&one_failure(cut), &rel(REPRO)),
+        TestStatus::Errored
+    );
+    for uncut in [vitest(short, short), vitest(whole, whole)] {
+        assert_eq!(failure_ended(&uncut), Ended::Assertion, "{uncut:?}");
+        assert_eq!(
+            file_status(&one_failure(uncut), &rel(REPRO)),
+            TestStatus::FailedOnAssertion
+        );
+    }
+}
+
+/// #396: Node's `inspect` writes a line break inside a value as a backslash
+/// and an `n`, and a tab as a backslash and a `t` (#428's review run 1), so
+/// the byte before the sentence is a letter there; those two characters
+/// count as a boundary, the letter alone does not.
+#[test]
+fn execa_form_after_an_escaped_line_break() {
+    for text in [
+        "'a\\nCommand failed with exit code 1: cat x\\nb'",
+        "\\nCommand was canceled: x",
+        "+ 'a\\r\\nCommand timed out after 300 milliseconds: x'",
+        "'a\\tCommand failed with exit code 1: cat x'",
+        "'step 1:\\n\\tCommand failed with exit code 1: cat x'",
+    ] {
+        assert_eq!(execa_probe(text), Ended::Other, "{text:?}");
+    }
+    for text in [
+        "'anCommand failed with exit code 1: cat x'",
+        "'atCommand failed with exit code 1: cat x'",
+        "'a\\rCommand failed with exit code 1: cat x'",
+        "nCommand was canceled: x",
+        "'a/nCommand was canceled: x'",
+    ] {
+        assert_eq!(execa_probe(text), Ended::Assertion, "{text:?}");
+    }
+}
+
+/// #396: the sentence counts in the message or in the text: past vitest's
+/// cut only the text may keep it, and jest has no message. So does the name
+/// of execa's errors.
+#[test]
+fn execa_reads_message_and_text() {
+    for form in [
+        "Command failed with exit code 1: cat boneli-absent.txt",
+        "ExecaError: Command failed with exit code\u{2026}",
+    ] {
+        let in_message = failure(Some("Error"), Some(form), "\n \u{276f} t/x.test.ts:3:9\n");
+        assert_eq!(failure_ended(&in_message), Ended::Other, "the message only");
+        let in_text = failure(
+            Some("AssertionError"),
+            Some("expected [Function] to not throw an error"),
+            &format!("\n\n+ Received:\n\"{form}\"\n"),
+        );
+        assert_eq!(failure_ended(&in_text), Ended::Other, "the text only");
+        let no_text = failure(Some("Error"), Some(form), "");
+        assert_eq!(failure_ended(&no_text), Ended::Other, "an empty text");
+    }
+    let neither = failure(Some("AssertionError"), Some(""), "");
+    assert_eq!(failure_ended(&neither), Ended::Assertion);
+}
+
+/// #396, controls: a product's sentences near execa's form stay
+/// assertions, and so does a child of execa that ended well with another
+/// output than expected. A value that holds execa's exact form reads
+/// "other" whoever wrote it, failing closed (ADR-118, D3).
+#[test]
+fn execa_controls() {
+    let file = rel(REPRO);
+    let value = |received: &str| {
+        vitest_caught(
+            &format!("expected '{received}' to be 'y' // Object.is equality"),
+            &format!("\n\nExpected: \"y\"\nReceived: \"{received}\"\n"),
+            "execa-0-5.1.1.test.ts:134:22",
+        )
+    };
+    for sentence in [
+        "The header command failed with exit code 3.",
+        "The header command failed with exit code 3: see the log",
+        "Command failed for 2 workspace(s)",
+        "Command failed with exit code 3",
+        "Build failed with exit code 3: x",
+        "2",
+    ] {
+        let control = value(sentence);
+        assert_eq!(failure_ended(&control), Ended::Assertion, "{sentence}");
+        assert_eq!(
+            file_status(&one_failure(control), &file),
+            TestStatus::FailedOnAssertion,
+            "{sentence}"
+        );
+    }
+    let written = value("Command failed with exit code 3: header");
+    assert_eq!(failure_ended(&written), Ended::Other);
+    assert_eq!(
+        file_status(&one_failure(written), &file),
+        TestStatus::Errored
+    );
+}
+
+/// #396: each failure of a case is read apart: an `expect.soft` beside an
+/// execa error makes the case no assertion, whichever comes first, and a
+/// per-test timeout beside one keeps the file `TimedOut`, as before.
+#[test]
+fn execa_rule_beside_an_assertion() {
+    let file = rel(REPRO);
+    let execa = || {
+        failure(
+            Some("Error"),
+            Some("Command failed with exit code 1: cat x"),
+            "\nError: Command failed with exit code 1: cat x\n",
+        )
+    };
+    let timeout = failure(
+        Some("Error"),
+        Some("Test timed out in 5000ms."),
+        "\nError: Test timed out in 5000ms.\n",
+    );
+    for (what, failures, status) in [
+        (
+            "a soft assertion, then execa's error",
+            vec![vitest_assertion(), execa()],
+            TestStatus::Errored,
+        ),
+        (
+            "execa's error, then a soft assertion",
+            vec![execa(), vitest_assertion()],
+            TestStatus::Errored,
+        ),
+        (
+            "execa's error and a test timeout",
+            vec![execa(), timeout],
+            TestStatus::TimedOut,
+        ),
+    ] {
+        let cases = vec![failed_with("fails on the bug", failures)];
+        let got = file_status(&report(ExitStatus::Code(1), cases), &file);
+        assert_eq!(got, status, "{what}");
+    }
+}
+
+/// #396, a known limit (ADR-118, D4): a test that keeps execa's words out
+/// of its failure stays an assertion: an `exitCode` compared after `reject:
+/// false`, an error of the test's own that carries execa's as its `cause`
+/// inside `.not.toThrow()`, a truth check under Node, and jest's
+/// `toMatchObject` on the error, which prints the compared property alone.
+#[test]
+fn execa_text_without_its_words_stays_an_assertion() {
+    for (what, control) in [
+        (
+            "vitest: the exit code alone",
+            vitest_caught(
+                "expected 1 to be +0 // Object.is equality",
+                "\n\n- Expected\n+ Received\n\n- 0\n+ 1\n",
+                "execa-0-5.1.1.test.ts:129:35",
+            ),
+        ),
+        (
+            "vitest: a cause inside not.toThrow",
+            vitest_caught(
+                "expected [Function] to not throw an error but 'Error: fixture step failed' was \
+                 thrown",
+                "\n\n- Expected:\nundefined\n\n+ Received:\n\"Error: fixture step failed\"\n",
+                "execa-0-5.1.1.test.ts:57:17",
+            ),
+        ),
+        (
+            "jest: toMatchObject",
+            jest_failure(
+                "Error: expect(received).toMatchObject(expected)\n\n- Expected  - 1\n+ Received  \
+                 + 1\n\n  Object {\n-   \"exitCode\": 0,\n+   \"exitCode\": 1,\n  }\n    at \
+                 Object.toMatchObject (/workspace/scratch/execa.test.js:98:24)",
+            ),
+        ),
+        (
+            "Node: a truth check",
+            failure(
+                Some("testCodeFailure"),
+                Some("The expression evaluated to a falsy value:  assert.ok(!(await caught()))"),
+                "\n[Error [ERR_TEST_FAILURE]: The expression evaluated to a falsy value:\n\n  \
+                 assert.ok(!(await caught()))\n] {\n  code: 'ERR_TEST_FAILURE',\n  failureType: \
+                 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: The expression \
+                 evaluated to a falsy value:\n  \n    assert.ok(!(await caught()))\n  \n    \
+                 generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    \
+                 expected: true,\n    operator: '==',\n    diff: 'simple'\n  }\n}\n\t\t",
+            ),
+        ),
+    ] {
+        assert_eq!(failure_ended(&control), Ended::Assertion, "{what}");
+    }
 }
 
 /// The fix gate's agreement reads jest's failures by how they ended

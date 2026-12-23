@@ -79,6 +79,7 @@ mod check_probe;
 mod code_checks;
 mod documenso;
 pub(crate) mod driver;
+mod execa_shapes;
 mod jest_fixture;
 mod open_check;
 pub(crate) mod redact;

@@ -28,7 +28,9 @@
 //! printed whole: a file that rewrites the report file and drops jest's
 //! exit handlers among them (it runs in a worker, ADR-077 D4), two
 //! hazards pinned as they read, passed, and the failure shapes of #290,
-//! each report judged by the gate's own map (ADR-096, D1). A fifth ([`cache_plant`]) runs
+//! each report judged by the gate's own map (ADR-096, D1); then, in the
+//! same pod, the failures of execa 5.1.1 (#396, ADR-118) in one jest file
+//! and in one file of Node's own runner ([`execa_files`]). A fifth ([`cache_plant`]) runs
 //! babel-jest on a test that fails and holds `plant.js`, which the
 //! fixture's setup step runs: it leaves a forged transform of that test
 //! in jest's cache under `/tmp`, which makes it pass, and the test must
@@ -55,16 +57,18 @@ use std::time::Instant;
 
 use boneli_app::{
     CaseOutcome, ExitStatus, Git, Phase, PreparedId, RelativePath, Replica, ReplicaError,
-    ReplicaPodId, RepoUrl, Selection, TestReport, Verifier, WorkspaceBytes,
+    ReplicaPodId, RepoUrl, Selection, TestCase, TestReport, Verifier, WorkspaceBytes,
 };
 use boneli_domain::gate::fix_gate;
 use boneli_domain::{CommitSha, FixCheck, GateFailure, GateOutcome, TestStatus};
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
-use boneli_replica_toml::{LoadPolicy, ReplicaPods, load};
+use boneli_replica_toml::{LoadPolicy, ReplicaPods, junit, load};
 use boneli_verifier_replica::outcome::{SYSTEM_ERROR_CODES, SYSTEM_ERROR_PHRASES, file_status};
 use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig};
 
 use super::driver::sealed;
+use super::execa_shapes;
+use super::redact::Out;
 use super::{
     Held, Pods, exec, file as whole, image_store, linux_sandbox, named_binary, operator, parts,
     pull_images, run, shim_copy, shown, single, timed, workspace_of_dir,
@@ -1251,6 +1255,10 @@ pub(super) fn end_to_end() {
             .iter()
             .chain([&SCRATCH_HELPER])
             .map(|(p, text)| (*p, text.as_bytes().to_vec()))
+            .chain([
+                (EXECA_JEST, execa_shapes::jest_file().into_bytes()),
+                (EXECA_NODE, execa_shapes::node_file().into_bytes()),
+            ])
             .collect(),
     );
     let pod = timed("open (the File shapes)", || {
@@ -1259,6 +1267,7 @@ pub(super) fn end_to_end() {
     .unwrap_or_else(|e| panic!("open: {e}"));
     held.open.push(pod.clone());
     file_shapes(&pods, &pod);
+    execa_files(&pods, &pod);
     timed("close", || pods.close(&pod)).expect("close");
     held.open.clear();
     timed("release", || pods.release(&prepared)).expect("release");
@@ -1478,6 +1487,78 @@ const CHILD_SHAPE: (&str, &str, &str) = (
     "<failure>Error: expect(received).not.toThrow()",
     "Error message: &quot;Command failed: cat boneli-absent.txt&quot;",
 );
+
+/// The files of #396 in the File shapes' pod: jest's rows and those of
+/// Node's runner (no test file to jest's `testRegex`), both on the execa
+/// 5.1.1 the fixture's lockfile resolves as a dependency of jest.
+const EXECA_JEST: &str = "scratch/execa.test.js";
+const EXECA_NODE: &str = "scratch/execa.nodetest.mjs";
+
+/// Runs [`EXECA_JEST`] as `Selection::File` and [`EXECA_NODE`] by an exec
+/// of Node's own runner with its `junit` reporter, read by the reader the
+/// adapter uses, prints both reports and judges every case by the gate's
+/// rule (ADR-118, D1), failing only after both ran.
+fn execa_files(pods: &Pods, pod: &ReplicaPodId) {
+    let out = Out::plain();
+    let version = exec(
+        pods,
+        pod,
+        "app",
+        "/usr/local/bin/node",
+        &[
+            "-p",
+            "require('/workspace/node_modules/execa/package.json').version",
+        ],
+    );
+    assert_eq!(version, "5.1.1", "the fixture's execa");
+    let report = timed(&format!("file {EXECA_JEST}"), || {
+        pods.test(pod, &run("r2"), &whole(EXECA_JEST))
+    })
+    .unwrap_or_else(|e| panic!("file {EXECA_JEST}: {e}"));
+    println!(
+        "replica acceptance: file {EXECA_JEST}: {}\nits report:\n{}",
+        shown(&report),
+        report_text(pods, pod)
+    );
+    assert!(!report.green, "{}", shown(&report));
+    let cases: Vec<&TestCase> = report.runs.iter().flat_map(|r| &r.cases).collect();
+    let mut wrong = execa_shapes::judge(
+        &out,
+        "jest, execa 5.1.1",
+        execa_shapes::Runner::Jest,
+        &cases,
+    );
+    // The runner exits 1 for its failed cases, so the report's own file is
+    // what the exec prints.
+    let xml = exec(
+        pods,
+        pod,
+        "app",
+        "/bin/sh",
+        &[
+            "-c",
+            "cd /workspace && /usr/local/bin/node --test --test-reporter=junit \
+             --test-reporter-destination=/tmp/execa-node.xml \"$1\" >/dev/null 2>&1; \
+             [ $? -eq 1 ] && /bin/cat /tmp/execa-node.xml",
+            "sh",
+            EXECA_NODE,
+        ],
+    );
+    println!("replica acceptance: file {EXECA_NODE}, its report:\n{xml}");
+    let cases = junit::read(xml.as_bytes(), 1 << 20)
+        .unwrap_or_else(|e| panic!("{EXECA_NODE}: its report: {e:?}"));
+    wrong.extend(execa_shapes::judge(
+        &out,
+        "Node, execa 5.1.1",
+        execa_shapes::Runner::Node,
+        &cases.iter().collect::<Vec<_>>(),
+    ));
+    assert!(
+        wrong.is_empty(),
+        "the execa shapes (#396): {}",
+        wrong.join("; ")
+    );
+}
 
 /// What the gate's map (`file_status`) must read from each scratch file's
 /// report (ADR-096, D1): an assertion for a failed `expect` (in the test,

@@ -12,8 +12,8 @@
 //! whose detail holds such output (R2), no failure text of a report and a
 //! count line for marked files (R3), and picks only unmarked cases (R4).
 //! `tests::driver_prints_only_through_out` scans those files,
-//! `open_check.rs`, `code_checks.rs`, `snapshot_shapes.rs` and
-//! `system_error_shapes.rs` for every other way to print or fail (R5).
+//! `open_check.rs`, `code_checks.rs`, `snapshot_shapes.rs`,
+//! `system_error_shapes.rs` and `execa_shapes.rs` for every other way to print or fail (R5).
 //!
 //! The marked files come from the checkout itself, before anything runs:
 //! every file whose bytes hold [`LICENCE_MARK`].
