@@ -355,6 +355,10 @@ pub struct Measured {
     /// (`CaseRig::reported_models`, ADR-115 D5); empty, as a scripted
     /// agent's.
     pub models: Vec<String>,
+    /// The model ids a control's rig reports: empty, as a control runs
+    /// no model; a test sets them to show that a control round is held
+    /// to no model whatever its rig reports (ADR-115, D5).
+    pub control_models: Vec<String>,
 }
 
 impl Measured {
@@ -371,6 +375,7 @@ impl Measured {
             extra: Vec::new(),
             sum: String::from(CORRECT),
             models: Vec::new(),
+            control_models: Vec::new(),
         }
     }
 
@@ -1032,12 +1037,13 @@ impl CaseRig for Rig<'_, '_> {
         &self.forge
     }
     /// The measured agent's (its answers are rebased on the request's
-    /// base; a control's are not); a control reports none.
+    /// base; a control's are not), or a control's, none unless a test
+    /// sets them.
     fn reported_models(&self) -> Vec<String> {
         if self.agent.rebase {
             self.rigs.measured.models.clone()
         } else {
-            Vec::new()
+            self.rigs.measured.control_models.clone()
         }
     }
     fn close(self: Box<Self>) {

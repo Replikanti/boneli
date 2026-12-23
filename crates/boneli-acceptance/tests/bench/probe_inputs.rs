@@ -11,13 +11,14 @@ use std::os::unix::fs::DirBuilderExt;
 use std::time::{Duration, UNIX_EPOCH};
 
 use boneli_app::{Cases, ProbeCases, ProbeFailure, ProbeOutcome, ProbeRun, ProbeSkip};
-use boneli_domain::{CaseId, Date, GuessRefusal, Transcript};
+use boneli_domain::{CaseId, Date, GuessPathProblem, GuessRefusal, Transcript};
 use boneli_memory::{MemoryContaminationAgent, Response};
 
 use super::probe::{
     JOB_CAP_VAR, LIVE_CASE_ID, LIVE_MODEL_VAR, LIVE_VARIABLES, MODEL_VAR, ProbeRule, SET_CAP_VAR,
     egress_lines, egress_problems, entry_seconds, live_playbook, missing_live_variables, model_var,
     outcome_text, probe_date, probe_lines, probe_settings, report_lines, write_live_case,
+    write_private,
 };
 use crate::API_HOST;
 use crate::support::Scratch;
@@ -236,6 +237,15 @@ fn outcomes_print_enums_and_numbers_only() {
             ProbeOutcome::Failed(ProbeFailure::Refused(GuessRefusal::TooMany { count: 7 })),
             "refused (7 paths)",
         ),
+        // The index alone, never the problem's name (QA mutant I6 of #360
+        // part 2).
+        (
+            ProbeOutcome::Failed(ProbeFailure::Refused(GuessRefusal::Path {
+                index: 2,
+                problem: GuessPathProblem::TooLong,
+            })),
+            "refused (path 2)",
+        ),
         (
             ProbeOutcome::Skipped(ProbeSkip::NotBuilt),
             "skipped (not-built)",
@@ -248,6 +258,19 @@ fn outcomes_print_enums_and_numbers_only() {
     for (outcome, text) in texts {
         assert_eq!(outcome_text(&outcome), text);
     }
+}
+
+/// A transcript the by-hand probe keeps is a new file of mode 0600,
+/// whatever the umask allows (QA mutant I9 of #360 part 2).
+#[test]
+fn a_kept_transcript_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::private("probe-inputs-private");
+    let path = scratch.path("probe-1.case-1.transcript");
+    write_private(&path, b"a transcript\n");
+    let meta = fs::metadata(&path).expect("the file");
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(fs::read(&path).expect("read"), b"a transcript\n");
 }
 
 #[test]

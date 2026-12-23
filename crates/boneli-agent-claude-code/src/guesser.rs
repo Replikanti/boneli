@@ -541,6 +541,9 @@ mod tests {
             ("haiku", vec![MODEL]),
             (MODEL, vec!["claude-haiku-4-5"]),
             (MODEL, vec!["Claude-Haiku"]),
+            // A key that is a strict prefix of the configured id, which
+            // a prefix match would take for it.
+            (MODEL, vec!["claude"]),
             (MODEL, Vec::new()),
             // A second model beside the configured one, either order: an
             // answer after a fallback (review run 1 of #360 part 2).

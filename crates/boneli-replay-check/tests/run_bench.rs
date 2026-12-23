@@ -958,6 +958,19 @@ fn contamination_by_the_rounds_model() {
             true,
             "contamination set A 1 hit of 1 probed of 1 cases\n",
         ),
+        // A record of a model whose id starts with the round's, and one
+        // of a model whose id the round's holds: other models, byte for
+        // byte (ADR-115, D5; QA mutants R6 and R7 of #360 part 2).
+        (
+            vec![probe("model-x-2", true)],
+            false,
+            "contamination set A not measured\n",
+        ),
+        (
+            vec![probe("model", true)],
+            false,
+            "contamination set A not measured\n",
+        ),
     ] {
         let mut s = measured("probes");
         s.cases[0].1.text.probes = probes.clone();
@@ -1433,6 +1446,16 @@ fn a_measured_round_names_a_model_its_agent_reports() {
     controls.rounds = vec![RoundSpec::of(RoundAgent::Oracle)];
     controls.measured.models = vec![String::from("model-x-2026-01-01")];
     assert!(play(&controls).results.iter().all(Result::is_ok));
+    // A control's rig that reports a model other than the round's: the
+    // round is held to nothing still (QA mutant R3 of #360 part 2).
+    controls.measured.control_models = vec![String::from("model-x-2026-01-01")];
+    let played = play(&controls);
+    assert!(
+        played.results.iter().all(Result::is_ok),
+        "{:?}",
+        played.results
+    );
+    assert_eq!(score(only(&played), REAL).fix, Mark::Hit);
 }
 
 #[test]

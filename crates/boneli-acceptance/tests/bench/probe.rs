@@ -506,7 +506,7 @@ fn access(get: Vars<'_>) -> (Access, String) {
 }
 
 /// Writes `bytes` to the new file `path`, mode 0600.
-fn write_private(path: &Path, bytes: &[u8]) {
+pub fn write_private(path: &Path, bytes: &[u8]) {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
