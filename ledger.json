@@ -4404,65 +4404,107 @@
    "xdeps": [],
    "areas": [],
    "manual": false
+  },
+  {
+   "issue": 439,
+   "title": "changelog: one entry file per PR, assembled at release, so open PRs stop conflicting in CHANGELOG.md",
+   "epic": null,
+   "order": 174,
+   "state": "claimed",
+   "owner": "7270a989",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-23T03:31:17+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "ci"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 438,
+   "title": "docs: split the five guides over 32,768 bytes so an agent loads each file whole",
+   "epic": null,
+   "order": 175,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-23T03:31:17+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [
+    436
+   ],
+   "xdeps": [],
+   "areas": [
+    "docs"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 437,
+   "title": "docs: SECURITY.md that says how to report a vulnerability and what counts as one",
+   "epic": null,
+   "order": 176,
+   "state": "claimed",
+   "owner": "b1af0ffb",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-23T03:31:17+00:00",
+   "priority": "P2",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "docs"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 436,
+   "title": "docs: AGENTS.md as the instruction file, runbooks in docs/testing, host setup as a script, size limits checked in CI",
+   "epic": null,
+   "order": 177,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-23T03:31:17+00:00",
+   "priority": "P2",
+   "size": "large",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "docs"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T15:03:54+00:00",
-   "issue": 359,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "43009c1c",
-   "note": null
-  },
-  {
-   "at": "2026-12-22T15:20:39+00:00",
-   "issue": 396,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #428 open"
-  },
-  {
-   "at": "2026-12-22T16:06:51+00:00",
-   "issue": 339,
-   "from": "pr-review",
-   "to": "done",
-   "by": "006c63bc",
-   "note": null
-  },
-  {
-   "at": "2026-12-22T16:07:51+00:00",
-   "issue": 397,
-   "from": "ready",
-   "to": "claimed",
-   "by": "95ee4b75",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-22T16:08:54+00:00",
-   "issue": 397,
-   "from": "claimed",
-   "to": "stopped",
-   "by": "95ee4b75",
-   "note": "scout RESCOPE: three parts (limit 4, out-of-process proof of rule 2, JEST offer); split or plan as one issue with several PRs is the operator's call"
-  },
-  {
-   "at": "2026-12-22T16:09:03+00:00",
-   "issue": 20,
-   "from": "ready",
-   "to": "claimed",
-   "by": "015db632",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-22T16:10:30+00:00",
-   "issue": 20,
-   "from": "claimed",
-   "to": "stopped",
-   "by": "015db632",
-   "note": "scout: RESCOPE. Nothing shipped yet, deps closed; ARCHITECTURE and the issue say needed from the first customer on; if started, split into sub-issues first"
-  },
   {
    "at": "2026-12-22T16:10:46+00:00",
    "issue": 33,
@@ -4806,6 +4848,62 @@
    "to": "pr-review",
    "by": "43009c1c",
    "note": "PR 2 of 3: fix round after review run 1 of 3; then PR 3 (bench) and the live round"
+  },
+  {
+   "at": "2026-12-23T03:31:17+00:00",
+   "issue": 439,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-23T03:31:17+00:00",
+   "issue": 438,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-23T03:31:17+00:00",
+   "issue": 437,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-23T03:31:17+00:00",
+   "issue": 436,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-23T03:31:17+00:00",
+   "issue": 438,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-23T03:31:17+00:00",
+   "issue": 439,
+   "from": "ready",
+   "to": "claimed",
+   "by": "7270a989",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-23T03:31:17+00:00",
+   "issue": 437,
+   "from": "ready",
+   "to": "claimed",
+   "by": "b1af0ffb",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4832,10 +4930,14 @@
   393,
   397,
   418,
-  427
+  427,
+  436,
+  437,
+  438,
+  439
  ],
  "xopen": [],
- "updated_at": "2026-12-23T02:54:20+00:00",
+ "updated_at": "2026-12-23T03:31:17+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
