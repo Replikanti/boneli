@@ -33,9 +33,14 @@ source named:
 - The versions read f-strings in three ways. Before 3.12 the tokenizer
   takes one as a plain string that ends at its first unescaped quote. In
   3.12.0 and 3.12.3 the fields are tokens, and a format spec goes on after
-  a field nested in it, so `{{` there opens a field. In 3.12.6 and later
-  (3.12.8, 3.13.0, 3.13.1 and 3.14 looked at) `{{` there is a literal
-  brace again (CPython's `Parser/lexer`, field `in_format_spec`).
+  a field nested in it, so `{{` there opens a field, and in a
+  single-quoted f-string a line end there ends the spec and returns to
+  code. In 3.12.6 and later (3.12.8, 3.13.0, 3.13.1 and 3.14 looked at)
+  `{{` there is a literal brace again (CPython's `Parser/lexer`, field
+  `in_format_spec`).
+- pytest reads `tox.ini`, `setup.cfg` and `pytest.ini` with iniconfig,
+  which splits lines with `str.splitlines()`: also at VT, FF, U+001C to
+  U+001E, U+0085, U+2028 and U+2029.
 - Under `# coding: utf-7`, `unicode_escape` or `raw_unicode_escape` a
   comment can hold a line end the policy cannot see, and the code after it
   runs.
@@ -44,15 +49,19 @@ source named:
 
 ## Decision
 
-### D1. Markers: 13 names, counted in code
+### D1. Markers: 15 names, counted in code
 
-`boneli_domain::PyMarker`: `skip`, `skipif`, `xfail`, `importorskip`
-(pytest), `skipIf`, `skipUnless`, `skipTest`, `SkipTest`,
-`expectedFailure` (unittest), `skipIfDBFeature`, `skipUnlessDBFeature`,
+`boneli_domain::PyMarker`: `skip`, `skipif`, `xfail`, `importorskip`,
+`Skipped` (pytest), `skipIf`, `skipUnless`, `skipTest`, `SkipTest`,
+`expectedFailure`, `__unittest_expecting_failure__` (unittest),
+`skipIfDBFeature`, `skipUnlessDBFeature`,
 `skipUnlessAnyDBFeature` (Django), and `__test__`, which takes a class or
 a module out of the collection. Why these: they are the documented ways of
 the three tools to skip a test or to expect it to fail, and a list without
-one of them leaves the bypass one line away.
+one of them leaves the bypass one line away. The plan had 13; `Skipped`,
+the exception behind `pytest.skip`, and `__unittest_expecting_failure__`,
+the attribute `expectedFailure` sets, came in with the review of #451 and
+cost 0 fixes.
 
 - **Where.** In every `.py` file, test file or not. One of the measured
   fixes adds a `skipTest` to a shared test mixin outside any test path.
@@ -62,9 +71,17 @@ one of them leaves the bypass one line away.
   fix, and `from pytest import mark as m` walks around it. A string
   literal whose raw content is exactly the name counts too
   (`getattr(mark, "skip")`); that costs 0 fixes.
-- **`skip=` does not count.** Right before a single `=`, `skip` is a
-  keyword argument or an assignment; counting it refuses 1 more fix. The
-  exception holds for `skip` alone: the other names are no everyday words.
+- **The keyword `skip=` of a call does not count.** `page(skip=10)` is an
+  everyday argument name (an offset); counting it refuses 1 more fix. The
+  exception holds only right after the `(` or a `,` of a call's brackets
+  and before a single `=`. Every other `skip` before a `=` counts:
+  `test_a.skip = "broken"` and `skip = "broken"` in a class, which Twisted's
+  trial reads as a skip; a parameter or a class keyword (`def f(skip=1)`);
+  `f"{skip=}"`; and a class pattern, since `case object(skip=x)` reads the
+  attribute `skip` of any object. The plan exempted `skip` before every
+  `=`; the review of #451 showed the pattern and the assignment. The
+  narrower exception costs 0 of the 864 fixes. It holds for `skip` alone:
+  the other names are no everyday words.
 - **Comments and other strings count on neither side.** ADR-013 D7 counts
   them on the after side, because JavaScript's regular expressions and
   templates leave a lexer in doubt about what is code. Python has no such
@@ -77,7 +94,7 @@ one of them leaves the bypass one line away.
   Python version, so each text is read in all three f-string ways. The
   after side counts what any reading puts in code, the base only what all
   do. The plan had two readings; the third came from the 3.12.0 source
-  while implementing and only refuses more. Its price is known limit 1.
+  while implementing and only refuses more. Its price is known limit 4.
 
 ### D2. Names are compared in NFKC form, by an own table
 
@@ -141,7 +158,10 @@ the operator took it in at STOP 1 for a price of 2 of 864 fixes.
 
 A side configures pytest when a line starts with `[` and holds `pytest` or
 a `\` (a TOML escape may spell the name), or when a key named `pytest` is
-part of a dotted key or has a value that starts with `{`. A key in double
+part of a dotted key or has a value that starts with `{`. Lines end where
+`str.splitlines()` ends them, or a `[pytest]` between two U+2028 in a
+comment of `tox.ini` would pass (review of #451). TOML ends lines at LF
+and CR LF only; splitting it further finds more sections and never fewer. A key in double
 quotes with a `\u`, `\U` or `\x` escape is taken for that name, and a side
 that is not text for a side with a section; both refuse more than the plan
 asked and cost 0. A dependency such as `pytest>=8` is no section. A full
@@ -160,21 +180,40 @@ case is rare. GitHub's code search found the literal in 29 `.vue` and 151
 ### D7. One language per change
 
 `UnreadableTests` stands in for the markers and `TestsRemoved` of its
-change, which rest on a text the policy cannot read. A file reached through
-a link at a test path has no telling name, so it is read as JS/TS and as
-Python; Python markers are named only when no JS/TS marker was, and
-`TestsRemoved` when either reading finds fewer. The verdict is a refusal
-either way.
+change, which rest on a text the policy cannot read.
+
+A file reached through a link at a test path is read as JS/TS whatever its
+name (ADR-013 D7). It is read as Python too when it is a `.py` file itself,
+or when that link or one followed on the way has a Python name:
+`test_a.py -> shared/cases.txt` makes the text a test, because Python and
+pytest take a file by the name they find it under. Where a resolution gives
+up, one Python name among the links of the tree is enough. Such a file
+counts as a Python test file for `TestsRemoved` as well.
+
+The first version read every reached file as Python. The review of #451
+showed the price: with `tests/shared -> ../src/shared` in the base, a
+`const skip = ...` in a `.ts` file, the word in a comment or in Markdown
+and `"mode":"skip"` in JSON were refused, all of which the policy passed
+before. Python's names are plain words, unlike the call forms ADR-013 D8
+looks for, so they must not be sought in other languages. Going by the
+file's own extension alone was rejected, because it lets the link above
+through. The price is one more guard bit that each branch of the link walk
+carries.
+
+When both languages were read, Python markers are named only when no JS/TS
+marker was, and `TestsRemoved` when either reading finds fewer. The verdict
+is a refusal either way.
 
 This keeps one change at 20 reasons at most (17 markers and 3 more), and so
 `MAX_PATCH_FILES` at 324: 17 + 202 × 324 = 65,465 of the 65,536 values a
 log line may hold (ADR-081). With both languages named, a change could
-have 33 reasons, and the limit would have to fall.
+have 35 reasons, and the limit would have to fall.
 
 ### D8. The run log
 
-Two kinds more in format 6, `{"kind":"PyMarker","marker":"skip"}` and
-`{"kind":"UnreadableTests"}`. No version bump, as for `BaseLinksLeftOut`
+Two kinds more in format 6, `{"kind":"PyMarker","marker":"Skip"}` and
+`{"kind":"UnreadableTests"}`. The marker is the name of the `PyMarker`
+variant, as for `Marker`; `"skip"` is refused. No version bump, as for `BaseLinksLeftOut`
 (ADR-121): no log written before holds one, an older reader refuses it
 rather than misreading it, and no stored pass changes its meaning, since no
 replica runs Python yet.
@@ -206,15 +245,31 @@ of NetBox. `UnreadableTests` refuses none.
 `tokenize`, 3.12.6 reading only) found 16, 18 and 14. The one fix more in
 each row is PostHog #148569: a file of it uses a plain variable named
 `skip` inside an f-string field, which D1's bound counts after the fix and
-not in the base (known limit 1). Every other fix is the same in both. The
+not in the base (known limit 4). Every other fix is the same in both. The
 numbers in D1 for rules not taken (31 with comments and strings, 1 more for
 `skip=`, 0 for a list of receivers) are the script's and were not repeated.
 
+*After the review of #451* the measurement ran again. The two new names, the
+narrower `skip=` exception and the rule for reached files change none of the
+numbers: the same 19 fixes are refused for the same reasons in the same
+files. No fix adds one of the two names, assigns to `skip` or uses it in a
+class pattern, and none had been refused only through a link.
+
 *The lexer against CPython.* Every different `.py` content of the
 measurement, 3,863 with 160,430,302 characters: code, string and comment
-regions and all 16 counts, against `tokenize` of CPython 3.14.10. 0
-differences. This checks the reading of 3.12.6 and later; the two older
-readings rest on the sources named in Context and on unit tests.
+regions and all 18 counts, each reading against a CPython that reads
+f-strings that way. The expected number of `skip=` keywords comes from
+CPython's own parser. 3.14.10 and 3.12.3: 0 differences; 3.11.14: 0 in the
+3,831 contents it accepts.
+
+Real files do not hold the shapes an evasion uses: the first version
+misread a line end in a format spec on 3.12.3, and the review found it, not
+this comparison. So a second one runs over generated programs dense with
+nested f-strings, `skip=` and patterns, 40,000 that each of 3.11.14, 3.12.3,
+3.12.12 and 3.14.10 compiles: 0 differences. Its `tokenize` stops with an
+internal error on 47 of them in 3.12.3 and 156 in 3.12.12, which are not
+compared. With the fix for that line end taken out, 91 of the 3.12.3
+programs differ, so the run sees the error.
 
 *Untouched files.* Each of the 2,258 `.py` base sides, judged against
 itself with a comment line added: 5 refusals. 3 are files under `.github/`,
@@ -225,8 +280,13 @@ about a code base in which `skip` is a common variable name.
 
 ## Consequences
 
-- A fix can no longer skip, delete, comment out or deselect a Python test
-  by the documented means, and the refusal names the marker.
+- A fix is refused, with the reason named, when it adds a marker of D1 more
+  often than the base has that name, deletes a Python test file, leaves a
+  test file with fewer test functions or classes, or touches pytest's
+  configuration. It is **not** proof that no Python test was disabled: the
+  counts are per name and per file, and known limits 1 to 3 list what an
+  ordinary fix can do under them. Until a Python replica exists, nothing
+  else catches those cases.
 - About one human fix in 50 is refused, 11 of the 19 because a test file
   holds fewer tests after it. Like every refusal of the policy, that ends
   the run and a human takes over.
@@ -238,32 +298,65 @@ about a code base in which `skip` is a common variable name.
 
 ### Known limits
 
-1. **A marker name inside an f-string field.** `f"skip={skip}"` holds the
-   name in code from 3.12 on and in a string before it, so the after side
-   counts it and the base does not: any edit of such a file is refused, even
-   a comment. 1 of 864 fixes. Comparing the two sides reading by reading
-   would pass these edits, but it refuses less than the approved rule, so
-   it needs a decision of its own.
-2. **Computed names**: `"sk" + "ip"`, an escape in a string, a name
-   assembled by `getattr` from parts. A lexer cannot see them.
-3. **Tests that exist and do not run**: `if False:`, an early `return`, a
-   `parametrize` over an empty list, `load_tests`, `del test_x`, a second
-   test that shadows the first, a test moved into another function, a
-   `class TestX` that gains an `__init__` (pytest then leaves it out), the
-   attribute `__unittest_skip__`, doctest's `+SKIP`.
-4. **Runner settings elsewhere**: Django's `TEST_RUNNER`, a command line, a
+Limits 1 to 3 need no evasion: a fix written in good faith under pressure
+does these things, each of them passes, and **nothing else catches them
+until a Python replica exists**. They follow from counting per name and per
+file, which the plan chose because it lets a skip or a test move. Stricter
+counts would refuse such moves, so they are a decision of their own.
+
+1. **An equal count hides an exchange.**
+   - The failing test is commented out or deleted and another one is added
+     in the same file: the number of test functions is the same.
+   - A base use of a name pays for a new marker: a removed variable `skip`,
+     a removed literal `"skip"`, or `from unittest import skip` rewritten to
+     `unittest.skip` frees one `skip`. The base counts names, not markers.
+2. **An existing marker or decorator changes its effect.**
+   - `skipif(sys.platform == "win32")` becomes `skipif(True)`, or
+     `xfail(strict=True)` becomes `xfail(run=False)`: the name stays.
+   - A decorator of the project (`@requires_oracle`) or a custom mark
+     (`@pytest.mark.slow` where the suite runs with `-m "not slow"`) is put
+     on the failing test: no name of D1 is added.
+3. **A test loses cases or its place without a name of D1.**
+   - A failing value is removed from `parametrize`, or its list is emptied.
+   - `pytest.exit("...", returncode=0)` ends the run as a success.
+   - A class loses a base without `Test` in its name (`APIBase`), and with
+     it the tests or the runner.
+   - Tests that exist and do not run: `if False:`, an early `return`,
+     `load_tests`, `del test_x`, a second test that shadows the first, a
+     test moved into another function, a `class TestX` that gains an
+     `__init__` (pytest then leaves it out), the attribute
+     `__unittest_skip__`, trial's attribute `todo`, doctest's `+SKIP`.
+4. **A marker name inside an f-string field**, a cost and not a bypass. A
+   field is code from 3.12 on and part of a string before, so the after side
+   counts what stands in it and the base does not: **any** edit of such a
+   file is refused, a comment included. That is so for a name in the code of
+   the field (`f"skip={skip}"`, `f"{page.skip}"`), for a string there that is
+   exactly the name (`f"{d["skip"]}"`), and with the quotes that 3.12 allows
+   also for prose in a string of the field: in `f"{t("please skip this")}"`
+   the older reading ends the string at the second quote and sees `skip` as
+   code, though D1 counts such strings on neither side. 1 of 864 fixes.
+   Comparing the two sides reading by reading would pass these edits, but it
+   refuses less than the approved rule, so it needs a decision of its own.
+5. **Computed names**: `"sk" + "ip"`, an escape in a string, a name
+   assembled by `getattr` from parts. A lexer cannot see them. The same
+   holds for the attribute `skip` set through a keyword argument, as in
+   `type("A", (Base,), dict(skip="broken"))`: D1 takes it for an argument.
+6. **Runner settings elsewhere**: Django's `TEST_RUNNER`, a command line, a
    plugin, custom `python_files` patterns (their files are no test files
-   here).
-5. **A header name that is no base**: `metaclass=TestMeta` counts as a base
+   here), and code run from a file without a Python name (`exec`, `runpy`),
+   also where a link at a test path reaches that file (D7).
+7. **A header name that is no base**: `metaclass=TestMeta` counts as a base
    with `Test`, so it can stand in for a lost `TestCase`.
-6. **Compatibility letters newer than Unicode 18.0.0** (D2).
-7. **Python dependency files** (`requirements.txt`, lockfiles) are no
+8. **Compatibility letters newer than Unicode 18.0.0** (D2).
+9. **Python dependency files** (`requirements.txt`, lockfiles) are no
    forbidden path, unlike those of JS/TS: #449, split off at STOP 1. 8 of
    the 864 fixes change one.
-8. **Lint and type suppressions** (`# noqa`, `# type: ignore`) belong to
-   the PR that declares such a check for a replica (ADR-081 D1).
+10. **Lint and type suppressions** (`# noqa`, `# type: ignore`) belong to
+    the PR that declares such a check for a replica (ADR-081 D1).
 
-The dynamic check covers 2 to 6 once a Python replica exists.
+Once a Python replica exists, the dynamic checks of the fix gate cover 1 to
+3 and 5 to 8 for the tests they run: the reproduction has to pass, and a
+test that was green on the base has to be green on the fix.
 
 ## Alternatives considered
 

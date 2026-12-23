@@ -504,7 +504,7 @@ pub fn base_link_refusals(base_links: &[BaseLink]) -> BaseLinkRefusals {
         .filter_map(|guard| match guard {
             Guard::Class(class) => Some(ProtectedEverywhere::Class(class)),
             Guard::TestConfig => Some(ProtectedEverywhere::TestConfig),
-            Guard::TestFile => None,
+            Guard::TestFile | Guard::PyTestFile => None,
         })
         .collect();
     BaseLinkRefusals {
@@ -773,6 +773,9 @@ enum Guard {
     /// A link at a test file or in a test directory: what it reaches is a
     /// test file (D7).
     TestFile,
+    /// The same where that link, or one followed on the way, has a Python
+    /// name: what it reaches is read as Python too (ADR-124, D7).
+    PyTestFile,
 }
 
 /// The readings of a link target, each as its components in order: split
@@ -804,21 +807,22 @@ const MAX_STEPS: usize = 1 << 20;
 struct Place {
     parent: usize,
     node: Option<usize>,
-    at: u8,
-    beneath: u8,
+    at: u16,
+    beneath: u16,
 }
 
 /// The guard bits of a [`Guard`]: one per forbidden class, then test
-/// configuration, then test file.
-fn guard_bit(guard: Guard) -> u8 {
+/// configuration, then test file and Python test file.
+fn guard_bit(guard: Guard) -> u16 {
     match guard {
-        Guard::Class(class) => 1 << (class as u8),
+        Guard::Class(class) => 1 << (class as u16),
         Guard::TestConfig => 1 << 6,
         Guard::TestFile => 1 << 7,
+        Guard::PyTestFile => 1 << 8,
     }
 }
 
-fn guards_of(bits: u8) -> impl Iterator<Item = Guard> {
+fn guards_of(bits: u16) -> impl Iterator<Item = Guard> {
     const CLASSES: [ForbiddenClass; 6] = [
         ForbiddenClass::RepositoryMetadata,
         ForbiddenClass::Ci,
@@ -830,12 +834,14 @@ fn guards_of(bits: u8) -> impl Iterator<Item = Guard> {
     let mut all: Vec<Guard> = CLASSES.into_iter().map(Guard::Class).collect();
     all.push(Guard::TestConfig);
     all.push(Guard::TestFile);
+    all.push(Guard::PyTestFile);
     all.into_iter().filter(move |g| bits & guard_bit(*g) != 0)
 }
 
 /// One resolution in progress: its place, its stack of (parts index, next
-/// component), innermost last, and the links it followed.
-type State = (usize, Vec<(usize, usize)>, usize);
+/// component), innermost last, the links it followed and the guards it
+/// marks with, to which a link with a Python name adds one.
+type State = (usize, Vec<(usize, usize)>, usize, u16);
 
 /// The paths every protected link reaches, as places in an arena (the
 /// root is place 0), so a branch copies a place index instead of a path,
@@ -896,7 +902,7 @@ impl<'a> Reached<'a> {
 
     /// Marks `place` protected by `bits` and every ancestor as having a
     /// protected path beneath it.
-    fn mark(&mut self, place: usize, bits: u8) {
+    fn mark(&mut self, place: usize, bits: u16) {
         if let Some(p) = self.places.get_mut(place) {
             p.at |= bits;
         }
@@ -932,7 +938,7 @@ impl<'a> Reached<'a> {
     /// UTF-8, or the patch runs out of [`MAX_STEPS`]; the caller then
     /// protects every path. Outward and absolute targets end a branch:
     /// nothing in the patch can be there.
-    fn resolve(&mut self, tree: &LinkTree<'a>, path: &'a str, target: &'a [u8], bits: u8) -> bool {
+    fn resolve(&mut self, tree: &LinkTree<'a>, path: &'a str, target: &'a [u8], bits: u16) -> bool {
         if target.len() > MAX_TARGET {
             return false;
         }
@@ -955,10 +961,10 @@ impl<'a> Reached<'a> {
         for reading in readings(target) {
             let index = self.parts.len();
             self.parts.push(reading);
-            work.push((start, vec![(index, 0)], 0));
+            work.push((start, vec![(index, 0)], 0, bits));
         }
         let mut states = work.len();
-        while let Some((mut place, mut frames, hops)) = work.pop() {
+        while let Some((mut place, mut frames, hops, bits)) = work.pop() {
             let mut outward = false;
             while let Some(&(index, next)) = frames.last() {
                 let Some(component) = self.parts.get(index).and_then(|p| p.get(next)).copied()
@@ -991,6 +997,11 @@ impl<'a> Reached<'a> {
                     continue;
                 }
                 self.mark(place, bits);
+                let followed = if bits & guard_bit(Guard::TestFile) != 0 && is_py(component) {
+                    bits | guard_bit(Guard::PyTestFile)
+                } else {
+                    bits
+                };
                 if hops >= MAX_HOPS {
                     continue;
                 }
@@ -1010,7 +1021,7 @@ impl<'a> Reached<'a> {
                         let index = self.parts_of(key, reading);
                         let mut branch = frames.clone();
                         branch.push((index, 0));
-                        work.push((self.parent(place), branch, hops + 1));
+                        work.push((self.parent(place), branch, hops + 1, followed));
                     }
                 }
                 // The directory reading goes on in this state.
@@ -1035,9 +1046,9 @@ impl<'a> Reached<'a> {
 
     /// The guard bits that protect a change at `path`: a protected place
     /// at or above it, or beneath it.
-    fn bits_for(&self, path: &str) -> u8 {
+    fn bits_for(&self, path: &str) -> u16 {
         let mut place = PLACE_ROOT;
-        let mut bits = 0u8;
+        let mut bits = 0u16;
         for component in path.split('/') {
             match self.children.get(&(place, alias_key(component))) {
                 Some(&child) => place = child,
@@ -1056,7 +1067,7 @@ struct Context<'a> {
     /// Paths reached from a link at a protected path.
     reached: Reached<'a>,
     /// Guards whose resolution gave up: they protect every path.
-    everywhere: u8,
+    everywhere: u16,
     /// Forbidden paths the changes and links name, with their class.
     forbidden: Vec<(Vec<String>, ForbiddenClass)>,
 }
@@ -1065,20 +1076,26 @@ impl<'a> Context<'a> {
     fn new(patch: &'a Patch) -> Context<'a> {
         let tree = LinkTree::after(patch);
         let mut reached = Reached::new();
-        let mut everywhere = 0u8;
+        let mut everywhere = 0u16;
         let mut forbidden = Vec::new();
+        let py_link = tree.links.iter().any(|(path, _)| is_py(path));
         for &(path, target) in &tree.links {
             let bits = [
                 forbidden_class(path).map(Guard::Class),
                 (is_test_config(path, || true) || is_py_test_config(path, || true))
                     .then_some(Guard::TestConfig),
                 is_test_path(path).then_some(Guard::TestFile),
+                (is_test_path(path) && is_py(path)).then_some(Guard::PyTestFile),
             ]
             .into_iter()
             .flatten()
-            .fold(0u8, |bits, g| bits | guard_bit(g));
+            .fold(0u16, |bits, g| bits | guard_bit(g));
             if bits != 0 && !reached.resolve(&tree, path, target, bits) {
                 everywhere |= bits;
+                // It may have missed a link with a Python name.
+                if py_link && bits & guard_bit(Guard::TestFile) != 0 {
+                    everywhere |= guard_bit(Guard::PyTestFile);
+                }
             }
         }
         for path in patch
@@ -1228,13 +1245,15 @@ fn disabled_tests(change: &Change, guards: &[Guard], mut disables: impl FnMut(Te
     let after = change.after.as_ref();
     let path = change.path.as_str();
     let (before_text, after_text) = (text(before), text(after));
-    // What a link at a test path reaches is a test file of either language,
-    // whatever its name (ADR-013, D7; ADR-124, D7).
+    // What a link at a test path reaches is a JS/TS test file whatever its
+    // name (ADR-013, D7), and a Python one when it or a link on the way has
+    // a Python name (ADR-124, D7).
     let reached = guards.contains(&Guard::TestFile);
+    let reached_py = guards.contains(&Guard::PyTestFile);
     let js = is_js_ts(path) || reached;
-    let py = is_py(path) || reached;
+    let py = is_py(path) || reached_py;
     let js_tests = is_test_file(path) || reached;
-    let py_tests = is_py_test_file(path) || reached;
+    let py_tests = is_py_test_file(path) || (py && reached);
     let unreadable = if is_component_file(path) {
         has_in_source_tests(before) || has_in_source_tests(after)
     } else {
@@ -1326,7 +1345,7 @@ fn judge_change(
         .iter()
         .filter_map(|g| match g {
             Guard::Class(class) => Some(*class),
-            Guard::TestConfig | Guard::TestFile => None,
+            Guard::TestConfig | Guard::TestFile | Guard::PyTestFile => None,
         })
         .min();
     if let Some(class) = forbidden_class(&change.path).or(guarded_class) {
@@ -3577,7 +3596,9 @@ mod tests {
             "x = 'do not skip'",
             "page(skip=10)",
             "page(skip = 10)",
-            "skip = 1",
+            "page(1, skip=10)",
+            "a[0](b)(\n    1,  # c\n    skip=10,\n)",
+            "f\"{page(skip=10)}\"",
             "skipped = 1",
             "def test_skip_weekends(self): pass",
             "x.skip_if",
@@ -3605,6 +3626,78 @@ mod tests {
         ] {
             assert_eq!(py_line(line), py(marker), "{line}");
         }
+    }
+
+    /// `skip` before a `=` is no marker only as a keyword argument of a
+    /// call: twisted.trial reads the attribute `skip`, and a class pattern
+    /// reads it from any object (review of #451, finding 5).
+    #[test]
+    fn python_skip_assignments_and_patterns_are_rejected() {
+        for line in [
+            "test_a.skip = \"broken\"",
+            "skip = \"broken\"",
+            "class A:\n    skip = \"broken\"",
+            "x = 1; skip = \"broken\"",
+            "a, skip = 1, 2",
+            "if f(skip=1): skip = 2",
+            "match pytest.mark:\n    case object(skip=off): pass",
+            "match a:\n    case {'a': object(skip=off)}: pass",
+            "match pytest.mark:\n    case [\n        object(a=1,\n        skip=off)]: pass",
+            "f(1)\nmatch m:\n  # a\n  case object(skip = off): pass",
+            "f\"{skip=}\"",
+            "def f(a, skip=1): pass",
+            "def f[T: (int, str)](skip=1): pass",
+            "class A(skip=1): pass",
+        ] {
+            assert_eq!(py_line(line), py(PyMarker::Skip), "{line:?}");
+        }
+        // After the pattern of a `case`, and a call after a header.
+        for line in [
+            "match m:\n    case 1: page(skip=10)",
+            "match m:\n    case 1:\n        page(skip=10)",
+            "class A: x = page(skip=10)",
+            "class A(B):\n    x = page(skip=10)",
+        ] {
+            assert!(passes(&py_line(line)), "{line:?}");
+        }
+    }
+
+    /// Two more names of finding 5 of the review of #451.
+    #[test]
+    fn python_exception_and_flag_names_are_markers() {
+        for (line, name) in [
+            ("raise _pytest.outcomes.Skipped('x')", "Skipped"),
+            (
+                "test_a.__unittest_expecting_failure__ = True",
+                "__unittest_expecting_failure__",
+            ),
+        ] {
+            let PatchVerdict::Reject(violations) = py_line(line) else {
+                panic!("passed: {line}");
+            };
+            let [
+                PatchViolation::DisablesTests {
+                    reason: TestDisabling::PyMarker(marker),
+                    ..
+                },
+            ] = violations.as_slice()
+            else {
+                panic!("{violations:?}");
+            };
+            assert_eq!(marker.name(), name);
+        }
+    }
+
+    /// Code after a line end in a format spec, as CPython 3.12.3 reads it
+    /// (review of #451, finding 1).
+    #[test]
+    fn python_code_after_a_format_spec_is_read() {
+        assert_eq!(
+            py_line(
+                "x = lambda: f\"{0:{0}\n}\"; off = unittest.skip(\"\")\n@off\ndef test_b(): pass"
+            ),
+            py(PyMarker::Skip)
+        );
     }
 
     #[test]
@@ -3867,6 +3960,19 @@ mod tests {
                 );
             }
         }
+        // iniconfig, which pytest reads these files with, ends a line where
+        // `str.splitlines()` does (review of #451, finding 2).
+        for end in [
+            "\n", "\r", "\r\n", "\x0B", "\x0C", "\x1C", "\x1D", "\x1E", "\u{85}", "\u{2028}",
+            "\u{2029}",
+        ] {
+            for (path, section) in [("tox.ini", "[pytest]"), ("setup.cfg", "[tool:pytest]")] {
+                let hidden = format!(
+                    "[a]\n# note{end}{section}{end}addopts = --deselect test_a.py::A::test_a\n"
+                );
+                assert_eq!(py_edit(path, "[a]\n", &hidden), changed, "{path} {end:?}");
+            }
+        }
         // A side that is not text may hold the section.
         assert_eq!(
             judge(vec![change("tox.ini", bytes(b"\xFF\n"), file("a\n"))]),
@@ -3978,12 +4084,113 @@ mod tests {
         )));
     }
 
-    /// A reached file is read as JS/TS and as Python, and one change names
-    /// the markers of one language only, which bounds the verdict's length
-    /// (ADR-124, D7).
+    /// A file reached through a link at a test path is read as Python only
+    /// when it or a link on the way has a Python name (ADR-124, D7; review
+    /// of #451, finding 3).
+    #[test]
+    fn reached_files_without_a_python_name_are_not_python() {
+        let edit = |path: &str, line: &str, mut links: Vec<BaseLink>| {
+            links.sort_by(|a, b| a.path.cmp(&b.path));
+            judge_with(
+                vec![change(path, file("a\n"), file(&format!("a\n{line}\n")))],
+                links,
+            )
+        };
+        let shared = || vec![base_link("tests/shared", "../src/shared")];
+        for (path, line) in [
+            ("src/shared/p.ts", "const skip = page * size;"),
+            ("src/shared/p.ts", "// never skip rows"),
+            ("src/shared/p.md", "Do not skip rows."),
+            ("src/shared/p.json", "{\"mode\":\"skip\"}"),
+        ] {
+            assert!(passes(&edit(path, line, shared())), "{path}: {line}");
+        }
+        // It is still read as JS/TS.
+        assert_eq!(
+            edit("src/shared/p.md", "it.only('b', f)", shared()),
+            one(disables(0, TestDisabling::Marker(Marker::Only)))
+        );
+        // A Python file there is a test file, whatever its name.
+        assert_eq!(
+            edit("src/shared/p.py", "@xfail", shared()),
+            py(PyMarker::Xfail)
+        );
+        assert_eq!(
+            judge_with(
+                vec![change(
+                    "src/shared/p.py",
+                    file("def test_a(): 0\n"),
+                    file("def a(): 0\n")
+                )],
+                shared()
+            ),
+            one(disables(0, TestDisabling::TestsRemoved))
+        );
+        // A Python name on the way, at its start or in the middle, in any
+        // spelling a file system may take for it.
+        for links in [
+            vec![base_link("test_a.py", "data/cases.txt")],
+            vec![base_link("tests/a.PY", "../data/cases.txt")],
+            vec![
+                base_link("tests/a", "../mid.py"),
+                base_link("mid.py", "data/cases.txt"),
+            ],
+            vec![
+                base_link("tests/a", "../MID.py"),
+                base_link("mid.py", "data/cases.txt"),
+            ],
+            vec![
+                base_link("tests/a", "../mid.py"),
+                base_link("mid.py", "last"),
+                base_link("last", "data/cases.txt"),
+            ],
+        ] {
+            assert_eq!(
+                edit("data/cases.txt", "@xfail", links.clone()),
+                py(PyMarker::Xfail),
+                "{links:?}"
+            );
+        }
+        // Not on the way: another link's name, or a Python name before the
+        // test path is entered.
+        for links in [
+            vec![
+                base_link("tests/a", "../data/cases.txt"),
+                base_link("app/b.py", "../c.txt"),
+            ],
+            vec![
+                base_link("tests/a", "../data"),
+                base_link("test_b.py", "other.txt"),
+            ],
+        ] {
+            assert!(
+                passes(&edit("data/cases.txt", "@xfail", links.clone())),
+                "{links:?}"
+            );
+        }
+        // A resolution that gives up may have missed a Python name only
+        // where some link has one.
+        let long = "a/".repeat(3000);
+        assert!(passes(&edit(
+            "x.txt",
+            "@xfail",
+            vec![base_link("tests/a", &long)]
+        )));
+        assert_eq!(
+            edit(
+                "x.txt",
+                "@xfail",
+                vec![base_link("tests/a", &long), base_link("lib/b.py", "c")]
+            ),
+            py(PyMarker::Xfail)
+        );
+    }
+
+    /// One change names the markers of one language only, which bounds the
+    /// verdict's length (ADR-124, D7).
     #[test]
     fn reached_file_names_one_language() {
-        let links = || vec![base_link("tests", "shared")];
+        let links = || vec![base_link("test_a.py", "shared/cases.txt")];
         let judged = |after: &str| {
             judge_with(
                 vec![change("shared/cases.txt", file("a\n"), file(after))],
@@ -4006,7 +4213,7 @@ mod tests {
             vec![change("shared/cases.txt", file(PY_SUITE), file(&every))],
             vec![
                 base_link("conftest.py", "shared/cases.txt"),
-                base_link("tests", "shared"),
+                base_link("test_a.py", "shared/cases.txt"),
             ],
         ) else {
             panic!("refused");

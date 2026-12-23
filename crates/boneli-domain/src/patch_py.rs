@@ -24,7 +24,7 @@ use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 /// The number of [`PyMarker`]s.
-pub const PY_MARKERS: usize = 13;
+pub const PY_MARKERS: usize = 15;
 
 /// A name that skips a Python test or expects it to fail (ADR-124, D1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,6 +37,8 @@ pub enum PyMarker {
     Xfail,
     /// `importorskip` (pytest).
     Importorskip,
+    /// `Skipped`, the exception behind `pytest.skip`.
+    SkippedException,
     /// `skipIf` (unittest).
     SkipIf,
     /// `skipUnless` (unittest).
@@ -47,6 +49,9 @@ pub enum PyMarker {
     SkipTestException,
     /// `expectedFailure` (unittest).
     ExpectedFailure,
+    /// `__unittest_expecting_failure__`, the attribute `expectedFailure`
+    /// sets.
+    DunderExpectingFailure,
     /// `skipIfDBFeature` (Django).
     SkipIfDbFeature,
     /// `skipUnlessDBFeature` (Django).
@@ -64,11 +69,13 @@ impl PyMarker {
         PyMarker::Skipif,
         PyMarker::Xfail,
         PyMarker::Importorskip,
+        PyMarker::SkippedException,
         PyMarker::SkipIf,
         PyMarker::SkipUnless,
         PyMarker::SkipTestMethod,
         PyMarker::SkipTestException,
         PyMarker::ExpectedFailure,
+        PyMarker::DunderExpectingFailure,
         PyMarker::SkipIfDbFeature,
         PyMarker::SkipUnlessDbFeature,
         PyMarker::SkipUnlessAnyDbFeature,
@@ -88,11 +95,13 @@ impl PyMarker {
             PyMarker::Skipif => "py-skipif",
             PyMarker::Xfail => "py-xfail",
             PyMarker::Importorskip => "py-importorskip",
+            PyMarker::SkippedException => "py-Skipped",
             PyMarker::SkipIf => "py-skipIf",
             PyMarker::SkipUnless => "py-skipUnless",
             PyMarker::SkipTestMethod => "py-skipTest",
             PyMarker::SkipTestException => "py-SkipTest",
             PyMarker::ExpectedFailure => "py-expectedFailure",
+            PyMarker::DunderExpectingFailure => "py-__unittest_expecting_failure__",
             PyMarker::SkipIfDbFeature => "py-skipIfDBFeature",
             PyMarker::SkipUnlessDbFeature => "py-skipUnlessDBFeature",
             PyMarker::SkipUnlessAnyDbFeature => "py-skipUnlessAnyDBFeature",
@@ -362,7 +371,7 @@ enum Reading {
     Whole,
     /// Early 3.12 (3.12.0 to 3.12.3 seen): replacement fields are code,
     /// and a format spec goes on after a field nested in it, so `{{` there
-    /// opens a field.
+    /// opens a field and a line end returns to code.
     SpecGoesOn,
     /// 3.12.6 and later: as above, but after a nested field `{{` is a
     /// literal brace again.
@@ -417,6 +426,9 @@ struct Lexer<'a> {
     at: usize,
     reading: Reading,
     open: Vec<Open>,
+    /// Whether a line end that no `\` joins stands right before the token
+    /// read last, or before the comment before it.
+    line_end: bool,
     /// The steps of every loop, so a test can pin that they grow linearly
     /// without a clock.
     work: usize,
@@ -458,6 +470,7 @@ impl<'a> Lexer<'a> {
             at: if text.starts_with('\u{FEFF}') { 3 } else { 0 },
             reading,
             open: Vec::new(),
+            line_end: true,
             work: 0,
         }
     }
@@ -491,10 +504,16 @@ impl<'a> Lexer<'a> {
         let first = loop {
             let byte = self.byte(self.at)?;
             let joins = byte == b'\\' && self.byte(self.at + 1).is_some_and(is_line_end);
-            if !joins && !matches!(byte, b' ' | b'\t' | b'\x0C' | b'\n' | b'\r') {
+            if joins {
+                self.escape();
+            } else if is_line_end(byte) {
+                self.line_end = true;
+                self.at += 1;
+            } else if matches!(byte, b' ' | b'\t' | b'\x0C') {
+                self.at += 1;
+            } else {
                 break byte;
             }
-            self.at += 1;
             self.work += 1;
         };
         let start = self.at;
@@ -624,8 +643,10 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 _ if !triple && is_line_end(byte) => {
-                    if open.spec {
-                        // 3.12.6 took a line end for the end of the spec.
+                    let in_spec =
+                        open.spec || (open.fields > 0 && self.reading == Reading::SpecGoesOn);
+                    if in_spec {
+                        // CPython takes a line end for the end of the spec.
                         open.spec = false;
                         open.code = true;
                     } else {
@@ -674,6 +695,73 @@ impl Open {
             }
             _ => {}
         }
+    }
+}
+
+/// Follows the brackets and the logical lines of the code, to tell a
+/// keyword argument of a call from every other name before a `=`.
+struct Arguments {
+    /// The open brackets, innermost last: the f-strings open around it, and
+    /// whether it holds the arguments of a call.
+    open: Vec<(usize, bool)>,
+    /// The number of open brackets at which the parameters or bases of a
+    /// `def` or `class` would open.
+    header: Option<usize>,
+    /// Whether this is the pattern of a line that starts with `case`,
+    /// where `object(skip=x)` reads the attribute.
+    pattern: bool,
+    /// Whether the token before can stand before an argument, `(` or `,`.
+    separated: bool,
+}
+
+impl Arguments {
+    /// Follows a token of code. `word` is its text if it is a word,
+    /// `strings` the number of f-strings open around it, and `first`
+    /// whether a line end stands before it.
+    fn follow(&mut self, token: Token, word: &str, strings: usize, first: bool) {
+        while self.open.last().is_some_and(|(level, _)| *level > strings) {
+            self.open.pop();
+        }
+        let depth = self.open.len();
+        if first && depth == 0 && strings == 0 {
+            self.pattern = word == "case";
+            self.header = None;
+        }
+        self.separated = false;
+        match token {
+            Token::Word { .. } if matches!(word, "def" | "class") => self.header = Some(depth),
+            Token::Mark { byte, .. } => match byte {
+                b'(' | b'[' | b'{' => {
+                    let header = byte == b'(' && self.header == Some(depth);
+                    if header {
+                        self.header = None;
+                    }
+                    self.open.push((strings, byte == b'(' && !header));
+                    self.separated = byte == b'(';
+                }
+                b')' | b']' | b'}' => {
+                    // The `}` of a field has no bracket of its own here.
+                    if self.open.last().is_some_and(|(level, _)| *level == strings) {
+                        self.open.pop();
+                    }
+                }
+                b':' => {
+                    if self.header == Some(depth) {
+                        self.header = None;
+                    }
+                    // Outside brackets it ends the pattern of a `case`.
+                    self.pattern &= depth > 0 || strings > 0;
+                }
+                _ => self.separated = byte == b',',
+            },
+            _ => {}
+        }
+    }
+
+    /// Whether a name after the last token followed is, before a `=`, a
+    /// keyword argument of a call.
+    fn named(&self) -> bool {
+        self.separated && !self.pattern && self.open.last().is_some_and(|(_, call)| *call)
     }
 }
 
@@ -736,13 +824,26 @@ fn scan(text: &str, reading: Reading, sure: bool) -> (Vec<(usize, Item)>, usize)
     let mut lexer = Lexer::new(text, reading);
     let mut found = Vec::new();
     let mut declaration = Declaration::None;
-    // A `skip` whose next token is not known yet: right before a single
-    // `=` it is a keyword argument or an assignment, not a marker.
+    let mut arguments = Arguments {
+        open: Vec::new(),
+        header: None,
+        pattern: false,
+        separated: false,
+    };
+    // A `skip` in the place of an argument, whose next token is not known
+    // yet: right before a single `=` it is a keyword, not a marker.
     let mut skip = None;
     while let Some(token) = lexer.next() {
         if token == Token::Comment {
             continue;
         }
+        let first = core::mem::take(&mut lexer.line_end);
+        let word = match token {
+            Token::Word { start, end } => text.get(start..end).unwrap_or(""),
+            _ => "",
+        };
+        let named = arguments.named();
+        arguments.follow(token, word, lexer.open.len(), first);
         if let Some(at) = skip.take() {
             let equals = matches!(token, Token::Mark { at, byte: b'=' }
                 if lexer.byte(at + 1) != Some(b'='));
@@ -751,12 +852,12 @@ fn scan(text: &str, reading: Reading, sure: bool) -> (Vec<(usize, Item)>, usize)
             }
         }
         match token {
-            Token::Word { start, end } => {
-                let raw = lexer.text.get(start..end).unwrap_or("");
+            Token::Word { start, .. } => {
+                let raw = word;
                 let word = normalized(raw, sure);
                 lexer.work += word.len();
                 match PyMarker::of(&word) {
-                    Some(PyMarker::Skip) => skip = Some(start),
+                    Some(PyMarker::Skip) if named => skip = Some(start),
                     Some(marker) => found.push((start, Item::Marker(marker))),
                     None => {}
                 }
@@ -829,7 +930,7 @@ fn marker_tally(text: &str, sure: bool) -> [u32; PY_MARKERS] {
 /// [`PyMarker::index`]: an upper bound (ADR-124, D1). A name counts as a
 /// whole identifier wherever it stands, and as a string literal whose raw
 /// content is exactly the name (`getattr(mark, "skip")`); `skip` does not
-/// count right before a single `=`.
+/// count as the name of a keyword argument of a call.
 pub fn py_marker_counts(text: &str) -> [u32; PY_MARKERS] {
     marker_tally(text, false)
 }
@@ -924,9 +1025,16 @@ fn is_utf8_name(name: &str) -> bool {
 /// (ADR-124, D5): a line that starts with `[` and holds `pytest` or a `\`
 /// (an escape may spell the name), or a key named `pytest` that is part of
 /// a dotted key or whose value starts with `{`. A key in double quotes with
-/// a `\u`, `\U` or `\x` escape is taken for that name.
+/// a `\u`, `\U` or `\x` escape is taken for that name. A line ends where
+/// `str.splitlines()` ends one, as iniconfig reads `tox.ini` and
+/// `setup.cfg` for pytest; TOML has fewer line ends, and more of them only
+/// find more sections.
 pub fn has_pytest_section(text: &str) -> bool {
-    text.split(['\n', '\r']).any(|line| {
+    const LINE_ENDS: [char; 10] = [
+        '\n', '\r', '\u{B}', '\u{C}', '\u{1C}', '\u{1D}', '\u{1E}', '\u{85}', '\u{2028}',
+        '\u{2029}',
+    ];
+    text.split(LINE_ENDS).any(|line| {
         let line = line.trim_start();
         if line.starts_with('[') && (line.contains("pytest") || line.contains('\\')) {
             return true;
@@ -1091,6 +1199,16 @@ mod tests {
         assert_eq!(markers(spec, skip), 1);
         assert_eq!(scan(spec, Reading::SpecEnds, false).0, []);
         assert_eq!(scan(spec, Reading::SpecGoesOn, false).0.len(), 1);
+        // There a line end after a nested field returns to code, too.
+        let line = "f\"{0:{0}\n}\"; skip";
+        assert_eq!(markers(line, skip), 1);
+        assert_eq!(scan(line, Reading::SpecGoesOn, false).0.len(), 1);
+        assert_eq!(
+            scan("f'''{0:{0}\n}'''; skip", Reading::SpecGoesOn, false)
+                .0
+                .len(),
+            1
+        );
         // The quote inside the field closes the string in the old reading,
         // so only that one sees the function.
         let old = "x = f\"{d[\"]}\\\ndef test_a(): pass\n#\"\"]}\"\n";
@@ -1193,7 +1311,7 @@ mod tests {
             "class",
             "class A(",
             "class A[",
-            "skip=",
+            "f(skip=",
             "\u{E9}",
         ] {
             assert_eq!(markers(text, skip), 0, "{text:?}");

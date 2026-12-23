@@ -338,11 +338,13 @@ fn py_marker_name(marker: PyMarker) -> &'static str {
         PyMarker::Skipif => "Skipif",
         PyMarker::Xfail => "Xfail",
         PyMarker::Importorskip => "Importorskip",
+        PyMarker::SkippedException => "SkippedException",
         PyMarker::SkipIf => "SkipIf",
         PyMarker::SkipUnless => "SkipUnless",
         PyMarker::SkipTestMethod => "SkipTestMethod",
         PyMarker::SkipTestException => "SkipTestException",
         PyMarker::ExpectedFailure => "ExpectedFailure",
+        PyMarker::DunderExpectingFailure => "DunderExpectingFailure",
         PyMarker::SkipIfDbFeature => "SkipIfDbFeature",
         PyMarker::SkipUnlessDbFeature => "SkipUnlessDbFeature",
         PyMarker::SkipUnlessAnyDbFeature => "SkipUnlessAnyDbFeature",
@@ -1762,12 +1764,14 @@ mod tests {
             M::Skip => Some(M::Skipif),
             M::Skipif => Some(M::Xfail),
             M::Xfail => Some(M::Importorskip),
-            M::Importorskip => Some(M::SkipIf),
+            M::Importorskip => Some(M::SkippedException),
+            M::SkippedException => Some(M::SkipIf),
             M::SkipIf => Some(M::SkipUnless),
             M::SkipUnless => Some(M::SkipTestMethod),
             M::SkipTestMethod => Some(M::SkipTestException),
             M::SkipTestException => Some(M::ExpectedFailure),
-            M::ExpectedFailure => Some(M::SkipIfDbFeature),
+            M::ExpectedFailure => Some(M::DunderExpectingFailure),
+            M::DunderExpectingFailure => Some(M::SkipIfDbFeature),
             M::SkipIfDbFeature => Some(M::SkipUnlessDbFeature),
             M::SkipUnlessDbFeature => Some(M::SkipUnlessAnyDbFeature),
             M::SkipUnlessAnyDbFeature => Some(M::DunderTest),
@@ -3057,10 +3061,10 @@ mod tests {
         assert_eq!(Directive::ALL.to_vec(), every_directive());
         assert_eq!(every_change_problem().len(), 15);
         assert_eq!(every_link_problem().len(), 18);
-        assert_eq!(every_test_disabling().len(), 34);
+        assert_eq!(every_test_disabling().len(), 36);
         // 5 variants without a nested enum, `BaseLinksLeftOut` at 1 and
-        // `usize::MAX`, 15 + 15 + 6 + 3 + 18 + 34 + 17 with a nested enum.
-        assert_eq!(every_violation().len(), 115);
+        // `usize::MAX`, 15 + 15 + 6 + 3 + 18 + 36 + 17 with a nested enum.
+        assert_eq!(every_violation().len(), 117);
         for check in every_patch_check() {
             let event = RunEvent::PatchChecked {
                 check,

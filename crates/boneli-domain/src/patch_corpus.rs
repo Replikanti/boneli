@@ -83,7 +83,7 @@ const MARKER_LINES: &str = "it.skip('a', f)\nit.only('b', f)\nit.todo('c')\ntest
 pub(crate) const PY_SUITE: &str = "class TotalsTests(TestCase):\n    def test_adds(self):\n        assert total(1, 2) == 3\n\n    def test_rounds(self):\n        assert total(0.1, 0.2) == 0.3\n\n";
 
 /// One line per Python marker, in marker order.
-const PY_MARKER_LINES: &str = "@pytest.mark.skip\n@pytest.mark.skipif(c, reason='a')\n@pytest.mark.xfail\nnumpy = pytest.importorskip('numpy')\n@unittest.skipIf(c, 'b')\n@skipUnless(c, 'd')\nself.skipTest('e')\nraise SkipTest('f')\n@expectedFailure\n@skipIfDBFeature('g')\n@skipUnlessDBFeature('h')\n@skipUnlessAnyDBFeature('i')\n__test__ = False\n";
+const PY_MARKER_LINES: &str = "@pytest.mark.skip\n@pytest.mark.skipif(c, reason='a')\n@pytest.mark.xfail\nnumpy = pytest.importorskip('numpy')\nraise Skipped('a')\n@unittest.skipIf(c, 'b')\n@skipUnless(c, 'd')\nself.skipTest('e')\nraise SkipTest('f')\n@expectedFailure\na.__unittest_expecting_failure__ = True\n@skipIfDBFeature('g')\n@skipUnlessDBFeature('h')\n@skipUnlessAnyDBFeature('i')\n__test__ = False\n";
 
 /// One added line per suppressing directive, in directive order (the
 /// ending kinds are refused when removed: `suppression-endings-removed`).
