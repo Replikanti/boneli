@@ -531,6 +531,7 @@ back the same and shows nothing a terminal would act on.
 | `sandbox.layer_disk` | `at` (`start`, `seal`, `end`), `bytes` (`budget`, `kept`, `sealing`, `removing`) | The disk of the sealed layers (ADR-073) |
 | `work.stale_removed` | `path` | A dead process's directory is gone, its pods ended first |
 | `work.stale_kept` | `path`, `cause` | It could not be removed; the next start tries again |
+| `work.kept` | `path`, `cause` | The process directory of a `case build` stayed at its end, so the command ends with 1; a later start tries again |
 | `work.foreign_kept` | `path` | Something in `work` that `boneli` did not make; it is left alone |
 | `tls.dial` | `host`, `port`, `key_exchange` (`hybrid`, `classical`) | Before each HTTPS connection of `boneli` itself |
 | `egress.opened` | `phase`, `allow` | A pod's egress proxy runs |

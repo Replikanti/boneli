@@ -12,10 +12,12 @@
 //!   directory of the running program is its build's output. A released
 //!   binary's build path does not exist on an operator's host, and then
 //!   this part says nothing;
-//! - **any clone of this project**: a repository one of whose refs holds
-//!   the project's root commit ([`ROOT_COMMIT`]). It is asked of each case
-//!   repository and of the working tree, if there is one, that a directory
-//!   lies in, so no `git add -A` in any clone stages a case.
+//! - **any clone of this project**: a repository that has the object of
+//!   the project's root commit ([`ROOT_COMMIT`]), on a ref or not. It is
+//!   asked of each case repository and of the working tree, if there is
+//!   one, that a directory lies in, so no `git add -A` in any clone stages
+//!   a case. A shallow repository or a partial clone may lack the object
+//!   and be a clone all the same, so it is refused.
 //!
 //! The process's working directory is never read: an operator may well
 //! stand in the private repository that holds the case set, which stays
@@ -31,13 +33,13 @@ use std::path::{Path, PathBuf};
 use boneli_app::RepoUrl;
 use boneli_domain::CommitSha;
 use boneli_git_cli::case_repository::{
-    Outside, RepoRule, Unreadable, holds_commit, repository_rule, working_tree_root, working_trees,
+    NoAnswer, Outside, RepoRule, holds_commit, repository_rule, working_tree_root, working_trees,
 };
 use boneli_private_dir::existing::{Existing, ExistingError, open_existing};
 use boneli_private_dir::lock::FileLock;
 
-/// This project's one root commit, which every full clone holds in the
-/// history of its branches. Checked by hand (ADR-119, D3): the output of
+/// This project's one root commit, whose object every full clone has.
+/// Checked by hand (ADR-119, D3): the output of
 /// `git rev-list --max-parents=0 main`, since the checkout CI tests in has
 /// one commit only.
 pub const ROOT_COMMIT: &str = "ef1af3178e71d6be9ad78b7a17741188f19507cf";
@@ -54,9 +56,13 @@ pub enum CaseRepoRule {
     Rule(RepoRule),
     /// Inside the out directory.
     InsideOut,
-    /// One of its refs holds this project's root commit.
+    /// It has this project's root commit.
     Clone,
-    /// git cannot tell whether one does.
+    /// It is shallow, so what it lacks says nothing.
+    Shallow,
+    /// It is a partial clone, so what it lacks says nothing.
+    Partial,
+    /// git cannot tell whether it has the root commit.
     HistoryUnreadable,
 }
 
@@ -67,6 +73,10 @@ impl CaseRepoRule {
             CaseRepoRule::Rule(rule) => rule.name(),
             CaseRepoRule::InsideOut => "inside the out directory",
             CaseRepoRule::Clone => "a clone of this project",
+            CaseRepoRule::Shallow => {
+                "a shallow repository: complete its history with git fetch --unshallow"
+            }
+            CaseRepoRule::Partial => "a partial clone: use a full clone",
             CaseRepoRule::HistoryUnreadable => "its history cannot be read",
         }
     }
@@ -198,17 +208,19 @@ impl Project {
         let tree = working_tree_root(&self.git, dir.path())
             .map_err(|_| refused(String::from("lies in a repository git cannot read")))?;
         if let Some(tree) = tree {
-            match holds_commit(&self.git, &tree, &self.root_commit) {
-                Ok(false) => {}
-                Ok(true) => {
-                    return Err(refused(String::from("lies inside a clone of this project")));
+            let why = match holds_commit(&self.git, &tree, &self.root_commit) {
+                Ok(false) => return Ok(dir),
+                Ok(true) => "lies inside a clone of this project",
+                Err(NoAnswer::Shallow) => {
+                    "lies in a shallow repository, which may be a clone of this project: \
+                     complete its history with git fetch --unshallow"
                 }
-                Err(Unreadable) => {
-                    return Err(refused(String::from(
-                        "lies in a repository whose history git cannot read",
-                    )));
+                Err(NoAnswer::Partial) => {
+                    "lies in a partial clone, which may be one of this project: use a full clone"
                 }
-            }
+                Err(NoAnswer::Unreadable) => "lies in a repository whose history git cannot read",
+            };
+            return Err(refused(String::from(why)));
         }
         Ok(dir)
     }
@@ -301,7 +313,9 @@ impl Repositories {
         match holds_commit(&self.git, &path, &self.root_commit) {
             Ok(false) => Ok(path),
             Ok(true) => Err(CaseRepoRule::Clone),
-            Err(Unreadable) => Err(CaseRepoRule::HistoryUnreadable),
+            Err(NoAnswer::Shallow) => Err(CaseRepoRule::Shallow),
+            Err(NoAnswer::Partial) => Err(CaseRepoRule::Partial),
+            Err(NoAnswer::Unreadable) => Err(CaseRepoRule::HistoryUnreadable),
         }
     }
 }

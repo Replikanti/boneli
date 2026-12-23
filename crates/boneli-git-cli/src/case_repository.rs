@@ -16,11 +16,11 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use boneli_app::RepoUrl;
@@ -124,7 +124,7 @@ impl Outside {
         let trees = working_trees(git, checkout)?;
         Ok(Outside {
             uid: fs::metadata("/proc/self").ok().map(|m| m.uid()),
-            git_dirs: git_dirs(git, checkout, &[])?,
+            git_dirs: git_dirs(git, checkout)?,
             target: resolve(target),
             trees: trees.iter().map(|t| resolve(t)).collect(),
             cases: cases.to_path_buf(),
@@ -248,35 +248,30 @@ pub fn working_trees(git: &Path, checkout: &Path) -> Result<Vec<PathBuf>, &'stat
 }
 
 /// This repository's git directories as git itself finds them from
-/// `checkout` (`rev-parse --git-dir --git-common-dir`, with `env` added
-/// to the process's environment, so `GIT_DIR` counts): the plain clone's
-/// `.git`, a linked worktree's directory and its common directory, a bare
-/// clone's own directory when the checkout is a worktree of it, a
-/// separate git directory. Resolved. A checkout without `.git` and no
-/// `GIT_DIR` that git finds no repository from has none; any other
-/// failure refuses the build, so the rule never runs without them.
-pub fn git_dirs(
-    git: &Path,
-    checkout: &Path,
-    env: &[(&str, &OsStr)],
-) -> Result<Vec<PathBuf>, &'static str> {
+/// `checkout` (`rev-parse --git-dir --git-common-dir`) in a plain
+/// environment, so an exported `GIT_DIR` never stands in for the
+/// checkout's own: the plain clone's `.git`, a linked worktree's directory
+/// and its common directory, a bare clone's own directory when the
+/// checkout is a worktree of it, a separate git directory. Resolved. A
+/// checkout without `.git` that git says it finds no repository from has
+/// none; any other failure refuses the build, so the rule never runs
+/// without them.
+pub fn git_dirs(git: &Path, checkout: &Path) -> Result<Vec<PathBuf>, &'static str> {
     let why = "cannot tell this repository's git directory";
-    let mut git = Command::new(git);
-    git.arg("-C").arg(checkout).args([
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-dir",
-        "--git-common-dir",
-    ]);
-    for (name, value) in env {
-        git.env(name, value);
-    }
-    let out = git.output().map_err(|_| why)?;
+    let out = plain_git(git, checkout)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .output()
+        .map_err(|_| why)?;
     if !out.status.success() {
-        let named = env.iter().any(|(n, _)| *n == "GIT_DIR")
-            || std::env::var_os("GIT_DIR").is_some()
-            || fs::symlink_metadata(checkout.join(".git")).is_ok();
-        return if named { Err(why) } else { Ok(Vec::new()) };
+        let none = out.stderr.starts_with(b"fatal: not a git repository")
+            && fs::symlink_metadata(checkout.join(".git"))
+                .is_err_and(|e| e.kind() == ErrorKind::NotFound);
+        return if none { Ok(Vec::new()) } else { Err(why) };
     }
     let mut dirs = Vec::new();
     for line in out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
@@ -349,37 +344,86 @@ fn plain_git(git: &Path, dir: &Path) -> Command {
         .env("LC_ALL", "C")
         // Inherited, not `/dev/null`, which a root of its own may lack;
         // the commands run here read no input.
-        .stdin(std::process::Stdio::inherit());
+        .stdin(Stdio::inherit());
     git
 }
 
-/// Whether a ref of the repository at `dir` holds `commit` in its history
-/// (`for-each-ref --count=1 --contains`), asked of `dir` alone in the
-/// plain environment of [`case_git_dirs`] and with no lazy fetch, so a
-/// partial clone reaches no remote. A repository without the commit's
-/// object does not hold it, a shallow one cut below it included; every
-/// other failure of git, a warning beside that answer among them, is
-/// [`Unreadable`].
-pub fn holds_commit(git: &Path, dir: &Path, commit: &CommitSha) -> Result<bool, Unreadable> {
-    let out = case_git(git, dir)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .args(["for-each-ref", "--count=1", "--contains", commit.as_str()])
+/// Why a repository cannot be asked whether it holds a commit
+/// ([`holds_commit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoAnswer {
+    /// It is shallow: its history was cut, so an object it lacks may lie
+    /// behind the cut.
+    Shallow,
+    /// It is a partial clone (a remote that promises objects): an object
+    /// it lacks may have been left out, a commit among them
+    /// (`--filter=object:type=tree`).
+    Partial,
+    /// git failed, warned beside its answer or gave another one.
+    Unreadable,
+}
+
+/// Whether the repository at `dir` has the object of `commit`, reachable
+/// from a ref or not: a fetch that made no ref, a history cut by a replace
+/// ref and an alternate object store count. Asked of `dir` alone in the
+/// plain environment of [`case_git_dirs`]. A shallow repository and a
+/// partial clone are [`NoAnswer`] whatever they hold, and are told before
+/// the object is looked up, so the lookup never asks a remote for it.
+/// "Not there" is one answer only, `<commit> missing` from
+/// `cat-file --batch-check` with no word on standard error.
+pub fn holds_commit(git: &Path, dir: &Path, commit: &CommitSha) -> Result<bool, NoAnswer> {
+    let shallow = case_git(git, dir)
+        .args(["rev-parse", "--is-shallow-repository"])
         .output()
-        .map_err(|_| Unreadable)?;
-    if out.status.success() {
-        // No ref listed, but a warning (a broken ref git left out): no
-        // answer.
-        return match (out.stdout.is_empty(), out.stderr.is_empty()) {
-            (false, _) => Ok(true),
-            (true, true) => Ok(false),
-            (true, false) => Err(Unreadable),
-        };
+        .map_err(|_| NoAnswer::Unreadable)?;
+    match (shallow.status.success(), shallow.stdout.as_slice()) {
+        (true, b"false\n") if shallow.stderr.is_empty() => {}
+        (true, b"true\n") => return Err(NoAnswer::Shallow),
+        _ => return Err(NoAnswer::Unreadable),
     }
-    let absent = format!("error: no such commit {}\n", commit.as_str());
-    if out.stderr == absent.as_bytes() {
+    // git prints a key in lower case but for a remote's name.
+    let promised = case_git(git, dir)
+        .args([
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$",
+        ])
+        .output()
+        .map_err(|_| NoAnswer::Unreadable)?;
+    match promised.status.code() {
+        Some(0) => return Err(NoAnswer::Partial),
+        Some(1) if promised.stdout.is_empty() && promised.stderr.is_empty() => {}
+        _ => return Err(NoAnswer::Unreadable),
+    }
+    let mut lookup = case_git(git, dir)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args(["cat-file", "--batch-check"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| NoAnswer::Unreadable)?;
+    // One line, which fits the pipe; closed when this statement ends.
+    let asked = lookup
+        .stdin
+        .take()
+        .is_some_and(|mut input| writeln!(input, "{}", commit.as_str()).is_ok());
+    let out = lookup
+        .wait_with_output()
+        .map_err(|_| NoAnswer::Unreadable)?;
+    let answer = out
+        .stdout
+        .strip_prefix(commit.as_str().as_bytes())
+        .ok_or(NoAnswer::Unreadable)?;
+    if answer.starts_with(b" commit ") {
+        return Ok(true);
+    }
+    if answer == b" missing\n" && asked && out.status.success() && out.stderr.is_empty() {
         Ok(false)
     } else {
-        Err(Unreadable)
+        Err(NoAnswer::Unreadable)
     }
 }
 

@@ -88,29 +88,65 @@ each held to both:
    its build's output. The root is derived through git, since the package
    directory is a subdirectory of it. A released binary's build path does
    not exist on an operator's host, and then this part says nothing.
-2. **Any clone of this project**: a repository one of whose refs contains
-   the project's root commit,
-   `ef1af3178e71d6be9ad78b7a17741188f19507cf`. It is asked of each case
-   repository, and of the working tree, if any, that `--cases` or `--out`
-   lies in.
+2. **Any clone of this project**: a repository that has the object of the
+   project's root commit,
+   `ef1af3178e71d6be9ad78b7a17741188f19507cf`, on a ref or not. It is
+   asked of each case repository, and of the working tree, if any, that
+   `--cases` or `--out` lies in.
 
 The constant is the whole output of
 `git rev-list --max-parents=0 origin/main` on 2026-12-22: one line, so the
-history has one root and every full clone holds it. CI checks out one
+history has one root and every full clone has its object. CI checks out one
 commit, where that command prints another one, so no test can check the
 constant; `root_commit_is_this_projects` checks it where the history is
 there and otherwise only its form. The rule takes the root as a parameter,
 and its tests use a small repository's own.
 
-The question is `git for-each-ref --count=1 --contains <root>` in the
-plain environment of the case repository rule (no `GIT_*`, no user or
-system configuration), with fetches of a partial clone switched off. A ref
-printed means a clone. "Not a clone" is exactly two answers: success with
-nothing printed, no warning included, or a failure whose whole message is
-`error: no such commit <root>`. Anything else (git not started, killed,
-another text) refuses.
+The object is asked for and not a ref's history, because a history needs
+no ref: `git init`, a fetch of this project and `git checkout FETCH_HEAD`
+give a full working tree of it and an empty `for-each-ref`, and
+`git replace --graft` cuts a ref's history short of the root while every
+object stays. Both are clones that a `git push` would publish from.
+
+git is asked three questions, in this order, each in the plain environment
+of the case repository rule (no inherited `GIT_*`, no user or system
+configuration):
+
+1. `rev-parse --is-shallow-repository`. Anything but `false` refuses: a
+   shallow repository may lack the root because its history was cut, and
+   git answers for it as for a foreign one. The refusal is one of its own
+   and says to complete the history (`git fetch --unshallow`).
+2. `config --get-regexp` for a remote that promises objects
+   (`remote.<name>.promisor`, `partialclonefilter`,
+   `extensions.partialClone`). One found refuses. The usual filters keep
+   every commit, but `--filter=object:type=tree` leaves them out (tried
+   with git 2.56.1), and then a missing root says nothing. It is asked
+   before the lookup, so the lookup never makes git fetch the object from
+   that remote, also with a git too old for `GIT_NO_LAZY_FETCH`, which is
+   set as well.
+3. `cat-file --batch-check` with the root's id, with replace refs switched
+   off. `<root> commit <size>` is a clone. "Not a clone" is one answer
+   only: the whole output is `<root> missing`, nothing is on standard
+   error and git succeeded.
+
+Anything else (git not started, killed, a warning, another text) refuses.
 The same holds for the checkout of item 1: when git fails there for
 another reason than that there is no repository, the command ends with 2.
+That checkout itself is never asked these questions, so a program built
+from a shallow checkout, as CI's is, runs.
+
+The git directories of item 1 are now asked for in the plain environment
+too: an exported `GIT_DIR` named another repository there and took the
+checkout's own out of the rule. This replaces "`GIT_DIR` included" in
+ADR-100 D11, whose by-hand test is gone.
+
+**What this costs.** A private repository that ever fetched this project,
+to compare or to copy from, has the root commit and is refused, even after
+the remote is removed, until its unreachable objects are pruned. A
+shallow case repository or private repository has to be completed first,
+and a partial clone replaced by a full one, whatever project they are of.
+Each refusal is before any fetch and any pod, and the operator can act on
+it.
 
 The process's working directory is never read. An operator may well stand
 in the private repository that holds the case set, and a case set in such
@@ -120,12 +156,12 @@ A refusal of a directory names the flag and the rule; a refusal of a case
 repository is one of the fixed names of `CaseRepoRule` in the printed
 line. Neither holds a value.
 
-**Known limit.** A shallow clone of this project whose refs do not reach
-the root commit is not recognised, nor is a copy of its files without its
-history. git answers for the shallow clone as it does for a foreign
-repository (`no such commit`), so the two cannot be told apart by this
-question. A shallow clone that is also the checkout the program was built
-from is refused by item 1.
+**Known limit.** A repository without this project's root commit is not
+recognised as this project's: a copy of its files without the history, or
+a history rewritten from the root on. Neither is one whose store is
+damaged so that git misses objects and says nothing (a pack whose index is
+gone). A directory in a bare clone's own directory lies in no working
+tree, so it is not asked either; no `git add` stages from there.
 
 ## Consequences
 
@@ -137,8 +173,12 @@ from is refused by item 1.
 - The variables `BONELI_BENCH_CASES`, `BONELI_BENCH_WORK` and
   `BONELI_BENCH_CASE` are gone, and the reports of earlier builds stay
   where they were: `--out` numbers its own.
-- One more git process per case repository, and a few at the start for the
-  checkout and the two directories.
+- Three more git processes per case repository, and a few at the start for
+  the checkout and the two directories.
+- What stays in the program's work directory at the end is something left
+  behind (D2): `case build` removes its process directory before it gives
+  its exit code, and ends with 1 and a `work.kept` line in the log when
+  that fails.
 - An operator who keeps a case set inside a full clone of this project,
   ignored by git, is refused. That is meant: an ignore rule is one edit
   away from a stage.
@@ -148,10 +188,14 @@ from is refused by item 1.
 ## Alternatives considered
 
 - **Compare the remote's URL** to tell a clone. A clone of a clone, a
-  renamed remote or a fork has another URL, and a private repository may
-  name this one as a remote for reading.
+  renamed or removed remote or a fork has another URL or none, so clones
+  would pass. That a private repository may name this one as a remote for
+  reading is no argument for the root commit: once it has fetched, it is
+  refused by that as well (see the costs in D3).
+- **Ask the history of the refs** (`git for-each-ref --contains <root>`).
+  The first form of this rule. A fetch without a ref and a graft pass it.
 - **Compare the root tree or a marker file.** Files are copied and edited;
-  the root commit is in the history of every branch or it is no clone.
+  the root commit's object is in every full clone.
 - **Refuse every directory inside any git working tree.** It would refuse
   the private repository that holds the operator's case set, which is
   where a case set belongs.

@@ -35,7 +35,9 @@ fn every_end() -> Vec<Ended> {
             Ended::Repository(rule) => match rule {
                 CaseRepoRule::Rule(_) => Some(Ended::Repository(CaseRepoRule::InsideOut)),
                 CaseRepoRule::InsideOut => Some(Ended::Repository(CaseRepoRule::Clone)),
-                CaseRepoRule::Clone => Some(Ended::Repository(CaseRepoRule::HistoryUnreadable)),
+                CaseRepoRule::Clone => Some(Ended::Repository(CaseRepoRule::Shallow)),
+                CaseRepoRule::Shallow => Some(Ended::Repository(CaseRepoRule::Partial)),
+                CaseRepoRule::Partial => Some(Ended::Repository(CaseRepoRule::HistoryUnreadable)),
                 CaseRepoRule::HistoryUnreadable => None,
             },
         };

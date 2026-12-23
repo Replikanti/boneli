@@ -4,7 +4,7 @@
 
 use super::*;
 
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::log::tests::{Lines, text};
@@ -478,6 +478,43 @@ fn pods_a_live_process_may_own_are_left() {
     fs::remove_dir_all(&pod).expect("remove");
     let _next = rig.open(ender);
     assert!(!dir.exists());
+}
+
+/// Closing removes the directory, or says why it stays: the sandbox
+/// adapter's own directory in it, or a removal that fails.
+#[test]
+fn close_says_what_stays() {
+    let rig = Rig::new();
+    let own = rig.open(NO_POD);
+    let dir = own.path().to_path_buf();
+    fs::write(dir.join("a-file"), "x").expect("write");
+    assert_eq!(own.close(), Ok(()));
+    assert!(!dir.exists());
+
+    let own = rig.open(NO_POD);
+    let dir = own.path().to_path_buf();
+    fs::create_dir(own.sandbox_root()).expect("mkdir");
+    assert_eq!(
+        own.close(),
+        Err(String::from("the sandbox adapter left its own directory"))
+    );
+    assert!(dir.join("sandbox").exists());
+
+    // Nothing in a directory without write permission can be removed,
+    // unless the tests run as root.
+    if fs::metadata("/proc/self").expect("proc").uid() == 0 {
+        return;
+    }
+    let own = rig.open(NO_POD);
+    let stuck = own.path().join("stuck");
+    fs::create_dir(&stuck).expect("mkdir");
+    fs::write(stuck.join("f"), "x").expect("write");
+    let mode = |mode| fs::set_permissions(&stuck, fs::Permissions::from_mode(mode));
+    mode(0o500).expect("chmod");
+    let why = own.close().expect_err("it stays");
+    assert!(why.starts_with("remove it: "), "{why}");
+    assert!(stuck.join("f").exists());
+    mode(0o700).expect("chmod");
 }
 
 #[test]

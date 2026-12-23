@@ -9,10 +9,10 @@ use std::os::unix::fs::PermissionsExt;
 
 use boneli_json::Object;
 
+use crate::EXIT_OK;
 use crate::images::tests::{config_text, memory};
 use crate::log::tests::{Lines, text};
 use crate::work::tests::Scratch;
-use crate::{EXIT_FAILED, EXIT_OK};
 
 fn private(base: &Path, name: &str) -> PathBuf {
     let dir = base.join(name);
@@ -189,6 +189,31 @@ fn refused_inputs_end_with_2() {
     assert!(!refused[1].contains("Secret"), "{refused:?}");
 }
 
+/// Neither directory may lie in one the program keeps things in, as the
+/// configuration names them: each of the three, for each flag.
+#[test]
+fn a_directory_in_the_programs_own_ends_with_2() {
+    let files = Files::new();
+    for (own, rule) in [
+        ("w", "lies inside the program's work directory"),
+        ("s", "lies inside the run store"),
+        ("i", "lies inside the image store"),
+    ] {
+        let place = private(&private(files.scratch.path(), own), "mine");
+        for (flag, cases, out) in [
+            ("--out", &files.cases, &place),
+            ("--cases", &place, &files.out),
+        ] {
+            let ran = files.run_with(&files.config, cases, out, None);
+            assert_eq!(ran.code, EXIT_CONFIG, "{own}: {:?}", ran.log);
+            assert_eq!(ran.stdout, "");
+            assert_eq!(ran.event("case.refused", &["flag", "error"]), [flag, rule]);
+        }
+        let left = fs::read_dir(&place).expect("list").count();
+        assert_eq!(left, 0, "{own}: something was written");
+    }
+}
+
 /// The plan's edge case: the out directory's lock is held by another
 /// command.
 #[test]
@@ -247,6 +272,43 @@ fn an_empty_set_through_the_wiring() {
          case build: the private report is build-1.txt in the out directory\n"
     );
     assert_eq!(process_dirs(&files), 0);
+}
+
+/// A sandbox adapter whose own directory stays when it ends, as with a pod
+/// that did not end.
+fn leaves_its_root(inputs: crate::sandbox::Inputs<'_>) -> Result<Box<dyn Sandbox>, String> {
+    fs::create_dir(&inputs.root).map_err(|e| e.to_string())?;
+    memory(inputs)
+}
+
+/// A process directory that stays is something left behind: exit 1 and a
+/// line in the log, though every case is done and the report is stored.
+#[test]
+fn a_work_directory_that_stays_is_exit_1() {
+    let files = Files::new();
+    let args = CaseBuildArgs {
+        config: &files.config,
+        cases: &files.cases,
+        out: &files.out,
+        case: None,
+    };
+    let seams = Seams::production().expect("a pin for this host");
+    let (log, lines) = Lines::log();
+    let mut stdout = Vec::new();
+    let adapters: &[Adapter] = &[("linux", leaves_its_root)];
+    let code = with(&args, adapters, seams, &mut stdout, &log);
+    let ran = Ran {
+        code,
+        stdout: String::from_utf8(stdout).expect("UTF-8"),
+        log: lines.objects(),
+    };
+    assert_eq!(ran.code, EXIT_FAILED, "{:?}", ran.log);
+    assert_eq!(
+        ran.event("work.kept", &["cause"]),
+        ["the sandbox adapter left its own directory"]
+    );
+    assert_eq!(process_dirs(&files), 1);
+    assert!(files.out.join("build-1.txt").exists());
 }
 
 /// The process directories in the work directory.

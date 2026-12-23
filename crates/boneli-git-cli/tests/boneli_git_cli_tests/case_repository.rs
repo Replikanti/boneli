@@ -4,7 +4,6 @@
 //! bind mounts is `case::files::` of `boneli-acceptance`, which needs a
 //! mount namespace.
 
-use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -13,11 +12,11 @@ use std::time::{Duration, Instant};
 use boneli_app::RepoUrl;
 use boneli_domain::CommitSha;
 use boneli_git_cli::case_repository::{
-    self, MAX_WALKED_DIRS, Outside, RepoRule, Unreadable, WALK_ATTEMPTS, WalkStep, WritePaths,
+    self, MAX_WALKED_DIRS, NoAnswer, Outside, RepoRule, WALK_ATTEMPTS, WalkStep, WritePaths,
     directory_ids,
 };
 
-use crate::support::{fgit as fixture_git, host_git};
+use crate::support::{fgit as fixture_git, host_git, write_executable};
 
 // ------------------------------------------------------------ helpers
 
@@ -108,8 +107,8 @@ fn repository_rule_watched(
     case_repository::repository_rule_watched(&host_git(), url, outside, at)
 }
 
-fn git_dirs(checkout: &Path, env: &[(&str, &OsStr)]) -> Result<Vec<PathBuf>, &'static str> {
-    case_repository::git_dirs(&host_git(), checkout, env)
+fn git_dirs(checkout: &Path) -> Result<Vec<PathBuf>, &'static str> {
+    case_repository::git_dirs(&host_git(), checkout)
 }
 
 fn working_trees(checkout: &Path) -> Result<Vec<PathBuf>, &'static str> {
@@ -216,8 +215,8 @@ fn case_repository_must_be_a_local_file_url() {
 /// or the git or common directory git resolves at it is one of the git
 /// directories `git rev-parse` gives from this checkout or beneath one,
 /// compared by device and inode. Checkouts: a plain clone, a linked
-/// worktree, a worktree of a bare clone, a separate git directory,
-/// `GIT_DIR`. Case paths: the git directory itself, a repository inside
+/// worktree, a worktree of a bare clone, a separate git directory.
+/// Case paths: the git directory itself, a repository inside
 /// it, a link to it, and four that only git's own resolution tells: a
 /// `.git` gitfile and a `.git` link to it, a directory whose `commondir`
 /// names it, and a linked worktree moved with `mv` (finding 3 of review
@@ -243,7 +242,6 @@ fn case_repository_is_never_this_repositorys_git_directory() {
         &root,
         &["init", "-q", "--separate-git-dir", "sep.git", "sep"],
     );
-    git(&root, &["init", "-q", "--bare", "env.git"]);
     git(&root, &["init", "-q", "--bare", "other.git"]);
     fs::create_dir(root.join("plainwd")).expect("a directory without .git");
     symlink(root.join("bare.git"), root.join("alias.git")).expect("a link");
@@ -267,25 +265,19 @@ fn case_repository_is_never_this_repositorys_git_directory() {
     git(&root.join("plain"), &["worktree", "add", "-q", "../wt"]);
     fs::rename(root.join("wt"), root.join("moved")).expect("mv");
     let url = |dir: &str| RepoUrl::new(format!("file://{}", root.join(dir).display()));
-    let env_git = root.join("env.git");
-    for (checkout, case, env) in [
-        ("plain", "plain/.git", None),
-        ("linked", "plain/.git", None),
-        ("bw", "bare.git", None),
-        ("bw", "bare.git/inner.git", None),
-        ("bw", "alias.git", None),
-        ("plain", "pointer", None),
-        ("plain", "linkwd", None),
-        ("plain", "cd.git", None),
-        ("plain", "moved", None),
-        ("sep", "sep.git", None),
-        ("plainwd", "env.git", Some(env_git.as_os_str())),
+    for (checkout, case) in [
+        ("plain", "plain/.git"),
+        ("linked", "plain/.git"),
+        ("bw", "bare.git"),
+        ("bw", "bare.git/inner.git"),
+        ("bw", "alias.git"),
+        ("plain", "pointer"),
+        ("plain", "linkwd"),
+        ("plain", "cd.git"),
+        ("plain", "moved"),
+        ("sep", "sep.git"),
     ] {
-        let mut outside = dirs.outside(&root.join(checkout));
-        if let Some(value) = env {
-            outside.git_dirs =
-                git_dirs(&root.join(checkout), &[("GIT_DIR", value)]).expect("GIT_DIR's");
-        }
+        let outside = dirs.outside(&root.join(checkout));
         assert_eq!(
             repository_rule(&url(case), &outside),
             Err(RepoRule::ThisRepository),
@@ -298,11 +290,10 @@ fn case_repository_is_never_this_repositorys_git_directory() {
     }
     // A checkout git finds no repository from has no git directory; one
     // with a `.git` git cannot read refuses the build.
-    assert_eq!(git_dirs(&root.join("plainwd"), &[]), Ok(Vec::new()));
+    assert_eq!(git_dirs(&root.join("plainwd")), Ok(Vec::new()));
     fs::write(root.join("plainwd/.git"), b"not a gitdir line\n").expect(".git");
-    assert!(git_dirs(&root.join("plainwd"), &[]).is_err());
-    let missing = root.join("missing.git");
-    assert!(git_dirs(&root.join("bw"), &[("GIT_DIR", missing.as_os_str())]).is_err());
+    assert!(git_dirs(&root.join("plainwd")).is_err());
+    assert!(git_dirs(&root.join("missing")).is_err());
 }
 
 /// A fixture of "this repository" for the write-path rule (#407,
@@ -1252,10 +1243,7 @@ fn outside_refuses_a_checkout_whose_trees_cannot_be_told() {
     // A worktree's `gitdir` that is a directory cannot be read as a file.
     let admin = checkout.join(".git").join("worktrees").join("one");
     fs::create_dir_all(admin.join("gitdir")).expect("mkdir");
-    assert!(
-        git_dirs(&checkout, &[]).is_ok(),
-        "git itself reads the checkout"
-    );
+    assert!(git_dirs(&checkout).is_ok(), "git itself reads the checkout");
     assert!(of().is_err());
 }
 
@@ -1304,44 +1292,272 @@ fn working_tree_root_fails_closed() {
     );
 }
 
-/// `holds_commit` tells a repository whose refs hold a commit, in any form
-/// of clone, from one that lacks it, and refuses what git cannot answer.
+/// A repository `name` of its own in `root` with one commit; its id.
+fn repository(root: &Path, name: &str) -> (PathBuf, CommitSha) {
+    let dir = root.join(name);
+    fs::create_dir(&dir).expect("mkdir");
+    fixture_git(&dir, &["init", "-q", "."]);
+    fixture_git(&dir, &["commit", "-q", "--allow-empty", "-m", name]);
+    let first = fixture_git(&dir, &["rev-parse", "HEAD"]);
+    (dir, CommitSha::parse(first.trim()).expect("a commit"))
+}
+
+/// `project` in `root`: three commits, so a cut history can lack the
+/// first; and the first's id.
+fn project(root: &Path) -> (PathBuf, CommitSha) {
+    let (dir, first) = repository(root, "project");
+    for text in ["two", "three"] {
+        fixture_git(&dir, &["commit", "-q", "--allow-empty", "-m", text]);
+    }
+    fixture_git(&dir, &["config", "uploadpack.allowFilter", "true"]);
+    (dir, first)
+}
+
+fn holds(dir: &Path, commit: &CommitSha) -> Result<bool, NoAnswer> {
+    case_repository::holds_commit(&host_git(), dir, commit)
+}
+
+/// `holds_commit` finds the commit wherever its object is: in any form of
+/// clone, on a ref or not, behind a replace ref that cuts the history, and
+/// in an alternate object store. A repository of another history lacks it,
+/// and so does one without a commit.
 #[test]
-fn holds_commit_reads_the_refs_history() {
+fn holds_commit_finds_the_object_without_a_ref() {
     let base = Scratch::private("holds");
     let root = base.path("").canonicalize().expect("resolve");
-    let made = |name: &str| {
-        let dir = root.join(name);
-        fs::create_dir(&dir).expect("mkdir");
-        fixture_git(&dir, &["init", "-q", "."]);
-        fixture_git(&dir, &["commit", "-q", "--allow-empty", "-m", name]);
-        dir
-    };
-    let project = made("project");
-    let first = fixture_git(&project, &["rev-parse", "HEAD"]);
-    fixture_git(&project, &["commit", "-q", "--allow-empty", "-m", "two"]);
-    let first = CommitSha::parse(first.trim()).expect("a commit");
-    let holds = |dir: &Path| case_repository::holds_commit(&host_git(), dir, &first);
-    let other = made("other");
+    let (project, first) = project(&root);
+    let (other, _) = repository(&root, "other");
+    fixture_git(&root, &["init", "-q", "empty"]);
+    fixture_git(&root, &["init", "-q", "--bare", "empty.git"]);
+    for dir in ["other", "empty", "empty.git"] {
+        assert_eq!(holds(&root.join(dir), &first), Ok(false), "{dir}");
+    }
     fixture_git(&root, &["clone", "-q", "project", "clone"]);
     fixture_git(&root, &["clone", "-q", "--bare", "project", "bare.git"]);
-    for dir in ["project", "clone", "bare.git"] {
-        assert_eq!(holds(&root.join(dir)), Ok(true), "{dir}");
+    // The history without a ref: fetched into an empty repository and
+    // checked out from `FETCH_HEAD`, and only fetched into another one.
+    let fetched = root.join("fetched");
+    fixture_git(&root, &["init", "-q", "fetched"]);
+    fixture_git(&fetched, &["fetch", "-q", "../project", "HEAD"]);
+    fixture_git(&fetched, &["checkout", "-q", "FETCH_HEAD"]);
+    assert_eq!(fixture_git(&fetched, &["for-each-ref"]), "");
+    let (beside, _) = repository(&root, "beside");
+    fixture_git(&beside, &["fetch", "-q", "../project", "HEAD"]);
+    // The tip replaced by one without a parent.
+    let grafted = root.join("grafted");
+    fixture_git(&root, &["clone", "-q", "project", "grafted"]);
+    fixture_git(&grafted, &["replace", "--graft", "HEAD"]);
+    let contains = ["for-each-ref", "--contains", first.as_str()];
+    assert_eq!(fixture_git(&grafted, &contains), "", "the graft cuts");
+    // The first commit's own object replaced by a file's.
+    let replaced = root.join("replaced");
+    fixture_git(&root, &["clone", "-q", "project", "replaced"]);
+    fs::write(replaced.join("file"), "x").expect("a file");
+    let blob = fixture_git(&replaced, &["hash-object", "-w", "file"]);
+    fixture_git(&replaced, &["replace", "-f", first.as_str(), &blob]);
+    // An object store that borrows the project's.
+    let (borrowing, _) = repository(&root, "borrowing");
+    fs::write(
+        borrowing.join(".git/objects/info/alternates"),
+        format!("{}\n", project.join(".git/objects").display()),
+    )
+    .expect("alternates");
+    for dir in [
+        "project",
+        "clone",
+        "bare.git",
+        "fetched",
+        "beside",
+        "grafted",
+        "replaced",
+        "borrowing",
+    ] {
+        assert_eq!(holds(&root.join(dir), &first), Ok(true), "{dir}");
     }
-    assert_eq!(holds(&other), Ok(false));
-    // The object alone, in no ref's history, is no clone of the project.
-    fixture_git(&other, &["fetch", "-q", "../project"]);
-    assert_eq!(holds(&other), Ok(false));
-    // A ref git leaves out with a warning: its history is not known.
-    let broken = other.join(".git/refs/heads/broken");
-    fs::write(&broken, "not a commit id\n").expect("a broken ref");
-    assert_eq!(holds(&other), Err(Unreadable));
-    fs::remove_file(&broken).expect("rm");
-    fixture_git(&other, &["branch", "taken", "FETCH_HEAD"]);
-    assert_eq!(holds(&other), Ok(true));
+    assert_eq!(holds(&other, &first), Ok(false), "still another history");
+}
+
+/// A shallow repository and a partial clone give no answer, whatever they
+/// hold; completed, a shallow clone is told as a clone.
+#[test]
+fn holds_commit_never_reads_a_cut_history() {
+    let base = Scratch::private("holds-cut");
+    let root = base.path("").canonicalize().expect("resolve");
+    let (project, first) = project(&root);
+    let (other, _) = repository(&root, "other");
+    let url = |dir: &Path| format!("file://{}", dir.display());
+    let clone = |of: &Path, args: &[&str], name: &str| {
+        let mut all = vec!["clone", "-q"];
+        all.extend(args);
+        let from = url(of);
+        all.extend([from.as_str(), name]);
+        fixture_git(&root, &all);
+        root.join(name)
+    };
+    fixture_git(&other, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let one = clone(&project, &["--depth", "1"], "one");
+    let bare = clone(&project, &["--bare", "--depth", "1"], "one.git");
+    // Deep enough to hold the root, or of another project: the same.
+    let unrelated = clone(&other, &["--depth", "1"], "unrelated");
+    for dir in [&one, &bare, &unrelated] {
+        assert_eq!(holds(dir, &first), Err(NoAnswer::Shallow), "{dir:?}");
+    }
+    fixture_git(&one, &["fetch", "-q", "--unshallow"]);
+    assert_eq!(holds(&one, &first), Ok(true));
+    fixture_git(&unrelated, &["fetch", "-q", "--unshallow"]);
+    assert_eq!(holds(&unrelated, &first), Ok(false));
+
+    // A filter that leaves commits out, and the usual one. The remote is
+    // gone afterwards, so an answer that needed it would be another one.
+    let mut partial = Vec::new();
+    for (filter, name) in [
+        ("--filter=object:type=tree", "no-commits"),
+        ("--filter=blob:none", "no-blobs"),
+    ] {
+        partial.push(clone(&project, &["--no-checkout", filter], name));
+    }
+    fs::rename(&project, root.join("moved")).expect("mv");
+    for dir in &partial {
+        assert_eq!(holds(dir, &first), Err(NoAnswer::Partial), "{dir:?}");
+    }
+}
+
+/// Every other result of git is no answer: a git that cannot run or that
+/// prints something else, an object or an object store git cannot read,
+/// and a directory that is no repository itself.
+#[test]
+fn holds_commit_refuses_what_git_cannot_answer() {
+    let base = Scratch::private("holds-fails");
+    let root = base.path("").canonicalize().expect("resolve");
+    let (project, first) = project(&root);
+    let (other, _) = repository(&root, "other");
+    let unreadable = Err(NoAnswer::Unreadable);
     // Only `dir` itself is asked, never a repository above it.
     let beneath = project.join("beneath");
     fs::create_dir(&beneath).expect("mkdir");
-    assert_eq!(holds(&beneath), Err(Unreadable));
-    assert_eq!(holds(&root.join("gone")), Err(Unreadable));
+    assert_eq!(holds(&beneath, &first), unreadable);
+    assert_eq!(holds(&root.join("gone"), &first), unreadable);
+    // The object is there and damaged: git says "missing" and an error.
+    let (fan, rest) = first.as_str().split_at(2);
+    let objects = other.join(".git/objects");
+    fs::create_dir_all(objects.join(fan)).expect("mkdir");
+    fs::write(objects.join(fan).join(rest), b"damaged").expect("an object");
+    assert_eq!(holds(&other, &first), unreadable);
+    fs::remove_file(objects.join(fan).join(rest)).expect("rm");
+    assert_eq!(holds(&other, &first), Ok(false));
+    // Borrowed objects that are not there.
+    let alternates = objects.join("info/alternates");
+    fs::write(&alternates, "/nonexistent/objects\n").expect("alternates");
+    assert_eq!(holds(&other, &first), unreadable);
+    fs::remove_file(&alternates).expect("rm");
+
+    let with = |git: &Path| case_repository::holds_commit(git, &other, &first);
+    assert_eq!(with(Path::new("/nonexistent/git")), unreadable);
+    // A git that answers the two questions before the lookup, and then
+    // `lookup`: only the exact answer in silence and with success counts.
+    let stub = root.join("stub-git");
+    let missing = format!("echo {} missing", first.as_str());
+    for (lookup, want) in [
+        (missing.clone(), Ok(false)),
+        (format!("{missing}; exit 1"), unreadable),
+        (format!("{missing}; echo warning >&2"), unreadable),
+        (format!("{missing}; echo more"), unreadable),
+        (format!("echo {} ambiguous", first.as_str()), unreadable),
+        (format!("echo {} blob 3", first.as_str()), unreadable),
+        (String::from("exit 0"), unreadable),
+        (String::from("exit 128"), unreadable),
+        (format!("echo {} commit 9", first.as_str()), Ok(true)),
+    ] {
+        write_executable(
+            &stub,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*--is-shallow-repository) echo false ;;\n\
+                 *--get-regexp*) exit 1 ;;\n*cat-file*) read -r line; {lookup} ;;\n\
+                 *) exit 3 ;;\nesac\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(with(&stub), want, "{lookup}");
+    }
+    // The two questions themselves.
+    for (shallow, promised) in [
+        ("exit 128", "exit 1"),
+        ("echo maybe", "exit 1"),
+        ("echo false; echo warning >&2", "exit 1"),
+        ("echo false", "exit 128"),
+        ("echo false", "echo warning >&2; exit 1"),
+    ] {
+        write_executable(
+            &stub,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*--is-shallow-repository) {shallow} ;;\n\
+                 *--get-regexp*) {promised} ;;\n*) read -r line; {missing} ;;\nesac\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(with(&stub), unreadable, "{shallow}, {promised}");
+    }
+}
+
+/// Set in the child of [`exported_git_variables_steer_nothing`].
+const EXPORTED_CHILD: &str = "BONELI_GIT_CLI_TEST_EXPORTED";
+
+/// Nothing this module asks git follows a `GIT_DIR` or its relatives the
+/// program inherited. They exist only in a child, since `set_var` is
+/// `unsafe`.
+#[test]
+fn exported_git_variables_steer_nothing() {
+    if let Some(decoy) = std::env::var_os(EXPORTED_CHILD).map(PathBuf::from) {
+        let base = Scratch::private("exported-child");
+        let root = base.path("").canonicalize().expect("resolve");
+        let (project, first) = project(&root);
+        let (other, _) = repository(&root, "other");
+        let plain = root.join("plain");
+        fs::create_dir(&plain).expect("mkdir");
+        // Not vacuous: a git that inherits them answers for the decoy.
+        let steered = std::process::Command::new(host_git())
+            .current_dir(&project)
+            .args(["rev-parse", "--absolute-git-dir"])
+            .output()
+            .expect("run git");
+        let steered = String::from_utf8(steered.stdout).expect("UTF-8");
+        assert_eq!(Path::new(steered.trim_end()), decoy);
+
+        assert_eq!(git_dirs(&project), Ok(vec![project.join(".git")]));
+        assert_eq!(git_dirs(&plain), Ok(Vec::new()));
+        assert_eq!(working_tree_root(&project), Ok(Some(project.clone())));
+        assert_eq!(working_tree_root(&plain), Ok(None));
+        assert_eq!(working_trees(&project), Ok(vec![project.clone(); 2]));
+        let own = case_git_dirs(&project).expect("its git directories");
+        assert_eq!(own, vec![project.join(".git"); 2]);
+        assert_eq!(holds(&project, &first), Ok(true));
+        assert_eq!(holds(&other, &first), Ok(false));
+        assert!(holds(&plain, &first).is_err());
+        println!("steered by nothing");
+        return;
+    }
+    let base = Scratch::private("exported");
+    let root = base.path("").canonicalize().expect("resolve");
+    let (decoy, _) = repository(&root, "decoy");
+    let git_dir = decoy.join(".git");
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            "case_repository::exported_git_variables_steer_nothing",
+            "--nocapture",
+        ])
+        .env(EXPORTED_CHILD, &git_dir)
+        .env("GIT_DIR", &git_dir)
+        .env("GIT_COMMON_DIR", &git_dir)
+        .env("GIT_WORK_TREE", &decoy)
+        .env("GIT_OBJECT_DIRECTORY", git_dir.join("objects"))
+        .env("GIT_INDEX_FILE", git_dir.join("index"))
+        .output()
+        .expect("start the child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("steered by nothing"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

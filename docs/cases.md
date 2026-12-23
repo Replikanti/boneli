@@ -400,11 +400,20 @@ before a pod or a fetch. The rules both directories share are
 **This project's repository** is two things (ADR-119, D3): the checkout
 the program was built from, when it still exists, with all its working
 trees, its git directories and the build's output; and any clone of this
-project, told by the project's root commit in the history of one of its
-refs. So no `git add -A` in a clone can stage a case. A case set in a
+project, told by the project's root commit among its objects, on a branch
+or not. So no `git add -A` in a clone can stage a case. A case set in a
 private repository of your own is fine, and so is standing in it: the
-working directory is never read. A shallow clone of this project whose
-history does not reach the root commit is not recognised as one; keep
+working directory is never read. Three kinds of private repository are
+refused all the same:
+
+- one that ever fetched this project, since it has that commit. Use another
+  repository;
+- a shallow one, which cannot show what it is a clone of: complete it with
+  `git fetch --unshallow`;
+- a partial clone (`git clone --filter=...`), for the same reason: use a
+  full clone.
+
+A copy of this project's files without its history is not recognised; keep
 private cases out of those yourself.
 
 The case set's root must exist, be owned by the user and have no group
@@ -420,9 +429,12 @@ case's `[base] repository` must be `file:///<absolute path>`, else
 the case is refused before any fetch, so no case touches a forge. There
 must be a git repository there, bare or with a working tree, owned by
 the user and resolved outside the case set, the out directory and the
-program's work directory. No ref of it may hold this project's root
-commit ("a clone of this project"), and git must be able to tell ("its
-history cannot be read"). The rest of the rule guards the checkout the
+program's work directory. It may not have this project's root commit ("a
+clone of this project"), and it must be able to show that: a shallow
+repository ("a shallow repository: complete its history with git fetch
+--unshallow") and a partial clone ("a partial clone: use a full clone")
+are refused, whatever project they are of, and so is one git cannot
+answer for ("its history cannot be read"). The rest of the rule guards the checkout the
 program was built from, "this repository" below; a program whose build
 path is gone has none. The case repository must lie outside that
 checkout's build directory and every working tree of it, and must not be
@@ -430,8 +442,8 @@ its git directory: neither the path, a directory
 above it, nor the git and common directories git resolves there (run in
 a plain environment, looking at that directory alone; none resolved is
 a refusal) may be one of the git and common directories `git rev-parse`
-gives from this checkout (`GIT_DIR` included) or beneath one, compared
-by device and inode. So a bare clone that this checkout is a worktree
+gives from this checkout (an exported `GIT_DIR` counts on neither side)
+or beneath one, compared by device and inode. So a bare clone that this checkout is a worktree
 of, a separate git directory, another name or a bind mount of one, a
 `.git` gitfile or link to one, a `commondir` naming one and a linked
 worktree moved elsewhere count too. Nor may a push to the case write

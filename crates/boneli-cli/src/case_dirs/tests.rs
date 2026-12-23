@@ -372,12 +372,22 @@ fn clones_are_refused(w: &World, project: &Project) {
         w.refused(project, &inside),
         "lies inside a clone of this project"
     );
-    // The root commit on a side branch only.
+    // The root commit on a side branch only, and in a history no ref
+    // holds: fetched and checked out from `FETCH_HEAD`.
     let side = repository(w.at(), "side", "its own root");
     git(&side, &["fetch", "-q", from, "HEAD:refs/heads/other"]);
+    let fetched = dir(w.at(), "fetched", 0o700);
+    git(&fetched, &["init", "-q", "."]);
+    git(&fetched, &["fetch", "-q", from, "HEAD"]);
+    git(&fetched, &["checkout", "-q", "FETCH_HEAD"]);
+    assert_eq!(git(&fetched, &["for-each-ref"]), "");
+    // The history cut by a replace ref.
+    git(w.at(), &["clone", "-q", "--no-hardlinks", from, "cut"]);
+    let cut = w.at().join("cut");
+    git(&cut, &["replace", "--graft", "HEAD"]);
     let dirs = w.open(project, &w.cases, &w.out).expect("the dirs");
     let rule = project.repositories(&dirs, &w.work).expect("the rule");
-    for clone in [&fork, &bare, &side] {
+    for clone in [&fork, &bare, &side, &fetched, &cut] {
         assert_eq!(
             rule.check(&url(clone)),
             Err(CaseRepoRule::Clone),
@@ -385,17 +395,151 @@ fn clones_are_refused(w: &World, project: &Project) {
             clone.display()
         );
     }
-    // A repository of another root is a case's.
+    for clone in [&fetched, &cut] {
+        assert_eq!(
+            w.refused(project, &dir(clone, "of-mine", 0o700)),
+            "lies inside a clone of this project"
+        );
+    }
+    // A repository of another root is a case's, and so is one without a
+    // commit.
     let own = repository(w.at(), "own", "a case");
     assert_eq!(rule.check(&url(&own)), Ok(own.clone()));
-    // One whose history git cannot tell: refused, not passed.
+    let empty = dir(w.at(), "no-commits", 0o700);
+    git(&empty, &["init", "-q", "."]);
+    assert_eq!(rule.check(&url(&empty)), Ok(empty.clone()));
+    // One where git cannot read the root commit's object: refused, not
+    // passed.
     let broken = repository(w.at(), "broken", "a case");
-    git(&broken, &["fetch", "-q", from, "HEAD"]);
-    fs::write(broken.join(".git/refs/heads/bad"), "not a commit\n").expect("a ref");
+    let (fan, rest) = w.root.as_str().split_at(2);
+    let at = dir(&broken, &format!(".git/objects/{fan}"), 0o700);
+    fs::write(at.join(rest), "damaged").expect("an object");
     assert_eq!(
         rule.check(&url(&broken)),
         Err(CaseRepoRule::HistoryUnreadable)
     );
+    assert_eq!(
+        w.refused(project, &dir(&broken, "of-mine", 0o700)),
+        "lies in a repository whose history git cannot read"
+    );
+}
+
+/// A shallow repository and a partial clone are refused, of this project
+/// or of another one, as a directory and as a case repository, and a
+/// shallow one passes once its history is complete. The program's own
+/// checkout may be shallow, as CI's is.
+#[test]
+fn cut_histories_are_refused() {
+    let w = World::new();
+    let source = repository(w.at(), "elsewhere", "someone's own");
+    git(&source, &["commit", "-q", "--allow-empty", "-m", "later"]);
+    git(&source, &["config", "uploadpack.allowFilter", "true"]);
+    let clone = |of: &Path, how: &[&str], name: &str| {
+        let from = format!("file://{}", of.display());
+        let mut args = vec!["clone", "-q"];
+        args.extend(how);
+        args.extend([from.as_str(), name]);
+        git(w.at(), &args);
+        w.at().join(name)
+    };
+    let depth: &[&str] = &["--depth", "1"];
+    let ours = clone(&w.checkout, depth, "one-of-ours");
+    let bare = clone(&w.checkout, &["--bare", "--depth", "1"], "one-of-ours.git");
+    let theirs = clone(&source, depth, "one-of-theirs");
+    let partial = clone(&source, &["--filter=blob:none"], "part-of-theirs");
+    let shallow = "lies in a shallow repository, which may be a clone of this project: \
+                   complete its history with git fetch --unshallow";
+    for project in [w.built(), w.released()] {
+        let dirs = w.open(&project, &w.cases, &w.out).expect("the dirs");
+        let rule = project.repositories(&dirs, &w.work).expect("the rule");
+        drop(dirs);
+        for repo in [&ours, &bare, &theirs] {
+            let ended = rule.check(&url(repo));
+            assert_eq!(ended, Err(CaseRepoRule::Shallow), "{}", repo.display());
+        }
+        assert_eq!(rule.check(&url(&partial)), Err(CaseRepoRule::Partial));
+        for repo in [&ours, &theirs] {
+            let inside = dir(repo, "of-mine", 0o700);
+            assert_eq!(w.refused(&project, &inside), shallow);
+        }
+        assert_eq!(
+            w.refused(&project, &dir(&partial, "of-mine", 0o700)),
+            "lies in a partial clone, which may be one of this project: use a full clone"
+        );
+    }
+    // Completed: one is told as a clone, the other is a private repository.
+    for repo in [&ours, &theirs] {
+        git(repo, &["fetch", "-q", "--unshallow"]);
+    }
+    let project = w.built();
+    assert_eq!(
+        w.refused(&project, &dir(&ours, "of-mine", 0o700)),
+        "lies inside a clone of this project"
+    );
+    let inside = dir(&theirs, "of-mine", 0o700);
+    let dirs = w.open(&project, &inside, &w.out).expect("accepted");
+    let rule = project.repositories(&dirs, &w.work).expect("the rule");
+    assert_eq!(rule.check(&url(&source)), Ok(source.clone()));
+
+    drop(dirs);
+
+    let checkout = clone(&w.checkout, depth, "built-from");
+    let project = w.project(&dir(&checkout, "crates/cli", 0o700));
+    assert!(project.built.is_some());
+    assert!(w.open(&project, &w.cases, &w.out).is_ok());
+}
+
+/// A case path whose git directory is the checkout's own is told by that
+/// directory, whatever holds the root commit.
+#[test]
+fn the_checkouts_git_directory_is_this_repository() {
+    let w = World::new();
+    let project = w.built();
+    let dirs = w.open(&project, &w.cases, &w.out).expect("the dirs");
+    let rule = project.repositories(&dirs, &w.work).expect("the rule");
+    let pointer = dir(w.at(), "pointer", 0o700);
+    let named = format!("gitdir: {}\n", w.checkout.join(".git").display());
+    fs::write(pointer.join(".git"), named).expect("a gitfile");
+    assert_eq!(
+        rule.check(&url(&pointer)),
+        Err(CaseRepoRule::Rule(RepoRule::ThisRepository))
+    );
+}
+
+/// The rules above hold in a program that inherited a `GIT_DIR` and its
+/// relatives, which name another repository. Run in a child, since
+/// `set_var` is `unsafe`.
+#[test]
+fn exported_git_variables_change_no_rule() {
+    let base = Scratch::new();
+    let decoy = repository(base.path(), "decoy", "another history");
+    let git_dir = decoy.join(".git");
+    let rules = [
+        "any_clone_of_this_project_is_refused",
+        "without_a_build_checkout_clones_are_still_refused",
+        "cut_histories_are_refused",
+        "the_checkouts_git_directory_is_this_repository",
+        "case_set_in_a_private_repository_is_fine",
+        "out_directory_rules",
+        "only_local_case_repositories",
+        "what_git_cannot_answer_is_refused",
+        "an_unreadable_build_checkout_is_an_error",
+    ]
+    .map(|test| format!("case_dirs::tests::{test}"));
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .arg("--exact")
+        .args(&rules)
+        .env("GIT_DIR", &git_dir)
+        .env("GIT_COMMON_DIR", &git_dir)
+        .env("GIT_WORK_TREE", &decoy)
+        .env("GIT_OBJECT_DIRECTORY", git_dir.join("objects"))
+        .env("GIT_INDEX_FILE", git_dir.join("index"))
+        .output()
+        .expect("start the child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    let all = format!("test result: ok. {} passed", rules.len());
+    assert!(stdout.contains(&all), "{stdout}");
 }
 
 /// The plan's edge case: only a local repository outside every private

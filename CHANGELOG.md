@@ -3871,8 +3871,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   built, the report stored and nothing left, 1 for any other end of a
   case, 2 when nothing ran. `--cases`, `--out` and every case repository
   must lie outside the checkout the program was built from and outside any
-  clone of this project, told by its root commit; what git cannot answer
-  refuses. The end-to-end test on real pods is
+  clone of this project, told by its root commit's object; a shallow
+  repository, a partial clone and what git cannot answer are refused. The end-to-end test on real pods is
   `case_build::builds_the_synthetic_set`. `docs/cases.md`, "Building a
   case set".
 

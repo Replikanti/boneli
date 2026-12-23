@@ -32,7 +32,6 @@ use boneli_sandbox_linux::SHIM_PATH;
 use boneli_store_fs::FsStore;
 
 use super::{BuildPorts, CaseGitError, CaseGits, case_build};
-use crate::EXIT_CONFIG;
 use crate::case_dirs::{CASES, CaseDirs, DirRefused, Project};
 use crate::clock::Monotonic;
 use crate::config::{self, Config};
@@ -49,6 +48,7 @@ use crate::wire::{
     DATA_PREFIX, GitRoot, GitView, Seams, SessionsView, data_factory, git_root, host_platform,
 };
 use crate::work::WorkDir;
+use crate::{EXIT_CONFIG, EXIT_FAILED};
 
 /// The flag of the one case to build.
 pub const CASE: &str = "--case";
@@ -151,6 +151,37 @@ impl CaseAdapters {
             log: log.clone(),
             work,
         })
+    }
+
+    /// Ends the adapters in the order of the fields and removes the
+    /// directory they wrote below. When it stays, says so in the log and
+    /// gives `false`.
+    fn close(self) -> bool {
+        let CaseAdapters {
+            egress,
+            replicas,
+            _sandbox: sandbox,
+            _images: images,
+            log,
+            work,
+            ..
+        } = self;
+        drop(egress);
+        drop(replicas);
+        drop(sandbox);
+        drop(images);
+        let path = log::path(work.path());
+        match work.close() {
+            Ok(()) => true,
+            Err(why) => {
+                log.event(
+                    Level::Error,
+                    "work.kept",
+                    [("path", path), ("cause", why.into())],
+                );
+                false
+            }
+        }
     }
 
     /// Hands `run` the ports the rigs of every case share.
@@ -288,7 +319,7 @@ pub fn with(
         Ok(adapters) => adapters,
         Err(why) => return start_failed(log, why),
     };
-    adapters.on_rig_ports(|rigs| {
+    let code = adapters.on_rig_ports(|rigs| {
         let ports = BuildPorts {
             cases: &set.cases,
             repository: &|url| repositories.check(url),
@@ -296,7 +327,10 @@ pub fn with(
             rigs,
         };
         case_build(&ports, &set.ids, &set.dirs.out, out, log)
-    })
+    });
+    // Before the exit code is given: what stays in the work directory is
+    // something left behind.
+    if adapters.close() { code } else { EXIT_FAILED }
 }
 
 #[cfg(test)]
