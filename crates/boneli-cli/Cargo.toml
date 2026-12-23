@@ -64,6 +64,9 @@ boneli-forge-github.workspace = true
 # new external edge.
 boneli-verifier-replica.workspace = true
 boneli-memory.workspace = true
+# `boneli case build` (ADR-119): the case set on disk, the `Cases` port
+# over a directory (ADR-100, D5). An adapter, no new external edge.
+boneli-cases-toml.workspace = true
 
 [dev-dependencies]
 # The empty workspace of the host tests' pod.

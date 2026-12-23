@@ -35,12 +35,10 @@
 //! `boneli-verifier-replica` on the real `boneli-git-cli` over a `file://`
 //! scratch repository and that pod adapter, with the same two binaries.
 //!
-//! The benchmark cases end to end (`case::fixture_end_to_end`, #16 part
-//! 6, ADR-100 D10 and D11) build a synthetic case set with the by-hand
-//! build's own code on the same two binaries, three passes, then run the
-//! oracle, decoy, questions and a scripted measured round over it;
-//! `case::files::` run the case set's file adapter in a root of their own
-//! under `unshare -Urm`, with no binary.
+//! `case::files::` (#16 part 6, ADR-100 D5; ADR-113) run the case set's
+//! file adapter and the case repository rule in a root of their own under
+//! `unshare -Urm`, with no binary. The benchmark cases end to end are
+//! `boneli-cli`'s `case_build::builds_the_synthetic_set` (ADR-119).
 //!
 //! The pod-order measurement (`pod_order::*`, #285, ADR-076) repeats B,
 //! Q1, Q2 chains of `Verify` pods on the fixture replica (with and

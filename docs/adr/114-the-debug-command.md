@@ -325,7 +325,8 @@ App and mints no token, and its git adapter has no credentials, so it
 reaches public and `file://` repositories only. It needs no
 `[forge.github]` (STOP 1); with one, D4's repository rule applies. The
 summary says `dry_run`, and its pull request reference is the memory
-forge's.
+forge's. `boneli case build` has no such switch (ADR-119 D2): it touches
+no forge at all.
 
 A dry run's id is `dry-` and the 32 hexadecimal digits of a drawn id, in
 place of `run-`. Its questions went to the in-memory forge, which no

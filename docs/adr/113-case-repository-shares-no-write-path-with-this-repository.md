@@ -118,7 +118,8 @@ bind mount). The whole tree, not the named entries `refs` and `objects`
 the issue proposed, because of M2, M3, M8 and M10. Following links rather than refusing every link,
 because an operator may keep several case repositories on one object
 store of their own through a link; that stays allowed as long as the
-store is not this repository's.
+store is not this repository's. For an installed program, which runs in
+no checkout, ADR-119 D3 says what this repository is.
 
 A link in the case's git directories to anything other than a directory is
 resolved, and refused when the file lies in one of this repository's

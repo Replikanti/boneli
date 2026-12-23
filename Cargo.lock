@@ -29,7 +29,6 @@ dependencies = [
  "boneli-http",
  "boneli-https",
  "boneli-json",
- "boneli-memory",
  "boneli-oci",
  "boneli-private-dir",
  "boneli-replica-toml",
@@ -87,6 +86,7 @@ version = "0.0.0"
 dependencies = [
  "boneli-agent-claude-code",
  "boneli-app",
+ "boneli-cases-toml",
  "boneli-data-postgres",
  "boneli-domain",
  "boneli-egress-process",

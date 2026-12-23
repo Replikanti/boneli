@@ -1,16 +1,18 @@
 # The command line: operator guide
 
 `boneli` runs Boneli by hand on one host (`boneli-cli`, ADR-093). This
-version has five commands: `check`, which shows whether a configuration
+version has six commands: `check`, which shows whether a configuration
 and a host can carry a run, `run`, the M0 run of the agent's triage job on
 a replica (ADR-106), `debug`, one ticket end to end on a replica, ending
 in a pull request or in triage questions (ADR-114), `onboard`, which
-builds a repository's replica configuration (ADR-112), and `trust
+builds a repository's replica configuration (ADR-112), `case build`,
+which builds a set of benchmark cases (ADR-119), and `trust
 refresh`, which keeps the trusted roots of image signatures current
 (ADR-095). The reasons behind the rules are in
 `docs/adr/093-boneli-cli-and-its-configuration.md`,
 `docs/adr/106-the-m0-run.md`, `docs/adr/114-the-debug-command.md`,
 `docs/adr/112-the-onboarding-command.md`,
+`docs/adr/119-the-case-build-command.md`,
 `docs/adr/095-the-trust-refresh-command.md` and
 `docs/adr/110-image-policy-configuration.md`.
 
@@ -22,6 +24,7 @@ boneli run --config <file> --replica <file> --ticket <file>
 boneli debug --config <file> --replica <file> --ticket <file> --base <sha>
              [--previous <run>] [--dry-run]
 boneli onboard --config <file> --repository <url> --commit <sha> [--replica <file>]
+boneli case build --config <file> --cases <dir> --out <dir> [--case <id>]
 boneli trust refresh --config <file> [--root sigstore|github]
 boneli --help
 ```
@@ -58,7 +61,10 @@ root back its mode 0700.
 
 `run` is described in [The run](#the-run) below, `debug` in
 [The debug run](#the-debug-run), `onboard` in [The
-onboarding](#the-onboarding).
+onboarding](#the-onboarding). `case build` is in
+[`cases.md`](cases.md), "Building a case set": it needs `[store]`,
+`[images]`, `[sandbox]` and `[egress]` alone, calls no model and touches
+no forge.
 
 `trust refresh` refreshes `trusted_root.json` of each root `[trust]`
 configures, below; it needs no cgroup of its own and builds no sandbox.
@@ -70,8 +76,8 @@ takes no value (ADR-114 D8).
 | Exit code | Meaning |
 |---|---|
 | 0 | done |
-| 1 | a check or a run did not hold: a root that `trust refresh` did not refresh, a stage of `run` that failed or a cleanup after it; a `debug` run that did not deliver or ask questions, failed a stage or a cleanup, or whose summary was not stored; a build of `onboard` that did not end `Ready` with its record stored and nothing left |
-| 2 | the command line, the configuration, a file of `run` or `debug`, the forge's repository rule, the App key, `--previous` or the host was refused, or for `debug` an adapter did not open or the forge's branch does not contain `--base` or GitHub could not be asked (a 5xx, a rate limit, a failed connection during the comparison): nothing was run, and `debug` stored no summary |
+| 1 | a check or a run did not hold: a root that `trust refresh` did not refresh, a stage of `run` that failed or a cleanup after it; a `debug` run that did not deliver or ask questions, failed a stage or a cleanup, or whose summary was not stored; a build of `onboard` that did not end `Ready` with its record stored and nothing left; a case of `case build` that is not built, a private report that was not stored or something left behind |
+| 2 | the command line, the configuration, a file of `run` or `debug`, the forge's repository rule, the App key, `--previous`, a directory or the id of `case build` or the host was refused, or for `debug` an adapter did not open or the forge's branch does not contain `--base` or GitHub could not be asked (a 5xx, a rate limit, a failed connection during the comparison): nothing was run, and `debug` stored no summary |
 
 ## Starting it
 
@@ -525,6 +531,7 @@ back the same and shows nothing a terminal would act on.
 | `sandbox.layer_disk` | `at` (`start`, `seal`, `end`), `bytes` (`budget`, `kept`, `sealing`, `removing`) | The disk of the sealed layers (ADR-073) |
 | `work.stale_removed` | `path` | A dead process's directory is gone, its pods ended first |
 | `work.stale_kept` | `path`, `cause` | It could not be removed; the next start tries again |
+| `work.kept` | `path`, `cause` | The process directory of a `case build` stayed at its end, so the command ends with 1; a later start tries again |
 | `work.foreign_kept` | `path` | Something in `work` that `boneli` did not make; it is left alone |
 | `tls.dial` | `host`, `port`, `key_exchange` (`hybrid`, `classical`) | Before each HTTPS connection of `boneli` itself |
 | `egress.opened` | `phase`, `allow` | A pod's egress proxy runs |
@@ -910,8 +917,9 @@ writer.
 
 Each process has a directory `p-<pid>-<start in Unix ms>` there, with a
 lock it holds for its whole life, an `owner` file, the sandbox adapter's
-root, the sockets of its egress proxies and, during a `run`, the git
-adapter's directory `git-<run>`. It is removed at the end.
+root, the sockets of its egress proxies and the git adapter's directories:
+`git-<run>` during a `run` and a `debug`, `git-case-<n>` for the case
+being built. It is removed at the end.
 
 A process that was killed leaves it behind, and its pods running. The next
 start of any command finds the directory by its free lock, ends the pods

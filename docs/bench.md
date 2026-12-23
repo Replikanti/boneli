@@ -6,11 +6,11 @@ hidden part. This document is what a round does, what it counts and what
 it prints, as `boneli_app::RunBench` (#16 part 5, ADR-100 D8 to D10)
 implements it. `RunBench` runs in the replay corpus
 (`boneli_replay_check::bench_app`) and, on the real verifier and pods
-over a synthetic case set, in `boneli-acceptance`'s
-`case::fixture_end_to_end` (#16 part 6, ADR-100 D11), which runs the
-three controls and a scripted measured round. No by-hand entry runs a
-round over a private set yet; the by-hand build of the set is
-`docs/cases.md`, "Building a case set by hand".
+over a synthetic case set, in `boneli-cli`'s host test
+`case_build::builds_the_synthetic_set` (ADR-119), which runs the
+three controls and scripted measured rounds. No command runs a
+round over a private set yet; the set itself is built by `boneli case
+build`, `docs/cases.md`, "Building a case set".
 
 ## A round
 

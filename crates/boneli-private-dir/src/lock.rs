@@ -152,6 +152,33 @@ fn next_pause(pause: Duration) -> Duration {
 
 /// A lock held on a file by this process; dropping it unlocks the file in
 /// the process that took it (ADR-030, D1), then closes it.
+///
+/// A lock not kept in a variable is released at once, so one taken and
+/// dropped in a statement of its own is a compiler warning, an error in
+/// this workspace. Kept:
+///
+/// ```no_run
+/// #![deny(unused_must_use)]
+/// use boneli_private_dir::existing::{Existing, ExistingError};
+///
+/// fn hold(dir: &Existing) -> Result<(), ExistingError> {
+///     let _lock = dir.take_lock()?;
+///     Ok(())
+/// }
+/// ```
+///
+/// Released before the next statement:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use boneli_private_dir::existing::{Existing, ExistingError};
+///
+/// fn hold(dir: &Existing) -> Result<(), ExistingError> {
+///     dir.take_lock()?;
+///     Ok(())
+/// }
+/// ```
+#[must_use = "the lock is released as soon as this value drops"]
 #[derive(Debug)]
 pub struct FileLock {
     file: File,

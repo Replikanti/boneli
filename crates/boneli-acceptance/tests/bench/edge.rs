@@ -56,7 +56,7 @@ use crate::support::bench::{
     AgentSettings, DRAW_COMMITMENTS, HostClass, HostSettings, Salt, SaltError, commitment_of,
     public_repositories, row_policy, salted_hash,
 };
-use crate::support::{Scratch, hex, sha256};
+use crate::support::{Scratch, fixture_git, hex, sha256, write_executable};
 
 // ------------------------------------------------------------ fixtures
 
@@ -2992,27 +2992,17 @@ fn identity_guard_folds_a_mixed_case_list() {
 
 // ------------------------------------------------------------ review run 1 and QA of #311
 
-/// A repository laid out as git lays one out with a linked worktree:
-/// `main/` with its `.git` directory and `linked/wt/` whose `.git` file
-/// names the worktree's own directory inside `main/.git`, plus a stale
-/// entry of a removed one.
+/// A repository with a linked worktree, made by git: `main/` with its
+/// `.git` directory and `linked/wt/` whose `.git` file names the
+/// worktree's own directory inside `main/.git`, plus a stale entry of a
+/// removed one.
 fn repository_with_a_worktree(base: &Scratch) -> (PathBuf, PathBuf) {
     let main = base.path("main");
     let linked = base.path("linked").join("wt");
-    let admin = main.join(".git").join("worktrees").join("wt");
-    fs::create_dir_all(&admin).expect("admin");
-    fs::create_dir_all(&linked).expect("linked");
-    fs::write(
-        admin.join("gitdir"),
-        format!("{}\n", linked.join(".git").display()),
-    )
-    .expect("gitdir");
-    fs::write(admin.join("commondir"), "../..\n").expect("commondir");
-    fs::write(
-        linked.join(".git"),
-        format!("gitdir: {}\n", admin.display()),
-    )
-    .expect(".git");
+    fs::create_dir(&main).expect("main");
+    fixture_git(&main, &["init", "-q", "."]);
+    fixture_git(&main, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    fixture_git(&main, &["worktree", "add", "-q", "../linked/wt"]);
     let gone = main.join(".git").join("worktrees").join("gone");
     fs::create_dir_all(&gone).expect("gone");
     fs::write(gone.join("gitdir"), "/nonexistent/gone/.git\n").expect("stale");
@@ -3040,7 +3030,10 @@ fn out_dir_lies_outside_every_working_tree() {
     let outside = dir(&base.path("elsewhere").join("bench-out"));
     let alias = base.path("main-alias");
     symlink(&main, &alias).expect("symlink");
-    for checkout in [&main, &linked] {
+    // The rule holds from a directory beneath a checkout too.
+    let beneath = main.join("crates");
+    fs::create_dir(&beneath).expect("mkdir");
+    for checkout in [&main, &linked, &beneath] {
         for out in [&in_main, &in_linked, &alias.join("bench-out")] {
             assert_eq!(
                 rule(OutDir::open(out, checkout, &t)),
@@ -3062,7 +3055,9 @@ fn out_dir_lies_outside_every_working_tree() {
         Err(InputError::OutDir { .. })
     ));
     let closed = base.path("closed");
-    fs::create_dir_all(closed.join(".git").join("worktrees")).expect("closed");
+    fs::create_dir(&closed).expect("closed");
+    fixture_git(&closed, &["init", "-q", "."]);
+    fs::create_dir(closed.join(".git").join("worktrees")).expect("worktrees");
     fs::set_permissions(
         closed.join(".git").join("worktrees"),
         fs::Permissions::from_mode(0o000),
@@ -3075,6 +3070,39 @@ fn out_dir_lies_outside_every_working_tree() {
     )
     .expect("chmod back");
     assert!(matches!(refused, Err(InputError::OutDir { .. })));
+    // With such a checkout the directory's own rules still come first; a
+    // directory that keeps them all is refused for the checkout.
+    let wide = private_dir(&base, "wide", 0o755);
+    assert_eq!(rule(OutDir::open(&wide, &odd, &t)), "is not of mode 0700");
+    assert!(
+        rule(OutDir::open(&outside, &odd, &t)).starts_with("cannot tell the repository's"),
+        "the refusal names the checkout"
+    );
+}
+
+/// A path longer than the kernel resolves is the kernel's own answer, not
+/// a rule of the directory.
+#[test]
+fn an_overlong_out_dir_is_an_invalid_name() {
+    let (checkout, target) = elsewhere();
+    let open = |bytes: usize| {
+        let path = format!("/{}", "a/".repeat(bytes / 2));
+        OutDir::open(
+            Path::new(&path[..bytes]),
+            &checkout.path(""),
+            &target.path(""),
+        )
+        .err()
+        .expect("nothing is there")
+    };
+    assert!(matches!(
+        open(4_095),
+        InputError::Io(std::io::ErrorKind::NotFound)
+    ));
+    assert!(matches!(
+        open(4_096),
+        InputError::Io(std::io::ErrorKind::InvalidFilename)
+    ));
 }
 
 #[test]
@@ -3871,7 +3899,7 @@ fn listed_bounds_cover_the_snapshot() {
     use boneli_domain::CommitSha;
     use boneli_git_cli::{GitCli, GitCliConfig, Transports};
 
-    use crate::support::{fixture_git, host_git};
+    use crate::support::host_git;
 
     let scratch = Scratch::new("bench-listed");
     let source = scratch.path("repo");
@@ -3972,7 +4000,7 @@ fn listed_bounds_stop_before_the_pack() {
     use boneli_domain::CommitSha;
     use boneli_git_cli::{GitCli, GitCliConfig, Transports};
 
-    use crate::support::{fixture_git, host_git};
+    use crate::support::host_git;
 
     let scratch = Scratch::new("bench-no-pack");
     let source = scratch.path("repo");
@@ -4000,16 +4028,14 @@ fn listed_bounds_stop_before_the_pack() {
     let store = store_of(&host_git(), git.root(), commit.as_str()).expect("the store");
     let log = scratch.path("git.log");
     let logging = scratch.path("logging-git");
-    fs::write(
+    write_executable(
         &logging,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
             log.display(),
             host_git().display()
         ),
-    )
-    .expect("the logging git");
-    fs::set_permissions(&logging, fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
     let page = 4096;
     // The listing's sums: two files of 5 and 1 pages.
     let over = listed_bounds_under(&logging, &store, commit.as_str(), page, 5 * page)
