@@ -2363,6 +2363,10 @@ pub(crate) fn shipped_text(text: &str, sealed_file: Option<SealedFile>, out: Arc
                     fs::read_to_string(scratch.path(file)).unwrap_or_default()
                 ));
             }
+            out.say(format!(
+                "artifact placement so far: {}",
+                placement_summary(&recorder.seen())
+            ));
             out.fail(format!("prepare: {}", out.error(&e)))
         }
     };

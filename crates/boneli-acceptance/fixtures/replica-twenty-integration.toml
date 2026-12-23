@@ -344,21 +344,57 @@ module.exports = class extends Base {{
 '''
 FILES = '''
 // One line per test file for the measurement (#292): its path, its time
-// and its counts, and nothing of its text.
+// and its counts, and nothing of its text. With BONELI_PROBE, after each
+// file also numbers that say why files fail: how often a word of our own
+// list stands in the failures, and the jobs of each queue, which goes by
+// its place in the sorted list.
 "use strict";
 const fs = require("fs");
 const path = require("path");
 const out = process.env.BONELI_FILES_REPORT || "/tmp/boneli-files.tsv";
+const probe = "/tmp/boneli-probe.txt";
+const WORDS = [
+  "stalled", "busy", "timeout", "ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "ENOENT", "EACCES", "EPERM",
+  "ENOSPC", "EROFS", "TypeError", "ReferenceError", "permission denied", "superuser", "does not exist", "already exists",
+  "UNAUTHENTICATED", "FORBIDDEN", "BAD_USER_INPUT", "INTERNAL_SERVER_ERROR", "NOT_FOUND", " 400", " 401", " 403", " 404",
+  " 429", " 500", "undefined", "null", "toBe", "toEqual", "toBeDefined", "toMatchSnapshot", "snapshot",
+];
+const words = (text) =>
+  WORDS.map((w, i) => [i, text.split(w).length - 1]).filter(([, n]) => n).map(([i, n]) => `w${{i}}=${{n}}`).join(" ");
+async function queues() {{
+  const Redis = require("/workspace/node_modules/ioredis");
+  const redis = new Redis(process.env.REDIS_URL, {{ maxRetriesPerRequest: 1 }});
+  const lines = [];
+  try {{
+    const names = (await redis.keys("bull:*:meta")).sort();
+    for (const [k, key] of names.entries()) {{
+      const at = (s) => key.replace(/meta$/, s);
+      const n = [];
+      for (const s of ["active", "wait", "paused"]) n.push(await redis.llen(at(s)));
+      for (const s of ["prioritized", "delayed", "failed", "completed"]) n.push(await redis.zcard(at(s)));
+      let why = "";
+      for (const id of await redis.zrange(at("failed"), 0, 99)) why += (await redis.hget(at(id), "failedReason")) || "";
+      if (n.some(Boolean)) lines.push(`queue ${{k + 1}} of ${{names.length}}: ${{n.join(" ")}} ${{words(why)}}`);
+    }}
+  }} finally {{
+    redis.disconnect();
+  }}
+  return lines;
+}}
 module.exports = class {{
   onRunStart() {{
     fs.writeFileSync(out, "");
+    fs.writeFileSync(probe, "");
   }}
-  onTestResult(test, r) {{
+  async onTestResult(test, r) {{
     const failed = r.testExecError && r.numFailingTests === 0 ? "error" : r.numFailingTests;
     const heap = Math.round((r.memoryUsage || 0) / 1048576);
     const time = r.perfStats.end - r.perfStats.start;
     const row = [path.relative("/workspace", test.path), time, r.numPassingTests, failed];
     fs.appendFileSync(out, `${{[...row, r.numPendingTests + r.numTodoTests, heap].join("\t")}}\n`);
+    if (!process.env.BONELI_PROBE) return;
+    const lines = await queues().catch(() => ["no answer"]);
+    fs.appendFileSync(probe, `${{[`after a file: ${{words(r.failureMessage || "")}}`, ...lines].join("\n")}}\n`);
   }}
 }};
 '''

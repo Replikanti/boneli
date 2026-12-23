@@ -17,6 +17,8 @@
 //! - `small`: five files, in the worker with a cold and a warm transform
 //!   cache and in band, then the same suite through the port; and what the
 //!   preload makes of the run's addresses.
+//! - `probe`: the same five files, one apart, with the numbers that say why
+//!   a file fails, and how long a name lookup takes in the pod.
 //! - `shard`, with `BONELI_TWENTY_PART` = `i/n`: every n-th file of the
 //!   suite, in the three ways of `small`.
 //! - `lint`: the code checks beside the idle, locked PostgreSQL.
@@ -497,7 +499,7 @@ fn integration_config(out: &Out) -> String {
     format!("{text}\n{}", once(out, &addition(out), LISTED))
 }
 
-/// What the pods' cgroups held, ten times a second for as long as it lives.
+/// What the pods' cgroups held, four times a second for as long as it lives.
 struct Series {
     stop: Arc<AtomicBool>,
     samples: Arc<Mutex<Vec<(Instant, u64, u64)>>>,
@@ -527,7 +529,7 @@ impl Series {
                     current,
                     unreclaimable,
                 ));
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(250));
             }
         });
         Series { stop, samples }
@@ -680,12 +682,14 @@ impl Suited {
     fn prepare() -> Suited {
         let out = Arc::new(Out::redacted());
         let total = Instant::now();
-        let series = Series::start();
         let shipped = shipped_text(&integration_config(&out), None, Arc::clone(&out));
         Suited {
             out,
             shipped,
-            series,
+            // After the prepare: a sample makes the kernel sum the pod's
+            // counters, and the placement of an artifact is one command
+            // per 98,301 B under one deadline.
+            series: Series::start(),
             total,
         }
     }
@@ -815,17 +819,52 @@ impl Suited {
         ways
     }
 
-    fn small(&self) {
-        let mut held = self.held();
-        let pod = self.open(&mut held, "small, first pod");
+    /// Five unmarked files, evenly over the suite.
+    fn sample(&self, pod: &Pod<'_>) -> Vec<String> {
         let unmarked: Vec<String> = pod
             .files()
             .into_iter()
             .filter(|f| !self.out.is_marked_file(f))
             .collect();
-        let files: Vec<String> = (0..5)
+        (0..5)
             .filter_map(|k| unmarked.get(unmarked.len() * (2 * k + 1) / 10).cloned())
-            .collect();
+            .collect()
+    }
+
+    fn probe(&self) {
+        let mut held = self.held();
+        let pod = self.open(&mut held, "probe");
+        self.out.say(pod.sh(LOOKUPS, &[]).trim());
+        let files = self.sample(&pod);
+        for (what, some) in [("the last four", &files[1..]), ("the first", &files[..1])] {
+            pod.list(some);
+            for (f, row) in pod.pass(what, "probe", Way::Worker, false) {
+                self.out
+                    .say(format!("file {f}: {}/{:?}", row.ms, row.cases()));
+            }
+            let text = pod.sh("cat /tmp/boneli-probe.txt", &[]);
+            for line in text.lines() {
+                // Numbers in a frame of ours, or nothing.
+                let ours = |w: &str| {
+                    ["after", "a", "file:", "queue", "of", "no", "answer"].contains(&w)
+                        || w.trim_start_matches('w')
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || c == '=' || c == ':')
+                };
+                self.out.check(line.split(' ').all(ours), || {
+                    "the probe wrote more than numbers".to_owned()
+                });
+                self.out.say(format!("  {line}"));
+            }
+        }
+        self.close(&mut held, pod);
+        self.done("probe");
+    }
+
+    fn small(&self) {
+        let mut held = self.held();
+        let pod = self.open(&mut held, "small, first pod");
+        let files = self.sample(&pod);
         pod.sh("cp \"$1\" /tmp/env.before", &[ENV_TEST]);
         self.three_ways(&pod, &files);
         pod.overlay();
@@ -1091,6 +1130,9 @@ impl Pod<'_> {
             environment.retain(|(k, _)| k != "BONELI_APP_WORKER");
             environment.push(("BONELI_IN_BAND".to_owned(), "1".to_owned()));
         }
+        if run == "probe" {
+            environment.push(("BONELI_PROBE".to_owned(), "1".to_owned()));
+        }
         let id = out.must_replica(shipped.pods.sandbox(&self.id), "the pod's sandbox");
         let mark = shipped.recorder.seen().len();
         let got = out.must(
@@ -1242,6 +1284,20 @@ impl Pod<'_> {
     }
 }
 
+/// How long a name lookup and a connection to a documentation address
+/// (RFC 5737) take before they fail, and whether `localhost` resolves.
+const LOOKUPS: &str = r#"node -e '
+const dns = require("dns"), net = require("net");
+const timed = (what, f) => new Promise((done) => {
+  const t = Date.now(); f((e) => { console.log(what + ": " + (e ? e.code : "ok") + " after " + (Date.now() - t) + " ms"); done(); });
+});
+(async () => {
+  await timed("lookup of localhost", (d) => dns.lookup("localhost", d));
+  await timed("lookup of example.com", (d) => dns.lookup("example.com", d));
+  await timed("query for example.com", (d) => dns.resolve4("example.com", d));
+  await timed("connection to 192.0.2.1", (d) => { const s = net.connect(443, "192.0.2.1", () => d()); s.on("error", d); });
+})();'"#;
+
 /// Six texts under the preload, then the file against the commit's.
 const OVERLAY: &str = r#"
 file=$1; cd /workspace
@@ -1274,6 +1330,7 @@ pub(super) fn measure() {
     match mode.as_str() {
         "servers" => servers(&out),
         "small" => Suited::prepare().small(),
+        "probe" => Suited::prepare().probe(),
         "shard" => Suited::prepare().shard(),
         "lint" => Suited::prepare().lint(),
         "part" => Suited::prepare().part(),
