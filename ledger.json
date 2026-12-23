@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "pr-review",
-   "owner": "0080c58f",
+   "state": "done",
+   "owner": null,
    "pr": 446,
-   "note": "PR D #446 (results + ADR-078 accepted)",
-   "updated_at": "2026-12-23T10:54:29+00:00",
+   "note": "done 2026-12-23: green 3 of 20 (round 1, v1); PR #446, ADR-078 accepted",
+   "updated_at": "2026-12-23T11:09:29+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -218,10 +218,10 @@
     "bench"
    ],
    "manual": false,
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null
   },
   {
@@ -1107,11 +1107,11 @@
    "title": "Patch policy: disabled-test detection for Python and in-source .vue/.svelte tests",
    "epic": null,
    "order": 42,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "released",
-   "updated_at": "2026-11-20T22:17:03+00:00",
+   "updated_at": "2026-12-23T11:09:33+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4580,22 +4580,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T22:44:58+00:00",
-   "issue": 321,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "6a2379c6",
-   "note": null
-  },
-  {
-   "at": "2026-12-22T22:47:05+00:00",
-   "issue": 418,
-   "from": "stopped",
-   "to": "claimed",
-   "by": "3199736c",
-   "note": "plan update to post-#431 layout; operator approved going on without a second STOP 1 unless the design changes"
-  },
-  {
    "at": "2026-12-22T22:53:47+00:00",
    "issue": 418,
    "from": "claimed",
@@ -4978,10 +4962,25 @@
    "to": "implementing",
    "by": "e0ff4e5e",
    "note": null
+  },
+  {
+   "at": "2026-12-23T11:09:29+00:00",
+   "issue": 15,
+   "from": "pr-review",
+   "to": "done",
+   "by": "0080c58f",
+   "note": "done 2026-12-23: green 3 of 20 (round 1, v1); PR #446, ADR-078 accepted"
+  },
+  {
+   "at": "2026-12-23T11:09:33+00:00",
+   "issue": 69,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
-  15,
   20,
   21,
   23,
@@ -5012,7 +5011,7 @@
   445
  ],
  "xopen": [],
- "updated_at": "2026-12-23T11:00:35+00:00",
+ "updated_at": "2026-12-23T11:09:33+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5033,5 +5032,6 @@
    "medium": 5,
    "small": 10
   }
- }
+ },
+ "synced_at": "2026-12-23T11:09:29+00:00"
 }
