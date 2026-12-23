@@ -5,7 +5,7 @@ name: twenty-integration-measure
 # `replica::twenty_integration_measure`. The last commit of the pull
 # request that adds this file deletes it; the ADR keeps the run ids.
 #
-# `PHASE` names what a push measures, and only a push whose last commit
+# `PHASES` names what a push measures, and only a push whose last commit
 # touches this file measures anything: a `paths` filter looks at the whole
 # diff of a pull request, so it alone would repeat every phase on every
 # push. The log is redacted by the test (ADR-077, D7): paths, times and
@@ -26,7 +26,7 @@ permissions:
   contents: read
 
 env:
-  PHASE: small
+  PHASES: shards lint pg18
 
 jobs:
   plan:
@@ -44,12 +44,15 @@ jobs:
         run: |
           jobs='[]'
           if git diff --name-only HEAD~1 HEAD | grep -qx .github/workflows/twenty-integration-measure.yml; then
-            case $PHASE in
-              servers|small|lint) jobs=$(jq -nc --arg m "$PHASE" '[{mode: $m, part: ""}]') ;;
-              shards) jobs=$(jq -nc '[range(8) | {mode: "shard", part: "\(.)/8"}]') ;;
-              part) jobs=$(jq -nc '[range(5) | {mode: "part", part: "\(. + 1)"}]') ;;
-              *) echo "no phase is called $PHASE"; exit 1 ;;
-            esac
+            for phase in $PHASES; do
+              case $phase in
+                servers|small|lint|pg18) more=$(jq -nc --arg m "$phase" '[{mode: $m, part: ""}]') ;;
+                shards) more=$(jq -nc '[range(8) | {mode: "shard", part: "\(.)/8"}]') ;;
+                part) more=$(jq -nc '[range(5) | {mode: "part", part: "\(. + 1)"}]') ;;
+                *) echo "no phase is called $phase"; exit 1 ;;
+              esac
+              jobs=$(jq -nc --argjson a "$jobs" --argjson b "$more" '$a + $b')
+            done
           fi
           jobs=$(printf %s "$jobs" | jq -c '[.[] as $j |
             {arch: "x86_64", runner: "ubuntu-latest", musl: "x86_64-unknown-linux-musl"},
@@ -65,6 +68,8 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
+      # The organisation runs 20 jobs at a time; four stay for other work.
+      max-parallel: 16
       matrix:
         job: ${{ fromJSON(needs.plan.outputs.jobs) }}
     env:
@@ -83,6 +88,17 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: twenty-integration-measure
+      # M9: the suites ADR-092 vetted on PostgreSQL 15 and 17, on the image
+      # the integration suite declares. Only this job's checkout changes.
+      - name: PostgreSQL 18 in place of 17
+        if: matrix.job.mode == 'pg18'
+        run: |
+          old=0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac
+          new=5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+          grep -rlE "$old|/usr/lib/postgresql/17/" crates/boneli-acceptance |
+            xargs sed -i "s|$old|$new|g; s|/usr/lib/postgresql/17/|/usr/lib/postgresql/18/|g"
+          git diff --stat
+          if grep -rqE "$old|/usr/lib/postgresql/17/" crates/boneli-acceptance; then exit 1; fi
       - name: Build
         run: |
           cargo test -p boneli-acceptance --test boneli_acceptance_sandbox --no-run
@@ -108,7 +124,28 @@ jobs:
           nproc
           free -b
           df -h "$GITHUB_WORKSPACE" /tmp
+      - name: The suites on PostgreSQL 18
+        if: matrix.job.mode == 'pg18'
+        run: |
+          set -o pipefail
+          suites() {
+            XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
+              env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
+              BONELI_EGRESS_BINARY=target/release/boneli-egress \
+              cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture \
+              --exact "$@" 2>&1 | tee "$RUNNER_TEMP/pg18.log"
+            grep -q "^test result: ok\. $# passed; 0 failed;" "$RUNNER_TEMP/pg18.log" ||
+              { echo "not exactly $# test(s) ran and passed"; return 1; }
+          }
+          failed=0
+          suites replica::server_lock || failed=1
+          suites replica::server_state || failed=1
+          suites postgres_data_passes_contract postgres_data_forms_and_sessions \
+            postgres_data_noise_and_late_kills postgres_data_misconfiguration || failed=1
+          suites postgres_data_registered_dump_at_size || failed=1
+          exit "$failed"
       - name: Measure
+        if: matrix.job.mode != 'pg18'
         run: |
           set -o pipefail
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \

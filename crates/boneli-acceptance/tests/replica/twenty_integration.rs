@@ -22,6 +22,9 @@
 //! - `lint`: the code checks beside the idle, locked PostgreSQL.
 //! - `part`: the files of `fixtures/twenty-integration-part.txt`, three
 //!   baselines in each of two pods, as a gate runs them.
+//! - `choose`, with `BONELI_TWENTY_LOGS` = a folder of the shards' logs, as
+//!   `x86_64` and `arm64`: writes that list by `twenty_part.rs`. It needs
+//!   no host and is run by hand when the pin moves.
 //!
 //! Twenty's own output is never printed (ADR-077, D7): a path, a time and
 //! counts for an unmarked file, a count for the marked ones. An error, an
@@ -48,6 +51,7 @@ use boneli_replica_toml::{LoadPolicy, ReplicaPods, load};
 use super::driver::{self, Seen, Shipped, exec_in, pod_cgroups, sh_in_pod, shipped_text};
 use super::redact::{Out, codes};
 use super::twenty_checks::{Memory, sampled};
+use super::twenty_part;
 use super::{
     Held, Pods, Scratch, image_store, linux_sandbox, operator, parts, platform, shim_copy,
 };
@@ -454,6 +458,12 @@ fn servers(out: &Out) {
 /// The variable that names the job's share of a mode.
 const PART: &str = "BONELI_TWENTY_PART";
 
+/// The folder `choose` reads.
+const LOGS: &str = "BONELI_TWENTY_LOGS";
+
+/// The files of the suite's baseline.
+const LIST_FILE: &str = "fixtures/twenty-integration-part.txt";
+
 /// The run pods' workspace: the server's `dist` joins the setup's builds.
 /// Assumed, measured here.
 const RUN_WORKSPACE: (&str, &str) = (
@@ -657,6 +667,20 @@ fn own_lines(stderr: &[u8]) -> Vec<String> {
             Some(format!("{own}{}", numbers.join(", ")))
         })
         .collect()
+}
+
+/// Takes the app's start out of the first file's time: the worker starts
+/// the app for the first file it runs, and the files run by their paths'
+/// bytes, as `rows` is sorted. In band the app starts before every file,
+/// and no such line is written.
+fn without_start(rows: &mut BTreeMap<String, Row>, stderr: &[u8]) {
+    let start = own_lines(stderr)
+        .iter()
+        .find_map(|l| l.strip_prefix("boneli app: up in ")?.parse::<u64>().ok());
+    if let Some((start, mut first)) = start.zip(rows.first_entry()) {
+        let row = first.get_mut();
+        row.ms = row.ms.saturating_sub(start);
+    }
 }
 
 /// `text` with every word that is neither a number nor one of `words` as
@@ -1008,7 +1032,7 @@ impl Suited {
     }
 
     fn part(&self) {
-        let files: Vec<String> = read(&self.out, "fixtures/twenty-integration-part.txt")
+        let files: Vec<String> = read(&self.out, LIST_FILE)
             .lines()
             .map(str::to_owned)
             .collect();
@@ -1214,7 +1238,8 @@ impl Pod<'_> {
             self.of.window(seen);
         }
         self.ours(&got);
-        let rows = self.times();
+        let mut rows = self.times();
+        without_start(&mut rows, &got.stderr);
         self.summary(what, &got, &rows);
         rows
     }
@@ -1361,6 +1386,29 @@ cp /tmp/env.kept "$file"
 cmp -s "$file" /tmp/env.before && echo 'the file after the runs: ok' || echo 'the file after the runs: NOT OK'
 "#;
 
+/// Writes the part the two legs' logs give.
+fn chosen(out: &Out) {
+    let logs = out.must(std::env::var(LOGS), LOGS);
+    let leg = |arch: &str| {
+        let text = out.must(fs::read_to_string(Path::new(&logs).join(arch)), arch);
+        out.must(twenty_part::leg(&text), arch)
+    };
+    let (x86_64, arm64) = (leg("x86_64"), leg("arm64"));
+    let part = twenty_part::choose(&x86_64, &arm64, twenty_part::BUDGET_MS);
+    out.say(format!(
+        "{} and {} files measured, {} eligible; the part: {} files of {} of {} areas, {:.1} s",
+        x86_64.len(),
+        arm64.len(),
+        part.eligible,
+        part.files.len(),
+        part.areas,
+        part.all_areas,
+        part.ms as f64 / 1_000.0
+    ));
+    let to = Path::new(env!("CARGO_MANIFEST_DIR")).join(LIST_FILE);
+    out.must(fs::write(to, part.files.join("\n") + "\n"), LIST_FILE);
+}
+
 /// What `BONELI_TWENTY_MEASURE` names.
 pub(super) fn measure() {
     let out = Out::measuring();
@@ -1371,6 +1419,7 @@ pub(super) fn measure() {
         "shard" => Suited::prepare().shard(),
         "lint" => Suited::prepare().lint(),
         "part" => Suited::prepare().part(),
+        "choose" => chosen(&out),
         other => out.fail(format!("{MODE}: no measurement is called {other:?}")),
     }
 }
@@ -1453,6 +1502,21 @@ fn rows_are_read_or_refused() {
         "a\t1\t0\t1\t0\t1\tw0=secret",
     ] {
         out.check(rows(wrong).is_err(), || format!("{wrong:?}"));
+    }
+}
+
+#[test]
+fn the_first_file_does_not_pay_for_the_start() {
+    let out = Out::plain();
+    let read = || out.must(rows("a\t120\t1\t0\t0\t9\t\nb\t50\t1\t0\t0\t9\t\n"), "rows");
+    for (stderr, want) in [
+        ("boneli app: up in 100 ms\nboneli app: closed in 7 ms\n", 20),
+        ("boneli app: up in 130 ms\n", 0),
+        ("nothing of ours\n", 120),
+    ] {
+        let mut got = read();
+        without_start(&mut got, stderr.as_bytes());
+        equal(&out, &(got["a"].ms, got["b"].ms), &(want, 50));
     }
 }
 
