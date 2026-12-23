@@ -12,6 +12,9 @@
 //! - `<[replica] file>`: the replica configuration;
 //! - `built.toml`: the build record (`built_file`), written only by
 //!   [`Cases::write_built`].
+//! - `probes/<SHA-256 of the model>.toml`: the probe records
+//!   (`probe_file`), written only by [`Cases::write_probe`] and outside
+//!   the stamp (ADR-115, D3).
 //!
 //! The format is `docs/cases.md`. Every file is opened beneath the case's
 //! directory with `openat2` (`boneli_sys::fs::open_beneath`), so no name
@@ -22,24 +25,27 @@
 
 mod built_file;
 mod case_file;
+mod probe_file;
 #[cfg(test)]
 mod tests;
 
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use boneli_app::{
     Case, CaseSource, Cases, CasesError, ImageOrigin, ReplicaConfig, SourceStamp, change_problem,
+    check_probe_record,
 };
-use boneli_domain::{CaseId, MAX_BODY};
+use boneli_domain::{CaseId, Hidden, MAX_BODY, Probe};
 use boneli_https::{Sha256, fill_random};
 use boneli_sys::fs::{Met, Open, open_beneath, read_dir};
 
 pub use built_file::MAX_BUILT_TOML;
 pub use case_file::MAX_CASE_TOML;
+pub use probe_file::{MAX_PROBE_RECORDS, MAX_PROBE_TOML, PROBE_DIR};
 
 use case_file::Refusal;
 
@@ -77,6 +83,11 @@ const STAMP_PREFIX: &[u8] = b"boneli-case-stamp-1\0";
 /// before it links it to `built.toml`; it starts with `.`, so no case file
 /// is ever named so. The rest of the name is 16 random bytes in hex.
 const TEMP_PREFIX: &str = ".built.toml.tmp-";
+
+/// The prefix of the temporary name `write_probe` writes a record under in
+/// `probes/` before it links it to the record's name; it starts with
+/// `.`, which a read skips, and the rest is 16 random bytes in hex.
+const PROBE_TEMP_PREFIX: &str = ".probe.toml.tmp-";
 
 /// How many temporary names one `write_built` tries before it gives up.
 /// A name is 128 random bits, so a name already taken is a leftover only
@@ -286,6 +297,7 @@ impl TomlCases {
                 Some(record.built)
             }
         };
+        let probes = read_probes(dir, name, &parts.hidden, parts.upstream.as_deref())?;
         let (fix, injection) = if fix_there {
             (Some(change), None)
         } else {
@@ -308,8 +320,83 @@ impl TomlCases {
             },
             stamp: SourceStamp::new(stamp.into_bytes()),
             built,
+            probes,
         })
     }
+}
+
+/// The records `write_probe` wrote for the case in `dir`, stored as
+/// `case` (ADR-115, D3), in file-name order: none when `probes/` is
+/// absent; refused, naming `probes`, when it is no directory, a symbolic
+/// link or across a mount, lists more than [`MAX_ENTRIES`] names, holds a
+/// name that is neither `.`-prefixed (a temporary name, skipped) nor a
+/// record's, or more than [`MAX_PROBE_RECORDS`] records. Each record is
+/// read as every case file is ([`read_file`]), decoded
+/// ([`probe_file::decode`]), its name must be the SHA-256 of its model
+/// (`probes.model`), and it is judged again against `hidden` and the
+/// case's `upstream` ([`check_probe_record`]).
+fn read_probes(
+    dir: BorrowedFd<'_>,
+    case: &str,
+    hidden: &Hidden,
+    upstream: Option<&str>,
+) -> Result<Vec<Probe>, CasesError> {
+    let probes = match open_beneath(dir, PROBE_DIR.as_bytes(), Open::Directory) {
+        Ok(fd) => fd,
+        Err(e) => match Met::of(&e) {
+            Met::Nothing => return Ok(Vec::new()),
+            Met::Symlink => return Err(invalid(case, PROBE_DIR, "a symbolic link")),
+            Met::NotADirectory => return Err(invalid(case, PROBE_DIR, "not a directory")),
+            Met::MountPoint => return Err(invalid(case, PROBE_DIR, "crosses a mount point")),
+            Met::Denied | Met::Other => return Err(storage(case, PROBE_DIR, e.to_string())),
+        },
+    };
+    let mut names = read_dir(probes.as_fd(), MAX_ENTRIES).map_err(|e| match e {
+        boneli_sys::Error::TooManyEntries { .. } => {
+            invalid(case, PROBE_DIR, "more than 10,000 entries")
+        }
+        e => storage(case, PROBE_DIR, e.to_string()),
+    })?;
+    names.sort();
+    let mut records = Vec::new();
+    for raw in names {
+        if raw.first() == Some(&b'.') {
+            continue;
+        }
+        if !probe_file::record_form(&raw) {
+            return Err(invalid(
+                case,
+                PROBE_DIR,
+                format!(
+                    "{} is no record's name (64 lowercase hex digits and .toml)",
+                    shown(&raw)
+                ),
+            ));
+        }
+        if records.len() == MAX_PROBE_RECORDS {
+            return Err(invalid(case, PROBE_DIR, "more than 64 records"));
+        }
+        // The form above is ASCII.
+        let file = String::from_utf8_lossy(&raw).into_owned();
+        let path = format!("{PROBE_DIR}/{file}");
+        let Some(bytes) = read_file(dir, case, &path, PROBE_DIR, MAX_PROBE_TOML)? else {
+            // Removed since the listing: the operator's, as removing it
+            // before the read would be.
+            continue;
+        };
+        let probe = probe_file::decode(&bytes).map_err(|r| refused(case, r))?;
+        if probe_file::file_name(probe.model()) != file {
+            return Err(invalid(
+                case,
+                "probes.model",
+                "not the model whose SHA-256 names the file",
+            ));
+        }
+        check_probe_record(hidden, upstream, &probe)
+            .map_err(|p| invalid(case, &p.key, p.detail))?;
+        records.push(probe);
+    }
+    Ok(records)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -391,26 +478,31 @@ fn group(n: usize) -> String {
     out
 }
 
-/// A temporary name for `write_built`: the prefix and 16 random bytes
-/// in hex.
-fn temp_name() -> Option<String> {
+/// A temporary name for `write_built` or `write_probe`: `prefix` and 16
+/// random bytes in hex.
+fn temp_name(prefix: &str) -> Option<String> {
     #[cfg(test)]
     if let Some(forced) = tests::seam::temp_name() {
         return forced;
     }
     let mut bytes = [0u8; 16];
     fill_random(&mut bytes).ok()?;
-    Some(format!("{TEMP_PREFIX}{}", hex(&bytes)))
+    Some(format!("{prefix}{}", hex(&bytes)))
 }
 
 /// Creates a new temporary file in `dir` for case `case`: only where no
 /// name exists (`O_CREAT | O_EXCL`, so an existing name, a symbolic link
 /// included, is never opened), mode 0600. A taken name is left as it is
 /// and the next tried, [`TEMP_TRIES`] names in all.
-fn create_temp(dir: BorrowedFd<'_>, case: &str) -> Result<(PathBuf, File), CasesError> {
+fn create_temp(
+    dir: BorrowedFd<'_>,
+    case: &str,
+    prefix: &str,
+    key: &str,
+) -> Result<(PathBuf, File), CasesError> {
     for _ in 0..TEMP_TRIES {
-        let temp = temp_name()
-            .ok_or_else(|| storage(case, "built.toml", "no random bytes for a temporary name"))?;
+        let temp = temp_name(prefix)
+            .ok_or_else(|| storage(case, key, "no random bytes for a temporary name"))?;
         let path = in_dir(dir, &temp);
         match OpenOptions::new()
             .write(true)
@@ -420,12 +512,12 @@ fn create_temp(dir: BorrowedFd<'_>, case: &str) -> Result<(PathBuf, File), Cases
         {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(storage(case, "built.toml", io_detail(&e))),
+            Err(e) => return Err(storage(case, key, io_detail(&e))),
         }
     }
     Err(storage(
         case,
-        "built.toml",
+        key,
         format!("all {TEMP_TRIES} temporary names tried were taken"),
     ))
 }
@@ -514,7 +606,7 @@ impl Cases for TomlCases {
         }
         let source = String::from_utf8_lossy(case.stamp.as_bytes()).into_owned();
         let record = built_file::render(&source, built);
-        let (temp, mut file) = create_temp(dir.as_fd(), name)?;
+        let (temp, mut file) = create_temp(dir.as_fd(), name, TEMP_PREFIX, "built.toml")?;
         let written = file
             .write_all(record.as_bytes())
             .and_then(|()| file.sync_all());
@@ -537,5 +629,106 @@ impl Cases for TomlCases {
         File::from(dir)
             .sync_all()
             .map_err(|e| storage(name, "built.toml", io_detail(&e)))
+    }
+
+    /// Writes `probes/<SHA-256 of the model>.toml`, as `write_built`
+    /// writes `built.toml`: after the port's checks in their order,
+    /// `probes/` is made at mode 0700 where it is absent (never through a
+    /// link: an existing name is opened beneath the case's directory,
+    /// which refuses a link and a mount), the record goes to a temporary
+    /// name starting with `.` in it (which no read opens) and is synced.
+    /// A miss is then linked to the record's name, which fails when that
+    /// name exists, so a miss never replaces a record; a hit is renamed
+    /// over the name, so it replaces a miss a racing writer linked after
+    /// the check, and the record kept is a hit whenever a writer wrote
+    /// one. The temporary name is removed on every path. A call that
+    /// wrote the record syncs `probes/`, and the case's directory when it
+    /// made `probes/`. Nothing of the case's sources or `built.toml` is
+    /// touched, so the stamp stays (ADR-115, D3).
+    fn write_probe(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        probe: &Probe,
+    ) -> Result<(), CasesError> {
+        let name = id.as_str();
+        let dir = self.case_dir(id)?;
+        let case = self.read_in(dir.as_fd(), name)?;
+        if case.built.is_none() {
+            return Err(CasesError::NotBuilt(id.clone()));
+        }
+        if case.stamp != *stamp {
+            return Err(CasesError::Stale(id.clone()));
+        }
+        // A hit replaces a miss of its model; anything else is refused.
+        if case
+            .probes
+            .iter()
+            .any(|p| p.model() == probe.model() && (p.hit() || !probe.hit()))
+        {
+            return Err(CasesError::AlreadyProbed(id.clone()));
+        }
+        check_probe_record(&case.hidden, case.source.upstream.as_deref(), probe)
+            .map_err(|p| invalid(name, &p.key, p.detail))?;
+        let made = match std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(in_dir(dir.as_fd(), PROBE_DIR))
+        {
+            Ok(()) => true,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(storage(name, PROBE_DIR, io_detail(&e))),
+        };
+        let probes =
+            open_beneath(dir.as_fd(), PROBE_DIR.as_bytes(), Open::Directory).map_err(|e| {
+                match Met::of(&e) {
+                    Met::Symlink => invalid(name, PROBE_DIR, "a symbolic link"),
+                    Met::NotADirectory => invalid(name, PROBE_DIR, "not a directory"),
+                    Met::MountPoint => invalid(name, PROBE_DIR, "crosses a mount point"),
+                    Met::Nothing | Met::Denied | Met::Other => {
+                        storage(name, PROBE_DIR, e.to_string())
+                    }
+                }
+            })?;
+        let record = probe_file::render(probe);
+        let (temp, mut file) = create_temp(probes.as_fd(), name, PROBE_TEMP_PREFIX, PROBE_DIR)?;
+        let written = file
+            .write_all(record.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = written {
+            // The name is this call's: `create_temp` made it.
+            let _ = std::fs::remove_file(&temp);
+            return Err(storage(name, PROBE_DIR, io_detail(&e)));
+        }
+        let target = in_dir(probes.as_fd(), &probe_file::file_name(probe.model()));
+        if probe.hit() {
+            // A hit replaces whatever record a racing writer of the model
+            // made since the check above: a miss loses to it, and a hit
+            // it replaces says the same.
+            if let Err(e) = std::fs::rename(&temp, target) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(storage(name, PROBE_DIR, io_detail(&e)));
+            }
+        } else {
+            let linked = std::fs::hard_link(&temp, target);
+            let removed = std::fs::remove_file(&temp);
+            match linked {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    return Err(CasesError::AlreadyProbed(id.clone()));
+                }
+                Err(e) => return Err(storage(name, PROBE_DIR, io_detail(&e))),
+            }
+            removed.map_err(|e| storage(name, PROBE_DIR, io_detail(&e)))?;
+        }
+        File::from(probes)
+            .sync_all()
+            .map_err(|e| storage(name, PROBE_DIR, io_detail(&e)))?;
+        if made {
+            File::from(dir)
+                .sync_all()
+                .map_err(|e| storage(name, PROBE_DIR, io_detail(&e)))?;
+        }
+        Ok(())
     }
 }

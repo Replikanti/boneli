@@ -142,7 +142,9 @@ pub fn every_cases_error() -> Vec<CasesError> {
             }),
             CasesError::Invalid { .. } => Some(CasesError::Stale(id.clone())),
             CasesError::Stale(_) => Some(CasesError::AlreadyBuilt(id.clone())),
-            CasesError::AlreadyBuilt(_) => Some(CasesError::Storage {
+            CasesError::AlreadyBuilt(_) => Some(CasesError::NotBuilt(id.clone())),
+            CasesError::NotBuilt(_) => Some(CasesError::AlreadyProbed(id.clone())),
+            CasesError::AlreadyProbed(_) => Some(CasesError::Storage {
                 case: String::from(REAL),
                 key: String::from("built.toml"),
                 detail: String::from(FAULT),
@@ -481,6 +483,20 @@ impl Cases for Recording<'_, Store> {
                 Ok(())
             }
         })
+    }
+
+    /// `BuildCases` writes no probe record: the call goes to the set
+    /// unrecorded, and a stub holds no record to write.
+    fn write_probe(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        probe: &boneli_domain::Probe,
+    ) -> Result<(), CasesError> {
+        match &self.inner {
+            Store::Memory(cases) => cases.write_probe(id, stamp, probe),
+            Store::Stub(..) => Err(CasesError::NotBuilt(id.clone())),
+        }
     }
 }
 

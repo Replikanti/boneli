@@ -4,7 +4,7 @@
 //! dependency, `unsafe` or I/O boundary between them that separate crates
 //! would protect, and every consumer needs several. The job adapters
 //! ([`MemoryAgent`], [`MemoryVerifier`], [`MemoryForge`],
-//! [`MemoryEnvironmentAgent`]) answer from a
+//! [`MemoryEnvironmentAgent`], [`MemoryContaminationAgent`]) answer from a
 //! script of plain data and record every request (a scripted failure
 //! carries the transcript it names, ADR-069); the stores keep their
 //! data in a `BTreeMap`. [`MemorySandbox`] runs scripted [`Program`]s in a
@@ -30,6 +30,7 @@
 mod agent;
 mod cases;
 mod clock;
+mod contamination;
 mod data;
 mod egress;
 mod environment;
@@ -51,6 +52,7 @@ use boneli_domain::Transcript;
 pub use agent::{AgentRequest, AgentScript, MemoryAgent};
 pub use cases::{MemoryCase, MemoryCases};
 pub use clock::{SequentialIds, StepClock};
+pub use contamination::MemoryContaminationAgent;
 pub use data::MemoryDataSnapshot;
 pub use egress::MemoryEgress;
 pub use environment::MemoryEnvironmentAgent;

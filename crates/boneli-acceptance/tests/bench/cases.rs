@@ -1023,6 +1023,15 @@ impl Cases for Rewrites<'_> {
     ) -> Result<(), CasesError> {
         self.inner.write_built(id, stamp, built)
     }
+
+    fn write_probe(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        probe: &boneli_domain::Probe,
+    ) -> Result<(), CasesError> {
+        self.inner.write_probe(id, stamp, probe)
+    }
 }
 
 /// Rigs whose check refuses every case, so a build ends before a push.

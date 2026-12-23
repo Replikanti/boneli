@@ -431,6 +431,10 @@ pub struct BenchScenario {
     /// A change made to a stored case's sources after the build, so its
     /// record is stale.
     pub edit_after_build: Option<String>,
+    /// Probe records written through `Cases::write_probe` after the setup
+    /// rounds and the late cases, by case name (ADR-115, D3): a write
+    /// keeps the stamp, so a calibration still holds the case.
+    pub written: Vec<(String, boneli_domain::Probe)>,
 }
 
 /// A change `Cases::read` makes to the case it hands out.
@@ -587,6 +591,15 @@ impl Cases for RecordingCases<'_> {
         built: &Built,
     ) -> Result<(), CasesError> {
         self.inner.write_built(id, stamp, built)
+    }
+
+    fn write_probe(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        probe: &boneli_domain::Probe,
+    ) -> Result<(), CasesError> {
+        self.inner.write_probe(id, stamp, probe)
     }
 }
 
@@ -1290,6 +1303,16 @@ pub fn play(scenario: &BenchScenario) -> BenchPlayed {
         let built = builder.run(&case_id(name));
         assert!(built.is_ok(), "{}: build {name}: {built:?}", scenario.name);
     }
+    for (name, probe) in &scenario.written {
+        let id = case_id(name);
+        let stamp = cases.inner.read(&id).map(|c| c.stamp);
+        let written = stamp.and_then(|s| cases.inner.write_probe(&id, &s, probe));
+        assert!(
+            written.is_ok(),
+            "{}: probe {name}: {written:?}",
+            scenario.name
+        );
+    }
     *lock(&cases.tamper) = scenario.tamper;
     lock(&agent_requests).clear();
     lock(&verifier_requests).clear();
@@ -1381,6 +1404,7 @@ pub fn scenario(name: &str) -> BenchScenario {
         base: None,
         tamper: None,
         edit_after_build: None,
+        written: Vec::new(),
     }
 }
 

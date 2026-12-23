@@ -7,7 +7,7 @@ use boneli_domain::patch_corpus::cases;
 use boneli_domain::scenarios::{all, builds};
 use boneli_replay_check::{
     Probe, RENDERED_APP_FMT_IMPLS, RENDERED_FMT_IMPLS, app, build_app, first_difference, mutants,
-    parse_probe, render,
+    parse_probe, probe_app, render,
 };
 
 /// Runs the harness binary and returns its probe and the rest of its output.
@@ -95,6 +95,15 @@ fn two_processes_produce_identical_debug_output() {
         build_app_headers, build_app_names,
         "the harness skipped or reordered build app scenarios"
     );
+    let probe_headers: Vec<&str> = out_a
+        .lines()
+        .filter_map(|line| line.strip_prefix("probe-scenario "))
+        .collect();
+    let probe_names: Vec<&str> = probe_app::scenarios().iter().map(|s| s.name).collect();
+    assert_eq!(
+        probe_headers, probe_names,
+        "the harness skipped or reordered probe scenarios"
+    );
     // Every contract mutant's violation is rendered and compared too
     // (ADR-004, D10).
     let mutant_headers = out_a.lines().filter(|l| l.starts_with("mutant ")).count();
@@ -111,7 +120,7 @@ fn two_processes_produce_identical_debug_output() {
             .lines()
             .filter(|l| l.starts_with("blank-status "))
             .count(),
-        4
+        5
     );
     assert_eq!(
         out_a

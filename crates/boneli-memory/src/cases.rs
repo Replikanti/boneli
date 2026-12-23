@@ -5,9 +5,9 @@ use std::sync::Mutex;
 
 use boneli_app::{
     Built, Case, CaseSource, CaseText, Cases, CasesError, ImageOrigin, ReplicaConfig, SourceStamp,
-    change_problem,
+    change_problem, check_probe_record,
 };
-use boneli_domain::CaseId;
+use boneli_domain::{CaseId, Probe};
 
 use crate::lock;
 
@@ -75,6 +75,8 @@ impl MemoryCase {
 struct State {
     cases: BTreeMap<String, MemoryCase>,
     built: BTreeMap<String, (SourceStamp, Built)>,
+    /// The records `write_probe` wrote, by case name, then by model.
+    probes: BTreeMap<String, BTreeMap<String, Probe>>,
 }
 
 /// A case set in memory: stored cases by name and their build records.
@@ -108,6 +110,18 @@ impl MemoryCases {
         }
     }
 
+    /// Stores `probe` as the record of its model beside the case stored
+    /// under `name`, replacing one of that model, with none of
+    /// `write_probe`'s checks: a record its read judges again, as an
+    /// operator's copy of a records directory would be.
+    pub fn put_probe(&self, name: &str, probe: Probe) {
+        lock(&self.state)
+            .probes
+            .entry(String::from(name))
+            .or_default()
+            .insert(String::from(probe.model()), probe);
+    }
+
     /// The case stored under `name`, as stored.
     pub fn stored(&self, name: &str) -> Option<MemoryCase> {
         lock(&self.state).cases.get(name).cloned()
@@ -117,6 +131,7 @@ impl MemoryCases {
         name: &str,
         stored: &MemoryCase,
         built: Option<&(SourceStamp, Built)>,
+        probes: Option<&BTreeMap<String, Probe>>,
     ) -> Result<Case, CasesError> {
         let invalid = |key: String, detail: &str| CasesError::Invalid {
             case: String::from(name),
@@ -142,6 +157,14 @@ impl MemoryCases {
             Some((_, built)) => Some(built.clone()),
             None => None,
         };
+        let probes: Vec<Probe> = probes
+            .into_iter()
+            .flat_map(|p| p.values().cloned())
+            .collect();
+        for probe in &probes {
+            check_probe_record(&parts.hidden, parts.upstream.as_deref(), probe)
+                .map_err(|p| invalid(p.key, p.detail))?;
+        }
         Ok(Case {
             visible: parts.visible,
             hidden: parts.hidden,
@@ -159,6 +182,7 @@ impl MemoryCases {
             },
             stamp,
             built,
+            probes,
         })
     }
 }
@@ -185,7 +209,12 @@ impl Cases for MemoryCases {
             .cases
             .get(id.as_str())
             .ok_or_else(|| CasesError::UnknownId(id.clone()))?;
-        MemoryCases::read_stored(id.as_str(), stored, state.built.get(id.as_str()))
+        MemoryCases::read_stored(
+            id.as_str(),
+            stored,
+            state.built.get(id.as_str()),
+            state.probes.get(id.as_str()),
+        )
     }
 
     fn write_built(
@@ -199,7 +228,12 @@ impl Cases for MemoryCases {
             .cases
             .get(id.as_str())
             .ok_or_else(|| CasesError::UnknownId(id.clone()))?;
-        let case = MemoryCases::read_stored(id.as_str(), stored, state.built.get(id.as_str()))?;
+        let case = MemoryCases::read_stored(
+            id.as_str(),
+            stored,
+            state.built.get(id.as_str()),
+            state.probes.get(id.as_str()),
+        )?;
         if case.built.is_some() {
             return Err(CasesError::AlreadyBuilt(id.clone()));
         }
@@ -209,6 +243,52 @@ impl Cases for MemoryCases {
         state
             .built
             .insert(String::from(id.as_str()), (case.stamp, built.clone()));
+        Ok(())
+    }
+
+    fn write_probe(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        probe: &Probe,
+    ) -> Result<(), CasesError> {
+        let mut state = lock(&self.state);
+        let stored = state
+            .cases
+            .get(id.as_str())
+            .ok_or_else(|| CasesError::UnknownId(id.clone()))?;
+        let case = MemoryCases::read_stored(
+            id.as_str(),
+            stored,
+            state.built.get(id.as_str()),
+            state.probes.get(id.as_str()),
+        )?;
+        if case.built.is_none() {
+            return Err(CasesError::NotBuilt(id.clone()));
+        }
+        if case.stamp != *stamp {
+            return Err(CasesError::Stale(id.clone()));
+        }
+        // A hit replaces a miss of its model; anything else is refused.
+        if case
+            .probes
+            .iter()
+            .any(|p| p.model() == probe.model() && (p.hit() || !probe.hit()))
+        {
+            return Err(CasesError::AlreadyProbed(id.clone()));
+        }
+        check_probe_record(&case.hidden, case.source.upstream.as_deref(), probe).map_err(|p| {
+            CasesError::Invalid {
+                case: String::from(id.as_str()),
+                key: p.key,
+                detail: String::from(p.detail),
+            }
+        })?;
+        state
+            .probes
+            .entry(String::from(id.as_str()))
+            .or_default()
+            .insert(String::from(probe.model()), probe.clone());
         Ok(())
     }
 }
