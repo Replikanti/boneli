@@ -1,5 +1,6 @@
 #!/bin/sh
 # Tests of the release tooling (#22, ADR-019): tools/release-notes.sh,
+# tools/changelog.sh (#439, ADR-122) and how ci.yml calls it,
 # tools/release-check.sh, tools/third-party-notices.sh,
 # tools/release-package.sh and the expression rule of
 # .github/workflows/release.yml. Fixtures go to a temporary directory that
@@ -345,6 +346,730 @@ check release_check_rejects_commit_off_main
 check release_check_rejects_missing_changelog_section
 check release_check_package_list_guard
 check release_check_musl_list_rules
+
+# --- changelog.sh --------------------------------------------------------------
+
+# A throwaway git repository at workspace version 0.1.0 whose changelog has
+# text under [Unreleased] and a released section, with one entry file of an
+# earlier PR on `main`. Copies of the scripts live in its tools/, so they
+# act on it. `changelog_pr` adds a branch `pr` with one valid entry file;
+# the tag `good` marks the state a negative case starts from.
+cl="$tmp/cl"
+c() {
+  git -C "$cl" -c user.name=test -c user.email=test@example.invalid \
+    -c commit.gpgsign=false -c core.symlinks=true -c core.fileMode=true "$@"
+}
+# Commits everything in the working tree.
+save() {
+  c add -A && c commit -q --allow-empty -m "${1:-change}"
+}
+# Writes the entry file $1; $2 is a printf format.
+entry() {
+  mkdir -p "$cl/changelog.d"
+  # shellcheck disable=SC2059 # the cases pass escapes on purpose
+  printf -- "$2" > "$cl/changelog.d/$1"
+}
+set_version() {
+  printf '[workspace]\nmembers = ["crates/*"]\n\n[workspace.package]\nversion = "%s" # the one version\nedition = "2024"\n\n[workspace.dependencies]\nversion = "9.9.9"\n' \
+    "$1" > "$cl/Cargo.toml"
+}
+mkcl() {
+  rm -rf "$cl"
+  mkdir -p "$cl/tools"
+  cp "$tools/changelog.sh" "$tools/release-notes.sh" "$cl/tools/"
+  set_version 0.1.0
+  printf '# Changelog\n\nAbout.\n\n## [Unreleased]\n\n### Added\n\n- Pending.\n\n## [0.1.0] - 2026-01-01\n\n### Added\n\n- First.\n' \
+    > "$cl/CHANGELOG.md"
+  c init -q -b main
+  entry 3-earlier.fixed.md '- Earlier.\n'
+  save base
+}
+changelog_pr() {
+  mkcl
+  c checkout -q -b pr
+  entry 7-new-thing.added.md '- New thing.\n'
+  save entry
+  c tag -f good > /dev/null
+  printf 'Text.\n\nCloses #7\n' > "$tmp/body"
+}
+# A release PR for 0.2.0, cut by the script.
+changelog_release_pr() {
+  mkcl
+  c checkout -q -b pr
+  set_version 0.2.0
+  cut_release 0.2.0 || return 1
+  save release
+  c tag -f good > /dev/null
+}
+cut_release() {
+  sh "$cl/tools/changelog.sh" release "$1" 2026-02-01 > /dev/null
+}
+again() {
+  c reset -q --hard good && c clean -q -fdx
+}
+changelog_check() {
+  run sh "$cl/tools/changelog.sh" check "$@"
+}
+passes() {
+  changelog_check main "$@" || true
+  want_rc 0
+}
+# $1: the message; the rest: arguments after the base.
+fails() {
+  want=$1
+  shift
+  changelog_check main "$@" || true
+  want_rc 1 || return 1
+  has "$err" "$want"
+}
+
+# Merges branch $2 onto commit $1 the way a squash merge does and prints
+# the new commit; fails with the conflicting files in $err.
+squash() {
+  if merged=$(c merge-tree --write-tree --name-only "$1" "$2" 2> "$tmp/merge.err"); then
+    c commit-tree "$merged" -p "$1" -m "squash $2"
+  else
+    printf '%s\n' "$merged" > "$err"
+    return 1
+  fi
+}
+
+changelog_two_entries_merge_cleanly() {
+  mkcl
+  for b in one two; do
+    c checkout -q -b "$b" main
+    entry "8-$b.added.md" "- Entry $b.\n"
+    save "$b" || return 1
+  done
+  first=$(squash main one) || fail_msg "one: $(cat "$err")" || return 1
+  second=$(squash "$first" two) || fail_msg "two: $(cat "$err")" || return 1
+  c ls-tree -r --name-only "$second" -- changelog.d > "$out"
+  has_line "$out" changelog.d/8-one.added.md || return 1
+  has_line "$out" changelog.d/8-two.added.md || return 1
+  # Control: the same two entries at the end of one list of CHANGELOG.md.
+  for b in one two; do
+    c checkout -q -b "old-$b" main
+    sed "s/^- Pending\\.\$/&\\
+- Entry $b./" "$cl/CHANGELOG.md" > "$tmp/edited"
+    cp "$tmp/edited" "$cl/CHANGELOG.md"
+    save "old-$b" || return 1
+  done
+  first=$(squash main old-one) || fail_msg "old-one: $(cat "$err")" || return 1
+  if squash "$first" old-two > /dev/null; then
+    fail_msg "two edits of CHANGELOG.md merged"
+    return 1
+  fi
+  has_line "$err" CHANGELOG.md
+}
+
+changelog_entry_survives_a_release() {
+  changelog_release_pr || return 1
+  c checkout -q -b open main
+  entry 9-open.added.md '- Open.\n'
+  save open
+  released=$(squash main pr) || fail_msg "release: $(cat "$err")" || return 1
+  after=$(squash "$released" open) || fail_msg "open: $(cat "$err")" || return 1
+  c ls-tree -r --name-only "$after" -- changelog.d > "$out"
+  printf 'changelog.d/9-open.added.md\n' > "$tmp/want"
+  cmp -s "$out" "$tmp/want" || fail_msg "entries after the release: $(cat "$out")" || return 1
+  # The open PR's own check, on its merge with the released main.
+  c checkout -q --detach "$after"
+  printf 'Closes #9\n' > "$tmp/body"
+  changelog_check "$released" "$tmp/body" || true
+  want_rc 0
+}
+
+changelog_check_rejects_stale_cut() {
+  changelog_release_pr || return 1
+  passes || return 1
+  c checkout -q main
+  entry 9-late.added.md '- Late.\n'
+  save late
+  late=$(squash main pr) || fail_msg "$(cat "$err")" || return 1
+  c checkout -q --detach "$late"
+  fails "changelog.d/9-late.added.md is not in the release" || return 1
+  # Cut again from main's files, as docs/release.md says.
+  c checkout -q main -- CHANGELOG.md changelog.d
+  cut_release 0.2.0 || return 1
+  save recut
+  passes || return 1
+  has_line "$cl/CHANGELOG.md" "- Late."
+}
+
+changelog_check_rejects_changelog_edit() {
+  changelog_pr
+  passes "$tmp/body" || return 1
+  want="CHANGELOG.md changes only in a release PR"
+  printf -- '- More.\n' >> "$cl/CHANGELOG.md"
+  save
+  fails "$want" "$tmp/body" || return 1
+  has "$err" "changelog.d/<number>-<slug>.<kind>.md" || return 1
+  # Without a body as well (the push to main).
+  fails "$want" || return 1
+  again
+  rm "$cl/CHANGELOG.md"
+  save
+  fails "$want" "$tmp/body" || return 1
+  again
+  mv "$cl/CHANGELOG.md" "$cl/elsewhere.md"
+  ln -s elsewhere.md "$cl/CHANGELOG.md"
+  save
+  fails "$want" "$tmp/body" || return 1
+  again
+  chmod +x "$cl/CHANGELOG.md"
+  save
+  fails "$want" "$tmp/body" || return 1
+  # An edit that is not committed is not part of the pull request.
+  again
+  printf -- '- More.\n' >> "$cl/CHANGELOG.md"
+  passes "$tmp/body"
+}
+
+changelog_check_rejects_bad_name() {
+  changelog_pr
+  nl='
+'
+  for name in 7-New.added.md 07-new.added.md 0-new.added.md new.added.md \
+    7.added.md 7-.added.md 7-a--b.added.md 7-a_b.added.md 7-a.b.added.md \
+    7-new.md 7-new.added 7-new.added.txt 7-new.Added.md 7-new..md \
+    .gitkeep README.md sub/8-new.added.md "8-a.added.md${nl}x" \
+    "x${nl}8-a.added.md" '8-é.added.md' '8-a b.added.md'; do
+    again
+    mkdir -p "$cl/changelog.d/sub"
+    printf -- '- Text.\n' > "$cl/changelog.d/$name"
+    save
+    fails "the name must be <number>-<slug>.<kind>.md" "$tmp/body" ||
+      fail_msg "name '$name'" || return 1
+  done
+}
+
+changelog_check_rejects_unknown_kind() {
+  changelog_pr
+  for kind in security add deprecated; do
+    again
+    entry "8-new.$kind.md" '- Text.\n'
+    save
+    fails "8-new.$kind.md: unknown kind '$kind'" "$tmp/body" || return 1
+  done
+}
+
+# Writes the text $1 (a printf format) as an entry; the check must fail
+# with $2.
+bad_text() {
+  again
+  entry 8-new.added.md "$1"
+  save
+  fails "changelog.d/8-new.added.md: $2" "$tmp/body" || fail_msg "text '$1'"
+}
+
+changelog_check_rejects_bad_text() {
+  changelog_pr
+  control="a tab, CR or other control character"
+  form="is not a bullet"
+  bad_text '' "the file is empty" || return 1
+  bad_text '\n' "line 1 is blank" || return 1
+  bad_text '- One.\n\n- Two.\n' "line 2 is blank" || return 1
+  bad_text '- One.\n   \n  more\n' "line 2 is blank" || return 1
+  bad_text '- One.\n\n' "line 2 is blank" || return 1
+  bad_text '- One.\n## [0.1.0]\n' "line 2 $form" || return 1
+  bad_text '### Added\n- One.\n' "line 1 $form" || return 1
+  bad_text '  One.\n' "line 1 $form" || return 1
+  bad_text '- One\n more.\n' "line 2 $form" || return 1
+  bad_text '- One\nmore.\n' "line 2 $form" || return 1
+  bad_text '* One.\n' "line 1 $form" || return 1
+  bad_text '-One.\n' "line 1 $form" || return 1
+  bad_text '\357\273\277- One.\n' "line 1 $form" || return 1
+  bad_text '- One.\n  \tmore\n' "$control" || return 1
+  bad_text '- One.\r\n' "$control" || return 1
+  bad_text '- One.\000\n' "$control" || return 1
+  bad_text '- One.\033[2K\n' "$control" || return 1
+  # Zero-width spaces only, alone and before a good bullet.
+  bad_text '- \342\200\213\342\200\213\n' "no letter or digit in the bullet at line 1" || return 1
+  bad_text '- \342\200\213\n- Two.\n' "no letter or digit in the bullet at line 1" || return 1
+  bad_text '- One.\n- ...\n' "no letter or digit in the bullet at line 2" || return 1
+  bad_text '- <!-- hidden -->\n' "the bullet at line 1 starts with '<'" || return 1
+  bad_text '-  <!-- hidden -->\n- Two.\n' "the bullet at line 1 starts with '<'" || return 1
+  bad_text '- One.\n- \n  <!-- hidden -->\n' "the bullet at line 2 starts with '<'"
+}
+
+changelog_check_rejects_special_files() {
+  changelog_pr
+  ln -s 7-new-thing.added.md "$cl/changelog.d/8-new.added.md"
+  save
+  fails "changelog.d/8-new.added.md: not a plain file (mode 120000)" "$tmp/body" || return 1
+  again
+  entry 8-new.added.md '- Text.\n'
+  chmod +x "$cl/changelog.d/8-new.added.md"
+  save
+  fails "changelog.d/8-new.added.md: not a plain file (mode 100755)" "$tmp/body" || return 1
+  again
+  rm -r "$cl/changelog.d"
+  printf -- '- Text.\n' > "$cl/changelog.d"
+  save
+  fails "changelog.d is not a directory" "$tmp/body" || return 1
+  again
+  mv "$cl/changelog.d" "$cl/elsewhere.d"
+  ln -s elsewhere.d "$cl/changelog.d"
+  save
+  fails "changelog.d is not a directory" "$tmp/body"
+}
+
+changelog_check_accepts_valid_entries() {
+  changelog_pr
+  # Every kind, one character, several bullets with continuation and
+  # nested lines, other alphabets next to ASCII, no final newline, and the
+  # same number and slug under two kinds.
+  entry 8-a.added.md '- x'
+  entry 8-a.changed.md '- **Breaking:** one\n  two.\n- Three.\n  - Nested.\n    ~~~\n    ## [0.1.0]\n    ~~~\n'
+  entry 10-two-words-3.fixed.md '- P\305\231\303\255li\305\241 \342\200\223 ok <b>.\n'
+  entry 123456789012345678901234567890-b.removed.md '- Gone.\n'
+  save
+  passes "$tmp/body" || return 1
+  passes || return 1
+  # A later PR may correct an entry that is not released; that counts.
+  again
+  c reset -q --hard main
+  entry 3-earlier.fixed.md '- Earlier, corrected.\n'
+  save
+  passes "$tmp/body"
+}
+
+changelog_check_requires_entry_or_reason() {
+  want="no entry file in changelog.d/ and no 'No-Changelog: <reason>' line"
+  changelog_pr
+  c reset -q --hard main
+  save empty
+  c tag -f good > /dev/null
+  fails "$want" "$tmp/body" || return 1
+  # Removing an entry is not writing one.
+  c rm -q changelog.d/3-earlier.fixed.md
+  save
+  fails "$want" "$tmp/body" || return 1
+  # The directory is gone now, which is no error of its own.
+  printf 'Closes #7\r\nNo-Changelog: tests only\r\n' > "$tmp/body"
+  passes "$tmp/body" || return 1
+  again
+  passes "$tmp/body" || return 1
+  printf 'No-Changelog:x' > "$tmp/body"
+  passes "$tmp/body" || return 1
+  # shellcheck disable=SC2059 # the formats are the cases
+  for body in '' 'No-Changelog:\n' 'No-Changelog:  \r\n' 'No-Changelog:\nreason\n' \
+    'no-changelog: x\n' 'See No-Changelog: x\n'; do
+    printf "$body" > "$tmp/body"
+    fails "$want" "$tmp/body" || fail_msg "body '$body'" || return 1
+  done
+  # A body file that is not there is not an empty one.
+  fails "cannot read $tmp/no-body" "$tmp/no-body" || return 1
+  # Without a body file (the push to main) the rule does not apply.
+  passes
+}
+
+changelog_check_needs_the_base_commit() {
+  changelog_pr
+  # What the runner checks out: the merge commit of the PR with main.
+  c checkout -q main
+  printf 'x\n' > "$cl/other"
+  save other
+  c merge -q --no-ff -m merge pr
+  for depth in 1 2; do
+    rm -rf "$tmp/shallow"
+    git clone -q --depth "$depth" -b main "file://$cl" "$tmp/shallow"
+    run sh "$tmp/shallow/tools/changelog.sh" check HEAD^1 "$tmp/body"
+    if [ "$depth" = 1 ]; then
+      want_rc 1 || return 1
+      has "$err" "HEAD^1 is not a commit here" || return 1
+    else
+      want_rc 0 || return 1
+    fi
+  done
+  # A base without a common ancestor.
+  c checkout -q --orphan alone
+  save alone
+  changelog_check pr || true
+  want_rc 1 || return 1
+  has "$err" "no common ancestor" || return 1
+  # Usage errors are exit 2.
+  changelog_check || true
+  want_rc 2 || return 1
+  changelog_check main "$tmp/body" more || true
+  want_rc 2 || return 1
+  run sh "$cl/tools/changelog.sh"
+  want_rc 2 || return 1
+  run sh "$cl/tools/changelog.sh" list
+  want_rc 2
+}
+
+changelog_check_needs_a_version() {
+  changelog_pr
+  want="no readable [workspace.package] version"
+  for line in '' 'version = 0.1.0' "version = '0.1.0'" 'version = "0.1"' \
+    'version = "0.1.0+x"' 'version = ""'; do
+    again
+    printf '[workspace.package]\n%s\n\n[other]\nversion = "0.1.0"\n' "$line" > "$cl/Cargo.toml"
+    save
+    fails "$want" "$tmp/body" || fail_msg "line '$line'" || return 1
+  done
+  again
+  printf '[workspace.package]\nversion = "0.1.0"\nversion = "0.1.0"\n' > "$cl/Cargo.toml"
+  save
+  fails "$want" "$tmp/body" || return 1
+  again
+  c rm -q Cargo.toml
+  save
+  fails "cannot read Cargo.toml" "$tmp/body" || return 1
+  # The base's version, which this pull request repairs.
+  mkcl
+  printf '[workspace.package]\n' > "$cl/Cargo.toml"
+  save broken
+  c checkout -q -b pr
+  set_version 0.1.0
+  entry 7-new-thing.added.md '- New thing.\n'
+  save repair
+  fails "version in Cargo.toml of $(c rev-parse main)" "$tmp/body"
+}
+
+changelog_check_accepts_a_release() {
+  changelog_release_pr || return 1
+  passes || return 1
+  has "$out" "release 0.2.0" || return 1
+  # A release PR needs no entry line in its body.
+  printf 'No-Issue: release\n' > "$tmp/body"
+  passes "$tmp/body" || return 1
+  # Its wording may be edited after the cut.
+  sed 's/^- Earlier\.$/- Earlier, reworded./' "$cl/CHANGELOG.md" > "$tmp/edited"
+  cp "$tmp/edited" "$cl/CHANGELOG.md"
+  save reword
+  passes || return 1
+  # A prerelease version.
+  changelog_pr
+  c reset -q --hard main
+  set_version 0.2.0-rc.1
+  cut_release 0.2.0-rc.1 || return 1
+  save rc
+  passes
+}
+
+# Applies the sed script $1 to the changelog of a correct release PR; the
+# check must fail with $2.
+bad_release() {
+  again
+  sed "$1" "$cl/CHANGELOG.md" > "$tmp/edited"
+  if cmp -s "$tmp/edited" "$cl/CHANGELOG.md"; then
+    fail_msg "the edit '$1' changes nothing"
+    return 1
+  fi
+  cp "$tmp/edited" "$cl/CHANGELOG.md"
+  save
+  fails "$2" || fail_msg "edit '$1'"
+}
+
+changelog_check_rejects_incomplete_release() {
+  changelog_release_pr || return 1
+  passes || return 1
+  want="is not '## [0.2.0] - YYYY-MM-DD'"
+  # No section, another version, a longer version, a bad date.
+  bad_release '/^## \[0\.2\.0\]/,/^- Earlier/d' "$want" || return 1
+  bad_release 's/^## \[0\.2\.0\]/## [0.3.0]/' "$want" || return 1
+  bad_release 's/^## \[0\.2\.0\]/## [0.2.0-rc.1]/' "$want" || return 1
+  bad_release 's/^\(## \[0\.2\.0\]\).*/\1/' "$want" || return 1
+  bad_release 's/^\(## \[0\.2\.0\] - 2026-\)02/\113/' "$want" || return 1
+  bad_release 's/^\(## \[0\.2\.0\] - 2026-02-\)01/\132/' "$want" || return 1
+  bad_release 's/^\(## \[0\.2\.0\] - 2026-02-01\)/\1 (yanked)/' "$want" || return 1
+  # Text left under [Unreleased], and no [Unreleased] at all.
+  bad_release 's/^## \[Unreleased\]$/&\
+\
+- Left./' "text is left under '## [Unreleased]'" || return 1
+  bad_release '/^## \[Unreleased\]$/d' "the first section is not '## [Unreleased]'" || return 1
+  # A section with nothing in it.
+  bad_release '/^## \[0\.2\.0\]/,/^## \[0\.1\.0\]/{
+/^## /!d
+}' "the section [0.2.0] is empty" || return 1
+  # An entry file left over.
+  again
+  entry 9-left.added.md '- Left.\n'
+  save
+  fails "changelog.d/9-left.added.md is not in the release" || return 1
+  # The section was there before this PR, which only bumps the version.
+  mkcl
+  rm -r "$cl/changelog.d"
+  printf '# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2026-02-01\n\n- Old.\n' > "$cl/CHANGELOG.md"
+  save old
+  c checkout -q -b pr
+  set_version 0.2.0
+  save bump
+  fails "CHANGELOG.md already had a section [0.2.0]" || return 1
+  # The bump alone.
+  mkcl
+  c checkout -q -b pr
+  c rm -q -r changelog.d
+  set_version 0.2.0
+  save bump
+  fails "text is left under '## [Unreleased]'"
+}
+
+changelog_release() {
+  run sh "$cl/tools/changelog.sh" release "$@"
+}
+
+changelog_release_assembles_in_order() {
+  mkcl
+  printf '# Changelog\n\nAbout.\n\n## [Unreleased]\n\n## [0.1.0] - 2026-01-01\n\n### Added\n\n- First.\n' \
+    > "$cl/CHANGELOG.md"
+  rm "$cl/changelog.d/3-earlier.fixed.md"
+  entry 10-a.added.md '- Ten.\n'
+  entry 9-b.added.md '- Nine b.\n  More.\n'
+  entry 9-a.added.md '- Nine a.\n- Nine a, second.\n'
+  entry 9-a-c.added.md '- Nine a-c.\n'
+  entry 7-z.removed.md '- Seven, removed.\n'
+  entry 7-z.fixed.md '- Seven, fixed.\n'
+  entry 7-z.changed.md '- Seven, changed.\n'
+  set_version 0.2.0
+  changelog_release 0.2.0 2026-02-01
+  want_rc 0 || return 1
+  {
+    printf '### Added\n\n- Nine a.\n- Nine a, second.\n- Nine a-c.\n- Nine b.\n  More.\n- Ten.\n\n'
+    printf '### Changed\n\n- Seven, changed.\n\n'
+    printf '### Fixed\n\n- Seven, fixed.\n\n'
+    printf '### Removed\n\n- Seven, removed.\n'
+  } > "$tmp/section"
+  {
+    printf '# Changelog\n\nAbout.\n\n## [Unreleased]\n\n## [0.2.0] - 2026-02-01\n\n'
+    cat "$tmp/section"
+    printf '\n## [0.1.0] - 2026-01-01\n\n### Added\n\n- First.\n'
+  } > "$tmp/want"
+  diff "$tmp/want" "$cl/CHANGELOG.md" || return 1
+  test ! -e "$cl/changelog.d" || fail_msg "changelog.d is still there" || return 1
+  run sh "$cl/tools/release-notes.sh" 0.2.0
+  want_rc 0 || return 1
+  diff "$tmp/section" "$out"
+}
+
+changelog_release_keeps_unreleased_text() {
+  mkcl
+  # Headings out of order, a blank line inside a list, an empty heading,
+  # and no released section after it.
+  printf '# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- F1.\n\n- F2.\n  ## [x]\n\n\n### Removed\n\n### Added\n- A1.\n' \
+    > "$cl/CHANGELOG.md"
+  entry 1-first.added.md '- A2.\n'
+  set_version 0.2.0
+  changelog_release 0.2.0 2026-02-01
+  want_rc 0 || return 1
+  printf '# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2026-02-01\n\n### Added\n\n- A1.\n- A2.\n\n### Fixed\n\n- F1.\n\n- F2.\n  ## [x]\n- Earlier.\n' \
+    > "$tmp/want"
+  diff "$tmp/want" "$cl/CHANGELOG.md" || return 1
+  # The changelog of this repository: a cut only adds lines.
+  cp "$root/CHANGELOG.md" "$cl/CHANGELOG.md"
+  entry 5-n.added.md '- N.\n'
+  set_version 99.0.0
+  changelog_release 99.0.0 2026-02-01
+  want_rc 0 || return 1
+  diff "$root/CHANGELOG.md" "$cl/CHANGELOG.md" > "$tmp/diff" || true
+  has_line "$tmp/diff" "> - N." || return 1
+  if grep '^<' "$tmp/diff"; then
+    fail_msg "the cut removed lines"
+    return 1
+  fi
+}
+
+changelog_release_ends_each_entry() {
+  mkcl
+  entry 4-a.fixed.md '- No newline.'
+  entry 5-b.fixed.md '- Next.'
+  set_version 0.2.0
+  changelog_release 0.2.0 2026-02-01
+  want_rc 0 || return 1
+  run sh "$cl/tools/release-notes.sh" 0.2.0
+  printf '### Added\n\n- Pending.\n\n### Fixed\n\n- Earlier.\n- No newline.\n- Next.\n' > "$tmp/want"
+  diff "$tmp/want" "$out"
+}
+
+changelog_release_without_entries() {
+  mkcl
+  rm -r "$cl/changelog.d"
+  set_version 0.2.0
+  changelog_release 0.2.0 2026-02-01
+  want_rc 0 || return 1
+  run sh "$cl/tools/release-notes.sh" 0.2.0
+  printf '### Added\n\n- Pending.\n' > "$tmp/want"
+  diff "$tmp/want" "$out" || return 1
+  # Nothing under [Unreleased] either, now that it was cut.
+  set_version 0.3.0
+  refuses "nothing to release" 0.3.0 2026-02-02
+}
+
+# The release must refuse with $1 and leave the tree as it is.
+refuses() {
+  want=$1
+  shift
+  rm -rf "$tmp/before"
+  cp -R "$cl" "$tmp/before"
+  changelog_release "$@"
+  want_rc "${want_refusal:-1}" || return 1
+  has "$err" "$want" || return 1
+  diff -r "$tmp/before" "$cl" || fail_msg "the refusal changed the tree"
+}
+
+changelog_release_refuses_and_changes_nothing() {
+  nl='
+'
+  mkcl
+  set_version 0.2.0
+  save bump
+  c tag -f good > /dev/null
+  refuses "Cargo.toml is at version 0.2.0, not 0.3.0" 0.3.0 2026-02-01 || return 1
+  set_version 0.1.0
+  refuses "CHANGELOG.md already has a section [0.1.0]" 0.1.0 2026-02-01 || return 1
+  again
+  entry 4-bad.added.md 'No bullet.\n'
+  refuses "changelog.d/4-bad.added.md: line 1 is not a bullet" 0.2.0 2026-02-01 || return 1
+  for stray in notes.txt .hidden ..hidden; do
+    again
+    entry "$stray" 'x\n'
+    refuses "changelog.d/$stray: the name must be" 0.2.0 2026-02-01 || return 1
+  done
+  # grep alone would find a valid second line.
+  again
+  entry "x${nl}4-a.added.md" '- X.\n'
+  refuses "the name must be <number>" 0.2.0 2026-02-01 || return 1
+  again
+  entry 4-bad.security.md '- X.\n'
+  refuses "unknown kind 'security'" 0.2.0 2026-02-01 || return 1
+  again
+  ln -s 3-earlier.fixed.md "$cl/changelog.d/4-link.added.md"
+  refuses "changelog.d/4-link.added.md: not a plain file" 0.2.0 2026-02-01 || return 1
+  again
+  mkdir "$cl/changelog.d/4-dir.added.md"
+  refuses "changelog.d/4-dir.added.md: not a plain file" 0.2.0 2026-02-01 || return 1
+  again
+  rm -r "$cl/changelog.d"
+  printf 'x\n' > "$cl/changelog.d"
+  refuses "changelog.d is not a directory" 0.2.0 2026-02-01 || return 1
+  # What stands under [Unreleased] and cannot be placed.
+  for case in \
+    "text before a heading|Loose.\\n\\n### Added\\n\\n- A.\\n" \
+    "unknown heading '### Security'|### Security\\n\\n- A.\\n" \
+    "unknown heading '#### Added'|#### Added\\n\\n- A.\\n" \
+    "repeated heading '### Added'|### Added\\n\\n- A.\\n\\n### Added\\n\\n- B.\\n"; do
+    again
+    # shellcheck disable=SC2059 # the formats are the cases
+    printf "# Changelog\\n\\n## [Unreleased]\\n\\n${case#*|}" > "$cl/CHANGELOG.md"
+    refuses "${case%%|*}" 0.2.0 2026-02-01 || return 1
+  done
+  again
+  printf '# Changelog\n\n## [0.1.0] - 2026-01-01\n\n- A.\n' > "$cl/CHANGELOG.md"
+  refuses "the first section is not '## [Unreleased]'" 0.2.0 2026-02-01 || return 1
+  again
+  printf '# Changelog\n' > "$cl/CHANGELOG.md"
+  refuses "the first section is not '## [Unreleased]'" 0.2.0 2026-02-01 || return 1
+  # Arguments that are no version and date are usage errors.
+  again
+  want_refusal=2
+  refuses "usage:" 0.2.0 || return 1
+  refuses "usage:" v0.2.0 2026-02-01 || return 1
+  refuses "usage:" 0.2.0 2026-2-1 || return 1
+  refuses "usage:" 0.2.0 2026-13-01 || return 1
+  refuses "usage:" 0.2.0 01.02.2026
+}
+
+release_check_rejects_leftover_entries() {
+  mkws 0.1.0 app
+  release_check v0.1.0
+  want_rc 0 || return 1
+  mkdir "$ws/changelog.d"
+  printf -- '- Left.\n' > "$ws/changelog.d/9-left.added.md"
+  g add -A
+  g commit -q -m left
+  g update-ref refs/remotes/origin/main HEAD
+  release_check v0.1.0
+  want_rc 1 || return 1
+  has "$err" "changelog.d/9-left.added.md"
+}
+
+# Checks how the `check` job of workflow $1 runs the changelog check: two
+# commits of history, the step with exactly this text directly after the
+# issue gate, and nothing that lets the job or the step be skipped or fail
+# without a red check. Prints what is wrong; exits 1 then.
+changelog_wiring() {
+  awk '/^  check:$/ { on = 1; next } on && /^  [^ ]/ { exit } on' "$1" > "$tmp/check-job"
+  cat > "$tmp/want-step" <<'YAML'
+      - name: Changelog entries
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
+            tools/changelog.sh check HEAD^1 "$RUNNER_TEMP/pr-body.md"
+          else
+            tools/changelog.sh check HEAD^1
+          fi
+YAML
+  printf '      - uses: actions/checkout@v4\n        with:\n          fetch-depth: 2\n' > "$tmp/want-checkout"
+  # The steps of the job without comments, the first and the third.
+  grep -v '^ *#' "$tmp/check-job" | awk -v dir="$tmp" '
+    /^    steps:$/ { steps = 1; next }
+    !steps { print > (dir "/job-head"); next }
+    /^      - / { n++ }
+    n == 1 { print > (dir "/got-checkout") }
+    n == 2 && /^      - / { print > (dir "/got-gate") }
+    n == 3 { print > (dir "/got-step") }
+  '
+  diff "$tmp/want-checkout" "$tmp/got-checkout" || return 1
+  grep -qxF '      - name: PR links an issue' "$tmp/got-gate" || return 1
+  diff "$tmp/want-step" "$tmp/got-step" || return 1
+  if grep -E '^    (if|continue-on-error):' "$tmp/job-head"; then
+    return 1
+  fi
+}
+
+changelog_check_is_wired() {
+  wf="$root/.github/workflows/ci.yml"
+  changelog_wiring "$wf" || fail_msg "ci.yml" || return 1
+  step='      - name: Changelog entries'
+  sed 's/^          fetch-depth: 2$/          fetch-depth: 1/' "$wf" > "$tmp/ci-1.yml"
+  sed "s/^$step\$/&\\
+        if: github.event_name == 'push'/" "$wf" > "$tmp/ci-2.yml"
+  sed "s/^$step\$/&\\
+        continue-on-error: true/" "$wf" > "$tmp/ci-3.yml"
+  sed 's/^            tools\/changelog\.sh check HEAD^1 .*/& || true/' "$wf" > "$tmp/ci-4.yml"
+  sed 's/^  check:$/&\
+    continue-on-error: true/' "$wf" > "$tmp/ci-5.yml"
+  sed "s/^  check:\$/&\\
+    if: github.event_name == 'push'/" "$wf" > "$tmp/ci-6.yml"
+  sed "s/^$step\$/      - name: Something else/" "$wf" > "$tmp/ci-7.yml"
+  for i in 1 2 3 4 5 6 7; do
+    if cmp -s "$wf" "$tmp/ci-$i.yml"; then
+      fail_msg "ci-$i.yml is ci.yml unchanged"
+      return 1
+    fi
+    if changelog_wiring "$tmp/ci-$i.yml" > /dev/null; then
+      fail_msg "the detector passed ci-$i.yml"
+      return 1
+    fi
+  done
+}
+
+check changelog_two_entries_merge_cleanly
+check changelog_entry_survives_a_release
+check changelog_check_rejects_stale_cut
+check changelog_check_rejects_changelog_edit
+check changelog_check_rejects_bad_name
+check changelog_check_rejects_unknown_kind
+check changelog_check_rejects_bad_text
+check changelog_check_rejects_special_files
+check changelog_check_accepts_valid_entries
+check changelog_check_requires_entry_or_reason
+check changelog_check_needs_the_base_commit
+check changelog_check_needs_a_version
+check changelog_check_accepts_a_release
+check changelog_check_rejects_incomplete_release
+check changelog_release_assembles_in_order
+check changelog_release_keeps_unreleased_text
+check changelog_release_ends_each_entry
+check changelog_release_without_entries
+check changelog_release_refuses_and_changes_nothing
+check release_check_rejects_leftover_entries
+check changelog_check_is_wired
 
 # --- third-party-notices.sh --------------------------------------------------
 

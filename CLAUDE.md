@@ -119,6 +119,7 @@ cargo test --workspace
 tools/check-architecture.sh
 tools/check-architecture.sh --fixtures
 cargo deny check
+tools/changelog.sh check origin/main
 ```
 
 CI also runs `cargo check -p boneli-sys --all-targets --target <t>` for
@@ -1383,7 +1384,10 @@ cargo test -p boneli-tuf --test network -- --ignored --nocapture
 - Domain items cite the design section or ADR they implement.
 - Every new dependency is justified in a `Cargo.toml` comment; licenses per
   `deny.toml`. Core crates take none.
-- Changes go to `CHANGELOG.md` under `## [Unreleased]`.
+- A PR writes its changelog entry to `changelog.d/<number>-<slug>.<kind>.md`
+  (kind: `added`, `changed`, `fixed`, `removed`), or its body carries a
+  `No-Changelog: <reason>` line (CI-enforced). Only a release PR edits
+  `CHANGELOG.md` (`docs/release.md`, "Changelog entries"; ADR-122).
 - **Public repository:** no local paths, credentials, API keys or private
   data. Agent prompts and playbooks, benchmark cases, pricing and strategy
   belong to the private `Replikanti/boneli-cloud`, never here. Only the
