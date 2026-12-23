@@ -31,7 +31,7 @@
 //! | `analyze_root_cause` | base + test | `Bash,Read` | `structured_output` per [`ROOT_CAUSE_SCHEMA`]; every citation's commit is the base |
 //! | `write_fix` | base + test | `Bash,Read,Edit,Write` | `Git::diff(base, export)`: the test unchanged plus the fix |
 //! | `propose_environment` | the request's commit | `Bash,Read` | `structured_output` per [`ENVIRONMENT_SCHEMA`]: a configuration with its suite plans, or a question |
-//! | `guess_paths` | empty | `Read` | `structured_output` per [`GUESS_SCHEMA`]: at most 5 paths in all ([`guessed_paths`]); `modelUsage` must name the configured model |
+//! | `guess_paths` | empty | `Read` | `structured_output` per [`GUESS_SCHEMA`]: 1 to 5 entries of at most 4,095 bytes ([`guessed_paths`]), the cap on the paths they name judged in the domain (`boneli_domain::judge_guess`); `modelUsage` must hold the configured model and no other |
 //!
 //! A code-writing job whose export equals its starting tree fails, and so
 //! does a fix that changes any path of the reproduction test.

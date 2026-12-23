@@ -63,8 +63,10 @@ miss, or a `GuessRefusal`, in this order:
    byte, or in one of the written forms below;
 4. more than 5 paths named in all: `TooMany { count }`, each entry
    counted by its runs of path characters (a path character is a letter
-   or digit of any script or one of `/ . _ - + @ ~`), a truth path the
-   entry holds as in step 5 counting as one;
+   or digit of any script or one of `/ . _ - + @ ~`) that can be a
+   listed path, those that hold a `/` or a `.` once their trailing `.`
+   are left out, a truth path the entry holds as in step 5 counting as
+   one whatever its characters;
 5. a hit when any entry holds a truth span's path with no path
    character next to it on either side: `**lib/sum.js**`,
    `lib/sum.js (sum)`, ` lib/sum.js`;
@@ -97,20 +99,39 @@ answer to 5.
 run 1 of part 2). An entry that lists paths (`a.js, b.js, c.js`) holds
 each of them as step 5 reads it, so one entry could get around the cap
 and make a shotgun answer a hit; step 4 counts what the entries name by
-their runs of path characters (`boneli_domain::guess_path_runs`), which
-gives one run per path of such a list. The count comes after step 3 and
-counts a held truth path as one, because a path need not be one run:
-Next.js and Remix paths hold `[ ] ( ) $`
-(`apps/web/app/(booking-page-wrapper)/[user]/[type]/page.tsx` is 7
-runs), and a line reference or a space adds one (`lib/sum.js:12`,
-`lib/my file.js`). Counted plainly, before the hit, such an answer
-from a model that remembers the fix was refused, so its case counted
-in every round. Now an entry that names the truth is a hit whatever the
-runs (it reads as one path in a written form), and a held truth path
-costs one run, so only a list of more than 5 paths is refused; a guess
-with no truth path in it is counted plainly, and past 5 runs it is the
-same refusal. A held truth path only merges runs, so the count is never
-more than the plain one.
+their runs of path characters that can be a listed path
+(`boneli_domain::guess_path_runs`), which gives one run per path of
+such a list. The count comes after step 3 and counts a held truth path
+as one, because a path need not be one run: Next.js and Remix paths
+hold `[ ] ( ) $` (`apps/web/app/(booking-page-wrapper)/[user]/[type]/page.tsx`
+is 7 runs of path characters, 4 of them with a `/` or a `.`). Counted
+plainly, before the hit, such an answer from a model that remembers
+the fix was refused, so its case counted in every round. Now an entry
+that names the truth is a hit whatever the runs (it reads as one path
+in a written form), and a held truth path costs one run, so only a
+list of more than 5 paths is refused; a guess with no truth path in it
+is counted the same way, and past 5 it is the same refusal.
+
+**What the count reads as a path** (review run 2 of #360 part 2). Every
+run of path characters counted as a path, the words and numbers beside
+a held truth path were paths too: `["lib/sum.js (sum)", "lib/b.js (add)",
+"lib/c.js (mul)"]`, the step-5 form, was 6 runs and refused, and so were
+`["lib/sum.js, line 12", "lib/b.js, line 20"]` and one entry with a
+note in prose after the path, each an answer that names the fix file.
+So a run counts only when it holds a `/` or a `.` once its trailing
+`.` (a sentence's end) are left out: every path of a list of files
+(`a.js`, `lib/b.js`, `.env`, `lib/`) still counts, and six of them in
+one entry, the truth among them, are still the cap's refusal, so the
+list of review run 3 of part 1 does not get around the cap. A word, a
+line number or a note adds nothing; a line reference (`lib/sum.js:12`)
+is one path, a path with a space (`lib/my file.js`) two. Rejected: to
+count the other runs only in an entry that holds no truth path, since
+then one entry that holds the truth could list any number of paths.
+Known limits: a name with neither `/` nor `.` (`Makefile`, `LICENSE`)
+is not counted unless it is the held truth path, so a list of such
+names in one entry can pass the cap; and an abbreviation or a decimal
+in prose (`e.g.`, `1.5`) counts as a path, which can refuse a long
+note, a refusal and never a miss.
 
 **Written forms.** A model that remembers the fix may name its file the
 way people write a path in text, and byte equality would read each of
