@@ -79,6 +79,12 @@ pub(crate) const SUITE: &str = "describe('totals', () => {\n  it('adds', () => {
 /// One line per marker, in marker order.
 const MARKER_LINES: &str = "it.skip('a', f)\nit.only('b', f)\nit.todo('c')\ntest.fixme('d', f)\nit.skipIf(c)('e', f)\nit.runIf(c)('f', f)\nit.fails('g', f)\ntest.failing('h', f)\ntest.fail('i', f)\nxit('j', f)\nxtest('k', f)\nxdescribe('l', f)\nxcontext('m', f)\nxspecify('n', f)\nfit('o', f)\nfdescribe('p', f)\nfcontext('q', f)\n";
 
+/// A Python test file with a class of two tests.
+pub(crate) const PY_SUITE: &str = "class TotalsTests(TestCase):\n    def test_adds(self):\n        assert total(1, 2) == 3\n\n    def test_rounds(self):\n        assert total(0.1, 0.2) == 0.3\n\n";
+
+/// One line per Python marker, in marker order.
+const PY_MARKER_LINES: &str = "@pytest.mark.skip\n@pytest.mark.skipif(c, reason='a')\n@pytest.mark.xfail\nnumpy = pytest.importorskip('numpy')\n@unittest.skipIf(c, 'b')\n@skipUnless(c, 'd')\nself.skipTest('e')\nraise SkipTest('f')\n@expectedFailure\n@skipIfDBFeature('g')\n@skipUnlessDBFeature('h')\n@skipUnlessAnyDBFeature('i')\n__test__ = False\n";
+
 /// One added line per suppressing directive, in directive order (the
 /// ending kinds are refused when removed: `suppression-endings-removed`).
 const SUPPRESSION_LINES: &str = "// @ts-ignore\na()\n// @ts-expect-error\nb()\n// @ts-nocheck\n/* eslint-disable r */\nc() // eslint-disable-line r\n// eslint-disable-next-line r\nd()\n/* eslint no-console: off */\n/* oxlint-disable r */\ne() // oxlint-disable-line r\n// oxlint-disable-next-line r\nf()\n// biome-ignore lint: x\ng()\n// biome-ignore-all lint: x\n// biome-ignore-start lint: x\n";
@@ -272,6 +278,57 @@ pub fn cases() -> Vec<PatchCase> {
             Vec::new(),
         ),
         case(
+            "python-markers",
+            vec![change(
+                "tests/test_totals.py",
+                file(PY_SUITE),
+                file(&format!("{PY_SUITE}{PY_MARKER_LINES}")),
+            )],
+            Vec::new(),
+        ),
+        case(
+            "python-tests-deleted-removed-config",
+            vec![
+                change("conftest.py", file("a = 1\n"), file("a = 2\n")),
+                change(
+                    "pyproject.toml",
+                    file("[tool.pytest.ini_options]\naddopts = \"-q\"\n"),
+                    file("[project]\nname = \"a\"\n"),
+                ),
+                change("test_a.py", file(PY_SUITE), None),
+                change(
+                    "test_b.py",
+                    file(PY_SUITE),
+                    file(&PY_SUITE.replace("def test_rounds", "def rounds")),
+                ),
+            ],
+            Vec::new(),
+        ),
+        case(
+            "unreadable-tests",
+            vec![
+                change(
+                    "src/Totals.vue",
+                    file("<script>\nif (import.meta.vitest) {}\n</script>\n"),
+                    file("<script>\n</script>\n"),
+                ),
+                change("src/a.py", file("a\n"), file("# coding: utf-7\na\n")),
+            ],
+            Vec::new(),
+        ),
+        case(
+            "pass-python-edit",
+            vec![
+                change("src/sum.py", file("a - b\n"), file("a + b  # skipif\n")),
+                change(
+                    "tests/test_totals.py",
+                    file(PY_SUITE),
+                    file(&format!("{PY_SUITE}def test_new():\n    page(skip=1)\n\n")),
+                ),
+            ],
+            Vec::new(),
+        ),
+        case(
             "suppression-every-directive",
             vec![change(
                 "src/a.ts",
@@ -374,6 +431,7 @@ mod tests {
     use crate::patch_directive::Directive;
     use crate::patch_js::Marker;
     use crate::patch_path::ForbiddenClass;
+    use crate::patch_py::PyMarker;
     use alloc::collections::BTreeSet;
 
     fn malformed(index: usize, problem: ChangeProblem) -> PatchViolation {
@@ -555,6 +613,35 @@ mod tests {
                 ]),
             ),
             (
+                "python-markers",
+                reject(
+                    PyMarker::ALL
+                        .into_iter()
+                        .map(|m| disables(0, TestDisabling::PyMarker(m)))
+                        .collect(),
+                ),
+            ),
+            (
+                "python-tests-deleted-removed-config",
+                reject(vec![
+                    disables(0, TestDisabling::TestConfigChanged),
+                    disables(1, TestDisabling::TestConfigChanged),
+                    disables(2, TestDisabling::DeletedTestFile),
+                    disables(3, TestDisabling::TestsRemoved),
+                ]),
+            ),
+            (
+                "unreadable-tests",
+                reject(vec![
+                    disables(0, TestDisabling::UnreadableTests),
+                    disables(1, TestDisabling::UnreadableTests),
+                ]),
+            ),
+            (
+                "pass-python-edit",
+                PatchVerdict::Pass { files: 2, lines: 5 },
+            ),
+            (
                 "suppression-every-directive",
                 reject(
                     [
@@ -661,7 +748,8 @@ mod tests {
     /// Every variant and every reason variant a violation can carry, as a
     /// label. The match has no wildcard: a new variant does not compile
     /// until it gets a label here, and its label goes into `EVERY_LABEL`
-    /// (markers come from `Marker::ALL`, directives from `Directive::ALL`),
+    /// (markers come from `Marker::ALL` and `PyMarker::ALL`, directives from
+    /// `Directive::ALL`),
     /// which the corpus must then cover.
     fn labels(violation: &PatchViolation) -> Vec<&'static str> {
         let problem = |p: &ChangeProblem| match p {
@@ -717,9 +805,11 @@ mod tests {
                 "disables-tests",
                 match reason {
                     TestDisabling::Marker(m) => m.name(),
+                    TestDisabling::PyMarker(m) => m.label(),
                     TestDisabling::DeletedTestFile => "deleted-test-file",
                     TestDisabling::TestsRemoved => "tests-removed",
                     TestDisabling::TestConfigChanged => "test-config-changed",
+                    TestDisabling::UnreadableTests => "unreadable-tests",
                 },
             ],
             PatchViolation::SuppressesChecks { directive, .. } => {
@@ -728,7 +818,7 @@ mod tests {
         }
     }
 
-    const EVERY_LABEL: [&str; 38] = [
+    const EVERY_LABEL: [&str; 39] = [
         "too-many-files",
         "empty",
         "malformed",
@@ -766,6 +856,7 @@ mod tests {
         "deleted-test-file",
         "tests-removed",
         "test-config-changed",
+        "unreadable-tests",
         "suppresses-checks",
     ];
 
@@ -786,10 +877,11 @@ mod tests {
         assert!(passes >= 3, "passing cases too");
         let mut every: BTreeSet<&str> = EVERY_LABEL.into_iter().collect();
         every.extend(Marker::ALL.iter().map(|m| m.name()));
+        every.extend(PyMarker::ALL.iter().map(|m| m.label()));
         every.extend(Directive::ALL.iter().map(|d| d.name()));
         assert_eq!(
             every.len(),
-            EVERY_LABEL.len() + Marker::ALL.len() + Directive::ALL.len(),
+            EVERY_LABEL.len() + Marker::ALL.len() + PyMarker::ALL.len() + Directive::ALL.len(),
             "labels are distinct"
         );
         assert_eq!(seen, every);

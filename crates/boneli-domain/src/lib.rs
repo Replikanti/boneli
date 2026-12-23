@@ -67,6 +67,7 @@ pub mod patch_corpus;
 pub mod patch_directive;
 pub mod patch_js;
 pub mod patch_path;
+pub mod patch_py;
 pub mod run;
 pub mod scenarios;
 pub mod values;
@@ -117,6 +118,7 @@ pub use patch::{
 pub use patch_directive::Directive;
 pub use patch_js::Marker;
 pub use patch_path::ForbiddenClass;
+pub use patch_py::PyMarker;
 pub use run::{AgentOutputProblem, JobTranscript, Outcome, Run, Stage};
 pub use values::{
     Citation, CommitSha, EvidenceRef, ExitStatus, RunId, Ticket, TicketField, TicketSource,
