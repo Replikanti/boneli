@@ -3872,9 +3872,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   case, 2 when nothing ran. `--cases`, `--out` and every case repository
   must lie outside the checkout the program was built from and outside any
   clone of this project, told by a root commit's object; a shallow
-  repository, a partial clone and what git cannot answer are refused. The end-to-end test on real pods is
-  `case_build::builds_the_synthetic_set`. `docs/cases.md`, "Building a
-  case set".
+  repository, a partial clone and what git cannot answer are refused. The
+  end-to-end test on real pods is `case_build::builds_the_synthetic_set`.
+  `docs/cases.md`, "Building a case set".
+- `SECURITY.md`: private vulnerability reporting and what counts as a vulnerability.
 
 ### Changed
 
