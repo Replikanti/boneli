@@ -16,8 +16,6 @@
 //! - [`env_builder`]: the env builder's rig on the real adapters, run by
 //!   the live test with the real agent and by the sandbox target with a
 //!   scripted one (ADR-072, part 9);
-//! - [`case`]: the benchmark cases' root, its case rigs on real pods and
-//!   the by-hand build of a case set (#16 part 6, ADR-100 D10 and D11);
 //! - [`plants`]: the placeholder plants of the instruction-source checks;
 //! - [`live`]: the live jobs, what they print and what they assert, run
 //!   on the real API by `claude_code.rs` and on the fake one by the
@@ -25,7 +23,6 @@
 #![allow(dead_code)]
 
 pub mod bench;
-pub mod case;
 pub mod egress;
 pub mod env_builder;
 pub mod live;
@@ -679,6 +676,29 @@ pub fn host_git() -> PathBuf {
         .map(|dir| dir.join("git"))
         .find(|p| p.is_file())
         .expect("git on PATH")
+}
+
+/// Writes the script `text` to `file` with mode 0755 through a child
+/// process, so the test process never holds it open for writing: a child
+/// another test thread forks holds a copy of every descriptor until it
+/// execs, and running a file some process has open for writing fails with
+/// "Text file busy". As `boneli-git-cli`'s tests write theirs.
+pub fn write_executable(file: &Path, text: &str) {
+    use std::io::Write;
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(file)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start the writer");
+    child
+        .stdin
+        .take()
+        .expect("the writer's stdin")
+        .write_all(text.as_bytes())
+        .expect("feed the writer");
+    let status = child.wait().expect("wait for the writer");
+    assert!(status.success(), "writing the script: {status}");
 }
 
 /// The test's own git, with a cleared environment and fixed identities.

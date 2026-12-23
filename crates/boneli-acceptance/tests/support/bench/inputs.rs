@@ -20,6 +20,7 @@ use boneli_toml::{Limits, Table, Value};
 
 use super::record::{Record, RecordError, RowId, parse_records};
 use super::{DRAWN_ROWS, HostClass, HostSettings, LAST_STEP, Salt, SaltError, salted_hash};
+use crate::support::host_git;
 use crate::support::private_file::{TokenFileError, open_private};
 use boneli_private_dir::secret::SecretFileError;
 
@@ -938,7 +939,7 @@ pub fn check_playbook(run: &RunFile, playbook_version: &str) -> Result<(), Input
 /// repository ([`working_trees`]). The directory's own rules are judged
 /// before a checkout whose working trees cannot be told.
 pub fn open_outside(path: &Path, checkout: &Path, target: &Path) -> Result<Existing, InputError> {
-    let trees = match working_trees(checkout) {
+    let trees = match working_trees(&host_git(), checkout) {
         Ok(trees) => trees,
         Err(why) => {
             open_existing(path, &[]).map_err(|e| existing_error(e, 0))?;

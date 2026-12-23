@@ -4,7 +4,7 @@
 
 use super::*;
 
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::log::tests::{Lines, text};
@@ -205,8 +205,8 @@ fn sweep_comes_before_the_own_directory() {
                 .collect();
             assert_eq!(dirs.len(), 1, "only the dead one's: {dirs:?}");
             // Nor is the lock of `work` held over a removal.
-            FileLock::try_take(lock_file(&work.join(LOCK)).expect("open"), Kind::Exclusive)
-                .expect("free");
+            let file = lock_file(&work.join(LOCK)).expect("open");
+            drop(FileLock::try_take(file, Kind::Exclusive).expect("free"));
             fs::remove_dir_all(pod)
         },
         ..FAKE
@@ -478,6 +478,42 @@ fn pods_a_live_process_may_own_are_left() {
     fs::remove_dir_all(&pod).expect("remove");
     let _next = rig.open(ender);
     assert!(!dir.exists());
+}
+
+/// Closing removes the directory, or says why it stays: the sandbox
+/// adapter's own directory in it, or a removal that fails.
+#[test]
+fn close_says_what_stays() {
+    let rig = Rig::new();
+    let own = rig.open(NO_POD);
+    let dir = own.path().to_path_buf();
+    fs::write(dir.join("a-file"), "x").expect("write");
+    assert_eq!(own.close(), Ok(()));
+    assert!(!dir.exists());
+
+    let own = rig.open(NO_POD);
+    let dir = own.path().to_path_buf();
+    fs::create_dir(own.sandbox_root()).expect("mkdir");
+    assert_eq!(
+        own.close(),
+        Err(String::from("the sandbox adapter left its own directory"))
+    );
+    assert!(dir.join("sandbox").exists());
+
+    // Nothing can be removed from a `work` without write permission,
+    // unless the tests run as root. The removal gives itself that
+    // permission below the directory only.
+    if fs::metadata("/proc/self").expect("proc").uid() == 0 {
+        return;
+    }
+    let own = rig.open(NO_POD);
+    let dir = own.path().to_path_buf();
+    let mode = |mode| fs::set_permissions(rig.work(), fs::Permissions::from_mode(mode));
+    mode(0o500).expect("chmod");
+    let why = own.close().expect_err("it stays");
+    assert!(why.starts_with("remove it: "), "{why}");
+    assert!(dir.exists());
+    mode(0o700).expect("chmod");
 }
 
 #[test]

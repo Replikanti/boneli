@@ -7,21 +7,24 @@
 //!
 //! [`repository_rule`] judges a case's URL against [`Outside`], the
 //! directories a case must lie outside of; [`working_trees`] gives the
-//! checkouts among them. Every function that asks git takes the program's
+//! checkouts among them. [`working_tree_root`] and [`holds_one_of`] are
+//! what a caller needs to know another clone of a project (ADR-119, D3).
+//! Every function that asks git takes the program's
 //! absolute path, as [`crate::GitCliConfig::git`] is given; none searches
 //! `PATH`.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use boneli_app::RepoUrl;
+use boneli_domain::CommitSha;
 
 /// Why a case repository is refused before any fetch (ADR-100, D11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -106,7 +109,10 @@ pub struct Outside {
 impl Outside {
     /// The directories of a build from `checkout`, resolved where they
     /// exist; the case set `cases` and the work directory `work` are given
-    /// resolved. Fails as [`git_dirs`] does.
+    /// resolved. Fails as [`working_trees`] and [`git_dirs`] do, so a
+    /// checkout that exists but cannot be told is never taken as one
+    /// without a repository. A `checkout` that does not exist is the
+    /// caller's to rule out.
     pub fn of(
         git: &Path,
         checkout: &Path,
@@ -115,31 +121,74 @@ impl Outside {
         work: &Path,
     ) -> Result<Outside, &'static str> {
         let resolve = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let trees = working_trees(git, checkout)?;
         Ok(Outside {
             uid: fs::metadata("/proc/self").ok().map(|m| m.uid()),
-            git_dirs: git_dirs(git, checkout, &[])?,
+            git_dirs: git_dirs(git, checkout)?,
             target: resolve(target),
-            trees: working_trees(checkout)
-                .unwrap_or_else(|_| vec![checkout.to_path_buf()])
-                .iter()
-                .map(|t| resolve(t))
-                .collect(),
+            trees: trees.iter().map(|t| resolve(t)).collect(),
             cases: cases.to_path_buf(),
             work: work.to_path_buf(),
         })
     }
 }
 
-/// Every working tree of the repository `checkout` is a working tree of:
-/// `checkout` itself; through its `.git` (a directory, or in a linked
-/// worktree a file naming its git directory) the common git directory
-/// (`commondir`), the main working tree beside a common directory named
-/// `.git`, and every linked worktree the common directory lists under
-/// `worktrees/<name>/gitdir`. A `.git` that cannot be read is refused; a
-/// listed worktree that no longer exists is skipped by the caller's
-/// `canonicalize`. A checkout without `.git` (a source archive) is a
-/// working tree of its own only.
-pub fn working_trees(checkout: &Path) -> Result<Vec<PathBuf>, &'static str> {
+/// Why the working tree a directory lies in cannot be told.
+const NO_ROOT: &str = "cannot tell the repository's working trees: git cannot read it";
+
+/// The root of the working tree `dir` lies in, resolved, as git finds it
+/// from there (`rev-parse --show-toplevel`) in a plain environment (no
+/// inherited `GIT_*`, no user or system configuration); `None` where
+/// there is no working tree: git finds no repository, or only a bare
+/// one's own directory. Anything else is an error: git says why it found
+/// none and only those two answers count, and a `.git` at `dir` or above
+/// it that git passed over is a repository that cannot be read, not none.
+pub fn working_tree_root(git: &Path, dir: &Path) -> Result<Option<PathBuf>, &'static str> {
+    let resolved = dir.canonicalize().map_err(|_| NO_ROOT)?;
+    let out = plain_git(git, &resolved)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|_| NO_ROOT)?;
+    if out.status.success() {
+        let root = out
+            .stdout
+            .strip_suffix(b"\n")
+            .filter(|r| !r.is_empty())
+            .ok_or(NO_ROOT)?;
+        return Path::new(OsStr::from_bytes(root))
+            .canonicalize()
+            .map(Some)
+            .map_err(|_| NO_ROOT);
+    }
+    let none = [
+        &b"fatal: not a git repository"[..],
+        b"fatal: this operation must be run in a work tree",
+    ];
+    if !none.iter().any(|n| out.stderr.starts_with(n)) {
+        return Err(NO_ROOT);
+    }
+    for above in resolved.ancestors() {
+        match fs::symlink_metadata(above.join(".git")) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            _ => return Err(NO_ROOT),
+        }
+    }
+    Ok(None)
+}
+
+/// Every working tree of the repository `checkout` lies in a working tree
+/// of, `checkout` itself or a directory beneath one: that tree's root, as
+/// git finds it ([`working_tree_root`]); through its `.git` (a directory,
+/// or in a linked worktree a file naming its git directory) the common
+/// git directory (`commondir`), the main working tree beside a common
+/// directory named `.git`, and every linked worktree the common directory
+/// lists under `worktrees/<name>/gitdir`. A repository that cannot be read
+/// is refused; a listed worktree that no longer exists is skipped by the
+/// caller's `canonicalize`. A checkout in no working tree (a source
+/// archive) is one of its own only.
+pub fn working_trees(git: &Path, checkout: &Path) -> Result<Vec<PathBuf>, &'static str> {
+    let root = working_tree_root(git, checkout)?;
+    let checkout = root.as_deref().unwrap_or(checkout);
     let unreadable = |_| "cannot tell the repository's working trees: its .git is unreadable";
     let mut trees = vec![checkout.to_path_buf()];
     let dot_git = checkout.join(".git");
@@ -199,35 +248,30 @@ pub fn working_trees(checkout: &Path) -> Result<Vec<PathBuf>, &'static str> {
 }
 
 /// This repository's git directories as git itself finds them from
-/// `checkout` (`rev-parse --git-dir --git-common-dir`, with `env` added
-/// to the process's environment, so `GIT_DIR` counts): the plain clone's
-/// `.git`, a linked worktree's directory and its common directory, a bare
-/// clone's own directory when the checkout is a worktree of it, a
-/// separate git directory. Resolved. A checkout without `.git` and no
-/// `GIT_DIR` that git finds no repository from has none; any other
-/// failure refuses the build, so the rule never runs without them.
-pub fn git_dirs(
-    git: &Path,
-    checkout: &Path,
-    env: &[(&str, &OsStr)],
-) -> Result<Vec<PathBuf>, &'static str> {
+/// `checkout` (`rev-parse --git-dir --git-common-dir`) in a plain
+/// environment, so an exported `GIT_DIR` never stands in for the
+/// checkout's own: the plain clone's `.git`, a linked worktree's directory
+/// and its common directory, a bare clone's own directory when the
+/// checkout is a worktree of it, a separate git directory. Resolved. A
+/// checkout without `.git` that git says it finds no repository from has
+/// none; any other failure refuses the build, so the rule never runs
+/// without them.
+pub fn git_dirs(git: &Path, checkout: &Path) -> Result<Vec<PathBuf>, &'static str> {
     let why = "cannot tell this repository's git directory";
-    let mut git = Command::new(git);
-    git.arg("-C").arg(checkout).args([
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-dir",
-        "--git-common-dir",
-    ]);
-    for (name, value) in env {
-        git.env(name, value);
-    }
-    let out = git.output().map_err(|_| why)?;
+    let out = plain_git(git, checkout)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .output()
+        .map_err(|_| why)?;
     if !out.status.success() {
-        let named = env.iter().any(|(n, _)| *n == "GIT_DIR")
-            || std::env::var_os("GIT_DIR").is_some()
-            || fs::symlink_metadata(checkout.join(".git")).is_ok();
-        return if named { Err(why) } else { Ok(Vec::new()) };
+        let none = out.stderr.starts_with(b"fatal: not a git repository")
+            && fs::symlink_metadata(checkout.join(".git"))
+                .is_err_and(|e| e.kind() == ErrorKind::NotFound);
+        return if none { Ok(Vec::new()) } else { Err(why) };
     }
     let mut dirs = Vec::new();
     for line in out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
@@ -282,19 +326,124 @@ pub fn case_git_dirs(git: &Path, dir: &Path) -> Option<Vec<PathBuf>> {
 /// `GIT_*`, no user or system configuration), with `dir`'s parent as the
 /// ceiling, so git looks at `dir` alone.
 fn case_git(git: &Path, dir: &Path) -> Command {
+    let mut git = plain_git(git, dir);
+    git.env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir));
+    git
+}
+
+/// A home directory that cannot exist, since `/dev/null` is no directory.
+const NO_HOME: &str = "/dev/null/home";
+
+/// git at `dir` in a plain environment: no inherited `GIT_*`, no user or
+/// system configuration, messages in English. The home is one that cannot
+/// exist: without any, git dies on a `~/` path in the repository's own
+/// configuration, and with the user's it would read what such a path
+/// names.
+fn plain_git(git: &Path, dir: &Path) -> Command {
     let mut git = Command::new(git);
     git.arg("-C")
         .arg(dir)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", NO_HOME)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir))
         .env("LC_ALL", "C")
         // Inherited, not `/dev/null`, which a root of its own may lack;
         // the commands run here read no input.
-        .stdin(std::process::Stdio::inherit());
+        .stdin(Stdio::inherit());
     git
+}
+
+/// Why a repository cannot be asked which commits it holds
+/// ([`holds_one_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoAnswer {
+    /// It is shallow: its history was cut, so an object it lacks may lie
+    /// behind the cut.
+    Shallow,
+    /// It is a partial clone (a remote that promises objects): an object
+    /// it lacks may have been left out, a commit among them
+    /// (`--filter=object:type=tree`).
+    Partial,
+    /// git failed, warned beside its answer or gave another one.
+    Unreadable,
+}
+
+/// Whether the repository at `dir` has the object of one of `commits`,
+/// reachable from a ref or not: a fetch that made no ref, a history cut by
+/// a replace ref and an alternate object store count. Asked of `dir` alone
+/// in the plain environment of [`case_git_dirs`]. A shallow repository and
+/// a partial clone are [`NoAnswer`] whatever they hold, and are told before
+/// the objects are looked up, so the lookup never asks a remote for them.
+/// "None there" is one answer only, `<commit> missing` for each of them
+/// from `cat-file --batch-check` with no word on standard error. No
+/// commits to ask for is no answer.
+pub fn holds_one_of(git: &Path, dir: &Path, commits: &[CommitSha]) -> Result<bool, NoAnswer> {
+    let shallow = case_git(git, dir)
+        .args(["rev-parse", "--is-shallow-repository"])
+        .output()
+        .map_err(|_| NoAnswer::Unreadable)?;
+    match (shallow.status.success(), shallow.stdout.as_slice()) {
+        (true, b"false\n") if shallow.stderr.is_empty() => {}
+        (true, b"true\n") => return Err(NoAnswer::Shallow),
+        _ => return Err(NoAnswer::Unreadable),
+    }
+    // git prints a key in lower case but for a remote's name.
+    let promised = case_git(git, dir)
+        .args([
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$",
+        ])
+        .output()
+        .map_err(|_| NoAnswer::Unreadable)?;
+    match promised.status.code() {
+        Some(0) => return Err(NoAnswer::Partial),
+        Some(1) if promised.stdout.is_empty() && promised.stderr.is_empty() => {}
+        _ => return Err(NoAnswer::Unreadable),
+    }
+    let mut lookup = case_git(git, dir)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args(["cat-file", "--batch-check"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| NoAnswer::Unreadable)?;
+    // A line per commit, which fit the pipe; closed when this statement
+    // ends.
+    let lines: String = commits
+        .iter()
+        .map(|c| format!("{}\n", c.as_str()))
+        .collect();
+    let asked = lookup
+        .stdin
+        .take()
+        .is_some_and(|mut input| input.write_all(lines.as_bytes()).is_ok());
+    let out = lookup
+        .wait_with_output()
+        .map_err(|_| NoAnswer::Unreadable)?;
+    let mut answers = out.stdout.split_inclusive(|b| *b == b'\n');
+    let mut missing = 0;
+    for commit in commits {
+        let answer = answers
+            .next()
+            .and_then(|line| line.strip_prefix(commit.as_str().as_bytes()))
+            .unwrap_or_default();
+        if answer.starts_with(b" commit ") {
+            return Ok(true);
+        }
+        missing += usize::from(answer == b" missing\n");
+    }
+    let none = missing == commits.len() && missing > 0 && answers.next().is_none();
+    if none && asked && out.status.success() && out.stderr.is_empty() {
+        Ok(false)
+    } else {
+        Err(NoAnswer::Unreadable)
+    }
 }
 
 /// Whether the case's configuration names where git keeps its refs:

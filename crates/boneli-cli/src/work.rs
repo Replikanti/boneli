@@ -189,6 +189,18 @@ impl WorkDir {
     pub fn sandbox_root(&self) -> PathBuf {
         self.dir.join("sandbox")
     }
+
+    /// Removes the directory as dropping it does, once every adapter that
+    /// writes below it has ended, and says why it stays when it does. For a
+    /// command whose exit code says whether something was left.
+    pub fn close(self) -> Result<(), String> {
+        match fs::symlink_metadata(self.sandbox_root()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(String::from("the sandbox adapter left its own directory")),
+            Err(e) => return Err(format!("the sandbox adapter's directory: {e}")),
+        }
+        remove_shared(&self.dir).map_err(|e| format!("remove it: {e}"))
+    }
 }
 
 impl Drop for WorkDir {

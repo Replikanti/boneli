@@ -26,7 +26,7 @@ boneli-domain.workspace = true
 boneli-app.workspace = true
 # The git adapter that fetches the private test repository and pushes the
 # fix branch with the App's token (ADR-014, D1 and D3), and its case
-# repository rule for the by-hand case build (ADR-113).
+# repository rule on bind mounts (ADR-113).
 boneli-git-cli.workspace = true
 # The adapter under test (ADR-014).
 boneli-forge-github.workspace = true
@@ -77,13 +77,9 @@ boneli-workspace.workspace = true
 # crates, no new external edge.
 boneli-toml.workspace = true
 boneli-private-dir.workspace = true
-# The benchmark cases end to end (#16 part 6, ADR-100 D10 and D11): the
-# case set adapter on disk, which the by-hand build reads and writes the
-# build records into, and the in-memory agent and forge a case rig hands
-# `BuildCase` and `RunBench` (a control's answers or a scripted agent, no
-# model). Adapters, no new external edge.
+# The benchmark's case set adapter on disk, on mounts of a namespace of
+# its own (#16 part 6, ADR-100 D5). An adapter, no new external edge.
 boneli-cases-toml.workspace = true
-boneli-memory.workspace = true
 
 # The pod test is `boneli_acceptance_sandbox` so that the host-setup
 # AppArmor glob (CLAUDE.md) can name its binary without matching every

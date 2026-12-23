@@ -15,9 +15,6 @@
 //!   block and its record go to `BONELI_BENCH_OUT`.
 //! - `bench::aggregate` (`#[ignore]`, no host): the public aggregate of
 //!   the records under the list.
-//! - `bench::build_cases` (`#[ignore]`, no model): the by-hand build of an
-//!   operator's case set (#16 part 6, ADR-100 D11); its rules' tests are
-//!   `cases`, which run in every `cargo test`.
 //!
 //! The run file and the list are the operator's private inputs; no
 //! repository of a drawn row is named in this repository. The harness
@@ -25,7 +22,6 @@
 //! row (`agent::env_builder::bench_row_scripted`); the rules it holds run
 //! in every `cargo test` (`edge`).
 
-mod cases;
 mod edge;
 mod screen;
 mod screen_edge;
@@ -182,36 +178,6 @@ pub fn settle(
         print,
         failure,
     })
-}
-
-/// The by-hand build (ADR-100, D11): every case of `BONELI_BENCH_CASES`,
-/// or the one `BONELI_BENCH_CASE` names, in ascending id order. It prints
-/// one line per case and step and the counts, no id, path, commit or
-/// text; the private report in the work directory maps each case's
-/// number to its id. `docs/cases.md`, "Building a case set by hand".
-#[test]
-#[ignore = "private inputs: builds the operator's case set; host: user namespaces, cgroup v2 delegation; needs BONELI_BENCH_CASES, BONELI_BENCH_WORK, BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
-fn build_cases() {
-    let (checkout, target) = crate::support::bench::inputs::checkout_and_target();
-    let get = |name: &str| std::env::var_os(name);
-    let summary = crate::support::case::build_cases_with(&get, &checkout, &target);
-    let not_done = summary.cases.iter().filter(|c| !c.end.done()).count();
-    assert_eq!(
-        summary.left,
-        Default::default(),
-        "the run left pods, layers, git roots or egress proxies"
-    );
-    assert!(
-        !summary.run_dir.exists(),
-        "the run directory is still there"
-    );
-    assert_eq!(
-        not_done,
-        0,
-        "{not_done} of {} cases ended other than built or already built; the private report \
-         says why",
-        summary.cases.len()
-    );
 }
 
 /// The variable that names the screen's private directory (ADR-078 D10).

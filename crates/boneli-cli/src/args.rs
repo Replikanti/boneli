@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use boneli_app::RepoUrl;
-use boneli_domain::{CommitSha, RunId};
+use boneli_domain::{CaseId, CommitSha, RunId};
 use boneli_git_cli::Transports;
 use boneli_replica_toml::{Repository, RepositoryProblem};
 
@@ -29,6 +29,8 @@ usage: boneli check --config <file>
                     --base <sha> [--previous <run>] [--dry-run]
        boneli onboard --config <file> --repository <url> --commit <sha>
                       [--replica <file>]
+       boneli case build --config <file> --cases <dir> --out <dir>
+                         [--case <id>]
        boneli trust refresh --config <file> [--root sigstore|github]
        boneli --help
 
@@ -48,6 +50,10 @@ commands:
                   commit: the environment agent proposes it (or --replica
                   gives it), the builder checks it in real pods, and a
                   record of the build goes to the run store
+  case build      build every benchmark case of --cases, or the one --case
+                  names, on real pods: two new branches per case in its own
+                  local repository and a build record beside it; no model
+                  and no forge is reached
   trust refresh   refresh trusted_root.json of every configured TUF root
                   through TUF, sigstore first, or of the one --root names;
                   a root that fails does not stop the other
@@ -64,6 +70,10 @@ options:
                     request or the questions stay in memory
   --repository <url> onboard only: the repository, https:// only
   --commit <sha>    onboard only: the commit, 40 hex digits
+  --cases <dir>     case build only: the case set, absolute, mode 0700
+  --out <dir>       case build only: where the private report goes, absolute,
+                    mode 0700, never in a clone of this project
+  --case <id>       case build only: build this one case
   --root <name>     trust refresh only: sigstore or github
   --help            this text
 
@@ -71,7 +81,7 @@ exit codes:
   0   done (debug: delivered, or triage asked questions)
   1   a check, a run or an onboarding did not hold (a root that did not
       refresh, a debug run that ended in any other way, a build that did
-      not end ready)
+      not end ready, a case that was not built)
   2   the command line, the configuration or the host was refused
 
 The log goes to standard error, one JSON object per line.
@@ -124,6 +134,17 @@ pub enum Invocation {
         /// agent's build.
         replica: Option<PathBuf>,
     },
+    /// `case build`: build a set of benchmark cases (ADR-119).
+    CaseBuild {
+        /// `--config`.
+        config: PathBuf,
+        /// `--cases`.
+        cases: PathBuf,
+        /// `--out`.
+        out: PathBuf,
+        /// `--case`; `None` means every case of the set.
+        case: Option<CaseId>,
+    },
     /// `trust refresh`: refresh the configured TUF roots (ADR-095).
     TrustRefresh {
         /// `--config`.
@@ -150,16 +171,17 @@ fn refused(message: impl Into<String>) -> UsageError {
 }
 
 /// The commands, as the words that name them.
-const COMMANDS: [&[&[u8]]; 5] = [
+const COMMANDS: [&[&[u8]]; 6] = [
     &[b"check"],
     &[b"run"],
     &[b"debug"],
     &[b"onboard"],
+    &[b"case", b"build"],
     &[b"trust", b"refresh"],
 ];
 
 /// The flags that take a value.
-const FLAGS: [&str; 8] = [
+const FLAGS: [&str; 11] = [
     "--config",
     "--replica",
     "--ticket",
@@ -168,6 +190,9 @@ const FLAGS: [&str; 8] = [
     "--previous",
     "--repository",
     "--commit",
+    "--cases",
+    "--out",
+    "--case",
 ];
 
 /// The one switch: a flag that takes no value.
@@ -178,7 +203,7 @@ const DRY_RUN: &str = "--dry-run";
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, UsageError> {
     let mut args = args.into_iter().enumerate();
     let mut words: Vec<&[u8]> = Vec::new();
-    let mut values: [Option<OsString>; 8] = Default::default();
+    let mut values: [Option<OsString>; 11] = Default::default();
     let mut dry_run = false;
     while let Some((at, arg)) = args.next() {
         match arg.as_bytes() {
@@ -248,6 +273,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
         previous,
         repository,
         commit,
+        cases,
+        out,
+        case,
     ] = values;
     let path = |value: Option<OsString>, name: &str| {
         value
@@ -284,6 +312,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             .and_then(|()| foreign(commit.is_some(), "--commit", "onboard"))
             .map_err(|e| refused(format!("{e}, not to {command}")))
     };
+    let case_flags = |command: &str| {
+        foreign(cases.is_some(), "--cases", "case build")
+            .and_then(|()| foreign(out.is_some(), "--out", "case build"))
+            .and_then(|()| foreign(case.is_some(), "--case", "case build"))
+            .map_err(|e| refused(format!("{e}, not to {command}")))
+    };
     match words[..] {
         [] => Err(refused("no command is given (--help lists them)")),
         [b"check"] => {
@@ -291,6 +325,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             run_flags("check")?;
             debug_flags("check")?;
             onboard_flags("check")?;
+            case_flags("check")?;
             Ok(Invocation::Check {
                 config: path(config, "--config")?,
             })
@@ -299,6 +334,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             foreign(root.is_some(), "--root", "trust refresh")?;
             debug_flags("run")?;
             onboard_flags("run")?;
+            case_flags("run")?;
             Ok(Invocation::Run {
                 config: path(config, "--config")?,
                 replica: path(replica.clone(), "--replica")?,
@@ -308,6 +344,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
         [b"debug"] => {
             foreign(root.is_some(), "--root", "trust refresh")?;
             onboard_flags("debug")?;
+            case_flags("debug")?;
             let config = path(config, "--config")?;
             let replica = path(replica.clone(), "--replica")?;
             let ticket = path(ticket.clone(), "--ticket")?;
@@ -336,6 +373,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
         [b"onboard"] => {
             foreign(root.is_some(), "--root", "trust refresh")?;
             debug_flags("onboard")?;
+            case_flags("onboard")?;
             foreign(ticket.is_some(), "--ticket", "run and debug")
                 .map_err(|e| refused(format!("{e}, not to onboard")))?;
             let repo = text(repository.as_ref(), "--repository")?;
@@ -356,6 +394,32 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
                 replica: replica.clone().map(PathBuf::from),
             })
         }
+        [b"case"] => Err(refused("case needs its command, build (--help lists it)")),
+        [b"case", _] => {
+            foreign(root.is_some(), "--root", "trust refresh")?;
+            run_flags("case build")?;
+            debug_flags("case build")?;
+            onboard_flags("case build")?;
+            let id = match case.as_ref() {
+                None => None,
+                Some(id) => Some(
+                    id.to_str()
+                        .and_then(|id| CaseId::parse(id).ok())
+                        .ok_or_else(|| {
+                            refused(
+                                "--case must be a case id: 1 to 64 bytes of a-z, 0-9 and -, \
+                                 a letter or digit at either end",
+                            )
+                        })?,
+                ),
+            };
+            Ok(Invocation::CaseBuild {
+                config: path(config, "--config")?,
+                cases: path(cases.clone(), "--cases")?,
+                out: path(out.clone(), "--out")?,
+                case: id,
+            })
+        }
         [b"trust"] => Err(refused(
             "trust needs its command, refresh (--help lists it)",
         )),
@@ -363,6 +427,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             run_flags("trust refresh")?;
             debug_flags("trust refresh")?;
             onboard_flags("trust refresh")?;
+            case_flags("trust refresh")?;
             let root = match root.as_ref().map(|r| r.as_bytes()) {
                 None => None,
                 Some(name) => Some(
@@ -504,6 +569,138 @@ mod tests {
         ] {
             let why = why(args);
             assert!(why.starts_with(want), "{args:?}: {why}");
+        }
+    }
+
+    /// `case build` takes its three directories and files and one case; an
+    /// error names the flag, never what it was given.
+    #[test]
+    fn case_build_takes_its_flags() {
+        let want = |case: Option<&str>| Invocation::CaseBuild {
+            config: PathBuf::from("/c"),
+            cases: PathBuf::from("/s"),
+            out: PathBuf::from("/o"),
+            case: case.map(|id| CaseId::parse(id).expect("an id")),
+        };
+        let all = [
+            "case", "build", "--config", "/c", "--cases", "/s", "--out", "/o",
+        ];
+        assert_eq!(parse_text(&all), Ok(want(None)));
+        let with = |more: &[&'static str]| -> Vec<&'static str> {
+            all.iter().chain(more).copied().collect()
+        };
+        assert_eq!(
+            parse_text(&with(&["--case", "case-0001"])),
+            Ok(want(Some("case-0001")))
+        );
+        assert_eq!(
+            parse_text(&[
+                "--out", "/o", "case", "--cases", "/s", "build", "--config", "/c",
+            ]),
+            Ok(want(None))
+        );
+        // Taken as they are: no form is expanded or judged here.
+        let odd = [
+            "case", "build", "--config", "c", "--cases", "~/s", "--out", "",
+        ];
+        assert_eq!(
+            parse_text(&odd),
+            Ok(Invocation::CaseBuild {
+                config: PathBuf::from("c"),
+                cases: PathBuf::from("~/s"),
+                out: PathBuf::from(""),
+                case: None,
+            })
+        );
+        let long = "a".repeat(65);
+        for id in [
+            "", "Case-1", "-a", "a-", "hunter 2", "a/b", "case-1\n", &long,
+        ] {
+            let why = why(&[
+                "case", "build", "--config", "/c", "--cases", "/s", "--out", "/o", "--case", id,
+            ]);
+            assert!(why.starts_with("--case must be a case id"), "{id:?}: {why}");
+            assert!(!why.contains("hunter"), "{why}");
+        }
+        for (args, want) in [
+            (&["case"][..], "case needs its command, build"),
+            (&["build"], "argument 1 is no command"),
+            (&["case", "refresh"], "argument 2 is no command"),
+            (&["trust", "build"], "argument 2 is no command"),
+            (&["case", "build", "build"], "argument 3 is no command"),
+            (&["case", "build"], "--config is missing"),
+            (
+                &["case", "build", "--config", "/c", "--out", "/o"],
+                "--cases is missing",
+            ),
+            (
+                &["case", "build", "--config", "/c", "--cases", "/s"],
+                "--out is missing",
+            ),
+            (&["case", "build", "--out"], "--out needs a value"),
+            (
+                &["case", "build", "--cases=/s"],
+                "--cases is given with '='",
+            ),
+        ] {
+            let why = why(args);
+            assert!(why.starts_with(want), "{args:?}: {why}");
+        }
+        for (more, want) in [
+            (&["--out", "/p"][..], "--out is given twice"),
+            (&["--cases", "/s"], "--cases is given twice"),
+            (&["--root", "github"], "--root belongs to trust refresh"),
+            (
+                &["--replica", "/r"],
+                "--replica belongs to run, debug and onboard, not to case build",
+            ),
+            (
+                &["--base", "0"],
+                "--base belongs to debug, not to case build",
+            ),
+            (
+                &["--commit", "0"],
+                "--commit belongs to onboard, not to case build",
+            ),
+        ] {
+            let why = why(&with(more));
+            assert!(why.starts_with(want), "{more:?}: {why}");
+        }
+        // Its flags belong to no other command.
+        for command in [
+            &["check"][..],
+            &["run"],
+            &["debug"],
+            &["onboard"],
+            &["trust", "refresh"],
+        ] {
+            for flag in ["--cases", "--out", "--case"] {
+                let mut args = command.to_vec();
+                args.extend(["--config", "/c", flag, "/x"]);
+                let why = why(&args);
+                let want = format!("{flag} belongs to case build, not to {}", command.join(" "));
+                assert_eq!(why, want);
+            }
+        }
+    }
+
+    /// The switch of `debug` is none of `case build`, in any form.
+    #[test]
+    fn switch_forms_of_case_build() {
+        let all = [
+            "case", "build", "--config", "/c", "--cases", "/s", "--out", "/o",
+        ];
+        for (more, want) in [
+            (
+                &["--dry-run"][..],
+                "--dry-run belongs to debug, not to case build",
+            ),
+            (&["--dry-run", "--dry-run"], "--dry-run is given twice"),
+            (&["--dry-run=1"], "--dry-run is given with '='"),
+        ] {
+            let args: Vec<&str> = all.iter().chain(more).copied().collect();
+            let why = why(&args);
+            assert!(why.starts_with(want), "{more:?}: {why}");
         }
     }
 
