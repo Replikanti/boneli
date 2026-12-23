@@ -3700,6 +3700,41 @@ mod tests {
         );
     }
 
+    /// The policy takes the refusing bound of the readings on each side:
+    /// for markers the lower one of the base and the upper one after, for
+    /// declarations the other way round (ADR-124, D1 and D4; QA of #451).
+    #[test]
+    fn python_bounds_are_the_refusing_ones() {
+        let path = "test_a.py";
+        // Code from 3.12 on, part of a string before.
+        let marker = "x = f\"{m.skip}\"\n";
+        // A string in a field from 3.12 on; before, a string ends at each
+        // `\"\"\"` and the lines between are code.
+        let test = "x = f\"\"\"{\"\"\"\ndef test_a(): 0\n\"\"\"}\"\"\"\n";
+        assert!(passes(&py_edit(path, "x = 1\n", "x = 2\n")));
+        assert_eq!(
+            py_edit(path, marker, "@m.skip\n"),
+            py(PyMarker::Skip),
+            "a marker of one reading does not pay for a real one"
+        );
+        assert_eq!(
+            py_edit(path, "x = 1\n", marker),
+            py(PyMarker::Skip),
+            "a marker of one reading counts after the fix"
+        );
+        let removed = one(disables(0, TestDisabling::TestsRemoved));
+        assert_eq!(
+            py_edit(path, test, "x = 1\n"),
+            removed,
+            "a test of one reading counts in the base"
+        );
+        assert_eq!(
+            py_edit(path, "def test_a(): 0\n", test),
+            removed,
+            "a test of one reading does not stand in for a real one"
+        );
+    }
+
     #[test]
     fn python_markers_are_counted_per_name() {
         let with = |line: &str| format!("{PY_SUITE}{line}\n");
@@ -3972,6 +4007,56 @@ mod tests {
                 );
                 assert_eq!(py_edit(path, "[a]\n", &hidden), changed, "{path} {end:?}");
             }
+        }
+        // A byte order mark at the start is no part of the first line, and
+        // the forms QA ran pytest with (#451).
+        for (path, before, after) in [
+            (
+                "tox.ini",
+                None,
+                "\u{FEFF}[pytest]\naddopts = --collect-only\n",
+            ),
+            (
+                "tox.ini",
+                None,
+                "\u{FEFF}# note\u{2028}[pytest]\u{2028}addopts = --collect-only\n",
+            ),
+            (
+                "tox.ini",
+                None,
+                "# note\x0C[pytest]\x0Caddopts = --collect-only\n",
+            ),
+            (
+                "tox.ini",
+                None,
+                "# note\u{2028}[pytest]\u{2028}addopts = --collect-only\n",
+            ),
+            (
+                "tox.ini",
+                Some("[tox]\n"),
+                "[tox]\n# note\x0C[pytest]\x0Caddopts = --collect-only\n",
+            ),
+            (
+                "setup.cfg",
+                None,
+                "\u{FEFF}[tool:pytest]\naddopts = --collect-only\n",
+            ),
+            (
+                "setup.cfg",
+                Some("[metadata]\n"),
+                "[metadata]\n# note\x0C[tool:pytest]\x0Caddopts = --collect-only\n",
+            ),
+            (
+                "pyproject.toml",
+                None,
+                "\u{FEFF}tool.pytest.ini_options = {}\n",
+            ),
+        ] {
+            assert_eq!(
+                judge(vec![change(path, before.and_then(file), file(after))]),
+                changed,
+                "{path}: {after:?}"
+            );
         }
         // A side that is not text may hold the section.
         assert_eq!(

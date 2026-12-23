@@ -1028,12 +1028,14 @@ fn is_utf8_name(name: &str) -> bool {
 /// a `\u`, `\U` or `\x` escape is taken for that name. A line ends where
 /// `str.splitlines()` ends one, as iniconfig reads `tox.ini` and
 /// `setup.cfg` for pytest; TOML has fewer line ends, and more of them only
-/// find more sections.
+/// find more sections. A byte order mark at the start is skipped, as
+/// iniconfig does.
 pub fn has_pytest_section(text: &str) -> bool {
     const LINE_ENDS: [char; 10] = [
         '\n', '\r', '\u{B}', '\u{C}', '\u{1C}', '\u{1D}', '\u{1E}', '\u{85}', '\u{2028}',
         '\u{2029}',
     ];
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     text.split(LINE_ENDS).any(|line| {
         let line = line.trim_start();
         if line.starts_with('[') && (line.contains("pytest") || line.contains('\\')) {

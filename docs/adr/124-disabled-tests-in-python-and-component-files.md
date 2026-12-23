@@ -40,7 +40,8 @@ source named:
   `in_format_spec`).
 - pytest reads `tox.ini`, `setup.cfg` and `pytest.ini` with iniconfig,
   which splits lines with `str.splitlines()`: also at VT, FF, U+001C to
-  U+001E, U+0085, U+2028 and U+2029.
+  U+001E, U+0085, U+2028 and U+2029. A byte order mark at the start does
+  not hide the first section (tried with pytest 9.2.0, iniconfig 2.3.1).
 - Under `# coding: utf-7`, `unicode_escape` or `raw_unicode_escape` a
   comment can hold a line end the policy cannot see, and the code after it
   runs.
@@ -160,7 +161,8 @@ A side configures pytest when a line starts with `[` and holds `pytest` or
 a `\` (a TOML escape may spell the name), or when a key named `pytest` is
 part of a dotted key or has a value that starts with `{`. Lines end where
 `str.splitlines()` ends them, or a `[pytest]` between two U+2028 in a
-comment of `tox.ini` would pass (review of #451). TOML ends lines at LF
+comment of `tox.ini` would pass (review of #451), and a byte order mark at
+the start is skipped, or it would hide a section on line 1 (QA of #451). TOML ends lines at LF
 and CR LF only; splitting it further finds more sections and never fewer. A key in double
 quotes with a `\u`, `\U` or `\x` escape is taken for that name, and a side
 that is not text for a side with a section; both refuse more than the plan
