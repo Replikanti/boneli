@@ -1,5 +1,5 @@
-- The contamination probe, part 2 (#360, ADR-115 D6, still proposed
-  until the live probe runs): `ClaudeCodeGuesser`, the
+- The contamination probe, part 2 (#360, ADR-115 D6, accepted with the
+  live probe's numbers): `ClaudeCodeGuesser`, the
   `ContaminationAgent` port on Claude Code, a `guess_paths` job in its
   own pod with an empty workspace (`Start::Empty`, no `Git` call), the
   `Read` tool alone, the request `boneli-guess-request 1` (the ticket

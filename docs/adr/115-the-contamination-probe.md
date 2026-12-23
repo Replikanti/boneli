@@ -1,16 +1,16 @@
 # ADR-115: The contamination probe
 
-- Status: proposed
-- Date: 2026-12-22
+- Status: accepted
+- Date: 2026-12-22, accepted 2026-12-23 with part 2
 
 #360. A model that saw a case's fix before its cutoff can score on the
 case by memory. ADR-100 D8 excludes such a case from a measured round
 when a probe record of the round's model has `hit` true, and left the
 job that writes those records to a follow-up. This is that follow-up.
-It lands in two parts. Part 1 (this ADR, proposed) adds the rule, the
-port, the records the program writes and the use case, with no model.
-Part 2 (D6) adds the Claude Code job behind the port and the by-hand and
-live probes; this ADR is accepted with the live probe's numbers.
+It lands in two parts. Part 1 adds the rule, the port, the records the
+program writes and the use case, with no model. Part 2 (D6) adds the
+Claude Code job behind the port and the by-hand and live probes; this
+ADR was accepted with the live probe's numbers (D6).
 
 ## Context
 
@@ -522,8 +522,21 @@ failed probe. **100,000 µUSD**, the live probe's job and set cap: two
 orders of magnitude over ADR-053's measured three-turn haiku triage
 (670 to 1,149 µUSD), a job of about the probe's turns, so the cap stops
 a runaway job and never an ordinary one; the live probe has one case,
-so its set cap is its job cap. The live probe's own numbers come when
-the main session runs it.
+so its set cap is its job cap.
+
+The live probe (`bench::probe_live`, 2026-12-23, on the real API with
+the pinned claude 2.1.332 under `--model claude-haiku-5-5`, the id
+claude resolves `haiku` to). One case, a miss, as it should be for a
+synthetic case written at run time that no model can have seen; its
+record (model `claude-haiku-5-5`, probed on 2026-12-23, 3 paths, `hit`
+false) read back in `Case::probes` with the stamp unchanged. The job
+exited 0 with its cost known: **3 turns** of the 4 that `--max-turns`
+allows, and **993 µUSD**, inside ADR-053's 670 to 1,149 and about a
+hundredth of the 100,000 cap. Its `modelUsage` held the configured id
+alone (an id with no date), so on the real API too an exact id passes
+the exact-id check. Egress: `api.anthropic.com:443` allowed 3 times,
+none refused. The job took 3.8 s, the test 113 s, of which 100.4 s
+were the cold pull of `node:22`.
 
 ## Consequences
 

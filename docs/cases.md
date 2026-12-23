@@ -727,8 +727,8 @@ lines: the case line, the counts, the record's model, date, path count
 and hit, each job's status, turns, charge and `modelUsage` keys, and the
 egress records. It fails unless the record reads back in `Case::probes`
 with the stamp unchanged, the job's cost is known, and every egress
-record is the API host, allowed, with none refused. ADR-115 is accepted
-on its numbers.
+record is the API host, allowed, with none refused. ADR-115 was accepted
+on its numbers (ADR-115, D6).
 
 ```sh
 systemd-run --user --scope -q -p Delegate=yes \
