@@ -3395,7 +3395,7 @@
    "title": "Gates: a base link leading to a folder that holds a protected link is not protected itself",
    "epic": null,
    "order": 133,
-   "state": "ready",
+   "state": "blocked",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3404,10 +3404,12 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-16T18:06:47+00:00",
+   "updated_at": "2026-12-23T00:00:13+00:00",
    "priority": "P3",
    "size": "?",
-   "deps": [],
+   "deps": [
+    321
+   ],
    "xdeps": [],
    "areas": [
     "debugger"
@@ -4320,7 +4322,7 @@
    "note": "review run 1 of 3: 3 findings, fix round running; mutants, probe, cost table, QA wait for #15's 'bench done'",
    "updated_at": "2026-12-22T23:46:11+00:00",
    "priority": "P3",
-   "size": "small",
+   "size": "medium",
    "deps": [
     407,
     417
@@ -4405,14 +4407,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T11:54:20+00:00",
-   "issue": 359,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-22T12:17:11+00:00",
    "issue": 359,
@@ -4804,6 +4798,14 @@
    "to": "implementing",
    "by": "6a2379c6",
    "note": null
+  },
+  {
+   "at": "2026-12-23T00:00:13+00:00",
+   "issue": 325,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4834,7 +4836,7 @@
   427
  ],
  "xopen": [],
- "updated_at": "2026-12-22T23:59:48+00:00",
+ "updated_at": "2026-12-23T00:00:13+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
