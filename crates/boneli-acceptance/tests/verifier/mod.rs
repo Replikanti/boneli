@@ -146,6 +146,10 @@
 //!     from the base (ADR-084, ADR-091);
 //! 18. every step's wall time is printed (ADR-065, D8; ADR-074, D4;
 //!     ADR-084).
+//!
+//! `links_the_checkout_does_not_hold` (#321, #325) is in [`links`].
+
+mod links;
 
 use std::fs;
 use std::num::NonZeroU32;
@@ -867,6 +871,16 @@ fn repository_and_red(
     scratch: &Scratch,
     red: bool,
 ) -> (GitCli, RepoUrl, CommitSha, Option<CommitSha>) {
+    repository_with(scratch, red, |_| {})
+}
+
+/// [`repository_and_red`], with whatever `more` writes into the working
+/// tree in the base commit too.
+fn repository_with(
+    scratch: &Scratch,
+    red: bool,
+    more: impl FnOnce(&Path),
+) -> (GitCli, RepoUrl, CommitSha, Option<CommitSha>) {
     fn copy(from: &Path, to: &Path) {
         for entry in fs::read_dir(from).expect("read the fixture") {
             let entry = entry.expect("an entry");
@@ -891,6 +905,7 @@ fn repository_and_red(
         fs::write(source.join(OPEN_SCRIPT), OPEN_NOTHING).expect("open.js");
         fs::write(source.join(SEED_SCRIPT), SEED_NOTHING).expect("seed.js");
     }
+    more(&source);
     fixture_git(&source, &["init", "-q", "-b", "main", "."]);
     fixture_git(&source, &["add", "-A"]);
     fixture_git(&source, &["commit", "-q", "--no-verify", "-m", "base"]);
@@ -924,6 +939,20 @@ pub(crate) fn diff_of(
     checkout: &CheckoutId,
     changes: &[(&str, Option<&str>)],
 ) -> Vec<u8> {
+    let changes: Vec<(&str, Option<(Kind, &str)>)> = changes
+        .iter()
+        .map(|(path, content)| (*path, content.map(|c| (Kind::File, c))))
+        .collect();
+    diff_of_entries(git, checkout, &changes)
+}
+
+/// [`diff_of`], with the kind of every new entry: a symlink's content is
+/// its target.
+fn diff_of_entries(
+    git: &GitCli,
+    checkout: &CheckoutId,
+    changes: &[(&str, Option<(Kind, &str)>)],
+) -> Vec<u8> {
     let snapshot = git.snapshot(checkout).expect("snapshot");
     let workspace = Workspace::<TreeRule>::decode(&snapshot, DEFAULT_MAX_NODES).expect("decode");
     let mut entries: Vec<(TreePath, Kind, Vec<u8>)> = workspace
@@ -932,10 +961,10 @@ pub(crate) fn diff_of(
         .filter(|(p, _, _)| !changes.iter().any(|(c, _)| p.as_bytes() == c.as_bytes()))
         .collect();
     for (path, content) in changes {
-        if let Some(content) = content {
+        if let Some((kind, content)) = content {
             entries.push((
                 TreePath::parse(path.as_bytes()).expect("a path"),
-                Kind::File,
+                *kind,
                 content.as_bytes().to_vec(),
             ));
         }
@@ -1578,6 +1607,12 @@ impl Gates<'_> {
         self.fix_trees(diff, test, later);
         checks
     }
+}
+
+#[test]
+#[ignore = "network: pulls node:22 and postgres:17 from Docker Hub and one npm package through boneli-egress; host: user namespaces, cgroup v2 delegation, host git; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn links_the_checkout_does_not_hold() {
+    links::run();
 }
 
 #[test]
