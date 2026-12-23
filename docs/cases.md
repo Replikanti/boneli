@@ -491,9 +491,9 @@ mount of this repository's (`git pack-refs`, which `gc` runs, writes
 through it). Nor may a single file in them be a file of this repository's git
 directories by device and inode, through a hard link or a bind mount
 (ADR-120): a push appends to a hard-linked reflog. Every file counts but those beneath the
-case's own `objects/`, which a local `git clone` hard-links, so clones of
-this repository pass, default, `--bare`, `--shared` and `--reference`
-alike. Such a case is refused with "a file in its git directories is also
+case's own `objects/`, which a local `git clone` hard-links; a clone of
+this repository is refused for its root commit (above), not for those. A
+case that shares a file is refused with "a file in its git directories is also
 this repository's". A case repository that `hardlink -c` or `hardlink -t`
 deduplicated against this checkout is refused this way too, although a
 push writes none of the files they share; a copy made with `cp -a` has
@@ -501,10 +501,11 @@ files of its own and passes. Refused too is a case that links to the same
 file outside both repositories as this repository does, which a git template
 with a linked hook gives every repository made with it. `cp -a` keeps
 links, so there replace the link in the case by a copy of its target:
-`cp --remove-destination "$(readlink -f <link>)" <link>`. Files of this
-repository's working trees are not compared: never link or mount one into
-a case's git directories, since a push would append to it if it stands
-for a reflog. A case whose configuration names where git keeps its refs
+`cp --remove-destination "$(readlink -f <link>)" <link>`. This
+repository's working trees are not compared: never link or mount a file
+or a folder of one into a case's git directories, since a push appends to
+a file that stands for a reflog and creates files in a folder that stands
+for `logs/refs/heads`. A case whose configuration names where git keeps its refs
 (`extensions.refStorage` with a path, read by git with includes) is
 refused too ("its configuration names where git keeps its refs"),
 whatever the path. A case repository whose store is a link of its own

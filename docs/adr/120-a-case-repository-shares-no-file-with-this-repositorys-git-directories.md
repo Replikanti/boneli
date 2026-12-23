@@ -16,8 +16,10 @@ and judges where links lead. A plain file it does not look at. So a file
 of the case's git directories that *is* a file of this repository's git
 directories, by a hard link or a bind mount of that one file, passes;
 ADR-113 names this a known limit, and #418 closes it. "A file of this
-repository" below means a file in its git directories. The files of its
-working trees are not compared; the known limits say what that leaves.
+repository" below means a file in its git directories. Its working trees
+are not compared; the known limits say what that leaves. Which checkout is
+"this repository" for the installed program is ADR-119 D3's: the one the
+program was built from.
 
 Measured during planning with git 2.56.1, on a repository with loose and
 packed refs, reflogs, a commit-graph, a multi-pack-index and server info,
@@ -69,6 +71,11 @@ what the rule does with it.
 48 local clones on the dev host had no hard-linked file outside
 `objects/`.
 
+"Passes" is the answer of `repository_rule`. `boneli case build` asks a
+second question after it, whether the repository has one of this project's
+root commits, and refuses every clone of this project by that (ADR-119
+D3, merged while this change was in review).
+
 ## Decision
 
 ### D1. Files are compared by identity too
@@ -115,7 +122,10 @@ writes in place is the shape ADR-113 had to extend three times (`logs`,
   directory.** A default local `git clone` hard-links them, `objects/`'s
   own metadata among them, and in the table above no push and no
   maintenance command wrote one of them in place. Compared, every plain
-  local clone of this repository would be refused.
+  local clone of this repository would be refused as `SharesFile`.
+  `boneli case build` refuses such a clone anyway, for its root commit
+  (ADR-119 D3), but that is a question of its own, and the rule does not
+  rely on it.
 - **Only the common directory's.** That folder is git's object store. A
   folder named `objects` in a linked worktree's own git directory is not,
   and holds whatever its maker put there (M4).
@@ -219,9 +229,10 @@ files (derived), plus the pauses; ADR-117 D3 accepts minutes there.
   case. That is the known limit of ADR-113, closed for files of the git
   directories, up to the limits below; files of the working trees stay
   open.
-- Clones of this repository pass as before, default (hard-linked)
+- Clones of this repository pass the rule as before, default (hard-linked)
   `objects/` included, unless a template gave both sides a link to the
-  same file.
+  same file. `case build` then refuses them as clones of this project
+  (ADR-119 D3).
 - A case repository deduplicated against this checkout with `hardlink -c`
   or `-t` is refused although nothing would leak; `docs/cases.md` gives
   the remedy.
@@ -235,15 +246,28 @@ files (derived), plus the pauses; ADR-117 D3 accepts minutes there.
 
 Known limits:
 
-- **Files of this repository's working trees are not compared.** A case
+- **This repository's working trees are not compared**, neither files nor
+  folders. A case
   reflog that is a hard link of a file in this checkout passes, and the
   push appends its line to that file (the push measured by review run 1 of
   PR #433, that the rule accepts the case by reading). A bind mount of
   such a file passes in the same way (by reading). So does a symbolic link
   to one, before this change as after it (by reading): a link's target is
   judged by whether it lies in the git directories or is a file of theirs.
-  Each needs a link or mount made by hand, and the line lands in a file of
-  the working tree, where `git status` shows a tracked one as changed.
+  A linked folder has the same gap: with the case's `logs/refs/heads` a
+  link to a folder of this checkout, the push created
+  `boneli/case-c1-base` in that folder (run by review run 2 of PR #433),
+  and the rule accepts the case, before this change as after it (by
+  reading), because the folder is neither one of the git directories'
+  nor beneath one. Each needs a link or mount made by hand. What lands in
+  the checkout is a changed file, which `git status` shows when it is
+  tracked, or a new one, which it shows as untracked unless ignored.
+- **A program whose build checkout is gone compares nothing.** ADR-119 D3
+  gives a released binary no "this repository" to read, so neither this
+  comparison nor ADR-113's has anything to compare with (by reading). A
+  case with a file of another checkout's git directories is not refused
+  for it, also when that checkout is a clone of this project; a case that
+  is itself a clone of this project still is.
 - A template with links refuses every case made with it when this
   repository was made with it too (D1), until the links in the case are
   replaced by copies.

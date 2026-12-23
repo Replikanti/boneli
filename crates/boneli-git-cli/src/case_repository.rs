@@ -858,13 +858,13 @@ const WALK_PAUSE: Duration = Duration::from_millis(100);
 
 /// The rule that refuses a case whose git directories are `case_git`, if
 /// one does, because a push there could write into this repository's
-/// (ADR-113) or a file there is this repository's (ADR-120). Judged by
-/// [`walk_shares`], and judged again from the start, at most
-/// [`WALK_ATTEMPTS`] times, when an entry of the case vanished under the
-/// walk: the case's own gc removes folders after a push (ADR-117). So the
-/// answer always comes from one whole strict walk of the case, compared
-/// with this repository as read just before it; when no walk ended, or
-/// anything else cannot be read, it is [`Unreadable`].
+/// (ADR-113) or a file there is a file of this repository's git
+/// directories (ADR-120). Judged by [`walk_shares`], and judged again from
+/// the start, at most [`WALK_ATTEMPTS`] times, when an entry of the case
+/// vanished under the walk: the case's own gc removes folders after a push
+/// (ADR-117). So the answer always comes from one whole strict walk of the
+/// case, compared with this repository as read just before it; when no
+/// walk ended, or anything else cannot be read, it is [`Unreadable`].
 fn shares_write_path(
     case_git: &[PathBuf],
     outside: &Outside,
@@ -892,7 +892,8 @@ fn shares_write_path(
 /// beneath one of them, or is this repository's `packed-refs` by device
 /// and inode (a bind mount of the file). Else [`RepoRule::SharesFile`]
 /// when a file of the case's, those beneath its object store left out, is
-/// one of this repository's by device and inode (ADR-120).
+/// a file of this repository's git directories by device and inode
+/// (ADR-120); its working trees are not compared.
 ///
 /// Paths are judged by their ancestors, so what was made here after this
 /// repository was read counts too, also in a store outside its git
@@ -955,8 +956,9 @@ fn walk_shares(
 /// of the case's git directories is one of this repository's git
 /// directories' or resolves beneath one, no file linked in them or as
 /// `packed-refs` lies in one, and no file of them outside the case's
-/// object store is a file of this repository's by device and inode
-/// ([`shares_write_path`], ADR-113, ADR-120); and its configuration names
+/// object store is a file of this repository's git directories by device
+/// and inode ([`shares_write_path`], ADR-113, ADR-120; files and folders
+/// of its working trees are not compared); and its configuration names
 /// no ref store elsewhere ([`ref_storage_moved`], ADR-113 D6); what cannot
 /// be read there is refused. When an entry vanished under the walk, as one
 /// does while the case's own gc runs, it is refused only after
