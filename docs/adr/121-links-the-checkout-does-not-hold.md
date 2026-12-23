@@ -122,8 +122,20 @@ D4 and ADR-065 D5 refuse any change at, above or beneath a runner path, so
 a runner path is never a `t` the fix changed. For any other file at the end
 of such a link the gate does what it does for a link it can see: a fix may
 edit the file, and it may turn it into a symlink. What the runner loads
-through an unseen link must therefore be listed by its real path, and D4's
-step fails when a base link shows one that is not.
+through an unseen link must therefore be listed by its real path. D4's
+step fails when a base link that passes a sealed folder or a link the open
+made ends at a file that is not listed, or at a folder that holds one.
+
+**What is not compared: the code checks.** R7 and R8 judge the state at the
+end of the open, and no test run starts before that. A code check with
+`after_setup = true` runs earlier, between the setup steps and the data
+steps (ADR-075 D3). If a fix can change what setup links, that check can
+read a diverted link which a data step then puts back, and R7 finds equal
+links. What covers this is ADR-075 known limit 4, not R7: the operator lists
+every file setup executes or loads as configuration in the check's
+`config_paths`, so a fix that changes one is refused before any pod. A check
+with `after_setup = false` runs before any step of the open and meets no
+link the open made.
 
 The argument uses no order of resolution, no hop limit and no bound on how
 many links are read, and it holds for chains, for loops (they fail in both
@@ -132,14 +144,18 @@ pods), for a link to `/` and for `/proc/self/cwd`. A program that folds
 and so asks the kernel for the same paths.
 
 **Checked by enumeration.** The unit test
-`unseen_links::lookups_reach_the_same_file_or_nothing` builds 6,000 small
+`unseen_links::lookups_reach_the_same_file_or_nothing` builds 40,000 small
 trees with a fixed seed: base, sealed and open-added links with `..`,
 loops, links to the root and to the working folder, and a random fix. Every
 lookup of a fix the rules pass must end at the same file or nowhere.
-`every_rule_is_needed` leaves out K1, K2, R7 and R8 in turn and requires a
-counterexample each time, so none of the four follows from the other
-three. The trees found one error in the first form of the claim, which
-lacked the condition on `t`.
+The count follows from the rarest rule: the first case that only one rule
+stops is the 54th for K1, the 1,555th for K2, the 4,392nd for R7 and the
+10,728th for R8, so the test fails when any of the four stops working, and
+the rest is room for an edit of the generator. `every_rule_is_needed` leaves
+out K1, K2, R7 and R8 in turn and requires a counterexample each time that
+the rule left out refuses and no other does, so none of the four follows
+from the other three. The trees found one error in the first form of the
+claim, which lacked the condition on `t`.
 
 ### D4. The acceptance step for a replica
 
@@ -148,7 +164,12 @@ mount of the main pod and follows it over the base's, the sealed and the
 open's links. Per mount it prints how many there are, dangle, lead back
 into the workspace, and of those lead at, above or beneath a runner path,
 to a folder or to nothing. It fails when a base link passes through a mount
-and comes back to a tracked file no runner path covers. Two opens of the
+or through a link the open made, and ends in the workspace outside every
+mount at a tracked file no runner path covers, or at a folder with such a
+file beneath it. For a folder every tracked file beneath it has to be
+covered, not only one: the link does not show which of them the runner
+loads. The remedy is a runner path for the folder or for each file, which
+refuses fixes there; no shipped replica has such a link. Two opens of the
 base must add the same links, or every gate on the replica would fail by
 R7. On Twenty it prints counts only (ADR-077 D7).
 
@@ -177,7 +198,13 @@ removed before the pin counts too:
 | Empties a folder (known limit 1, not refused) | 463 | 39 | 0.78 % | 1.02 % |
 
 **R7 and R8** cost no pod and no read; the comparison is within the time of
-the judgement the acceptance prints.
+the judgement the acceptance prints. R7 also costs honest fixes: where setup
+makes one symlink per package or per module in a generated folder, a fix
+that adds or renames one makes the open leave another set of links. R4
+passes any path in a generated folder, so such a fix could be verified
+before; R7 refuses it (`link_in_a_generated_folder_is_compared` pins this).
+The rate is not measured. No shipped replica's base open adds a symlink
+(below), so on them it takes a fix that makes setup create its first one.
 
 **The shipped replicas**, measured by D4's step (run 51212575628, the same
 counts on x86_64 and arm64), summed over each replica's dependency mounts:
@@ -188,14 +215,15 @@ counts on x86_64 and arm64), summed over each replica's dependency mounts:
 | Documenso | 3 | 133 | 0 | 17 (all to a folder) | 1 | 0 | 0 | 0 |
 | Twenty | 7 | 221 | 0 | 9 (all to a folder) | 7 | 1 | 0 | 0 |
 
-So no base link of a shipped replica leads through a sealed folder: AC 1's
-situation does not occur on them, and no runner path is missing for it. No
-sealed link dangles (known limit 2). The opens add 1,176, 177 and 7,888
-paths and no symlink, so R7 compares two empty lists there today. The 5, 1
-and 7 links at a runner path are the ones the first alternative below would
-have to follow. The whole check of an open took 0.48 to 0.62 s on Cal.diy
-with R7 and R8, against 0.60 to 0.63 s before them (ADR-089, M1), and D4's
-step 0.24 to 1.67 s per replica.
+So no base link of a shipped replica leads through a sealed folder or a link
+an open made: AC 1's situation does not occur on them, and no runner path is
+missing for it. That no sealed link dangles is no all-clear for known limit
+2, which the 115, 17 and 9 links to a folder fall under as well. The opens
+add 1,176, 177 and 7,888 paths and no symlink, so R7 compares two empty
+lists there today. The 5, 1 and 7 links at a runner path are the ones the
+first alternative below would have to follow. The whole check of an open
+took 0.48 to 0.62 s on Cal.diy with R7 and R8, against 0.60 to 0.63 s before
+them (ADR-089, M1), and D4's step 0.28 to 1.67 s per replica.
 
 **The 1 % line.** The plan stopped the rule and returned it to the operator
 if K1 and K2 together refused more than 1 % of the corpus' fix commits. The
@@ -211,6 +239,8 @@ this gap than for its most expensive existing check.
 - A replica whose setup leaves links that differ between two opens, such as
   a lock link that holds a process id, fails every fix gate by R7. That is
   fail closed and shows at the replica's acceptance.
+- An honest fix that makes setup leave one symlink more, fewer or elsewhere
+  ends as a `JobFailure` too, in a generated folder as anywhere (see Cost).
 - #325 is closed by K1 with no code of its own: its example retargets a
   base link. Cases `l1` and `l2` (a chain of three) pin it. The narrower
   rule #325 sketched, to follow every base link a base link's target meets,
@@ -221,14 +251,42 @@ this gap than for its most expensive existing check.
 - **Known limits.**
   1. **A folder the fix empties.** Where an unseen link enters a folder and
      the reader leaves it again by `..`, removing every file in the folder
-     makes the lookup fail. The reader then finds nothing, never content the
-     fix chose. A runner that treats a missing preload as fine would run
-     without it; the operator's runner path is unchanged on disk.
-  2. **A path that finds nothing on the base.** Where an unseen link
-     dangles into the workspace, a fix can add the file it leads to. As for
-     every absent path the runner would load, the operator lists it as a
-     runner path (ADR-065 D5). D4 prints how many there are, and names them
-     where the replica's output is not redacted.
+     makes the lookup fail. That one lookup finds nothing, never content the
+     fix chose. The reader may go on, though: one that treats a missing
+     preload as fine runs without it, and one that falls back to a second
+     path ends at a file the same fix may have edited, which the base never
+     loads. **Closed by the operator's list**: ADR-065 D2 asks for the runner's
+     configuration and the files that would replace it, and a fallback is
+     one, so it is a runner path and D5 refuses the edit. No step checks
+     that the list has them. 39 of 4,986 fix commits (0.78 %) empty a folder
+     at all.
+  2. **A name that is absent on the base.** A fix can add a name the runner
+     looks for and does not find on the base; no rule here refuses a new
+     file. Two kinds of unseen link lead to such names:
+     - one that dangles into the workspace: the fix adds what it leads to;
+     - one to a folder: with a sealed `node_modules/cfg -> ../packages/cfg`,
+       the runner path `packages/cfg/setup.ts` and a runner that tries
+       `setup.mjs` before `setup.ts`, the fix adds
+       `packages/cfg/setup.mjs`. Nothing dangles.
+
+     **Closed by the operator's list**, for a name behind a link as for any
+     other: absent names the runner tries before the listed one are runner
+     paths (ADR-065 D2), by their real path, and D5 refuses a fix that adds
+     one. Cal.diy lists `vitest.config.ts` for this reason and Twenty the
+     names a resolver finds first (ADR-077 D6). D4 prints how many sealed
+     links lead to a folder and to nothing, and names them where the output
+     is not redacted, but it cannot know the names a runner tries.
+
+     **Open on Documenso.** `lingui.config.ts` imports
+     `@documenso/lib/constants/locales` with no extension, through the
+     sealed link `node_modules/@documenso/lib`. The runner path is
+     `packages/lib/constants/locales.ts`. `@lingui/conf` 5.9.5 with jiti
+     2.6.1, the versions its lockfile pins, loads an added `locales`,
+     `locales.js`, `locales.mjs` or `locales.cjs` beside it instead
+     (measured on 2026-12-23 on a copy of that layout, 13 names tried, run
+     51242006653, on a branch deleted since). None of the four is in
+     `replicas/documenso.toml`. The gap is older than this ADR and is closed
+     by listing them; this ADR changes no replica configuration.
   3. **Unchanged.** Links made while the tests run (ADR-065 known limit 2)
      and the contents of generated files (ADR-079 known limit 2).
 

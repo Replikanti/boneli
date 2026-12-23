@@ -8,16 +8,18 @@
 //! the open's. Per mount the step prints how many there are, how many lead
 //! back into the workspace, how many of those lead at, above or beneath a
 //! runner path, to a folder or to nothing, and names those that lead back.
-//! It prints each base link that passes through a mount, and it fails when
-//! one of them comes back to a tracked file no runner path covers: the
-//! runner may load that file, no rule keeps a fix from editing it, and the
+//! It prints each base link that passes through a mount or through a link
+//! the open made, and it fails when one of them comes back to a tracked
+//! file no runner path covers, or to a folder that holds one: the runner
+//! may load that file, no rule keeps a fix from editing it, and the
 //! configuration has to list it (ADR-065, D5).
 //!
-//! A link that dangles into the workspace is ADR-121's known limit 2: a fix
-//! can add the file it leads to, so an operator reads the names. On a
-//! redacted replica only the counts are printed (ADR-077, D7).
+//! A sealed link that leads to nothing in the workspace, or to a folder
+//! there, is ADR-121's known limit 2: a fix can add a name the runner looks
+//! for, so an operator reads the names. On a redacted replica only the
+//! counts are printed (ADR-077, D7).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use boneli_app::{ExitStatus, Git, RelativePath, ReplicaPodId};
@@ -43,6 +45,8 @@ const WORKSPACE: &str = "workspace";
 pub(super) struct Way {
     /// Every path the lookup stood at, links left out, in order.
     pub passed: Vec<String>,
+    /// Every link it followed, in order.
+    pub followed: Vec<String>,
     /// Where it ended, unless it followed more than [`MAX_LINKS`] links.
     pub end: Option<String>,
 }
@@ -61,7 +65,6 @@ pub(super) fn follow(links: &BTreeMap<String, String>, path: &str) -> Way {
     let mut way = Way::default();
     let mut at = String::new();
     let mut pending = steps(path);
-    let mut followed = 0;
     while let Some(step) = pending.pop() {
         if step == ".." {
             at.truncate(at.rfind('/').unwrap_or(0));
@@ -73,8 +76,8 @@ pub(super) fn follow(links: &BTreeMap<String, String>, path: &str) -> Way {
             format!("{at}/{step}")
         };
         if let Some(target) = links.get(&next) {
-            followed += 1;
-            if followed > MAX_LINKS {
+            way.followed.push(next);
+            if way.followed.len() > MAX_LINKS {
                 return way;
             }
             if target.starts_with('/') {
@@ -193,46 +196,54 @@ pub(super) fn count(
     counts
 }
 
-/// A base link whose lookup passes a mount.
+/// A base link whose lookup passes a mount or a link the open made.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Through {
     pub path: String,
     /// Where it leads, beneath the workspace.
     pub end: Option<String>,
-    /// Whether that is a tracked file outside every mount that no runner
-    /// path covers.
-    pub uncovered: bool,
+    /// How many tracked files are there, at that path or beneath it, that
+    /// no runner path covers; none when it is in a mount.
+    pub uncovered: usize,
 }
 
-/// The base links that pass through one of `mounts`, over `links`.
-pub(super) fn through_mounts(
+/// The base links that pass through one of `mounts` or through one of
+/// `opened`, the links the open made, over `links`, which holds them all.
+pub(super) fn through_unseen(
     base_links: &[String],
     links: &BTreeMap<String, String>,
+    opened: &BTreeSet<String>,
     mounts: &[String],
     runner: &[RelativePath],
     tracked: &[RelativePath],
 ) -> Vec<Through> {
     let in_mount = |path: &str| mounts.iter().any(|m| at_or_beneath(path, m));
+    let at = |path: &str, end: &str| end.is_empty() || at_or_beneath(path, end);
     base_links
         .iter()
         .filter_map(|path| {
             let way = follow(links, &format!("{WORKSPACE}/{path}"));
-            way.passed
-                .iter()
-                .filter_map(|p| in_workspace(p))
-                .any(in_mount)
-                .then(|| {
-                    let end = way.end.as_deref().and_then(in_workspace);
-                    Through {
-                        path: path.clone(),
-                        end: end.map(str::to_owned),
-                        uncovered: end.is_some_and(|end| {
-                            !in_mount(end)
-                                && !covered(end, runner)
-                                && tracked.iter().any(|t| t.as_str() == end)
-                        }),
-                    }
-                })
+            let unseen = way.followed.iter().any(|l| opened.contains(l))
+                || way
+                    .passed
+                    .iter()
+                    .filter_map(|p| in_workspace(p))
+                    .any(in_mount);
+            unseen.then(|| {
+                let end = way.end.as_deref().and_then(in_workspace);
+                let uncovered = end.filter(|end| !in_mount(end)).map_or(0, |end| {
+                    tracked
+                        .iter()
+                        .map(RelativePath::as_str)
+                        .filter(|t| at(t, end) && !covered(t, runner))
+                        .count()
+                });
+                Through {
+                    path: path.clone(),
+                    end: end.map(str::to_owned),
+                    uncovered,
+                }
+            })
         })
         .collect()
 }
@@ -259,12 +270,12 @@ pub(super) fn check(judge: &Judge<'_>, pod: &ReplicaPodId, added: &OpenAdded) {
             .iter()
             .map(|l| (format!("{WORKSPACE}/{}", l.path), text(&l.target))),
     );
-    links.extend(added.links.iter().map(|l| {
-        (
-            format!("{WORKSPACE}/{}", text(l.path.as_bytes())),
-            text(&l.target),
-        )
-    }));
+    let mut opened = BTreeSet::new();
+    for link in &added.links {
+        let path = format!("{WORKSPACE}/{}", text(link.path.as_bytes()));
+        opened.insert(path.clone());
+        links.insert(path, text(&link.target));
+    }
     let mounts = workspace_mounts(out, judge.pods, pod);
     let mut sealed: Vec<(&String, Vec<SealedLink>)> = Vec::new();
     for mount in &mounts {
@@ -300,11 +311,19 @@ pub(super) fn check(judge: &Judge<'_>, pod: &ReplicaPodId, added: &OpenAdded) {
         ));
     }
     let base_links: Vec<String> = patch.base_links.iter().map(|l| l.path.clone()).collect();
-    let through = through_mounts(&base_links, &links, &mounts, &judge.runner, &tree.files);
-    let uncovered = through.iter().filter(|t| t.uncovered).count();
+    let through = through_unseen(
+        &base_links,
+        &links,
+        &opened,
+        &mounts,
+        &judge.runner,
+        &tree.files,
+    );
+    let uncovered = through.iter().filter(|t| t.uncovered > 0).count();
     out.say(format!(
-        "base links through a mount (ADR-121): {} of {}, {uncovered} of them to a tracked file no \
-         runner path covers: {:?}; links the open added: {}; the step took {:.2} s",
+        "base links through a mount or a link the open made (ADR-121): {} of {}, {uncovered} of \
+         them to a tracked file no runner path covers or to a folder that holds one: {:?}; links \
+         the open added: {}; the step took {:.2} s",
         through.len(),
         base_links.len(),
         &through[..through.len().min(named)],
@@ -313,8 +332,9 @@ pub(super) fn check(judge: &Judge<'_>, pod: &ReplicaPodId, added: &OpenAdded) {
     ));
     out.check(uncovered == 0, || {
         format!(
-            "{uncovered} base link(s) lead through a sealed folder back to a tracked file no \
-             runner path covers; the replica configuration must list the file (ADR-121)"
+            "{uncovered} base link(s) lead through a sealed folder or a link the open made back to \
+             a tracked file no runner path covers, or to a folder that holds one; the replica \
+             configuration must list the file or the folder (ADR-121)"
         )
     });
 }

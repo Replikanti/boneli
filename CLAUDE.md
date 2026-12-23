@@ -848,8 +848,9 @@ remove none, `.git` included, and no listed node may lie at or beneath a
 mount in the workspace; it then follows every symlink beneath each
 dependency mount (`unseen_links.rs`, ADR-121 D4), prints per mount how many
 lead back into the workspace and to what, and fails when a base link comes
-back through one to a tracked file no runner path covers; it prints the time of the check, the generated
-folders and the listed nodes, and in the main pod, before any run, each
+back through one, or through a link the open made, to a tracked file no
+runner path covers or to a folder that holds one; it prints the time of
+the check, the generated folders and the listed nodes, and in the main pod, before any run, each
 absent runner path the configuration lists, made a FIFO and then an
 empty folder, must be refused by the gates' own judgement (R2); before
 each reset of a pod's scratch (ADR-086) it prints what the open left in

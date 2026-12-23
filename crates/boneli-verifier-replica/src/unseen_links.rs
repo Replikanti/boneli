@@ -1,4 +1,4 @@
-//! The argument of ADR-121 (D1), tried on small random trees: when K1, K2,
+//! The argument of ADR-121 (D3), tried on small random trees: when K1, K2,
 //! R7 and R8 all pass, a lookup that ended at a tracked file on the base
 //! ends at the same file with the fix, or fails, whatever symlinks the
 //! image, the sealed layers, the kernel and the open put on its way. The
@@ -6,8 +6,9 @@
 //! own content; a runner path is never one ([`crate::runner_paths::check`]).
 //!
 //! Each rule is also left out in turn, which must give a lookup that ends
-//! elsewhere: none of the four is implied by the others, and the trees do
-//! reach what each one refuses.
+//! elsewhere in a case that this rule refuses and no other does: none of
+//! the four is implied by the others, and the trees do reach what each one
+//! refuses.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -481,6 +482,15 @@ fn look(container: &Nodes, asked: &str) -> Option<String> {
     matches!(container.get(&at), Some(Node::File(_))).then_some(at)
 }
 
+/// The rules in the order of [`Case::refused`].
+const RULES: [&str; 4] = ["K1", "K2", "R7", "R8"];
+
+/// How many trees each test builds. The first case that only one rule stops
+/// is the 54th for K1, the 1,555th for K2, the 4,392nd for R7 and the
+/// 10,728th for R8, so both tests see each rule fail; the rest is room for
+/// an edit of the generator.
+const CASES: usize = 40_000;
+
 /// What the cases that the rules pass showed.
 #[derive(Debug, Default)]
 struct Seen {
@@ -490,16 +500,17 @@ struct Seen {
     lookups: usize,
     /// Those that fail with the fix (ADR-121, known limit 1).
     failed: usize,
-    /// The first one that ends at another file, with its case.
-    diverted: Option<String>,
+    /// The first one that ends at another file, with what each rule says of
+    /// its case.
+    diverted: Option<([bool; 4], String)>,
 }
 
-/// Tries `cases` cases, or fewer when a lookup is diverted, with the rule
+/// Tries [`CASES`] cases, or fewer when a lookup is diverted, with the rule
 /// `without` left out.
-fn run(cases: usize, without: Option<usize>) -> Seen {
+fn run(without: Option<usize>) -> Seen {
     let mut r = Random(321);
     let mut seen = Seen::default();
-    for _ in 0..cases {
+    for _ in 0..CASES {
         let case = Case::new(&mut r);
         let mut paths = known(&[&case.base, &case.opened]);
         paths.extend(case.sealed.keys().cloned());
@@ -534,7 +545,8 @@ fn run(cases: usize, without: Option<usize>) -> Seen {
             match look(&after, &asked) {
                 None => seen.failed += 1,
                 Some(now) if now != end => {
-                    seen.diverted = Some(format!("{asked}: {end}, then {now}, in {case:?}"));
+                    let told = format!("{asked}: {end}, then {now}, in {case:?}");
+                    seen.diverted = Some((refused, told));
                     return seen;
                 }
                 Some(_) => {}
@@ -547,22 +559,26 @@ fn run(cases: usize, without: Option<usize>) -> Seen {
 /// Under the four rules no lookup is diverted.
 #[test]
 fn lookups_reach_the_same_file_or_nothing() {
-    let seen = run(6_000, None);
+    let seen = run(None);
     assert_eq!(seen.diverted, None);
-    // Not vacuous: 1,442 fixes and 5,569 lookups of these cases, 107 of
+    // Not vacuous: 9,910 fixes and 38,382 lookups of these cases, 699 of
     // which fail, by a model of this test in another language; the floors
     // leave room for an edit of the generator.
-    assert!(seen.fixes >= 1_000, "{seen:?}");
-    assert!(seen.lookups >= 4_000, "{seen:?}");
-    assert!(seen.failed >= 50, "{seen:?}");
+    assert!(seen.fixes >= 7_000, "{seen:?}");
+    assert!(seen.lookups >= 28_000, "{seen:?}");
+    assert!(seen.failed >= 400, "{seen:?}");
 }
 
-/// Without any one of them some lookup is: K1, K2, R7 and R8 in turn. The
-/// last to be found, without R8, takes the 10,728th case.
+/// Without any one of them some lookup is, and the rule left out is the one
+/// that refuses the case: a rule that passes everything fails here too.
 #[test]
 fn every_rule_is_needed() {
-    for (rule, name) in ["K1", "K2", "R7", "R8"].into_iter().enumerate() {
-        let seen = run(40_000, Some(rule));
-        assert!(seen.diverted.is_some(), "without {name}: {seen:?}");
+    for (rule, name) in RULES.into_iter().enumerate() {
+        let seen = run(Some(rule));
+        let Some((refused, told)) = seen.diverted else {
+            panic!("without {name}: {seen:?}");
+        };
+        let only: [bool; 4] = std::array::from_fn(|other| other == rule);
+        assert_eq!(refused, only, "without {name}: {told}");
     }
 }

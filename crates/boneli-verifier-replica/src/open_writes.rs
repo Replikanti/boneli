@@ -44,7 +44,7 @@
 //!
 //! R7 and R8 keep every lookup of pod B that ended at a tracked file ending
 //! at the same one, or failing, whatever links the image, the sealed layers
-//! or the kernel put on its way (ADR-121, D1).
+//! or the kernel put on its way (ADR-121, D3).
 //!
 //! The name rules R2, R3, R5 and R6 run over the export's additions and the
 //! listed nodes together: a listed node is an addition, as the opened

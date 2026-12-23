@@ -5357,4 +5357,5 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   their targets (`WorkspaceChanges::added_links`), with a contract mutant;
   the ports `Replica` and `Sandbox` do not change. The replica acceptance
   follows every sealed symlink of the shipped replicas and fails when a
-  base link leads through one to a tracked file no runner path covers.
+  base link leads through one, or through a link the open made, to a
+  tracked file no runner path covers or to a folder that holds one.

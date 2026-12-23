@@ -1,10 +1,10 @@
 //! The step's own rules, on links as literals: no pod.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use boneli_app::RelativePath;
 
-use super::{Counts, SealedLink, Way, count, follow, parse_listing, through_mounts};
+use super::{Counts, SealedLink, Way, count, follow, parse_listing, through_unseen};
 
 fn links(list: &[(&str, &str)]) -> BTreeMap<String, String> {
     list.iter()
@@ -41,6 +41,9 @@ fn a_lookup_follows_links_name_by_name() {
             ]
             .map(str::to_owned)
             .to_vec(),
+            followed: ["workspace/tools/s", "workspace/nm/cfg", "workspace/shared"]
+                .map(str::to_owned)
+                .to_vec(),
             end: Some("workspace/real/entry.js".to_owned()),
         }
     );
@@ -145,38 +148,97 @@ fn sealed_links_are_counted_by_where_they_lead() {
     );
 }
 
+/// The base links `tools/<name>` that pass an unseen link, by name, where
+/// each leads and how many tracked files no runner path covers are there.
+/// `nm` is the mount, and `gen` and `out/up` are links the open made.
+fn through(base: &[(&str, &str)], runner: &[&str]) -> Vec<(String, String, usize)> {
+    let mut all = links(&[
+        ("workspace/nm/cfg", "../real"),
+        ("workspace/nm/all", ".."),
+        ("workspace/gen", "real"),
+        ("workspace/out/up", "../nm/pkg"),
+    ]);
+    let mut names = Vec::new();
+    for (name, target) in base {
+        names.push(format!("tools/{name}"));
+        all.insert(format!("workspace/tools/{name}"), (*target).to_owned());
+    }
+    let opened: BTreeSet<String> = ["workspace/gen", "workspace/out/up"]
+        .map(str::to_owned)
+        .into();
+    let tracked = paths(&["real/entry.js", "real/sub/b.js", "realm/c.js"]);
+    through_unseen(
+        &names,
+        &all,
+        &opened,
+        &["nm".to_owned()],
+        &paths(runner),
+        &tracked,
+    )
+    .into_iter()
+    .map(|t| (t.path, t.end.unwrap_or_default(), t.uncovered))
+    .collect()
+}
+
+fn row(name: &str, end: &str, uncovered: usize) -> (String, String, usize) {
+    (format!("tools/{name}"), end.to_owned(), uncovered)
+}
+
 /// AC 1's situation on a replica: a base link through a mount back to a
 /// tracked file is refused unless a runner path covers the file.
 #[test]
 fn a_base_link_through_a_mount_needs_a_runner_path() {
-    let all = links(&[
-        ("workspace/tools/back", "../nm/cfg/entry.js"),
-        ("workspace/tools/stays", "../nm/pkg/index.js"),
-        ("workspace/tools/plain", "../real/entry.js"),
-        ("workspace/tools/untracked", "../nm/cfg/made.js"),
-        ("workspace/nm/cfg", "../real"),
-    ]);
-    let base: Vec<String> = ["back", "stays", "plain", "untracked"]
-        .map(|n| format!("tools/{n}"))
-        .to_vec();
-    let mounts = ["nm".to_owned()];
-    let tracked = paths(&["real/entry.js"]);
-    let shown = |runner: &[&str]| -> Vec<(String, Option<String>, bool)> {
-        through_mounts(&base, &all, &mounts, &paths(runner), &tracked)
-            .into_iter()
-            .map(|t| (t.path, t.end, t.uncovered))
-            .collect()
-    };
-    let row = |path: &str, end: &str, uncovered| (path.to_owned(), Some(end.to_owned()), uncovered);
+    let base = [
+        ("back", "../nm/cfg/entry.js"),
+        ("stays", "../nm/pkg/index.js"),
+        ("plain", "../real/entry.js"),
+        ("untracked", "../nm/cfg/made.js"),
+    ];
     let want = |uncovered| {
         vec![
-            row("tools/back", "real/entry.js", uncovered),
-            row("tools/stays", "nm/pkg/index.js", false),
-            row("tools/untracked", "real/made.js", false),
+            row("back", "real/entry.js", uncovered),
+            row("stays", "nm/pkg/index.js", 0),
+            row("untracked", "real/made.js", 0),
         ]
     };
-    assert_eq!(shown(&["other.js", "real/entry.jsx"]), want(true));
-    assert_eq!(shown(&["real/entry.js"]), want(false));
+    assert_eq!(through(&base, &["other.js", "real/entry.jsx"]), want(1));
+    assert_eq!(through(&base, &["real/entry.js"]), want(0));
     // The folder as a runner path covers what is beneath it.
-    assert_eq!(shown(&["real"]), want(false));
+    assert_eq!(through(&base, &["real"]), want(0));
+}
+
+/// One that ends at a folder counts every tracked file beneath it, and only
+/// those: all of them have to be covered, not one.
+#[test]
+fn a_base_link_through_a_mount_to_a_folder_needs_every_file_covered() {
+    let base = [("cfg", "../nm/cfg"), ("root", "../nm/all")];
+    let want = |cfg, root| vec![row("cfg", "real", cfg), row("root", "", root)];
+    assert_eq!(through(&base, &[]), want(2, 3));
+    assert_eq!(through(&base, &["real/entry.js"]), want(1, 2));
+    assert_eq!(through(&base, &["real/entry.js", "real/sub"]), want(0, 1));
+    assert_eq!(through(&base, &["real", "realm"]), want(0, 0));
+}
+
+/// One that passes no mount, only a link the open made, is judged the same;
+/// one that such a link leads into a mount stays there.
+#[test]
+fn a_base_link_through_a_link_the_open_made_needs_a_runner_path() {
+    let base = [
+        ("file", "../gen/entry.js"),
+        ("folder", "../gen"),
+        ("sealed", "../out/up/index.js"),
+        // Beside the open's links, not through one.
+        ("made", "../out/made.js"),
+        ("plain", "../real/entry.js"),
+    ];
+    let want = |file, folder| {
+        vec![
+            row("file", "real/entry.js", file),
+            row("folder", "real", folder),
+            row("sealed", "nm/pkg/index.js", 0),
+        ]
+    };
+    assert_eq!(through(&base, &[]), want(1, 2));
+    assert_eq!(through(&base, &["real/entry.js"]), want(0, 1));
+    assert_eq!(through(&base, &["real"]), want(0, 0));
 }
