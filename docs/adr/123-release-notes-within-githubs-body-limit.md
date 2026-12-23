@@ -1,6 +1,7 @@
 # ADR-123: Release notes within GitHub's body limit
 
-- Status: accepted
+- Status: accepted (2026-12-23, after the draft-release rehearsal of #441,
+  run 51337385057)
 - Date: 2026-12-23
 
 Amends ADR-019: D1 (the changelog section is the release notes only while it
@@ -74,7 +75,8 @@ stores a body of that length. The rehearsal (ADR-111 D6) therefore gives its
 draft notes of exactly `limit` characters, read from the script and passed
 through it, in a letter of two bytes, and requires that the stored body has
 that many characters. A limit that GitHub lowers, or starts to count in
-bytes, turns the rehearsal red before a tag does. The job needs the scripts
+bytes, turns the rehearsal red before a tag does. In run 51337385057 GitHub
+stored all 125,000. The job needs the scripts
 for this, so it checks the repository out first, without keeping the token
 (`persist-credentials: false`), as `publish` does.
 
