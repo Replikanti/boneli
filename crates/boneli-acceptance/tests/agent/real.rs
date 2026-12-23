@@ -3545,7 +3545,7 @@ pub(crate) fn probe_job(
         let listed = body
             .get("tools")
             .and_then(boneli_json::Value::as_array)
-            .cloned()
+            .map(<[boneli_json::Value]>::to_vec)
             .unwrap_or_default();
         for tool in &listed {
             if tool.get("name").and_then(boneli_json::Value::as_str) == Some("StructuredOutput") {

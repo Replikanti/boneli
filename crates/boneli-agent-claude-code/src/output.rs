@@ -1047,7 +1047,7 @@ mod tests {
         assert_eq!(items.get("type").and_then(Value::as_str), Some("string"));
         assert_eq!(number(items, "minLength"), 1);
         assert_eq!(number(items, "maxLength"), MAX_GUESSED_PATH_CHARS);
-        assert!(MAX_GUESSED_PATH_CHARS * 4 <= MAX_GUESSED_PATH_BYTES);
+        const { assert!(MAX_GUESSED_PATH_CHARS * 4 <= MAX_GUESSED_PATH_BYTES) };
         assert_eq!(MAX_GUESSED_PATH_CHARS, 1_023);
     }
 
