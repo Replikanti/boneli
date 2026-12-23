@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "0080c58f",
    "pr": 311,
-   "note": "rows done: green 3 of 20; closing qualification narrowly missed (370.7 s vs 365), operator: record it; next PR D",
-   "updated_at": "2026-12-23T10:50:01+00:00",
+   "note": "PR D #446 (results + ADR-078 accepted)",
+   "updated_at": "2026-12-23T10:54:29+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4580,14 +4580,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-22T22:15:40+00:00",
-   "issue": 359,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "43009c1c",
-   "note": "PR 1 of 3 merged (#431); PR 2 case build in work"
-  },
-  {
    "at": "2026-12-22T22:30:27+00:00",
    "issue": 418,
    "from": "ready",
@@ -4978,6 +4970,14 @@
    "to": "pr-review",
    "by": "3199736c",
    "note": "bench done: mutants, churn probe, cost table running; then QA and merge; follow-up #445 filed"
+  },
+  {
+   "at": "2026-12-23T10:54:29+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "0080c58f",
+   "note": "PR D #446 (results + ADR-078 accepted)"
   }
  ],
  "open": [
@@ -5012,7 +5012,7 @@
   445
  ],
  "xopen": [],
- "updated_at": "2026-12-23T10:50:28+00:00",
+ "updated_at": "2026-12-23T10:54:29+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
