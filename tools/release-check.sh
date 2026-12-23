@@ -1,5 +1,5 @@
 #!/bin/sh
-# The guards of a release (#22, ADR-019, ADR-111, ADR-122). Usage:
+# The guards of a release (#22, ADR-019, ADR-111, ADR-122, ADR-123). Usage:
 #
 #   tools/release-check.sh <tag> [<sha>]   guard a release tag
 #   tools/release-check.sh --packages      print the packages of the glibc archives
@@ -15,10 +15,11 @@
 # tag is exactly `v` + the workspace version, that every listed package is
 # at that version, that <sha> (default HEAD) is an ancestor of origin/main,
 # that no entry file is left in changelog.d/ at that commit (its text would be
-# missing from the notes), and that CHANGELOG.md has a non-empty section for
-# the version (no release with an empty body). Exits 1 on a failed guard, 2 on a usage error. POSIX
-# sh, dash-safe; needs cargo, jq and git. Acts on the workspace this script
-# lives in.
+# missing from the notes), and that tools/release-notes.sh can make the notes
+# of the version: CHANGELOG.md has a non-empty section for it, and the notes
+# fit GitHub's limit on a release body (ADR-123). Exits 1 on a failed guard,
+# 2 on a usage error. POSIX sh, dash-safe; needs cargo, jq and git. Acts on
+# the workspace this script lives in.
 set -eu
 export LC_ALL=C
 
@@ -138,6 +139,6 @@ left=$(git -C "$root" ls-tree -r --name-only "$commit" -- changelog.d) \
 [ -z "$left" ] || fail "changelog entries left out of the release: $left"
 
 sh "$root/tools/release-notes.sh" "$version" "$root/CHANGELOG.md" > /dev/null \
-  || fail "CHANGELOG.md has no non-empty section [$version]"
+  || fail "no release notes for $version (the reason is above)"
 
 echo "OK: $tag is v$version on origin/main ($commit), changelog section present, ships: $(printf '%s' "$gnu" | tr '\n' ' '), musl: $(printf '%s' "$musl" | tr '\n' ' ')"

@@ -5,8 +5,9 @@ name: Release
 # tools/release-packages-musl as static musl binaries, and publishes four
 # archives, one per architecture and libc (binaries, LICENSE,
 # THIRD-PARTY-NOTICES.txt), each with a SHA-256 sidecar, as a GitHub
-# Release, the CHANGELOG.md section as its notes (recipe: docs/release.md,
-# decisions: ADR-019, ADR-111). A tag with `-` is a prerelease.
+# Release, the CHANGELOG.md section as its notes, or a link to it when it is
+# longer than GitHub takes (recipe: docs/release.md, decisions: ADR-019,
+# ADR-111, ADR-123). A tag with `-` is a prerelease.
 # `workflow_dispatch` and pull requests are dry runs: they build and upload
 # the archives as artifacts and never publish; a dispatch on a branch also
 # rehearses the publish path with a draft release that it deletes.
@@ -81,8 +82,9 @@ jobs:
           jq --version
           tar --version
       # Before anything is built: the tag is `v` + the workspace version,
-      # on a commit of main, with a non-empty changelog section, and the
-      # package list holds only shippable binaries.
+      # on a commit of main, with a non-empty changelog section and notes
+      # that fit GitHub's limit (ADR-123), and the package list holds only
+      # shippable binaries.
       - name: Guard the tag
         if: github.ref_type == 'tag'
         env:
@@ -284,6 +286,8 @@ jobs:
           done | LC_ALL=C sort > "$RUNNER_TEMP/want"
           diff "$RUNNER_TEMP/want" "$RUNNER_TEMP/have"
           (cd dist && sha256sum -c ./*.sha256)
+          # Notes GitHub would refuse fail here, before there is a release
+          # (ADR-123).
           tools/release-notes.sh "${TAG#v}" > "$RUNNER_TEMP/notes.md"
           prerelease=
           case $TAG in
@@ -307,7 +311,9 @@ jobs:
   # draft's tag only when it is published), its asset list held to the one
   # publish requires and its checksums checked, then deleted, also when a
   # step before failed. Any branch, so a PR that changes what ships can
-  # rehearse before it merges (ADR-111, D6).
+  # rehearse before it merges (ADR-111, D6). The draft's notes are as long
+  # as tools/release-notes.sh lets them be, so a limit GitHub has lowered
+  # shows here and not on a tag (ADR-123).
   rehearsal:
     needs: [build, build-musl]
     if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'
@@ -322,18 +328,47 @@ jobs:
       # The archive name of a dry run, as the build jobs set it.
       NAME: dev-${{ github.sha }}
     steps:
+      # Before the download: checkout cleans the directory.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
           path: dist
           merge-multiple: true
+      # The notes are one line filled up to the limit with a letter of two
+      # bytes, so a limit in bytes would refuse them too.
       - name: Create a draft release
         run: |
+          limit=$(sed -n 's/^limit=//p' tools/release-notes.sh)
+          case $limit in
+            '' | *[!0-9]*)
+              echo "FAIL: no limit in tools/release-notes.sh: '$limit'"
+              exit 1
+              ;;
+          esac
+          text="Rehearsal of the publish path (docs/release.md); deleted by the same run. "
+          {
+            printf '## [0.0.0]\n\n%s' "$text"
+            printf '%*s\n' "$((limit - ${#text} - 1))" '' | sed 's/ /é/g'
+          } > "$RUNNER_TEMP/rehearsal.md"
+          tools/release-notes.sh 0.0.0 "$RUNNER_TEMP/rehearsal.md" > "$RUNNER_TEMP/notes.md"
+          length=$(LC_ALL=C tr -d '\200-\277' < "$RUNNER_TEMP/notes.md" | wc -c)
+          if [ "$length" != "$limit" ]; then
+            echo "FAIL: the notes have $length characters, not $limit"
+            exit 1
+          fi
           gh release create "$DRAFT" dist/* --draft --target "$GITHUB_SHA" --title "$DRAFT" \
-            --notes "Rehearsal of the publish path (docs/release.md); deleted by the same run."
+            --notes-file "$RUNNER_TEMP/notes.md"
       - name: Check the draft
         run: |
           test "$(gh release view "$DRAFT" --json isDraft -q .isDraft)" = true
+          # GitHub kept every character of the notes.
+          limit=$(sed -n 's/^limit=//p' tools/release-notes.sh)
+          stored=$(gh release view "$DRAFT" --json body -q '.body | length')
+          echo "the draft's body has $stored characters, the limit is $limit"
+          test "$stored" = "$limit"
           # The list publish requires, under the dry run's name.
           for arch in aarch64 x86_64; do
             printf 'boneli-%s-linux-%s-musl.tar.gz\nboneli-%s-linux-%s-musl.tar.gz.sha256\n' "$NAME" "$arch" "$NAME" "$arch"
