@@ -4684,7 +4684,7 @@
    "title": "Tell the root cause job that citations must be on the base commit, and decide what a citation of its own test does",
    "epic": null,
    "order": 185,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "ac5e21d6",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4693,7 +4693,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-23T23:05:44+00:00",
+   "updated_at": "2026-12-23T23:17:45+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -4706,14 +4706,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T10:50:28+00:00",
-   "issue": 418,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "3199736c",
-   "note": "bench done: mutants, churn probe, cost table running; then QA and merge; follow-up #445 filed"
-  },
   {
    "at": "2026-12-23T10:54:29+00:00",
    "issue": 15,
@@ -5105,6 +5097,14 @@
    "to": "plan-review",
    "by": "4056111e",
    "note": null
+  },
+  {
+   "at": "2026-12-23T23:17:45+00:00",
+   "issue": 455,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "ac5e21d6",
+   "note": null
   }
  ],
  "open": [
@@ -5137,7 +5137,7 @@
   456
  ],
  "xopen": [],
- "updated_at": "2026-12-23T23:11:03+00:00",
+ "updated_at": "2026-12-23T23:17:45+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
