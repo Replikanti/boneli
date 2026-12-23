@@ -678,7 +678,8 @@ is a refused guess, which writes no record either (ADR-115, D2;
 ADR-126). With at most 5, a truth path held so anywhere in an entry is a
 hit too. A truth path with both a prefix in front and a note behind it,
 as in `./lib/sum.js (sum)`, is read in none of these ways: an answer
-with no other hit is a miss, and the case counts (ADR-126, D2).
+with no other hit is a miss, or past 5 paths in all a refused guess, and
+the case counts either way (ADR-126, D2).
 
 ### Probe inputs
 
