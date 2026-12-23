@@ -1,6 +1,6 @@
 # ADR-121: A fix may not change what a link the checkout does not hold could be led by
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-23
 
 Amends ADR-079 D2 (two rules more after a pod's open) and D4 (two rules
@@ -179,8 +179,23 @@ removed before the pin counts too:
 **R7 and R8** cost no pod and no read; the comparison is within the time of
 the judgement the acceptance prints.
 
-**The shipped replicas.** To be filled in from the `replica-acceptance` run
-of this change (D4).
+**The shipped replicas**, measured by D4's step (run 51212575628, the same
+counts on x86_64 and arm64), summed over each replica's dependency mounts:
+
+| Replica | Mounts | Sealed symlinks | Dangling | Back into the workspace | Of those at, above or beneath a runner path | Base links | Of those through a mount | Links an open adds |
+|---|---|---|---|---|---|---|---|---|
+| Cal.diy | 12 | 366 | 0 | 117 (115 to a folder, 2 to a file) | 5 | 7 | 0 | 0 |
+| Documenso | 3 | 133 | 0 | 17 (all to a folder) | 1 | 0 | 0 | 0 |
+| Twenty | 7 | 221 | 0 | 9 (all to a folder) | 7 | 1 | 0 | 0 |
+
+So no base link of a shipped replica leads through a sealed folder: AC 1's
+situation does not occur on them, and no runner path is missing for it. No
+sealed link dangles (known limit 2). The opens add 1,176, 177 and 7,888
+paths and no symlink, so R7 compares two empty lists there today. The 5, 1
+and 7 links at a runner path are the ones the first alternative below would
+have to follow. The whole check of an open took 0.48 to 0.62 s on Cal.diy
+with R7 and R8, against 0.60 to 0.63 s before them (ADR-089, M1), and D4's
+step 0.24 to 1.67 s per replica.
 
 **The 1 % line.** The plan stopped the rule and returned it to the operator
 if K1 and K2 together refused more than 1 % of the corpus' fix commits. The
@@ -244,7 +259,10 @@ this gap than for its most expensive existing check.
 ## Accept when
 
 - The planted cases end as `Pass` on main and as `JobFailure` with the
-  rules, on x86_64 and arm64, with the control `Pass` on both.
+  rules, on x86_64 and arm64, with the control `Pass` on both. **Met:** runs
+  51204095252 (main's rules) and 51212575579 (six cases refused with no pod,
+  `o3` and `o4` at pod F's open with no run in it).
 - `replica-acceptance` is green on both architectures, with D4's counts in
-  this file.
+  this file. **Met:** run 51212575628.
 - K1 and K2 together refuse at most 1 % of the corpus' fix commits.
+  **Met:** 0.02 %.

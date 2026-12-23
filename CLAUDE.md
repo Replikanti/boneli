@@ -964,8 +964,8 @@ for the failing cases of marked files, which its own marked probe
 checks (`marked_probe_prints_a_count_only`);
 `redact::tests::driver_prints_only_through_out` keeps `driver.rs`,
 `twenty.rs`, `twenty_checks.rs`, `redact.rs`, `open_check.rs`,
-`code_checks.rs`, `snapshot_shapes.rs`, `system_error_shapes.rs` and
-`unseen_links.rs` from printing or failing another way; on a redacted replica a code check's run
+`code_checks.rs`, `snapshot_shapes.rs`, `system_error_shapes.rs`,
+`execa_shapes.rs` and `unseen_links.rs` from printing or failing another way; on a redacted replica a code check's run
 prints its figures and counts of the marked and the planted files its
 tail names, never the tail (#291). A red
 run is read again by hand on a prepared host with 16 GB or more and
