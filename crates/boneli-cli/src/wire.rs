@@ -202,7 +202,7 @@ pub struct Refused {
     pub problems: Vec<String>,
 }
 
-fn refused(event: &'static str, file: &Path, problems: Vec<String>) -> Refused {
+pub(crate) fn refused(event: &'static str, file: &Path, problems: Vec<String>) -> Refused {
     Refused {
         event,
         file: file.to_path_buf(),
@@ -550,6 +550,7 @@ pub fn agent_config(
         proxy_port: claude.proxy_port,
         shim_path: SHIM_PATH.to_owned(),
         model: claude.model.clone(),
+        one_model: false,
         max_turns: claude.max_turns,
         job_limits: claude.limits,
         max_job_cost_micro_usd: claude.max_job_cost_micro_usd,

@@ -549,6 +549,8 @@ impl Agents for FakeAgents<'_> {
             subtype: Some(String::from("success")),
             num_turns: Some(3),
             model_usage: Vec::new(),
+            model_answered: false,
+            api_error_status: None,
             permission_denials: 0,
             refusals: Refusals::none(),
             max_line_values: 0,

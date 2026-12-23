@@ -241,22 +241,13 @@ impl JobKind {
         }
     }
 
-    /// The environment the job adds to [`fixed_environment`]: the probe's
-    /// two switches that keep claude on the model it was started with
-    /// (ADR-115, D6), none for the other jobs. A probe's record names one
-    /// model, so the answer must come from that model alone: after a
-    /// refusal claude 2.1.332 can go on under another model unless
-    /// `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK` is set, and it may switch
-    /// models when one is not available unless
-    /// `CLAUDE_CODE_NO_MODEL_FALLBACK` is. The pinned binary reads both
-    /// through its truthy rule, which takes `1` (review run 1 of #360
-    /// part 2, by a string search of the pinned build).
+    /// The environment the job adds to [`fixed_environment`] by its kind:
+    /// [`ONE_MODEL_ENVIRONMENT`] for the probe, whose record names one model
+    /// (ADR-115, D6), none for the other jobs, which set it only under
+    /// `ClaudeCodeConfig::one_model`.
     pub fn environment(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            JobKind::GuessPaths => &[
-                ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1"),
-                ("CLAUDE_CODE_NO_MODEL_FALLBACK", "1"),
-            ],
+            JobKind::GuessPaths => &ONE_MODEL_ENVIRONMENT,
             JobKind::Triage
             | JobKind::Reproduction
             | JobKind::RootCause
@@ -1196,6 +1187,7 @@ pub(crate) struct FixedInvocation {
     claude_path: String,
     proxy_port: u16,
     model: String,
+    one_model: bool,
     max_turns: u32,
     budget: String,
     access: Access,
@@ -1214,6 +1206,20 @@ pub(crate) struct Invocation {
     workload_file: String,
 }
 
+/// The two switches that keep claude on the model it was started with, for
+/// a job whose answer must come from that model alone: the probe's
+/// (ADR-115, D6) and those of a benchmark round
+/// (`ClaudeCodeConfig::one_model`; ADR-119, D8). After a refusal claude
+/// 2.1.332 can go on under another model unless
+/// `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK` is set, and it may switch models
+/// when one is not available unless `CLAUDE_CODE_NO_MODEL_FALLBACK` is. The
+/// pinned binary reads both through its truthy rule, which takes `1` (review
+/// run 1 of #360 part 2, by a string search of the pinned build).
+pub const ONE_MODEL_ENVIRONMENT: [(&str, &str); 2] = [
+    ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1"),
+    ("CLAUDE_CODE_NO_MODEL_FALLBACK", "1"),
+];
+
 /// The values [`FixedInvocation::new`] checks.
 #[derive(Clone, Debug)]
 pub(crate) struct FixedConfig<'a> {
@@ -1226,6 +1232,8 @@ pub(crate) struct FixedConfig<'a> {
     pub(crate) proxy_port: u16,
     /// The model alias or name, `--model`.
     pub(crate) model: &'a str,
+    /// Whether to set [`ONE_MODEL_ENVIRONMENT`].
+    pub(crate) one_model: bool,
     /// `--max-turns`.
     pub(crate) max_turns: u32,
     /// The per-job cap in micro-USD, `--max-budget-usd`.
@@ -1250,6 +1258,8 @@ pub(crate) struct InvocationConfig<'a> {
     pub(crate) proxy_port: u16,
     /// The model alias or name, `--model`.
     pub(crate) model: &'a str,
+    /// Whether to set [`ONE_MODEL_ENVIRONMENT`].
+    pub(crate) one_model: bool,
     /// `--max-turns`.
     pub(crate) max_turns: u32,
     /// The per-job cap in micro-USD, `--max-budget-usd`.
@@ -1301,6 +1311,7 @@ impl FixedInvocation {
             claude_path: config.claude_path.to_owned(),
             proxy_port: config.proxy_port,
             model: model.to_owned(),
+            one_model: config.one_model,
             max_turns: config.max_turns,
             budget,
             access: config.access.clone(),
@@ -1339,6 +1350,7 @@ impl Invocation {
             claude_path: config.claude_path,
             proxy_port: config.proxy_port,
             model: config.model,
+            one_model: config.one_model,
             max_turns: config.max_turns,
             budget_micro_usd: config.budget_micro_usd,
             access: config.access,
@@ -1411,8 +1423,13 @@ impl Invocation {
         let mut environment = vec![(ALLOWED_NAME.to_owned(), self.path.clone())];
         environment.extend(access_environment(&self.fixed.access));
         environment.extend(fixed_environment(self.fixed.proxy_port));
-        environment.extend(
+        let switches: &[(&str, &str)] = if self.fixed.one_model {
+            &ONE_MODEL_ENVIRONMENT
+        } else {
             job.environment()
+        };
+        environment.extend(
+            switches
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
         );
@@ -1536,6 +1553,7 @@ pub(crate) mod tests {
             claude_path: "/workspace/.boneli-claude-code/claude",
             proxy_port: DEFAULT_PROXY_PORT,
             model: "haiku",
+            one_model: false,
             max_turns: 10,
             budget_micro_usd: 1_000_000,
             access,
@@ -2556,14 +2574,50 @@ pub(crate) mod tests {
         // DISABLE_COMPACT=1 (D5, compaction) 26.
         assert_eq!((owned, with_safe_mode), (980, 1_012));
         assert!(with_safe_mode < 2_048);
-        // The probe job's two fallback switches (ADR-115, D6), 47 and 40.
-        let probe: usize = JobKind::GuessPaths
-            .environment()
+        // The two fallback switches of the probe job (ADR-115, D6) and of a
+        // round's jobs (ADR-119, D8), 47 and 40.
+        let switches: usize = ONE_MODEL_ENVIRONMENT
             .iter()
-            .map(|(n, v)| workload_entry_cost(n, v))
+            .map(|(name, value)| workload_entry_cost(name, value))
             .sum();
-        assert_eq!(with_safe_mode + probe, 1_099);
-        assert!(with_safe_mode + probe < 2_048);
+        assert_eq!(JobKind::GuessPaths.environment(), ONE_MODEL_ENVIRONMENT);
+        assert_eq!(with_safe_mode + switches, 1_099);
+        assert!(with_safe_mode + switches < 2_048);
+    }
+
+    /// Both switches are on the claude exec of every job of a
+    /// configuration that keeps its model, and on none of another's; the
+    /// probe job has them in both, each once.
+    #[test]
+    fn one_model_sets_both_fallback_switches() {
+        let access = Access::Subscription(random_token());
+        let set = playbooks();
+        let env = base();
+        for one_model in [false, true] {
+            let invocation = Invocation::new(InvocationConfig {
+                one_model,
+                ..config(&access, &set, &env)
+            })
+            .expect("invocation");
+            for job in JobKind::ALL.into_iter().chain([JobKind::GuessPaths]) {
+                let playbook = set.get(job).unwrap_or(&set.triage);
+                let command = invocation.claude_command(job, playbook);
+                for name in [
+                    "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK",
+                    "CLAUDE_CODE_NO_MODEL_FALLBACK",
+                ] {
+                    let set: Vec<&str> = command
+                        .environment
+                        .iter()
+                        .filter(|(n, _)| n == name)
+                        .map(|(_, v)| v.as_str())
+                        .collect();
+                    let keeps = one_model || job == JobKind::GuessPaths;
+                    let want: &[&str] = if keeps { &["1"] } else { &[] };
+                    assert_eq!(set, want, "{job:?}: {name}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -6,7 +6,8 @@ and a host can carry a run, `run`, the M0 run of the agent's triage job on
 a replica (ADR-106), `debug`, one ticket end to end on a replica, ending
 in a pull request or in triage questions (ADR-114), `onboard`, which
 builds a repository's replica configuration (ADR-112), `case build`,
-which builds a set of benchmark cases (ADR-119), and `trust
+which builds a set of benchmark cases, `bench`, which runs a round of the
+benchmark over them (ADR-119), and `trust
 refresh`, which keeps the trusted roots of image signatures current
 (ADR-095). The reasons behind the rules are in
 `docs/adr/093-boneli-cli-and-its-configuration.md`,
@@ -25,6 +26,7 @@ boneli debug --config <file> --replica <file> --ticket <file> --base <sha>
              [--previous <run>] [--dry-run]
 boneli onboard --config <file> --repository <url> --commit <sha> [--replica <file>]
 boneli case build --config <file> --cases <dir> --out <dir> [--case <id>]
+boneli bench --config <file> --cases <dir> --round <file> --out <dir> [--dry-run]
 boneli trust refresh --config <file> [--root sigstore|github]
 boneli --help
 ```
@@ -64,20 +66,22 @@ root back its mode 0700.
 onboarding](#the-onboarding). `case build` is in
 [`cases.md`](cases.md), "Building a case set": it needs `[store]`,
 `[images]`, `[sandbox]` and `[egress]` alone, calls no model and touches
-no forge.
+no forge. `bench` is in [`bench.md`](bench.md), "Running a round": it needs
+the same tables and `[agent.claude_code]` for a round that pays, and
+touches no forge either.
 
 `trust refresh` refreshes `trusted_root.json` of each root `[trust]`
 configures, below; it needs no cgroup of its own and builds no sandbox.
 
 A value is the argument after its flag, exactly as given; `--config=<file>`
-is refused, and so is a flag given twice. `--dry-run` is the one switch: it
-takes no value (ADR-114 D8).
+is refused, and so is a flag given twice. `--dry-run`, of `debug` and
+`bench`, is the one switch: it takes no value (ADR-114 D8).
 
 | Exit code | Meaning |
 |---|---|
 | 0 | done |
-| 1 | a check or a run did not hold: a root that `trust refresh` did not refresh, a stage of `run` that failed or a cleanup after it; a `debug` run that did not deliver or ask questions, failed a stage or a cleanup, or whose summary was not stored; a build of `onboard` that did not end `Ready` with its record stored and nothing left; a case of `case build` that is not built, a private report that was not stored or something left behind |
-| 2 | the command line, the configuration, a file of `run` or `debug`, the forge's repository rule, the App key, `--previous`, a directory or the id of `case build` or the host was refused, or for `debug` an adapter did not open or the forge's branch does not contain `--base` or GitHub could not be asked (a 5xx, a rate limit, a failed connection during the comparison): nothing was run, and `debug` stored no summary |
+| 1 | a check or a run did not hold: a root that `trust refresh` did not refresh, a stage of `run` that failed or a cleanup after it; a `debug` run that did not deliver or ask questions, failed a stage or a cleanup, or whose summary was not stored; a build of `onboard` that did not end `Ready` with its record stored and nothing left; a case of `case build` that is not built, a private report that was not stored or something left behind; a round of `bench` that did not start or is no measurement (`bench.md`) |
+| 2 | the command line, the configuration, a file of `run` or `debug`, the forge's repository rule, the App key, `--previous`, a directory or the id of `case build`, a directory or the round file of `bench` or the host was refused, or for `debug` an adapter did not open or the forge's branch does not contain `--base` or GitHub could not be asked (a 5xx, a rate limit, a failed connection during the comparison): nothing was run, and `debug` stored no summary |
 
 ## Starting it
 
@@ -531,7 +535,7 @@ back the same and shows nothing a terminal would act on.
 | `sandbox.layer_disk` | `at` (`start`, `seal`, `end`), `bytes` (`budget`, `kept`, `sealing`, `removing`) | The disk of the sealed layers (ADR-073) |
 | `work.stale_removed` | `path` | A dead process's directory is gone, its pods ended first |
 | `work.stale_kept` | `path`, `cause` | It could not be removed; the next start tries again |
-| `work.kept` | `path`, `cause` | The process directory of a `case build` stayed at its end, so the command ends with 1; a later start tries again |
+| `work.kept` | `path`, `cause` | The process directory of a `case build` or a `bench` stayed at its end, so the command ends with 1; a later start tries again |
 | `work.foreign_kept` | `path` | Something in `work` that `boneli` did not make; it is left alone |
 | `tls.dial` | `host`, `port`, `key_exchange` (`hybrid`, `classical`) | Before each HTTPS connection of `boneli` itself |
 | `egress.opened` | `phase`, `allow` | A pod's egress proxy runs |
@@ -555,6 +559,13 @@ back the same and shows nothing a terminal would act on.
 | `onboard.swept` | `handle` | The sweep ended it |
 | `onboard.cleanup_failed` | `error` | Something could not be ended or removed; it is named in the record's `left` |
 | `onboard.retried` | `what` (`binary`, `host`), `error` | The binary's layer or the git directory is tried once more |
+| `case.refused` | `error`, and `flag` for a directory | A directory, the case set, a case or its repository was refused before anything ran (`case build`, `bench`) |
+| `case.git_failed` | `error` | A case's git directory could not be made |
+| `case.report_failed` | `error` | The private report of `case build` was not stored |
+| `round.error` | `file`, `error` | One per problem of `bench`'s round file |
+| `bench.model_mismatch` | `error` | A job was not answered by the round's model alone, or succeeded and named none; no later job starts |
+| `bench.store_failed` | `error` | A round's run store could not be made |
+| `bench.scores_failed` | `error` | `scores.txt` could not be written |
 
 ## The run
 

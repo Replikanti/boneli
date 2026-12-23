@@ -419,8 +419,9 @@ declared), the second a comment only and needs `gate_failed` on
 in the store, every transcript of the replayed run log, the sessions'
 host lists, four claude execs, nothing pushed (`git for-each-ref`) and
 nothing left in `work`, and print each stage's time (134 to 347 s each
-on the dev host). The five fixture runs, `boneli onboard` and `boneli
-case build` below among them, hold one lock, so they run one after another.
+on the dev host). The seven fixture runs, `boneli onboard`, `boneli case
+build` and `boneli bench` (twice) below among them, hold one lock, so they
+run one after another.
 `onboard::onboard_end_to_end_on_the_fake_api` (`tests/boneli_cli_tests/onboard.rs`,
 ADR-112 D4) does the same for `boneli onboard` (`onboard::onboards_the_fixture`
 in its own process): the fixture project without its `replica.toml` and
@@ -434,8 +435,11 @@ check (60 to 95 s together on the dev host).
 `case_build::builds_the_synthetic_set`
 (`tests/boneli_cli_tests/case_build.rs`, ADR-119) builds a synthetic case
 set with `boneli case build`, three passes and one run of the program
-itself, and runs `RunBench` rounds over it, each stage in a process of its
-own (`case_build::runs_a_stage`); "The benchmark cases (#16)" below.
+itself, each stage in a process of its own (`case_build::runs_a_stage`);
+`bench::dry_run_scores_and_controls` and
+`bench::measured_round_on_the_fake_api` (`tests/boneli_cli_tests/bench.rs`)
+run `boneli bench` over such a set the same way (`bench::runs_a_stage`);
+"The benchmark cases (#16)" below.
 `boneli-egress-process` has one ignored test, the `Egress` contract suite on
 the real proxy. They need the host and the `BONELI_SYS_TEST_CGROUP` of
 boneli-sys's, and fail, naming the variable, when a binary is not named.
@@ -456,14 +460,23 @@ systemd-run --user --scope -q -p Delegate=yes \
   BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
   BONELI_CLAUDE_CODE_BINARY=<the pinned linux-x64 claude> \
   cargo test -p boneli-cli -p boneli-egress-process -- --ignored --nocapture \
-  --skip trust::trust_refresh_live --skip onboard::onboard_live_on_the_fixture
+  --skip trust::trust_refresh_live --skip onboard::onboard_live_on_the_fixture \
+  --skip bench::measured_live
 ```
 
 `onboard::onboard_live_on_the_fixture` is `boneli onboard` on the real
 Messages API with the operator's token (`BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE`)
 and environment playbook (`BONELI_LIVE_ENV_PLAYBOOK_DIR`), run by hand and
 in no workflow, at most 6 USD a run (ADR-112); its command is in
-`onboards_the_fixture_live`.
+`onboards_the_fixture_live`. `bench::measured_live` is a paid round of
+`boneli bench` on three synthetic cases, with the token and the debugging
+playbooks (`BONELI_LIVE_DEBUG_PLAYBOOK_DIR`), by hand and in no workflow
+too, at most 0.45 USD and one model turn per case a run (ADR-119 D5). It
+keeps the round's evidence in `BONELI_LIVE_BENCH_OUT`, an empty private
+directory outside every clone of this project, checked before anything is
+paid. A miss passes; a round that measured not all three cases fails. Its
+command is in its doc comment, and `bench::dry_run_scores_and_controls`
+passes on the same host and commit first.
 
 ### Host tests (boneli-oci)
 
@@ -1330,18 +1343,34 @@ All of it runs on in-memory adapters in every `cargo test`, with a fault
 at every port call. `case_build::builds_the_synthetic_set`, one of
 `boneli-cli`'s host tests, builds six synthetic cases three times (the
 sixth refused by the verifier's rules that need no pod before its first
-push, ADR-116), builds one by the program itself with `--case`, and runs
-two oracle rounds, the decoy and questions controls and three scripted
-measured rounds over them on the same wiring. The sandbox target's
+push, ADR-116) and builds one by the program itself with `--case`.
+
+`boneli bench` (ADR-119 D4 to D8) runs a round over a built set: the
+oracle round as calibration, the worst case of the calibrated cases
+against the round file's cost limit, the controls the file asks for, then
+the measured round; `--dry-run` ends before it, with no token and no
+session to the model's API. Standard output holds enums, numbers, the
+round's label and the model; the case ids, the texts and one run store per
+agent go to a new `round-<n>` in `--out`. The code is `boneli-cli`'s
+`bench` (the stages over ports, `bench::round_file`, `bench::git`,
+`bench::agent`, `bench::store`, `bench::wire`) and runs on in-memory
+adapters in every `cargo test`, with a fault at every port call. Two host
+tests run it on real pods: `bench::dry_run_scores_and_controls` (a dry run
+over five synthetic cases, three of them built, then three rounds of
+scripted measured agents on the same wiring, the last under a model id
+its agent does not report) and
+`bench::measured_round_on_the_fake_api` (a paid round of one case with the
+pinned claude, whose every request and pod command is searched for what
+the case hides). The sandbox target's
 `case::files::` run the case set's file
 adapter in a root of their own under `unshare -Urm` (a mount swapped
 over the root between its checks, mounts inside a set, a record written
 on a full tmpfs) and the case repository rule on a bind mount of the
 git directory, of its `refs` and `packed-refs` (ADR-113) and of single
 files of it, a reflog, a loose ref and `info/refs` (ADR-120), and beside
-files in it that come and go; `oci-acceptance` runs both.
-Flags, case repositories, repeat runs and exit codes: `docs/cases.md`,
-"Building a case set".
+files in it that come and go; `oci-acceptance` runs all of them. Flags,
+case repositories, repeat runs and exit codes: `docs/cases.md`, "Building
+a case set", and `docs/bench.md`, "Running a round".
 `bench::probe_cases` (the Claude Code target, `tests/bench/probe.rs`)
 runs the contamination probe (ADR-115) over an operator's built case set
 by hand: `ProbeCases` with `ClaudeCodeGuesser` on the pinned claude in `node:22` pods, through

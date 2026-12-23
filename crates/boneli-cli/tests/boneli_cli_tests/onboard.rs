@@ -537,7 +537,7 @@ const ONBOARD_LIVE_VAR: &str = "BONELI_CLI_TEST_ONBOARD_LIVE";
 
 /// The operator's subscription token file, as the live tests of
 /// `boneli-acceptance` take it.
-const LIVE_TOKEN_VAR: &str = "BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE";
+pub(crate) const LIVE_TOKEN_VAR: &str = "BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE";
 
 /// The directory of the operator's environment playbook, `system.md` and
 /// `task.md`, as `boneli-acceptance`'s `env_builder::fixture` takes it.
@@ -698,7 +698,7 @@ fn refusal_key(detail: &str) -> String {
 }
 
 /// The absolute path `var` names.
-fn live_path(var: &str) -> PathBuf {
+pub(crate) fn live_path(var: &str) -> PathBuf {
     let path = std::env::var_os(var)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
