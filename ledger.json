@@ -3345,16 +3345,16 @@
    "title": "Gates: links the checkout does not hold (sealed dependency folders, links the open adds) can lead a base link back unseen",
    "epic": null,
    "order": 131,
-   "state": "pr-review",
-   "owner": "6a2379c6",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 434,
    "note": "PR #434 open",
-   "updated_at": "2026-12-23T02:09:57+00:00",
+   "updated_at": "2026-12-23T12:52:42+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [
@@ -3395,7 +3395,7 @@
    "title": "Gates: a base link leading to a folder that holds a protected link is not protected itself",
    "epic": null,
    "order": 133,
-   "state": "pr-review",
+   "state": "done",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3403,8 +3403,8 @@
    "dispatched": null,
    "parked": null,
    "pr": 434,
-   "note": "PR #434 open",
-   "updated_at": "2026-12-23T02:09:57+00:00",
+   "note": "closed on GitHub",
+   "updated_at": "2026-12-23T12:52:46+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [
@@ -4606,22 +4606,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-23T00:00:13+00:00",
-   "issue": 325,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-23T00:28:44+00:00",
-   "issue": 418,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "3199736c",
-   "note": "review run 2 of 3 on dd3107f3; mutants, probe, cost table, QA wait for #15's 'bench done'; then STOP 2: working-tree limit"
-  },
-  {
    "at": "2026-12-23T00:29:40+00:00",
    "issue": 418,
    "from": "pr-review",
@@ -5004,6 +4988,22 @@
    "to": "plan-review",
    "by": "b7b04507",
    "note": null
+  },
+  {
+   "at": "2026-12-23T12:52:42+00:00",
+   "issue": 321,
+   "from": "pr-review",
+   "to": "done",
+   "by": "6a2379c6",
+   "note": null
+  },
+  {
+   "at": "2026-12-23T12:52:46+00:00",
+   "issue": 325,
+   "from": "pr-review",
+   "to": "done",
+   "by": "sync",
+   "note": "closed on GitHub"
   }
  ],
  "open": [
@@ -5018,8 +5018,6 @@
   251,
   266,
   292,
-  321,
-  325,
   359,
   360,
   381,
@@ -5038,7 +5036,7 @@
   447
  ],
  "xopen": [],
- "updated_at": "2026-12-23T11:42:02+00:00",
+ "updated_at": "2026-12-23T12:52:46+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5048,7 +5046,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1798005973,
+  "at": 1798030366,
   "private": false
  },
  "schema": 2,
@@ -5060,5 +5058,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-23T11:17:54+00:00"
+ "synced_at": "2026-12-23T12:52:42+00:00"
 }
