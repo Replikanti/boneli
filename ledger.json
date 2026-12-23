@@ -205,7 +205,7 @@
    "order": 21,
    "state": "pr-review",
    "owner": "0080c58f",
-   "pr": 311,
+   "pr": 446,
    "note": "PR D #446 (results + ADR-078 accepted)",
    "updated_at": "2026-12-23T10:54:29+00:00",
    "priority": "P2",
@@ -5012,7 +5012,7 @@
   445
  ],
  "xopen": [],
- "updated_at": "2026-12-23T10:54:47+00:00",
+ "updated_at": "2026-12-23T10:57:41+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
