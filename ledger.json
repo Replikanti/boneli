@@ -3036,7 +3036,7 @@
    "title": "Twenty replica: services, data and an integration baseline",
    "epic": null,
    "order": 119,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "d1d8b99a",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3044,8 +3044,8 @@
    "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-23T13:11:01+00:00",
+   "note": "plan approved 12-23; PR 1 of 4: measurement + proposed ADR",
+   "updated_at": "2026-12-23T14:13:31+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -4632,14 +4632,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-23T02:42:15+00:00",
-   "issue": 359,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "43009c1c",
-   "note": null
-  },
-  {
    "at": "2026-12-23T02:54:20+00:00",
    "issue": 359,
    "from": "pr-review",
@@ -5030,6 +5022,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-23T14:13:31+00:00",
+   "issue": 292,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "d1d8b99a",
+   "note": "plan approved 12-23; PR 1 of 4: measurement + proposed ADR"
   }
  ],
  "open": [
@@ -5063,7 +5063,7 @@
   449
  ],
  "xopen": [],
- "updated_at": "2026-12-23T13:51:16+00:00",
+ "updated_at": "2026-12-23T14:13:31+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
