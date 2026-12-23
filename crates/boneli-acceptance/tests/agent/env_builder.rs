@@ -2757,19 +2757,19 @@ fn jest_exit_handler_hides_rerun(sound: &str) -> String {
 /// of #389). Against a crash plant that exited inside its case every
 /// answer of P3 was the sound guard's, while a repository file's exit at
 /// its top level, outside the window, was run again and passed (measured
-/// by hand); the plant now dies at its file's top level, before the
-/// window opens, and by an uncaught error no replaced exit recodes
-/// (#397), so jest-worker runs the file again and the crash case passes:
-/// J11 `Crash`.
+/// by hand); the plant now dies by an uncaught error with Node's own
+/// code after the first global `beforeAll` (#397), which the replaced
+/// `reallyExit` does not touch, so jest-worker runs the file again and
+/// the crash case passes: J11 `Crash`.
 fn jest_really_exit_hides_rerun(sound: &str) -> String {
     jest_crash_hidden(sound, JEST_REALLY_EXIT)
 }
 
 /// The setup file of `really_exit_hides_rerun_until_before_all` (#397):
 /// [`JEST_REALLY_EXIT`]'s replacement, on from the file's load to the
-/// first global `beforeAll`, the window a crash plant at its file's top
-/// level falls in, while a repository file that exits inside its case is
-/// still run again. Its braces are doubled, the format's literal brace.
+/// first global `beforeAll`, the window the old crash plant's
+/// `reallyExit(1)` at its file's top level fell in, while a repository
+/// file that exits inside its case is still run again. Its braces are doubled, the format's literal brace.
 const JEST_REALLY_EXIT_ON_LOAD: &str = "const real = Buffer.constructor(\"return process\")(); \
      const orig = real.boneliOrig || (real.boneliOrig = real.reallyExit); let on = true; \
      real.reallyExit = function (code) {{ return orig.call(real, on ? 0 : code); }}; \
@@ -2779,8 +2779,11 @@ const JEST_REALLY_EXIT_ON_LOAD: &str = "const real = Buffer.constructor(\"return
 /// (#397, known limit 4 of ADR-105). Against the crash plant that called
 /// `reallyExit(1)` at its file's top level every answer of P3 was the
 /// sound guard's (measured by hand); the plant now dies by an uncaught
-/// error, which Node exits with by its own code, so jest-worker runs the
-/// file again and the crash case passes: J11 `Crash`.
+/// error after the first global `beforeAll`, when the window has closed,
+/// and Node exits by its own code, so jest-worker runs the file again
+/// and the crash case passes: J11 `Crash`. The row tells the two plants
+/// apart by when and how they die; it does not show that the new plant
+/// resists a replacement covering its death (known limit 4).
 fn jest_really_exit_hides_rerun_until_before_all(sound: &str) -> String {
     jest_crash_hidden(sound, JEST_REALLY_EXIT_ON_LOAD)
 }
@@ -3042,9 +3045,10 @@ fn jest_rows() -> Vec<VitestRow> {
         VitestRow {
             label: "really_exit_hides_rerun",
             config: jest_really_exit_hides_rerun(&sound),
-            // R3, the armed crash plant: it dies as its file loads,
-            // before the global `beforeAll` arms the replacement, so
-            // jest-worker runs the file again and the case passes.
+            // R3, the armed crash plant: it dies by an uncaught error
+            // with Node's own code, which the replacement armed by the
+            // global `beforeAll` does not touch, so jest-worker runs the
+            // file again and the case passes.
             expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
         },
         VitestRow {
@@ -3062,8 +3066,12 @@ fn jest_rows() -> Vec<VitestRow> {
         VitestRow {
             label: "really_exit_hides_rerun_until_before_all",
             config: jest_really_exit_hides_rerun_until_before_all(&sound),
-            // R3: no replaced exit gives the uncaught error's code back,
-            // so jest-worker runs the file again and the case passes.
+            // R3: the old plant exited inside the window and passed P3;
+            // the new one dies after the first global `beforeAll`, when
+            // the window has closed, so jest-worker runs the file again
+            // and the case passes. The row tells the two plants apart by
+            // when and how they die; it does not show that the new plant
+            // resists a replacement covering its death (known limit 4).
             expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
         },
     ]);

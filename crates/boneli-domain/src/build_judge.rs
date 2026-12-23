@@ -825,8 +825,8 @@ fn once_as(run: &PlantRun, case: PlantCase, wanted: PlantedOutcome) -> Option<St
 ///   [`GuardRule::Todo`]); the name filter skips the file's other cases.
 /// - The suite runs R6 to R8: no guard case twice (else
 ///   [`GuardRule::Link`]).
-/// - R3, R6 and R10 (the crash armed, #397): the plant dies at its
-///   file's top level before jest collects its case, so the answer is a
+/// - R3, R6 and R10 (the crash armed, #397): the plant dies after the
+///   first global `beforeAll` and before its case runs, so the answer is a
 ///   report of the runner's own failure of the file and no crash case.
 ///   R3: a run that is not green, the crash case absent and at least one
 ///   failure with no planted name (the file's own). R6: not green, the
@@ -2630,13 +2630,14 @@ mod tests {
         }
     }
 
-    /// The plant dies before jest collects its case, so under the guard
-    /// the armed crash case is absent: reported failed or errored, it ran,
-    /// and shows nothing of the crash (#397).
+    /// The plant dies before jest runs its case, so under the guard the
+    /// armed crash case is absent: reported in any outcome, passed too
+    /// (the rerun of a guard short of (3a), here in a red run beside the
+    /// file's own failure), it ran, and shows nothing of the crash (#397).
     #[test]
     fn crash_case_reported_failed_is_refused() {
         let (suites, guarded, all) = guarded_unit();
-        for outcome in [Failed, Errored] {
+        for outcome in [Passed, Failed, Errored] {
             for selection in CRASH_RUNS {
                 let run = match selection {
                     Suite => red(&suite_cases(Some(outcome)), 1),
