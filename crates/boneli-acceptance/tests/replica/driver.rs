@@ -2204,12 +2204,17 @@ pub(crate) struct Shipped {
 /// the caller's to release.
 pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>, out: Arc<Out>) -> Shipped {
     let text = config_text(&out, file);
-    shipped_text(&text, sealed_file, out)
+    shipped_text(&text, sealed_file, ArtifactTimeouts::default(), out)
 }
 
 /// [`shipped`] on a configuration's text: a shipped one with what a
-/// measurement adds to it (#292).
-pub(crate) fn shipped_text(text: &str, sealed_file: Option<SealedFile>, out: Arc<Out>) -> Shipped {
+/// measurement adds to it, with its own limits for the artifacts (#292).
+pub(crate) fn shipped_text(
+    text: &str,
+    sealed_file: Option<SealedFile>,
+    timeouts: ArtifactTimeouts,
+    out: Arc<Out>,
+) -> Shipped {
     let config = operator(text);
     let loaded = out.must(
         load(&config, &LoadPolicy::default()),
@@ -2328,7 +2333,7 @@ pub(crate) fn shipped_text(text: &str, sealed_file: Option<SealedFile>, out: Arc
             inner: dial(),
             hops: Arc::clone(&hops),
         }),
-        timeouts: ArtifactTimeouts::default(),
+        timeouts,
     });
     let pods: Pods = out.must(ReplicaPods::new(parts), "the parts");
     let mut held = Held {

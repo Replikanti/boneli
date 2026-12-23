@@ -344,57 +344,33 @@ module.exports = class extends Base {{
 '''
 FILES = '''
 // One line per test file for the measurement (#292): its path, its time
-// and its counts, and nothing of its text. With BONELI_PROBE, after each
-// file also numbers that say why files fail: how often a word of our own
-// list stands in the failures, and the jobs of each queue, which goes by
-// its place in the sorted list.
+// and its counts, and nothing of its text. The last column says why a
+// file failed, in numbers: `w<i>=<n>`, how often word <i> of our own list
+// stands in its failures.
 "use strict";
 const fs = require("fs");
 const path = require("path");
 const out = process.env.BONELI_FILES_REPORT || "/tmp/boneli-files.tsv";
-const probe = "/tmp/boneli-probe.txt";
 const WORDS = [
   "stalled", "busy", "timeout", "ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "ENOENT", "EACCES", "EPERM",
   "ENOSPC", "EROFS", "TypeError", "ReferenceError", "permission denied", "superuser", "does not exist", "already exists",
   "UNAUTHENTICATED", "FORBIDDEN", "BAD_USER_INPUT", "INTERNAL_SERVER_ERROR", "NOT_FOUND", " 400", " 401", " 403", " 404",
-  " 429", " 500", "undefined", "null", "toBe", "toEqual", "toBeDefined", "toMatchSnapshot", "snapshot",
+  " 429", " 500", "undefined", "null", "toBe", "toEqual", "toBeDefined", "toMatchSnapshot", "snapshot", "ENETUNREACH",
+  "Exceeded timeout", "ClickHouse", "docker", "Cannot find module", "SyntaxError",
 ];
-const words = (text) =>
-  WORDS.map((w, i) => [i, text.split(w).length - 1]).filter(([, n]) => n).map(([i, n]) => `w${{i}}=${{n}}`).join(" ");
-async function queues() {{
-  const Redis = require("/workspace/node_modules/ioredis");
-  const redis = new Redis(process.env.REDIS_URL, {{ maxRetriesPerRequest: 1 }});
-  const lines = [];
-  try {{
-    const names = (await redis.keys("bull:*:meta")).sort();
-    for (const [k, key] of names.entries()) {{
-      const at = (s) => key.replace(/meta$/, s);
-      const n = [];
-      for (const s of ["active", "wait", "paused"]) n.push(await redis.llen(at(s)));
-      for (const s of ["prioritized", "delayed", "failed", "completed"]) n.push(await redis.zcard(at(s)));
-      let why = "";
-      for (const id of await redis.zrange(at("failed"), 0, 99)) why += (await redis.hget(at(id), "failedReason")) || "";
-      if (n.some(Boolean)) lines.push(`queue ${{k + 1}} of ${{names.length}}: ${{n.join(" ")}} ${{words(why)}}`);
-    }}
-  }} finally {{
-    redis.disconnect();
-  }}
-  return lines;
-}}
+const why = (text) =>
+  WORDS.map((w, i) => [i, text.split(w).length - 1]).filter(([, n]) => n).map(([i, n]) => `w${{i}}=${{n}}`).join(",");
 module.exports = class {{
   onRunStart() {{
     fs.writeFileSync(out, "");
-    fs.writeFileSync(probe, "");
   }}
-  async onTestResult(test, r) {{
+  onTestResult(test, r) {{
     const failed = r.testExecError && r.numFailingTests === 0 ? "error" : r.numFailingTests;
     const heap = Math.round((r.memoryUsage || 0) / 1048576);
     const time = r.perfStats.end - r.perfStats.start;
     const row = [path.relative("/workspace", test.path), time, r.numPassingTests, failed];
-    fs.appendFileSync(out, `${{[...row, r.numPendingTests + r.numTodoTests, heap].join("\t")}}\n`);
-    if (!process.env.BONELI_PROBE) return;
-    const lines = await queues().catch(() => ["no answer"]);
-    fs.appendFileSync(probe, `${{[`after a file: ${{words(r.failureMessage || "")}}`, ...lines].join("\n")}}\n`);
+    const text = r.failureMessage || "";
+    fs.appendFileSync(out, `${{[...row, r.numPendingTests + r.numTodoTests, heap, why(text)].join("\t")}}\n`);
   }}
 }};
 '''
@@ -402,6 +378,10 @@ module.exports = class {{
 # The template database: the server built as upstream's `build` target
 # does, then upstream's `database:reset` with its seed, each command
 # without nx. Both are data steps, so the code checks see neither.
+# Billing stays off, as in upstream's own runs: its workflow writes the
+# variables that switch it on into a file jest does not read, and none of
+# the 1,341 files in upstream's published times (run 50557843860) is a
+# billing test. With it on, jobs no test completes stall every later file.
 [data]
 container = "db"
 environment = { PGHOST = "127.0.0.1", PGPORT = "5432", PGUSER = "postgres" }
@@ -422,7 +402,7 @@ container = "app"
 run = ["/bin/sh", "-c", "cd packages/twenty-server && exec /bin/sh /workspace/boneli-tools/node_modules/boneli-services.sh --migrate /bin/sh -c 'set -e; for s in truncate-clickhouse truncate-db setup-db; do node dist/database/scripts/$s.js; done; node dist/command/command.js run-instance-commands --force --include-slow; node dist/command/command.js cache:flush; node dist/command/command.js workspace:seed:dev'", "reset"]
 wall_ms = 1200000
 output_bytes = 8388608
-environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", PG_DATABASE_URL = "{seed_url}", NODE_ENV = "test", NODE_OPTIONS = "--max-old-space-size=6144 --require /workspace/boneli-tools/node_modules/boneli-env-file.js", REDIS_URL = "redis://127.0.0.1:6379", CLICKHOUSE_URL = "http://default@127.0.0.1:8123/twenty", ANALYTICS_ENABLED = "true", IS_BILLING_ENABLED = "true", BILLING_STRIPE_API_KEY = "boneli", BILLING_STRIPE_WEBHOOK_SECRET = "boneli", BILLING_PLAN_REQUIRED_LINK = "http://127.0.0.1:3001/boneli", BILLING_PLANS = '{{"ENTERPRISE":{{"downgradePlanKeys":["PRO"]}},"PRO":{{"isDefault":true,"upgradePlanKeys":["ENTERPRISE"]}}}}' }
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", PG_DATABASE_URL = "{seed_url}", NODE_ENV = "test", NODE_OPTIONS = "--max-old-space-size=6144 --require /workspace/boneli-tools/node_modules/boneli-env-file.js", REDIS_URL = "redis://127.0.0.1:6379", CLICKHOUSE_URL = "http://default@127.0.0.1:8123/twenty", ANALYTICS_ENABLED = "true" }
 
 # The suite. The app runs in jest's one worker, whose heap upstream bounds
 # at 6 GB: a restart for memory would boot the app again, so the limit
@@ -436,4 +416,4 @@ single = ["/bin/sh", "-c", "f=/workspace/$1 q=$2; shift 2; case $q in '^ '*) q=\
 wall_ms = 7200000
 output_bytes = 4194304
 min_passed = 1
-environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", JEST_SUITE_NAME = "jest tests", JEST_JUNIT_OUTPUT_DIR = "/tmp", JEST_JUNIT_OUTPUT_NAME = "junit.xml", JEST_JUNIT_OUTPUT_FILE = "{junit}", JEST_JUNIT_UNIQUE_OUTPUT_NAME = "false", JEST_JUNIT_CLASSNAME = "{{classname}} {{title}}", JEST_JUNIT_TITLE = "{{classname}} {{title}}", JEST_JUNIT_SUITE_NAME = "{{filepath}}", JEST_JUNIT_ANCESTOR_SEPARATOR = " ", JEST_JUNIT_ADD_FILE_ATTRIBUTE = "true", JEST_JUNIT_FILE_PATH_PREFIX = "./", JEST_JUNIT_INCLUDE_CONSOLE_OUTPUT = "false", JEST_JUNIT_INCLUDE_SHORT_CONSOLE_OUTPUT = "false", JEST_JUNIT_REPORT_TEST_SUITE_ERRORS = "true", JEST_JUNIT_NO_STACK_TRACE = "false", JEST_USE_PATH_FOR_SUITE_NAME = "false", JEST_JUNIT_TEST_CASE_PROPERTIES_JSON_FILE = "junitTestCaseProperties.js", JEST_JUNIT_TEST_CASE_PROPERTIES_DIR = "/workspace/boneli-tools/node_modules", JEST_JUNIT_TEST_SUITE_PROPERTIES_JSON_FILE = "junitProperties.js", JEST_JUNIT_TEST_SUITE_PROPERTIES_DIR = "/workspace/boneli-tools/node_modules", TS_NODE_TRANSPILE_ONLY = "true", BONELI_APP_WORKER = "1", PG_DATABASE_URL = "{database_url}", NODE_ENV = "test", NODE_OPTIONS = "--max-old-space-size=6144 --require /workspace/boneli-tools/node_modules/boneli-env-file.js", REDIS_URL = "redis://127.0.0.1:6379", CLICKHOUSE_URL = "http://default@127.0.0.1:8123/twenty", ANALYTICS_ENABLED = "true", IS_BILLING_ENABLED = "true", BILLING_STRIPE_API_KEY = "boneli", BILLING_STRIPE_WEBHOOK_SECRET = "boneli", BILLING_PLAN_REQUIRED_LINK = "http://127.0.0.1:3001/boneli", BILLING_PLANS = '{{"ENTERPRISE":{{"downgradePlanKeys":["PRO"]}},"PRO":{{"isDefault":true,"upgradePlanKeys":["ENTERPRISE"]}}}}' }
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", JEST_SUITE_NAME = "jest tests", JEST_JUNIT_OUTPUT_DIR = "/tmp", JEST_JUNIT_OUTPUT_NAME = "junit.xml", JEST_JUNIT_OUTPUT_FILE = "{junit}", JEST_JUNIT_UNIQUE_OUTPUT_NAME = "false", JEST_JUNIT_CLASSNAME = "{{classname}} {{title}}", JEST_JUNIT_TITLE = "{{classname}} {{title}}", JEST_JUNIT_SUITE_NAME = "{{filepath}}", JEST_JUNIT_ANCESTOR_SEPARATOR = " ", JEST_JUNIT_ADD_FILE_ATTRIBUTE = "true", JEST_JUNIT_FILE_PATH_PREFIX = "./", JEST_JUNIT_INCLUDE_CONSOLE_OUTPUT = "false", JEST_JUNIT_INCLUDE_SHORT_CONSOLE_OUTPUT = "false", JEST_JUNIT_REPORT_TEST_SUITE_ERRORS = "true", JEST_JUNIT_NO_STACK_TRACE = "false", JEST_USE_PATH_FOR_SUITE_NAME = "false", JEST_JUNIT_TEST_CASE_PROPERTIES_JSON_FILE = "junitTestCaseProperties.js", JEST_JUNIT_TEST_CASE_PROPERTIES_DIR = "/workspace/boneli-tools/node_modules", JEST_JUNIT_TEST_SUITE_PROPERTIES_JSON_FILE = "junitProperties.js", JEST_JUNIT_TEST_SUITE_PROPERTIES_DIR = "/workspace/boneli-tools/node_modules", TS_NODE_TRANSPILE_ONLY = "true", BONELI_APP_WORKER = "1", PG_DATABASE_URL = "{database_url}", NODE_ENV = "test", NODE_OPTIONS = "--max-old-space-size=6144 --require /workspace/boneli-tools/node_modules/boneli-env-file.js", REDIS_URL = "redis://127.0.0.1:6379", CLICKHOUSE_URL = "http://default@127.0.0.1:8123/twenty", ANALYTICS_ENABLED = "true" }

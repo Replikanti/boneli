@@ -17,8 +17,6 @@
 //! - `small`: five files, in the worker with a cold and a warm transform
 //!   cache and in band, then the same suite through the port; and what the
 //!   preload makes of the run's addresses.
-//! - `probe`: the same five files, one apart, with the numbers that say why
-//!   a file fails, and how long a name lookup takes in the pod.
 //! - `shard`, with `BONELI_TWENTY_PART` = `i/n`: every n-th file of the
 //!   suite, in the three ways of `small`.
 //! - `lint`: the code checks beside the idle, locked PostgreSQL.
@@ -40,6 +38,7 @@ use boneli_app::{
     ReplicaPodId, Sandbox, Selection, TestReport,
 };
 use boneli_domain::RunId;
+use boneli_replica_toml::artifact::ArtifactTimeouts;
 use boneli_replica_toml::config::Suite;
 use boneli_replica_toml::template::Values;
 use boneli_replica_toml::{LoadPolicy, ReplicaPods, load};
@@ -552,6 +551,13 @@ impl Drop for Series {
     }
 }
 
+/// The slowest placement of an artifact the measurement accepts, in B/s: a
+/// quarter of the product's 1,048,576. On the hosted x86_64 runner one
+/// append of 98,301 B took 0.115 s in Twenty's Prepare pod (run
+/// 51399115425), 855,000 B/s, so ClickHouse's 185,607,757 B did not arrive
+/// within the product's 207 s.
+const PLACEMENT_RATE: u64 = 262_144;
+
 /// One test file in one run, from the measurement's reporter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Row {
@@ -561,6 +567,9 @@ struct Row {
     failed: Option<u64>,
     skipped: u64,
     heap: u64,
+    /// Why it failed: how often each word of the reporter's own list
+    /// stands in the failures, by the word's number.
+    why: String,
 }
 
 impl Row {
@@ -578,18 +587,28 @@ fn rows(text: &str) -> Result<BTreeMap<String, Row>, String> {
     let mut rows = BTreeMap::new();
     for (n, line) in text.lines().enumerate() {
         let wrong = || format!("line {} of the reporter is not one of its rows", n + 1);
-        let [path, ms, passed, failed, skipped, heap] = line
+        let [path, ms, passed, failed, skipped, heap, why] = line
             .split('\t')
             .collect::<Vec<_>>()
             .try_into()
             .map_err(|_| wrong())?;
         let number = |t: &str| t.parse::<u64>().map_err(|_| wrong());
+        // Numbers in a frame of ours, or the line is refused.
+        let counts = |w: &str| {
+            w.strip_prefix('w')
+                .and_then(|w| w.split_once('='))
+                .is_some_and(|(i, n)| i.parse::<u8>().is_ok() && n.parse::<u32>().is_ok())
+        };
+        if !why.is_empty() && !why.split(',').all(counts) {
+            return Err(wrong());
+        }
         let row = Row {
             ms: number(ms)?,
             passed: number(passed)?,
             failed: (failed != "error").then(|| number(failed)).transpose()?,
             skipped: number(skipped)?,
             heap: number(heap)?,
+            why: why.to_owned(),
         };
         if rows.insert(path.to_owned(), row).is_some() {
             return Err(wrong());
@@ -682,7 +701,19 @@ impl Suited {
     fn prepare() -> Suited {
         let out = Arc::new(Out::redacted());
         let total = Instant::now();
-        let shipped = shipped_text(&integration_config(&out), None, Arc::clone(&out));
+        let shipped = shipped_text(
+            &integration_config(&out),
+            None,
+            out.must(
+                ArtifactTimeouts::new(
+                    Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    PLACEMENT_RATE,
+                ),
+                "the artifacts' limits",
+            ),
+            Arc::clone(&out),
+        );
         Suited {
             out,
             shipped,
@@ -755,6 +786,14 @@ impl Suited {
         let id = self.out.must_replica(opened, "open");
         held.open.push(id.clone());
         let pod = Pod { of: self, id };
+        let started = Instant::now();
+        for _ in 0..20 {
+            pod.sh("exit 0", &[]);
+        }
+        self.out.say(format!(
+            "an empty command in the pod: {:.3} s, the mean of 20",
+            started.elapsed().as_secs_f64() / 20.0
+        ));
         self.out.say(format!(
             "in the pod after the open:\n{}",
             pod.sh("du -skx packages/twenty-server/dist /tmp 2>/dev/null; df -k /workspace /tmp | tail -n 2; grep -E '^(anon|shmem|kernel) ' /sys/fs/cgroup/memory.stat 2>/dev/null; exit 0", &[]).trim()
@@ -807,7 +846,14 @@ impl Suited {
                     ),
                 })
                 .collect();
-            self.out.say(format!("file {f}: {}", shown.join(" ")));
+            let why: BTreeSet<&str> = got
+                .iter()
+                .filter_map(|r| r.map(|r| r.why.as_str()))
+                .filter(|w| !w.is_empty())
+                .collect();
+            let why: Vec<&str> = why.into_iter().collect();
+            self.out
+                .say(format!("file {f}: {} {}", shown.join(" "), why.join(" | ")).trim_end());
         }
         self.out.say(format!(
             "{} files: unmarked green in both worker runs {green}, the same cases in all three \
@@ -829,36 +875,6 @@ impl Suited {
         (0..5)
             .filter_map(|k| unmarked.get(unmarked.len() * (2 * k + 1) / 10).cloned())
             .collect()
-    }
-
-    fn probe(&self) {
-        let mut held = self.held();
-        let pod = self.open(&mut held, "probe");
-        self.out.say(pod.sh(LOOKUPS, &[]).trim());
-        let files = self.sample(&pod);
-        for (what, some) in [("the last four", &files[1..]), ("the first", &files[..1])] {
-            pod.list(some);
-            for (f, row) in pod.pass(what, "probe", Way::Worker, false) {
-                self.out
-                    .say(format!("file {f}: {}/{:?}", row.ms, row.cases()));
-            }
-            let text = pod.sh("cat /tmp/boneli-probe.txt", &[]);
-            for line in text.lines() {
-                // Numbers in a frame of ours, or nothing.
-                let ours = |w: &str| {
-                    ["after", "a", "file:", "queue", "of", "no", "answer"].contains(&w)
-                        || w.trim_start_matches('w')
-                            .chars()
-                            .all(|c| c.is_ascii_digit() || c == '=' || c == ':')
-                };
-                self.out.check(line.split(' ').all(ours), || {
-                    "the probe wrote more than numbers".to_owned()
-                });
-                self.out.say(format!("  {line}"));
-            }
-        }
-        self.close(&mut held, pod);
-        self.done("probe");
     }
 
     fn small(&self) {
@@ -1130,9 +1146,6 @@ impl Pod<'_> {
             environment.retain(|(k, _)| k != "BONELI_APP_WORKER");
             environment.push(("BONELI_IN_BAND".to_owned(), "1".to_owned()));
         }
-        if run == "probe" {
-            environment.push(("BONELI_PROBE".to_owned(), "1".to_owned()));
-        }
         let id = out.must_replica(shipped.pods.sandbox(&self.id), "the pod's sandbox");
         let mark = shipped.recorder.seen().len();
         let got = out.must(
@@ -1284,20 +1297,6 @@ impl Pod<'_> {
     }
 }
 
-/// How long a name lookup and a connection to a documentation address
-/// (RFC 5737) take before they fail, and whether `localhost` resolves.
-const LOOKUPS: &str = r#"node -e '
-const dns = require("dns"), net = require("net");
-const timed = (what, f) => new Promise((done) => {
-  const t = Date.now(); f((e) => { console.log(what + ": " + (e ? e.code : "ok") + " after " + (Date.now() - t) + " ms"); done(); });
-});
-(async () => {
-  await timed("lookup of localhost", (d) => dns.lookup("localhost", d));
-  await timed("lookup of example.com", (d) => dns.lookup("example.com", d));
-  await timed("query for example.com", (d) => dns.resolve4("example.com", d));
-  await timed("connection to 192.0.2.1", (d) => { const s = net.connect(443, "192.0.2.1", () => d()); s.on("error", d); });
-})();'"#;
-
 /// Six texts under the preload, then the file against the commit's.
 const OVERLAY: &str = r#"
 file=$1; cd /workspace
@@ -1330,7 +1329,6 @@ pub(super) fn measure() {
     match mode.as_str() {
         "servers" => servers(&out),
         "small" => Suited::prepare().small(),
-        "probe" => Suited::prepare().probe(),
         "shard" => Suited::prepare().shard(),
         "lint" => Suited::prepare().lint(),
         "part" => Suited::prepare().part(),
@@ -1381,19 +1379,22 @@ fn integration_config_loads() {
 fn rows_are_read_or_refused() {
     let out = Out::plain();
     let read = |text: &str| out.must(rows(text), "the rows");
-    let got = read("a\t12\t3\t0\t1\t90\nb\t5\t0\terror\t0\t91\n");
+    let got = read("a\t12\t3\t0\t1\t90\t\nb\t5\t0\terror\t0\t91\tw0=2,w12=1\n");
     out.check(got["a"].green() && !got["b"].green(), || {
         "the rows' verdicts".to_owned()
     });
     equal(&out, &got["a"].cases(), &(3, Some(0), 1));
     // Skipped cases only are no pass.
-    out.check(!read("a\t1\t0\t0\t4\t1")["a"].green(), || {
+    out.check(!read("a\t1\t0\t0\t4\t1\t")["a"].green(), || {
         "the rows' verdicts".to_owned()
     });
     for wrong in [
-        "a\t1\t1\t0\t0",
-        "a\t1\t1\t-1\t0\t1",
-        "a\t1\t1\t0\t0\t1\na\t1\t1\t0\t0\t1",
+        "a\t1\t1\t0\t0\t1",
+        "a\t1\t1\t-1\t0\t1\t",
+        "a\t1\t1\t0\t0\t1\t\na\t1\t1\t0\t0\t1\t",
+        // A word of the output in place of a count.
+        "a\t1\t0\t1\t0\t1\tsecret",
+        "a\t1\t0\t1\t0\t1\tw0=secret",
     ] {
         out.check(rows(wrong).is_err(), || format!("{wrong:?}"));
     }
