@@ -120,7 +120,7 @@ a held truth path were paths too: `["lib/sum.js (sum)", "lib/b.js (add)",
 note in prose after the path, each an answer that names the fix file.
 So a run counts only when it holds a `/` or a `.` once its trailing
 `.` (a sentence's end) are left out: every path of a list of files
-(`a.js`, `lib/b.js`, `.env`, `lib/`) still counts, and six of them in
+(`a.js`, `lib/b.js`, `.gitignore`, `lib/`) still counts, and six of them in
 one entry, the truth among them, are still the cap's refusal, so the
 list of review run 3 of part 1 does not get around the cap. A word, a
 line number or a note adds nothing; a line reference (`lib/sum.js:12`)

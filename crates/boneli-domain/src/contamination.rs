@@ -618,7 +618,7 @@ mod tests {
         assert_eq!(guess_path_runs("lib/\u{0161}um.js"), 1);
         assert_eq!(guess_path_runs(""), 0);
         assert_eq!(guess_path_runs("(), "), 0);
-        assert_eq!(guess_path_runs(".env"), 1);
+        assert_eq!(guess_path_runs(".gitignore"), 1);
         assert_eq!(guess_path_runs("lib/"), 1);
         assert_eq!(guess_path_runs("lib/sum.js."), 1);
         // A word or a number holds neither `/` nor `.`, nor does a name
