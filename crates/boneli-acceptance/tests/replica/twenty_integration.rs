@@ -14,15 +14,35 @@
 //!   what they hold, in a pod of the suite's own limits with none of
 //!   Twenty in it; and that a run sees nothing of an earlier one and a
 //!   dead server is never green.
+//! - `small`: five files, in the worker with a cold and a warm transform
+//!   cache and in band, then the same suite through the port; and what the
+//!   preload makes of the run's addresses.
+//! - `shard`, with `BONELI_TWENTY_PART` = `i/n`: every n-th file of the
+//!   suite, in the three ways of `small`.
+//! - `lint`: the code checks beside the idle, locked PostgreSQL.
+//! - `part`: the files of `fixtures/twenty-integration-part.txt`, three
+//!   baselines in each of two pods, as a gate runs them.
+//!
+//! Twenty's own output is never printed (ADR-077, D7): a path, a time and
+//! counts for an unmarked file, a count for the marked ones.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use boneli_app::{Command, ExecResult, ExitStatus, Limits, Phase, Replica, ReplicaPodId, Sandbox};
+use boneli_app::{
+    CaseOutcome, Command, ExecResult, ExitStatus, Limits, Phase, RelativePath, Replica,
+    ReplicaPodId, Sandbox, Selection, TestReport,
+};
+use boneli_domain::RunId;
+use boneli_replica_toml::config::Suite;
+use boneli_replica_toml::template::Values;
 use boneli_replica_toml::{LoadPolicy, ReplicaPods, load};
 
+use super::driver::{self, Seen, Shipped, exec_in, pod_cgroups, sh_in_pod, shipped_text};
 use super::redact::Out;
 use super::twenty_checks::{Memory, sampled};
 use super::{
@@ -426,12 +446,837 @@ fn servers(out: &Out) {
     out.check(failed.is_empty(), || failed.join("\n"));
 }
 
+/// The variable that names the job's share of a mode.
+const PART: &str = "BONELI_TWENTY_PART";
+
+/// The run pods' workspace: the server's `dist` joins the setup's builds.
+/// Assumed, measured here.
+const RUN_WORKSPACE: (&str, &str) = (
+    "workspace_bytes = 1073741824",
+    "workspace_bytes = 2147483648",
+);
+
+/// The guard gives the worker that holds the app 10 s to close it and end,
+/// where jest force-exits it after 500 ms (ADR-077, D4): the grace the
+/// guard already gives a restart for memory. Still there then, it counts as
+/// force-exited and the run fails, as today. A prototype: the shipped guard
+/// is not changed here.
+const GUARD_WAIT: (&str, &str) = (
+    r#"{{ return; }} seen[this.boneliRan ? "forced" : "fresh"] += 1; return old(); }});"#,
+    r#"{{ return; }} if (process.env.BONELI_APP_WORKER === "1" && this.boneliEnd && !this.boneliLate) {{ this.boneliLate = setTimeout(() => this.forceExit(), 10000); return; }} seen[this.boneliRan ? "forced" : "fresh"] += 1; return old(); }});"#,
+);
+const GUARD_ENDED: (&str, &str) = (
+    "clearTimeout(this.boneliTimer); if (this.boneliEnd)",
+    "clearTimeout(this.boneliTimer); if (a[0] === 0) {{ clearTimeout(this.boneliLate); }} if (this.boneliEnd)",
+);
+
+/// The files a run is given, one path per line, and what the reporter of
+/// the measurement writes about them.
+const LIST: &str = "/tmp/boneli-files.txt";
+const TIMES: &str = "/tmp/boneli-files.tsv";
+const LISTED: (&str, &str) = (
+    "BONELI_APP_WORKER = \"1\"",
+    "BONELI_APP_WORKER = \"1\", BONELI_FILES = \"/tmp/boneli-files.txt\"",
+);
+
+const SUFFIX: &str = ".integration-spec.ts";
+const SUITE: &str = "integration";
+const PSQL: &str = "/usr/lib/postgresql/18/bin/psql";
+const ENV_TEST: &str = "packages/twenty-server/.env.test";
+
+/// The largest unreclaimable part a 14 GiB pod is allowed to hold (/1.4,
+/// ADR-102 D5).
+const UNRECLAIMABLE: u64 = 10_737_418_240;
+
+/// `replicas/twenty.toml` with the suite, its servers and its data.
+fn integration_config(out: &Out) -> String {
+    let mut text = shipped(out);
+    for change in [RUN_TMP, RUN_WORKSPACE, GUARD_WAIT, GUARD_ENDED] {
+        text = once(out, &text, change);
+    }
+    format!("{text}\n{}", once(out, &addition(out), LISTED))
+}
+
+/// What the pods' cgroups held, ten times a second for as long as it lives.
+struct Series {
+    stop: Arc<AtomicBool>,
+    samples: Arc<Mutex<Vec<(Instant, u64, u64)>>>,
+}
+
+impl Series {
+    fn start() -> Series {
+        let stop = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let (end, kept) = (Arc::clone(&stop), Arc::clone(&samples));
+        std::thread::spawn(move || {
+            while !end.load(Ordering::Relaxed) {
+                let (mut current, mut unreclaimable) = (0u64, 0u64);
+                for c in pod_cgroups() {
+                    let read = |name| fs::read_to_string(c.join(name)).unwrap_or_default();
+                    current = current.max(read("memory.current").trim().parse().unwrap_or(0));
+                    let held = read("memory.stat")
+                        .lines()
+                        .filter_map(|l| l.split_once(' '))
+                        .filter(|(k, _)| matches!(*k, "anon" | "shmem" | "kernel"))
+                        .filter_map(|(_, v)| v.trim().parse::<u64>().ok())
+                        .sum();
+                    unreclaimable = unreclaimable.max(held);
+                }
+                kept.lock().unwrap_or_else(PoisonError::into_inner).push((
+                    Instant::now(),
+                    current,
+                    unreclaimable,
+                ));
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        Series { stop, samples }
+    }
+
+    /// The largest total and unreclaimable part from `from` to `to`.
+    fn most(&self, from: Instant, to: Instant) -> (u64, u64) {
+        self.samples
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(at, _, _)| (from..=to).contains(at))
+            .fold((0, 0), |a, s| (a.0.max(s.1), a.1.max(s.2)))
+    }
+}
+
+impl Drop for Series {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// One test file in one run, from the measurement's reporter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Row {
+    ms: u64,
+    passed: u64,
+    /// `None`: the file itself failed, before or beside its cases.
+    failed: Option<u64>,
+    skipped: u64,
+    heap: u64,
+}
+
+impl Row {
+    fn green(&self) -> bool {
+        self.failed == Some(0) && self.passed > 0
+    }
+
+    fn cases(&self) -> (u64, Option<u64>, u64) {
+        (self.passed, self.failed, self.skipped)
+    }
+}
+
+/// The reporter's lines by path; a line of another shape is an error.
+fn rows(text: &str) -> Result<BTreeMap<String, Row>, String> {
+    let mut rows = BTreeMap::new();
+    for (n, line) in text.lines().enumerate() {
+        let wrong = || format!("line {} of the reporter is not one of its rows", n + 1);
+        let [path, ms, passed, failed, skipped, heap] = line
+            .split('\t')
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| wrong())?;
+        let number = |t: &str| t.parse::<u64>().map_err(|_| wrong());
+        let row = Row {
+            ms: number(ms)?,
+            passed: number(passed)?,
+            failed: (failed != "error").then(|| number(failed)).transpose()?,
+            skipped: number(skipped)?,
+            heap: number(heap)?,
+        };
+        if rows.insert(path.to_owned(), row).is_some() {
+            return Err(wrong());
+        }
+    }
+    Ok(rows)
+}
+
+/// Whether a part may list `files`: sorted by bytes, each once, each of
+/// the suite and none marked. The error counts and never names (edge case
+/// `the_part_names_no_marked_file`).
+fn part_problem(out: &Out, files: &[String]) -> Option<String> {
+    let marked = files.iter().filter(|f| out.is_marked_file(f)).count();
+    if marked > 0 {
+        return Some(format!("the part lists {marked} marked file(s)"));
+    }
+    if files.is_empty() || !files.is_sorted_by(|a, b| a < b) {
+        return Some("the part is empty, unsorted or names a file twice".to_owned());
+    }
+    let foreign = files.iter().filter(|f| !f.ends_with(SUFFIX)).count();
+    (foreign > 0).then(|| format!("{foreign} file(s) of the part are not of the suite"))
+}
+
+/// The error codes a withheld output holds, each with its count: what
+/// failed, without a word of Twenty's.
+fn codes(text: &str) -> String {
+    const KNOWN: &[&str] = &[
+        "EACCES",
+        "EADDRINUSE",
+        "EAI_AGAIN",
+        "ECONNREFUSED",
+        "ECONNRESET",
+        "EMFILE",
+        "ENOENT",
+        "ENOMEM",
+        "ENOSPC",
+        "ENOTFOUND",
+        "EPERM",
+        "EROFS",
+        "ETIMEDOUT",
+        "MODULE_NOT_FOUND",
+        "ERR_REQUIRE_ESM",
+        "SyntaxError",
+        "TypeError",
+        "ReferenceError",
+        "permission denied",
+        "must be superuser",
+        "must be owner",
+        "already exists",
+        "does not exist",
+        "heap out of memory",
+        "Exceeded timeout",
+        "Cannot find module",
+        "boneli services:",
+        "boneli app:",
+        "boneli:",
+    ];
+    let found: Vec<String> = KNOWN
+        .iter()
+        .map(|k| (k, text.matches(k).count()))
+        .filter(|(_, n)| *n > 0)
+        .map(|(k, n)| format!("{k:?} x {n}"))
+        .collect();
+    format!("{} B, {}", text.len(), found.join(", "))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// In jest's worker, as the suite declares it.
+    Worker,
+    /// In jest's own process, as upstream runs it, for the comparison.
+    InBand,
+}
+
+/// Twenty prepared with the integration suite.
+struct Suited {
+    out: Arc<Out>,
+    shipped: Shipped,
+    series: Series,
+    total: Instant,
+}
+
+/// One open pod of [`Suited`].
+struct Pod<'a> {
+    of: &'a Suited,
+    id: ReplicaPodId,
+}
+
+impl Suited {
+    fn prepare() -> Suited {
+        let out = Arc::new(Out::redacted());
+        let total = Instant::now();
+        let series = Series::start();
+        let shipped = shipped_text(&integration_config(&out), None, Arc::clone(&out));
+        Suited {
+            out,
+            shipped,
+            series,
+            total,
+        }
+    }
+
+    fn held(&self) -> Held<'_, driver::Pods> {
+        Held {
+            pods: &*self.shipped.pods,
+            out: Some(&self.out),
+            open: Vec::new(),
+            prepared: vec![self.shipped.prepared.clone()],
+        }
+    }
+
+    fn suite(&self) -> &Suite {
+        let suites = &self.shipped.loaded.tests.suites;
+        self.out
+            .some(suites.iter().find(|s| s.name == SUITE), "the suite")
+    }
+
+    /// What each command since `mark` that took a second or more held.
+    fn windows(&self, mark: usize) {
+        for s in self.shipped.recorder.seen().iter().skip(mark) {
+            if s.millis >= 1_000 {
+                self.window(s);
+            }
+        }
+    }
+
+    fn window(&self, s: &Seen) -> u64 {
+        let from = s.ended - Duration::from_millis(s.millis);
+        let (current, unreclaimable) = self.series.most(from, s.ended);
+        self.out.say(format!(
+            "memory of {}{}: {:.1} s, {current} B at most, {unreclaimable} B of it unreclaimable \
+             ({} of {UNRECLAIMABLE} B)",
+            if s.data_step { "data step " } else { "" },
+            s.what,
+            s.millis as f64 / 1_000.0,
+            if unreclaimable <= UNRECLAIMABLE {
+                "within"
+            } else {
+                "OVER"
+            },
+        ));
+        unreclaimable
+    }
+
+    /// A `Verify` pod on the checkout, held by `held` until it is closed.
+    fn open<'a>(&'a self, held: &mut Held<'_, driver::Pods>, which: &str) -> Pod<'a> {
+        let mark = self.shipped.recorder.seen().len();
+        let opened = self.out.timed(&format!("open ({which})"), || {
+            self.shipped.pods.open(
+                &self.shipped.prepared,
+                Phase::Verify,
+                &self.shipped.workspace,
+                vec![],
+            )
+        });
+        self.windows(mark);
+        if let Err(e) = &opened {
+            self.out
+                .say(format!("the open failed with {}", codes(&e.to_string())));
+        }
+        let id = self.out.must_replica(opened, "open");
+        held.open.push(id.clone());
+        let pod = Pod { of: self, id };
+        self.out.say(format!(
+            "in the pod after the open:\n{}",
+            pod.sh("du -skx packages/twenty-server/dist /tmp 2>/dev/null; df -k /workspace /tmp | tail -n 2; grep -E '^(anon|shmem|kernel) ' /sys/fs/cgroup/memory.stat 2>/dev/null; exit 0", &[]).trim()
+        ));
+        pod
+    }
+
+    fn close(&self, held: &mut Held<'_, driver::Pods>, pod: Pod<'_>) {
+        held.open.retain(|p| p != &pod.id);
+        self.out
+            .must_replica(self.shipped.pods.close(&pod.id), "close");
+    }
+
+    /// Three baselines of `files` in one pod: in the worker with a cold and
+    /// a warm cache, then in band; and one line per unmarked file.
+    fn three_ways(&self, pod: &Pod<'_>, files: &[String]) -> [BTreeMap<String, Row>; 3] {
+        pod.list(files);
+        let cold = pod.pass("worker, cold cache", "cold", Way::Worker, true);
+        let warm = pod.pass("worker, warm cache", "warm", Way::Worker, false);
+        let band = pod.pass("in band, cold cache", "band", Way::InBand, true);
+        let ways = [cold, warm, band];
+        self.out
+            .say("file: cold, warm and in band as ms/passed/failed/skipped");
+        let mut marked = [0usize; 2];
+        let (mut same, mut differ, mut green) = (0usize, 0usize, 0usize);
+        for f in files {
+            let got: Vec<Option<&Row>> = ways.iter().map(|w| w.get(f)).collect();
+            let is_green = got.iter().take(2).all(|r| r.is_some_and(Row::green));
+            if self.out.is_marked_file(f) {
+                marked[usize::from(is_green)] += 1;
+                continue;
+            }
+            let cases: BTreeSet<_> = got.iter().map(|r| r.map(Row::cases)).collect();
+            if cases.len() == 1 {
+                same += 1;
+            } else {
+                differ += 1;
+            }
+            green += usize::from(is_green);
+            let shown: Vec<String> = got
+                .iter()
+                .map(|r| match r {
+                    None => "-".to_owned(),
+                    Some(r) => format!(
+                        "{}/{}/{}/{}",
+                        r.ms,
+                        r.passed,
+                        r.failed.map_or("error".to_owned(), |f| f.to_string()),
+                        r.skipped
+                    ),
+                })
+                .collect();
+            self.out.say(format!("file {f}: {}", shown.join(" ")));
+        }
+        self.out.say(format!(
+            "{} files: unmarked green in both worker runs {green}, the same cases in all three \
+             {same}, others {differ}; marked green {}, marked not green {}",
+            files.len(),
+            marked[1],
+            marked[0]
+        ));
+        ways
+    }
+
+    fn small(&self) {
+        let mut held = self.held();
+        let pod = self.open(&mut held, "small, first pod");
+        let unmarked: Vec<String> = pod
+            .files()
+            .into_iter()
+            .filter(|f| !self.out.is_marked_file(f))
+            .collect();
+        let files: Vec<String> = (0..5)
+            .filter_map(|k| unmarked.get(unmarked.len() * (2 * k + 1) / 10).cloned())
+            .collect();
+        pod.sh("cp \"$1\" /tmp/env.before", &[ENV_TEST]);
+        self.three_ways(&pod, &files);
+        pod.overlay();
+        self.close(&mut held, pod);
+
+        // As a gate runs it: the port's own verdict on the suite, on one of
+        // its files and on one of its cases.
+        let pod = self.open(&mut held, "small, second pod");
+        pod.list(&files);
+        let report = pod.port(
+            "the suite",
+            "suite",
+            &Selection::Suite {
+                suite: SUITE.to_owned(),
+            },
+        );
+        if let Some((report, file)) = report.as_ref().zip(files.first()) {
+            let path = self.out.must(
+                RelativePath::parse(file).map_err(|e| format!("{e:?}")),
+                "a test file's path",
+            );
+            pod.port("one file", "file", &Selection::File { file: path.clone() });
+            let case = report
+                .runs
+                .iter()
+                .flat_map(|r| &r.cases)
+                .find(|c| c.file == *file && c.outcome == CaseOutcome::Passed);
+            if let Some(case) = case {
+                pod.port(
+                    "one case",
+                    "case",
+                    &Selection::Single {
+                        file: path,
+                        name: case.name.clone(),
+                    },
+                );
+            }
+        }
+        self.close(&mut held, pod);
+        self.done("small");
+    }
+
+    fn shard(&self) {
+        let part = self.out.must(std::env::var(PART), PART);
+        let numbers = part
+            .split_once('/')
+            .and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?)))
+            .filter(|(i, n)| i < n);
+        let (i, n) = self.out.some(numbers, "a share as i/n");
+        let mut held = self.held();
+        let pod = self.open(&mut held, &format!("shard {part}"));
+        let files: Vec<String> = pod.files().into_iter().skip(i).step_by(n).collect();
+        self.three_ways(&pod, &files);
+        self.close(&mut held, pod);
+        self.done("shard");
+    }
+
+    fn lint(&self) {
+        let mut held = self.held();
+        for k in 1..=3 {
+            let mark = self.shipped.recorder.seen().len();
+            let opened = super::code_checks::open_checked(
+                &self.out,
+                &self.shipped.pods,
+                &self.shipped.recorder,
+                &mut held,
+                &self.shipped.prepared,
+                &self.shipped.workspace,
+                &format!("lint {k}"),
+                &[],
+            );
+            self.windows(mark);
+            let (id, runs) = self.out.must_replica(opened, "open_checked");
+            for r in runs {
+                self.out.say(format!(
+                    "check {} {k}: {:?}, {:?}",
+                    r.check, r.outcome, r.status
+                ));
+            }
+            self.close(&mut held, Pod { of: self, id });
+        }
+        self.done("lint");
+    }
+
+    fn part(&self) {
+        let files: Vec<String> = read(&self.out, "fixtures/twenty-integration-part.txt")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        if let Some(problem) = part_problem(&self.out, &files) {
+            self.out.fail(problem);
+        }
+        let mut held = self.held();
+        let mut red = 0;
+        for p in 1..=2 {
+            let pod = self.open(&mut held, &format!("part, pod {p}"));
+            pod.list(&files);
+            for r in 1..=3 {
+                pod.sh("rm -rf /tmp/jest-cache-integration", &[]);
+                let selection = Selection::Suite {
+                    suite: SUITE.to_owned(),
+                };
+                let what = format!("baseline {r} of pod {p}");
+                let report = pod.port(&what, &format!("part-{r}"), &selection);
+                let covered: BTreeSet<&str> = report
+                    .iter()
+                    .flat_map(|t| &t.runs)
+                    .flat_map(|r| &r.cases)
+                    .filter(|c| c.outcome == CaseOutcome::Passed)
+                    .map(|c| c.file.as_str())
+                    .collect();
+                let whole = files
+                    .iter()
+                    .filter(|f| covered.contains(f.as_str()))
+                    .count();
+                let green = report.as_ref().is_some_and(|r| r.green) && whole == files.len();
+                self.out.say(format!(
+                    "{what}: {}, {whole} of {} files with a passed case",
+                    if green { "GREEN" } else { "RED" },
+                    files.len()
+                ));
+                red += usize::from(!green);
+                for (f, row) in pod.times() {
+                    if !row.green() || (p, r) == (1, 1) {
+                        self.out
+                            .say(format!("file {f}: {}/{:?}", row.ms, row.cases()));
+                    }
+                }
+            }
+            self.close(&mut held, pod);
+        }
+        self.done("part");
+        self.out.say(format!("red baselines: {red} of 6"));
+        self.out
+            .check(red == 0, || format!("{red} of 6 baselines are red"));
+    }
+
+    fn done(&self, mode: &str) {
+        self.out.say(format!(
+            "{mode}: total {:.1} s",
+            self.total.elapsed().as_secs_f64()
+        ));
+    }
+}
+
+impl Pod<'_> {
+    /// A script of ours in the app's container: its standard output, which
+    /// must hold nothing of Twenty but paths.
+    fn sh(&self, script: &str, args: &[&str]) -> String {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let environment = [("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned())];
+        let got = sh_in_pod(
+            &self.of.out,
+            &self.of.shipped.pods,
+            &self.id,
+            &environment,
+            script,
+            &args,
+        );
+        self.of.out.check(got.status == ExitStatus::Code(0), || {
+            format!("a script of the measurement: {:?}", got.status)
+        });
+        String::from_utf8_lossy(&got.stdout).into_owned()
+    }
+
+    /// Every file of the suite in the checkout, by its path's bytes.
+    fn files(&self) -> Vec<String> {
+        let mut files: Vec<String> = self
+            .sh(
+                "find packages/twenty-server -name node_modules -prune -o -name dist -prune -o \
+                 -type f -name \"*$1\" -print",
+                &[SUFFIX],
+            )
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        files.sort();
+        self.of
+            .out
+            .say(format!("{} files of the suite", files.len()));
+        files
+    }
+
+    fn list(&self, files: &[String]) {
+        self.sh(&format!("rm -f {LIST}"), &[]);
+        for some in files.chunks(200) {
+            let mut args = vec![LIST];
+            args.extend(some.iter().map(String::as_str));
+            self.sh("to=$1; shift; printf '%s\\n' \"$@\" >>\"$to\"", &args);
+        }
+    }
+
+    /// What the reporter wrote, marked files included: the caller names none.
+    fn times(&self) -> BTreeMap<String, Row> {
+        let text = self.sh(&format!("cat {TIMES} 2>/dev/null; exit 0"), &[]);
+        self.of.out.must(rows(&text), "the reporter's rows")
+    }
+
+    /// The run's database, and how long its copy took and how large it is.
+    fn database(&self, run: &RunId) -> String {
+        let out = &self.of.out;
+        let pods = &self.of.shipped.pods;
+        let started = Instant::now();
+        let data = out.must_replica(pods.run_data(&self.id, run), "the run's data");
+        let url = out.some(data.database_url, "the run's database");
+        let copied = started.elapsed().as_secs_f64();
+        let size = exec_in(
+            out,
+            pods,
+            &self.id,
+            "db",
+            PSQL,
+            &[
+                "-XAt",
+                "-d",
+                &url,
+                "-c",
+                "SELECT pg_database_size(current_database())",
+            ],
+        );
+        out.say(format!(
+            "the run's database: copied in {copied:.2} s, {size} B"
+        ));
+        url
+    }
+
+    /// The suite's command on the listed files, outside the port's verdict:
+    /// a red run is a result here.
+    fn pass(&self, what: &str, run: &str, way: Way, cold: bool) -> BTreeMap<String, Row> {
+        let out = &self.of.out;
+        let shipped = &self.of.shipped;
+        if cold {
+            self.sh("rm -rf /tmp/jest-cache-integration", &[]);
+        }
+        self.sh(&format!("rm -f {TIMES}"), &[]);
+        let suite = self.of.suite();
+        let values = Values {
+            junit: Some(shipped.loaded.tests.junit.clone()),
+            database_url: Some(self.database(&RunId::new(run.to_owned()))),
+            ..Values::default()
+        };
+        let argv = suite.baseline_on(shipped.arch);
+        let mut args: Vec<String> = argv
+            .args
+            .iter()
+            .map(|a| out.must(a.render(&values), "an argument"))
+            .collect();
+        let mut environment: Vec<(String, String)> = suite
+            .environment
+            .0
+            .iter()
+            .map(|(k, v)| (k.clone(), out.must(v.render(&values), "a variable")))
+            .collect();
+        if way == Way::InBand {
+            args.retain(|a| {
+                !a.starts_with("--workerIdleMemoryLimit") && !a.ends_with("/boneli-jest-guard.js")
+            });
+            for a in &mut args {
+                if a == "--maxWorkers=1" {
+                    *a = "--runInBand".to_owned();
+                }
+            }
+            environment.retain(|(k, _)| k != "BONELI_APP_WORKER");
+            environment.push(("BONELI_IN_BAND".to_owned(), "1".to_owned()));
+        }
+        let id = out.must_replica(shipped.pods.sandbox(&self.id), "the pod's sandbox");
+        let mark = shipped.recorder.seen().len();
+        let got = out.must(
+            shipped.pods.sandbox_port().exec(
+                &id,
+                &Command {
+                    container: crate::name("app"),
+                    program: argv.program.clone(),
+                    args,
+                    environment,
+                },
+                &suite.limits,
+            ),
+            what,
+        );
+        if let Some(seen) = shipped.recorder.seen().get(mark) {
+            self.of.window(seen);
+        }
+        self.ours(&got);
+        let rows = self.times();
+        self.summary(what, &got, &rows);
+        rows
+    }
+
+    /// The lines of our own helpers in a run's output, by their digits: the
+    /// text around them is fixed.
+    fn ours(&self, got: &ExecResult) {
+        let text = String::from_utf8_lossy(&got.stderr);
+        for line in text.lines() {
+            let known = [
+                "boneli services: up in ",
+                "boneli services: the server on port ",
+                "boneli app: up in ",
+                "boneli app: closed in ",
+                "boneli app: the app did not close",
+            ];
+            if known.iter().any(|k| line.starts_with(k)) && line.len() < 100 {
+                self.of.out.say(format!("  {line}"));
+            }
+        }
+        let refusals: Vec<String> = got
+            .refusals
+            .entries
+            .iter()
+            .map(|r| format!("{} x {} {}", r.count, r.syscall, r.errno))
+            .collect();
+        self.of.out.say(format!(
+            "  refused: {}; throttled {}",
+            refusals.join(", "),
+            got.throttled
+        ));
+    }
+
+    fn summary(&self, what: &str, got: &ExecResult, rows: &BTreeMap<String, Row>) {
+        let green = rows.values().filter(|r| r.green()).count();
+        let ms: u64 = rows.values().map(|r| r.ms).sum();
+        self.of.out.say(format!(
+            "{what}: {:?}, {} files reported, {green} green, cases passed {}, failed {}, files \
+             in error {}, skipped {}, {:.1} s in the files, heap {} MB at most",
+            got.status,
+            rows.len(),
+            rows.values().map(|r| r.passed).sum::<u64>(),
+            rows.values().filter_map(|r| r.failed).sum::<u64>(),
+            rows.values().filter(|r| r.failed.is_none()).count(),
+            rows.values().map(|r| r.skipped).sum::<u64>(),
+            ms as f64 / 1_000.0,
+            rows.values().map(|r| r.heap).max().unwrap_or(0),
+        ));
+        if green < rows.len() || rows.is_empty() {
+            for (name, bytes) in [("output", &got.stdout), ("errors", &got.stderr)] {
+                self.of.out.say(format!(
+                    "  codes in the withheld {name}: {}",
+                    codes(&String::from_utf8_lossy(bytes))
+                ));
+            }
+        }
+    }
+
+    /// A selection through the port, as a gate runs it: its report, or
+    /// `None` with the error's kind printed.
+    fn port(&self, what: &str, run: &str, selection: &Selection) -> Option<TestReport> {
+        let out = &self.of.out;
+        let run = RunId::new(run.to_owned());
+        let url = self.database(&run);
+        out.check(!url.is_empty(), || "no database".to_owned());
+        self.sh(&format!("rm -f {TIMES}"), &[]);
+        let mark = self.of.shipped.recorder.seen().len();
+        let started = Instant::now();
+        let got = self.of.shipped.pods.test(&self.id, &run, selection);
+        let seconds = started.elapsed().as_secs_f64();
+        if let Some(seen) = self
+            .of
+            .shipped
+            .recorder
+            .seen()
+            .iter()
+            .skip(mark)
+            .max_by_key(|s| s.millis)
+        {
+            self.of.window(seen);
+        }
+        match got {
+            Ok(report) => {
+                let cases: Vec<CaseOutcome> = report
+                    .runs
+                    .iter()
+                    .flat_map(|r| &r.cases)
+                    .map(|c| c.outcome)
+                    .collect();
+                let of = |o: CaseOutcome| cases.iter().filter(|c| **c == o).count();
+                out.say(format!(
+                    "{what} through the port: green {}, {seconds:.1} s, cases passed {}, failed \
+                     {}, errored {}, skipped {}",
+                    report.green,
+                    of(CaseOutcome::Passed),
+                    of(CaseOutcome::Failed),
+                    of(CaseOutcome::Errored),
+                    of(CaseOutcome::Skipped)
+                ));
+                Some(report)
+            }
+            Err(e) => {
+                out.say(format!(
+                    "{what} through the port: {} after {seconds:.1} s, {}",
+                    out.error(&e),
+                    codes(&e.to_string())
+                ));
+                None
+            }
+        }
+    }
+
+    /// The preload's edge cases, on texts of ours in place of the server's
+    /// `.env.test`, read by the server's own `dotenv` and, for the
+    /// variables in it, `dotenv-expand` (`the_overlay_wins`,
+    /// `the_overlay_keeps_the_url`); and that the file itself is still the
+    /// checkout's after the runs (`the_overlay_writes_nothing`).
+    fn overlay(&self) {
+        let out = &self.of.out;
+        let got = self.sh(OVERLAY, &[ENV_TEST]);
+        let lines: Vec<&str> = got.lines().collect();
+        for line in &lines {
+            out.say(format!("overlay {line}"));
+        }
+        out.check(
+            lines.len() == 7 && lines.iter().all(|l| l.ends_with(": ok")),
+            || "the overlay does not hold".to_owned(),
+        );
+    }
+}
+
+/// Six texts under the preload, then the file against the commit's.
+const OVERLAY: &str = r#"
+file=$1; cd /workspace
+cp "$file" /tmp/env.kept
+check() {
+  printf "$2" >"$file"
+  got=$(cd packages/twenty-server && PG_DATABASE_URL="$3" REDIS_URL=redis://a CLICKHOUSE_URL="$4" \
+    NODE_OPTIONS='--require /workspace/boneli-tools/node_modules/boneli-env-file.js' \
+    node -e 'const v = require("dotenv").parse(require("fs").readFileSync(".env.test"));
+      let e = v; try { e = require("dotenv-expand").expand({ parsed: { ...v }, processEnv: {} }).parsed; } catch {}
+      const at = (u) => decodeURIComponent(u).split("5432/")[1];
+      console.log([at(v.PG_DATABASE_URL), at(e.PG_DATABASE_URL), v.CLICKHOUSE_URL ?? "none", v.OTHER ?? ""].join(" "));')
+  [ "$got" = "$5" ] && echo "$1: ok" || echo "$1: NOT OK"
+}
+own=postgresql://p@127.0.0.1:5432
+check 'no final newline' 'OTHER=1\nPG_DATABASE_URL=postgresql://x/old' $own/new http://c 'new new http://c 1'
+check 'CRLF' 'PG_DATABASE_URL=postgresql://x/old\r\nOTHER=1\r\n' $own/new http://c 'new new http://c 1'
+check 'the key twice' 'PG_DATABASE_URL=postgresql://x/a\nPG_DATABASE_URL=postgresql://x/b\nOTHER=1\n' $own/new http://c 'new new http://c 1'
+check 'a dollar and a quote' 'OTHER=1\n' "$own/a\$b'c" http://c "a\$b'c a\$b'c http://c 1"
+check 'a hash' 'OTHER=1\n' "$own/a#b" http://c 'a#b a#b http://c 1'
+check 'no ClickHouse' 'CLICKHOUSE_URL=http://old\nOTHER=1\n' $own/new '' 'new new none 1'
+cp /tmp/env.kept "$file"
+cmp -s "$file" /tmp/env.before && echo 'the file after the runs: ok' || echo 'the file after the runs: NOT OK'
+"#;
+
 /// What `BONELI_TWENTY_MEASURE` names.
 pub(super) fn measure() {
     let out = Out::plain();
     let mode = out.must(std::env::var(MODE), MODE);
     match mode.as_str() {
         "servers" => servers(&out),
+        "small" => Suited::prepare().small(),
+        "shard" => Suited::prepare().shard(),
+        "lint" => Suited::prepare().lint(),
+        "part" => Suited::prepare().part(),
         other => out.fail(format!("{MODE}: no measurement is called {other:?}")),
     }
 }
@@ -447,4 +1292,83 @@ fn servers_config_loads() {
     out.check(config.prepare.artifacts.len() == 2, || {
         "two artifacts".to_owned()
     });
+}
+
+/// `got` is `want`.
+fn equal<A: std::fmt::Debug + PartialEq<B>, B: std::fmt::Debug>(out: &Out, got: &A, want: &B) {
+    out.check(got == want, || format!("{got:?}, not {want:?}"));
+}
+
+/// The suite's configuration loads, on every `cargo test`: two artifacts,
+/// one declared server, both suites, and the guard with its longer wait
+/// still within one string's bound.
+#[test]
+fn integration_config_loads() {
+    let out = Out::plain();
+    let config = out.must(
+        load(&operator(&integration_config(&out)), &LoadPolicy::default()),
+        "the suite's configuration loads",
+    );
+    let suites: Vec<&str> = config
+        .tests
+        .suites
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    equal(&out, &suites, &["unit", SUITE]);
+    equal(&out, &config.services.len(), &1);
+    equal(&out, &config.prepare.artifacts.len(), &2);
+}
+
+#[test]
+fn rows_are_read_or_refused() {
+    let out = Out::plain();
+    let read = |text: &str| out.must(rows(text), "the rows");
+    let got = read("a\t12\t3\t0\t1\t90\nb\t5\t0\terror\t0\t91\n");
+    out.check(got["a"].green() && !got["b"].green(), || {
+        "the rows' verdicts".to_owned()
+    });
+    equal(&out, &got["a"].cases(), &(3, Some(0), 1));
+    // Skipped cases only are no pass.
+    out.check(!read("a\t1\t0\t0\t4\t1")["a"].green(), || {
+        "the rows' verdicts".to_owned()
+    });
+    for wrong in [
+        "a\t1\t1\t0\t0",
+        "a\t1\t1\t-1\t0\t1",
+        "a\t1\t1\t0\t0\t1\na\t1\t1\t0\t0\t1",
+    ] {
+        out.check(rows(wrong).is_err(), || format!("{wrong:?}"));
+    }
+}
+
+/// Edge case: a marked file in the part stops the job with a count, and no
+/// text names it.
+#[test]
+fn the_part_names_no_marked_file() {
+    let out = Out::redacted();
+    let marked = "packages/x/marked.integration-spec.ts";
+    out.marked(|m| m.add_file(marked));
+    let list = |files: &[&str]| files.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>();
+    let plain = "packages/x/a.integration-spec.ts";
+    equal(&out, &part_problem(&out, &list(&[plain])), &None);
+    let problem = out.some(part_problem(&out, &list(&[plain, marked])), "a refusal");
+    equal(&out, &problem, &"the part lists 1 marked file(s)");
+    for wrong in [
+        &[][..],
+        &[plain, plain],
+        &["b.integration-spec.ts", plain, "a"],
+        &["a.spec.ts"],
+    ] {
+        out.check(part_problem(&out, &list(wrong)).is_some(), || {
+            format!("{wrong:?}")
+        });
+    }
+}
+
+#[test]
+fn codes_hold_no_text_of_the_output() {
+    let out = Out::plain();
+    let got = codes("secret name: connect ECONNREFUSED 127.0.0.1\nTypeError: secret");
+    equal(&out, &got, &"61 B, \"ECONNREFUSED\" x 1, \"TypeError\" x 1");
 }

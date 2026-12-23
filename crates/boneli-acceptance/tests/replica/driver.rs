@@ -427,14 +427,16 @@ pub(crate) struct Seen {
     pub(crate) what: String,
     /// Whether it is a data step: a command with the seed database's URL
     /// in its environment.
-    data_step: bool,
+    pub(super) data_step: bool,
     pub(crate) millis: u64,
-    status: String,
+    pub(super) status: String,
     pub(crate) stdout: usize,
     pub(crate) stderr: usize,
     /// The pod's `memory.peak` after the command: its own cgroup's peak
     /// so far, tmpfs pages included, the figure `memory_bytes` bounds.
     pub(crate) pod_peak: u64,
+    /// When it ended: with `millis`, the window its memory is read in.
+    pub(crate) ended: Instant,
 }
 
 /// The `boneli-*` cgroups beside the test's own: the pods'.
@@ -1337,6 +1339,7 @@ impl Sandbox for Recorder {
         let started = Instant::now();
         let result = self.pod.exec(id, command, limits);
         let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let ended = Instant::now();
         if let Some((folders, entries)) = listed {
             let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
             scratch.push(ScratchListing {
@@ -1373,6 +1376,7 @@ impl Sandbox for Recorder {
                 stdout: got.stdout.len(),
                 stderr: got.stderr.len(),
                 pod_peak: pod_peak(),
+                ended,
             },
             Err(e) => Seen {
                 what,
@@ -1382,6 +1386,7 @@ impl Sandbox for Recorder {
                 stdout: 0,
                 stderr: 0,
                 pod_peak: pod_peak(),
+                ended,
             },
         };
         let phase = self
@@ -2199,7 +2204,13 @@ pub(crate) struct Shipped {
 /// the caller's to release.
 pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>, out: Arc<Out>) -> Shipped {
     let text = config_text(&out, file);
-    let config = operator(&text);
+    shipped_text(&text, sealed_file, out)
+}
+
+/// [`shipped`] on a configuration's text: a shipped one with what a
+/// measurement adds to it (#292).
+pub(crate) fn shipped_text(text: &str, sealed_file: Option<SealedFile>, out: Arc<Out>) -> Shipped {
+    let config = operator(text);
     let loaded = out.must(
         load(&config, &LoadPolicy::default()),
         "the configuration loads",
