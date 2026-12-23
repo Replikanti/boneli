@@ -4319,8 +4319,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 433,
-   "note": "review run 2: approve, two doc points A+B to fix; waiting for #15's 'bench done', then mutants, probe, cost table, QA; STOP 2: working-tree limit (files and linked folders)",
-   "updated_at": "2026-12-23T00:29:40+00:00",
+   "note": "review run 2: approve; rebase over #432/#443 + doc points running; mutants, probe, cost table, QA wait for #15's 'bench done'",
+   "updated_at": "2026-12-23T09:26:26+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4553,14 +4553,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T16:49:35+00:00",
-   "issue": 292,
-   "from": "claimed",
-   "to": "claimed",
-   "by": "dispatch",
-   "note": "parked: one large task too many for its holder's profile; opens again when there is a place"
-  },
   {
    "at": "2026-12-22T16:49:40+00:00",
    "issue": 397,
@@ -4952,6 +4944,14 @@
    "to": "done",
    "by": "7270a989",
    "note": null
+  },
+  {
+   "at": "2026-12-23T09:26:26+00:00",
+   "issue": 418,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "3199736c",
+   "note": "review run 2: approve; rebase over #432/#443 + doc points running; mutants, probe, cost table, QA wait for #15's 'bench done'"
   }
  ],
  "open": [
@@ -4985,7 +4985,7 @@
   442
  ],
  "xopen": [],
- "updated_at": "2026-12-23T09:25:43+00:00",
+ "updated_at": "2026-12-23T09:26:26+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
