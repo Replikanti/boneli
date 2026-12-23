@@ -4532,16 +4532,16 @@
    "title": "Contamination probe: path-count gaps left by the #435 review",
    "epic": null,
    "order": 179,
-   "state": "stopped",
-   "owner": "5655387f",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": null,
-   "note": "NO-GO: blocked by open PR #435 (#360); the path-run count it changes is not on main, body has no Depends on line",
-   "updated_at": "2026-12-23T06:45:48+00:00",
+   "note": "waits for #360 (PR #435)",
+   "updated_at": "2026-12-23T06:47:03+00:00",
    "priority": "P?",
    "size": "small",
    "deps": [],
@@ -4551,14 +4551,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T16:48:53+00:00",
-   "issue": 20,
-   "from": "stopped",
-   "to": "stopped",
-   "by": "015db632",
-   "note": "operator 12-22: deferred until the first customer (ARCHITECTURE, LLM access and egress); when started, split into sub-issues first"
-  },
   {
    "at": "2026-12-22T16:48:58+00:00",
    "issue": 397,
@@ -4950,6 +4942,14 @@
    "to": "stopped",
    "by": "5655387f",
    "note": "NO-GO: blocked by open PR #435 (#360); the path-run count it changes is not on main, body has no Depends on line"
+  },
+  {
+   "at": "2026-12-23T06:47:03+00:00",
+   "issue": 442,
+   "from": "stopped",
+   "to": "ready",
+   "by": "5655387f",
+   "note": "waits for #360 (PR #435)"
   }
  ],
  "open": [
@@ -4984,7 +4984,7 @@
   442
  ],
  "xopen": [],
- "updated_at": "2026-12-23T06:45:48+00:00",
+ "updated_at": "2026-12-23T06:47:03+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
