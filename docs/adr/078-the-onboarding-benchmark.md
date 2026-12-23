@@ -1,7 +1,7 @@
 # ADR-078: The onboarding benchmark
 
-- Status: proposed
-- Date: 2026-12-12
+- Status: accepted
+- Date: 2026-12-12 (accepted 2026-12-23)
 
 #15 measures the env builder (`docs/ARCHITECTURE.md`, "Plan", step 3):
 how many of 20 open-source TypeScript repositories reach a green
@@ -1309,6 +1309,137 @@ JSON goes through `boneli-json`.
   API's own limits, so they are not sampled. A failure names the row id
   or the class, never a repository.
 
+## Results: round 1
+
+Run on the dev host (class `dev`, i7-1355U, 12 threads, 32 GB, CPU
+energy preference `performance`, other heavy work held), playbook v1
+(`sha256-5f9938b3e0aa9056`), at 41b2094e. The aggregate, as
+`bench::aggregate` printed it on 2026-12-23:
+
+```text
+settings.model: sonnet
+settings.max_turns: 40
+settings.job: 2000000 micro-USD, 1800000 ms
+settings.build: 16 attempts, 32000000 micro-USD
+settings.catalogue: 4 images
+pin.version: 2.1.332
+playbook.version: sha256-5f9938b3e0aa9056
+draw.round: 1
+draw.earlier_versions: none
+draw.date: 2026-12-22
+draw.step: 0
+draw.exhausted: false
+screen.pool: 6930
+screen.screened: 1184
+screen.excluded: 16
+screen.license: 178
+screen.lockfile: 182
+screen.test_files: 191
+screen.no_postgres: 546
+screen.postgres_image: 10
+screen.other_database: 11
+screen.other_service: 0
+screen.runner: 9
+screen.undetermined: 23
+drawn.other_images.none: 7
+drawn.other_images.some: 11
+host.cal-diy: dev
+host.documenso: dev
+host.drawn: dev
+green: 3 of 20 (drawn rows: 3 of 18)
+band.ge90: 1
+band.50-89: 0
+band.under50: 2
+band.unknown: 0
+class.agent-job: 0
+class.builder-limit: 0
+class.defect: 0
+class.exhausted: 4
+class.green: 3
+class.over-budget: 0
+class.question: 13
+class.ready-check-red: 0
+class.too-large: 0
+class.void: 0
+subclass.exhausted.baseline: 2
+subclass.exhausted.j7: 1
+subclass.exhausted.open: 1
+subclass.green.ge90: 1
+subclass.green.under50: 2
+subclass.question: 13
+records.superseded: 0
+records.void_reruns: 0
+row.cal-diy: question, 2026-12-09 verdict fail
+row.documenso: question, 2026-12-09 verdict pass
+```
+
+**The metric.** 3 of 20 repositories reached a green baseline with the
+agent alone, all three drawn rows; neither public row did. Documenso
+passes by its question (it names `skia`, D6); Cal.diy has no pass by
+question. No row was void, so nothing ran again, and no row's clock
+bound it (`clock_bound` false in all 20 records). 11 of the 13
+questions are drawn rows; 7 of those came before the agent's first
+proposal (0 attempts), which is where the next playbook version
+starts.
+
+**Cost and time** (Claude Code's reported API-equivalent cost): the 18
+drawn rows 10,390,207 µUSD in 3 h 27 min of wall time (2026-12-22,
+20:03 to 23:30 Prague time), every row under its 32 USD cap; the
+public rows under v1 1,858,623 µUSD (Cal.diy, 10 attempts, 73.5 min)
+and 302,436 µUSD (Documenso, 3 attempts, 8.9 min).
+
+**Playbook versions.** v0 (`sha256-ce71093c1b0870d5`) ran the public rows
+first: Cal.diy `exhausted.baseline` after 16 attempts, Documenso
+`question` (pass) after 4. At the checkpoint the operator chose a v1
+before the draw (D9); v1 reran both public rows into its own out
+directory, the operator froze it, and only then was the list drawn. No
+v0 record is pooled.
+
+**The draw.** Step 0's pool held the 18 rows (1,184 of 6,930 screened);
+the pools of steps 1 and 2 were listed (12,046 and 16,005) and not
+used. `bench::preflight` passed the same evening: 18 drawn rows judged
+again by git with 0 failures, and 2 sampled skips of every class git
+judges kept their class. The first screen stopped on a step-1 pool that
+grew while it was listed (12,041 against 12,039 after 3 re-reads);
+#429 re-reads the total in every relist round (D10) and the screen ran
+again on the same draw date, reusing step 0's pool file. The salt of
+round 1, whose SHA-256 is the commitment above, is
+
+```text
+f5586507c8d41ad876376717c940b1126376e21e8ac9861488a9bc2abca6e284
+```
+
+so anyone can check it and recompute round 1's order; from now on it
+orders no later draw (D3, D9). The list and the per-row records stay
+private.
+
+**Deviation.** The screen's GitHub token was the operator's own login
+token, which can write, not a token that reads public repositories
+only (operator's choice on 2026-12-22, after two attempts to install a
+read-only one failed). The screen only sends search and contents
+requests.
+
+**The host's qualification.** At the start (2026-12-20, `vitest_cal_diy`,
+8 CPUs / 16 GiB): `Ready` on the first attempt, counted unit baselines
+258, 272 and 284 s against the bar of 365 s, `build_duration_ms`
+39,495,611. The closing qualification after the last row missed the bar
+twice:
+
+- 2026-12-23 02:57, with other sessions' tests running (mean load 6.9):
+  `Exhausted` after 3 attempts, counted baselines 334 to 437 s, with
+  the Spam Detection case failing as in the misses before 2026-12-20.
+- 2026-12-23 10:36, on a quiet host (load under 2 for three checks
+  before the start): `Ready` on the first attempt with every suite
+  green, counted baselines 334.6, 353.8 and 370.7 s, so one of three
+  5.7 s (1.6 %) over the bar.
+
+The operator recorded the second as a narrow miss and kept the results
+(2026-12-23): the bar guards against suites so slow that cases fail on
+their own runner timeouts, and no row's record shows a clock that bound
+it. The miss is still a limit of these numbers: the drawn rows have no
+other host control, and the same test measured 258 to 284 s three days
+earlier on this host.
+
 ## Consequences
 
 - **Positive:** every vitest-specific claim of ADR-072 D7, D13 and D15 is
@@ -1402,8 +1533,7 @@ JSON goes through `boneli-json`.
 
 ## Accept when
 
-Part 4 of #15 records the benchmark's aggregate; until then the vitest
-rows' measured numbers above come from part 1's runs. Part 2 added D3 to
-D9; part 3 added D10 (the PostgreSQL criterion's lexical form and the
-screen) with its known answers, measured by hand and in
+Accepted 2026-12-23 with round 1's aggregate ("Results: round 1"). Part 2
+added D3 to D9; part 3 added D10 (the PostgreSQL criterion's lexical
+form and the screen) with its known answers, measured by hand and in
 `oci-acceptance`'s job `screen known answers`.
