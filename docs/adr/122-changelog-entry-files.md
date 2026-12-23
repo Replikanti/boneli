@@ -77,8 +77,10 @@ release cuts it.
 
 ### D4. Two more guards
 
-- `tools/changelog.sh check` runs in the required `check` job, before
-  anything is installed or built. It compares two commits, `HEAD` and its
+- `tools/changelog.sh check` runs in the required `check` job, directly
+  below the architecture gate: it is a script of the checkout, and none may
+  run before the gate, or it could change what the gate reads (ADR-015
+  D2). It compares two commits, `HEAD` and its
   merge base with the base, and never the working tree. The checkout gets
   `fetch-depth: 2`: the commit that is checked out plus its parents. On a
   pull request that is GitHub's merge commit, whose first parent is `main`;
@@ -94,12 +96,12 @@ The cases of both run in `tools/test-release.sh` (ADR-019 D2).
 ### D5. A POSIX sh script
 
 The job is git plumbing and joining lines. The script needs git, awk and
-the shell, so it runs in the first seconds of `check`, before the
-architecture gate, and sits next to `release-notes.sh`, which it uses.
+the shell and no build, sits next to `release-notes.sh`, which it uses, and
+its cases run in the suite the other release scripts have.
 
 | Option | What it adds | Why it lost |
 |---|---|---|
-| Rust member crate, std only | A test or tool root in `tools/architecture.toml`, an entry in `not_shipped` of `release-check.sh`, a build before the first check | It cannot run before "Architecture rules", because no step before that gate may run cargo, and it is a crate and a review surface for a job without parsing (as with the notices crate, ADR-019 D4). It would win if the rule ever has to parse Markdown |
+| Rust member crate, std only | A test or tool root in `tools/architecture.toml`, an entry in `not_shipped` of `release-check.sh`, a build before it can run | A crate, a policy entry and a review surface for a job that compares git objects and joins lines, which git, awk and the shell do (as with the notices crate, ADR-019 D4). It would win if the rule ever has to parse Markdown |
 | `unclog` 0.7.3 (Rust) | 15 direct dependencies, among them `git2`, `clap` and `serde`; last updated 2024-02 on crates.io; one more binary to install in `check` | Supply chain. The rule on `CHANGELOG.md` edits would still be ours |
 | `changie` (Go) | A third-party binary in the release path | The same |
 | `towncrier` | An interpreter | ADR-015 D10 bans it |

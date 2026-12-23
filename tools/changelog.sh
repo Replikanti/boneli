@@ -30,7 +30,9 @@ usage() {
 }
 
 fail() {
-  echo "changelog: $*" >&2
+  # Not echo: dash's expands a backslash, and git quotes a newline in a
+  # file name as one, which would start a line of its own in the CI log.
+  printf 'changelog: %s\n' "$*" >&2
   exit 1
 }
 
@@ -171,7 +173,7 @@ check_ordinary() {
   written=$(in_repo diff-tree -r --diff-filter=AM --name-only "$old" "$head" -- changelog.d) \
     || fail "cannot compare changelog.d"
   if [ -n "$written" ]; then
-    echo "OK: changelog: $(printf '%s' "$written" | tr '\n' ' ')"
+    printf 'OK: changelog: %s\n' "$(printf '%s' "$written" | tr '\n' ' ')"
   elif grep -qE '^No-Changelog:[[:space:]]*[^[:space:]]' "$1"; then
     echo "OK: changelog: explicit No-Changelog exception"
   else

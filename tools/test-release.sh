@@ -488,12 +488,71 @@ changelog_check_rejects_stale_cut() {
   late=$(squash main pr) || fail_msg "$(cat "$err")" || return 1
   c checkout -q --detach "$late"
   fails "changelog.d/9-late.added.md is not in the release" || return 1
-  # Cut again from main's files, as docs/release.md says.
-  c checkout -q main -- CHANGELOG.md changelog.d
-  cut_release 0.2.0 || return 1
-  save recut
-  passes || return 1
-  has_line "$cl/CHANGELOG.md" "- Late."
+}
+
+# The commands of docs/release.md that cut again, with main moved by $1
+# (gained, changed or removed) after the cut; and the undo of an
+# interrupted release.
+changelog_recut_follows_main() {
+  for what in gained changed removed; do
+    changelog_release_pr || return 1
+    c checkout -q main
+    case $what in
+      gained) entry 9-late.added.md '- Late.\n' ;;
+      changed) entry 3-earlier.fixed.md '- Earlier, corrected.\n' ;;
+      removed) c rm -q -r changelog.d ;;
+    esac
+    save "$what"
+    c checkout -q pr
+    c log --oneline HEAD..main -- changelog.d > "$out"
+    has "$out" "$what" || return 1
+    if c merge -q -m update main > "$tmp/merge.out" 2>&1; then conflict=no; else conflict=yes; fi
+    [ "$what-$conflict" != changed-no ] || fail_msg "a changed entry merged" || return 1
+    [ "$what" = changed ] || [ "$conflict" = no ] || fail_msg "$what: $(cat "$tmp/merge.out")" || return 1
+    c restore --source=main --staged --worktree -- ':(top,icase)changelog*' || return 1
+    cut_release 0.2.0 || return 1
+    c commit -q -a -m recut || return 1
+    [ -z "$(c status --porcelain)" ] || fail_msg "$what: $(c status --porcelain)" || return 1
+    passes || return 1
+    run sh "$cl/tools/release-notes.sh" 0.2.0
+    case $what in
+      gained) printf '### Added\n\n- Pending.\n- Late.\n\n### Fixed\n\n- Earlier.\n' ;;
+      changed) printf '### Added\n\n- Pending.\n\n### Fixed\n\n- Earlier, corrected.\n' ;;
+      removed) printf '### Added\n\n- Pending.\n' ;;
+    esac > "$tmp/want"
+    diff "$tmp/want" "$out" || fail_msg "$what" || return 1
+  done
+  # An interrupted release: the changelog written, an entry deleted.
+  mkcl
+  entry 4-second.fixed.md '- Second.\n'
+  save second
+  printf 'half\n' > "$cl/CHANGELOG.md"
+  rm "$cl/changelog.d/3-earlier.fixed.md"
+  c checkout -q HEAD -- ':(top,icase)changelog*' || return 1
+  [ -z "$(c status --porcelain)" ] || fail_msg "the undo left: $(c status --porcelain)"
+}
+
+# Names and text of the pull request reach the log as they are, on the one
+# line of the message: git quotes a newline as \n, which dash's echo would
+# turn back into one (a line like `::error::` is a workflow command).
+changelog_check_prints_names_as_text() {
+  changelog_pr
+  nl='
+'
+  esc=$(printf '\033')
+  mkdir -p "$cl/changelog.d"
+  printf -- '- X.\n' > "$cl/changelog.d/8-x${nl}::error title=t::hello${esc}[2K.added.md"
+  save
+  fails 'changelog.d/8-x\n::error title=t::hello\033[2K.added.md' "$tmp/body" || return 1
+  one_line || return 1
+  # The heading of a release section holds the two characters themselves.
+  changelog_release_pr || return 1
+  bad_release 's/^## \[0\.2\.0\].*/## [0.2.0] - \\n::error::hello/' '## [0.2.0] - \n::error::hello' || return 1
+  one_line
+}
+
+one_line() {
+  [ "$(awk 'END { print NR }' "$err")" = 1 ] || fail_msg "more than one line: $(cat "$err")"
 }
 
 changelog_check_rejects_changelog_edit() {
@@ -986,9 +1045,10 @@ release_check_rejects_leftover_entries() {
 }
 
 # Checks how the `check` job of workflow $1 runs the changelog check: two
-# commits of history, the step with exactly this text directly after the
-# issue gate, and nothing that lets the job or the step be skipped or fail
-# without a red check. Prints what is wrong; exits 1 then.
+# commits of history, the step with exactly this text directly below the
+# architecture gate, no call of the script above the gate (ADR-015, D2), and
+# nothing that lets the job or the step be skipped or fail without a red
+# check. Prints what is wrong; exits 1 then.
 changelog_wiring() {
   awk '/^  check:$/ { on = 1; next } on && /^  [^ ]/ { exit } on' "$1" > "$tmp/check-job"
   cat > "$tmp/want-step" <<'YAML'
@@ -1005,17 +1065,22 @@ changelog_wiring() {
           fi
 YAML
   printf '      - uses: actions/checkout@v4\n        with:\n          fetch-depth: 2\n' > "$tmp/want-checkout"
-  # The steps of the job without comments, the first and the third.
+  # The steps of the job without comments: the first, those above the gate
+  # and the one after it.
+  : > "$tmp/got-step"
   grep -v '^ *#' "$tmp/check-job" | awk -v dir="$tmp" '
     /^    steps:$/ { steps = 1; next }
     !steps { print > (dir "/job-head"); next }
     /^      - / { n++ }
     n == 1 { print > (dir "/got-checkout") }
-    n == 2 && /^      - / { print > (dir "/got-gate") }
-    n == 3 { print > (dir "/got-step") }
+    /^      - name: Architecture rules$/ { gate = n }
+    !gate { print > (dir "/above-gate") }
+    gate && n == gate + 1 { print > (dir "/got-step") }
   '
   diff "$tmp/want-checkout" "$tmp/got-checkout" || return 1
-  grep -qxF '      - name: PR links an issue' "$tmp/got-gate" || return 1
+  if grep -F 'tools/changelog.sh' "$tmp/above-gate"; then
+    return 1
+  fi
   diff "$tmp/want-step" "$tmp/got-step" || return 1
   if grep -E '^    (if|continue-on-error):' "$tmp/job-head"; then
     return 1
@@ -1037,7 +1102,19 @@ changelog_check_is_wired() {
   sed "s/^  check:\$/&\\
     if: github.event_name == 'push'/" "$wf" > "$tmp/ci-6.yml"
   sed "s/^$step\$/      - name: Something else/" "$wf" > "$tmp/ci-7.yml"
-  for i in 1 2 3 4 5 6 7; do
+  # The step above the gate, alone and besides the one below it.
+  grep -v '^ *#' "$wf" > "$tmp/ci-plain.yml"
+  awk -v step="$tmp/want-step" '
+    /^      - name: Architecture rules$/ { while ((getline line < step) > 0) print line }
+    { print }
+  ' "$tmp/ci-plain.yml" > "$tmp/ci-8.yml"
+  awk '
+    /^      - / { skip = 0 }
+    /^      - name: Architecture rules$/ { below = 1 }
+    /^      - name: Changelog entries$/ && below { skip = 1 }
+    !skip
+  ' "$tmp/ci-8.yml" > "$tmp/ci-9.yml"
+  for i in 1 2 3 4 5 6 7 8 9; do
     if cmp -s "$wf" "$tmp/ci-$i.yml"; then
       fail_msg "ci-$i.yml is ci.yml unchanged"
       return 1
@@ -1052,6 +1129,8 @@ changelog_check_is_wired() {
 check changelog_two_entries_merge_cleanly
 check changelog_entry_survives_a_release
 check changelog_check_rejects_stale_cut
+check changelog_recut_follows_main
+check changelog_check_prints_names_as_text
 check changelog_check_rejects_changelog_edit
 check changelog_check_rejects_bad_name
 check changelog_check_rejects_unknown_kind

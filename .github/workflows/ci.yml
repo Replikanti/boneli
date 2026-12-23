@@ -50,23 +50,6 @@ jobs:
             echo "FAIL: PR body needs 'Closes #N' or a 'No-Issue: <reason>' line"
             exit 1
           fi
-      # A pull request writes its changelog entry to a file of its own in
-      # changelog.d/ or says why it has none ("No-Changelog: <reason>");
-      # only a release PR edits CHANGELOG.md (ADR-122, docs/release.md).
-      # The body goes through an env var (untrusted input). A push has no
-      # body, so it checks everything but that line.
-      # tools/test-release.sh holds this step to this text.
-      - name: Changelog entries
-        env:
-          EVENT: ${{ github.event_name }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          if [ "$EVENT" = pull_request ]; then
-            printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
-            tools/changelog.sh check HEAD^1 "$RUNNER_TEMP/pr-body.md"
-          else
-            tools/changelog.sh check HEAD^1
-          fi
       # Nothing in the repository runs Python (ADR-015, D10): no tracked
       # file names the interpreter, which catches shebangs and absolute
       # paths that the PATH stubs below cannot see. ADR history and the
@@ -130,6 +113,24 @@ jobs:
             echo "the architecture check changed the checkout:"
             echo "$dirty"
             exit 1
+          fi
+      # A pull request writes its changelog entry to a file of its own in
+      # changelog.d/ or says why it has none ("No-Changelog: <reason>");
+      # only a release PR edits CHANGELOG.md (ADR-122, docs/release.md).
+      # The body goes through an env var (untrusted input). A push has no
+      # body, so it checks everything but that line.
+      # It runs a script of the checkout, so it stands below the gate
+      # (ADR-015, D2); tools/test-release.sh holds it to this place and text.
+      - name: Changelog entries
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
+            tools/changelog.sh check HEAD^1 "$RUNNER_TEMP/pr-body.md"
+          else
+            tools/changelog.sh check HEAD^1
           fi
       # Every rule has fail cases; a weakened rule turns this step red.
       - name: Architecture rule fixtures

@@ -48,10 +48,23 @@ the files into the version's section.
   for a correction or a revert. Editing one counts as that PR's entry,
   removing one does not.
 
-CI checks this in the step "Changelog entries" of `check`; run
-`tools/changelog.sh check origin/main` before a push (it reads commits, not
-the working tree). Text that stood under `## [Unreleased]` when entry files
-came in stays there until the next release PR.
+CI checks this in the step "Changelog entries" of `check`. Before a push,
+commit and run it with the file that holds the PR body:
+
+```sh
+tools/changelog.sh check origin/main pr-body.md
+```
+
+It reads commits, not the working tree. Without the body file it does not
+look for a missing entry or `No-Changelog:` line, so it can pass where CI
+fails.
+
+Text that stood under `## [Unreleased]` when entry files came in (#439)
+stays there until the next release PR. The revert of a PR merged before
+that also takes its text out of `CHANGELOG.md`, which the check refuses:
+put the file back with `git checkout origin/main -- CHANGELOG.md` and write
+an entry that names the text the revert voids. The release PR takes both
+out after the cut.
 
 ## Recipe
 
@@ -68,10 +81,26 @@ came in stays there until the next release PR.
      candidate with nothing new in between needs one entry that says so.
    - Preview the notes: `tools/release-notes.sh X.Y.Z`. It fails when the
      section is missing or empty.
-   - When `main` gains an entry after the cut, `check` fails on the file
-     that is left. Update the branch, run
-     `git checkout origin/main -- CHANGELOG.md changelog.d`, and cut again
-     (edits of the wording are lost).
+     An interrupted run is undone with
+     `git checkout HEAD -- ':(top,icase)changelog*'`, which brings back
+     `CHANGELOG.md` and every committed entry file it deleted.
+   - Cut again whenever `main` gained, changed or removed an entry after
+     the cut. `check` fails only on a gained one, which is left as a file;
+     the text of a removed one stays in the section unnoticed. Before the
+     branch is updated, `git log HEAD..origin/main -- changelog.d` (after
+     `git fetch origin`) lists the commits that touched entries. To cut
+     again (edits of the wording are lost):
+
+     ```sh
+     git fetch origin
+     git merge origin/main   # a changed entry conflicts here; go on
+     git restore --source=origin/main --staged --worktree -- ':(top,icase)changelog*'
+     tools/changelog.sh release X.Y.Z YYYY-MM-DD
+     git commit -a -m "Cut X.Y.Z again"
+     ```
+
+     The one pattern stands for `CHANGELOG.md` and `changelog.d/`, so the
+     command also works when `main` has no entry file left.
    - The PR body carries the usual `Closes #N` or `No-Issue: <reason>` line.
 2. **Tag after the merge.** Tag the squash-merge commit and push the tag
    immediately: `git tag vX.Y.Z <merge-sha> && git push origin vX.Y.Z`. A
