@@ -12,9 +12,7 @@ use std::fmt;
 
 use boneli_app::EnvironmentProposal;
 use boneli_domain::values::is_blank;
-use boneli_domain::{
-    Citation, CommitSha, MAX_GUESSED_PATH_BYTES, MAX_GUESSED_PATHS, SuitePlan, TriageVerdict,
-};
+use boneli_domain::{Citation, CommitSha, MAX_GUESSED_PATH_BYTES, SuitePlan, TriageVerdict};
 use boneli_json::{Object, Value};
 
 /// The schema of the triage job's `structured_output`: a verdict, and the
@@ -61,6 +59,8 @@ pub const NOT_BLANK_PATTERN: &str = r"[^\p{White_Space}\p{Default_Ignorable_Code
 /// length in characters so that it implies the byte bound; claude hands a
 /// mismatch back to the model, and [`guessed_paths`] checks the rules
 /// again.
+///
+/// [`MAX_GUESSED_PATHS`]: boneli_domain::MAX_GUESSED_PATHS
 pub const GUESS_SCHEMA: &str = r#"{"type":"object","properties":{"paths":{"type":"array","minItems":1,"maxItems":5,"items":{"type":"string","minLength":1,"maxLength":1023}}},"required":["paths"],"additionalProperties":false}"#;
 
 /// The longest guessed path [`GUESS_SCHEMA`] admits, in characters: a
@@ -392,6 +392,7 @@ fn array<'v>(object: &'v Object, key: &str, at: &str) -> Result<&'v [Value], Out
 mod tests {
     use super::*;
     use boneli_app::{MAX_BUILD_NAME_BYTES, MAX_BUILD_SUITES};
+    use boneli_domain::MAX_GUESSED_PATHS;
 
     fn json(text: &str) -> Value {
         boneli_json::parse(
