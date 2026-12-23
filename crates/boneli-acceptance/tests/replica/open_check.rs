@@ -6,7 +6,8 @@
 //!   second again as a later pod, against what the first one's open added
 //!   and listed. Neither may change or remove a path of the opened
 //!   workspace, its generated `.git` included, both must add the same
-//!   paths and list the same nodes the export skips (M2), and no listed
+//!   paths, with the same targets where they are symlinks (ADR-121, R7),
+//!   and list the same nodes the export skips (M2), and no listed
 //!   node may lie at or beneath a dependency mount of the pod.
 //! - The scratch files' pod, opened without the code checks from the base
 //!   plus new files, judged as pods T and F are.
@@ -101,7 +102,7 @@ fn listed(nodes: &[SkippedNode]) -> Vec<String> {
 }
 
 /// Whether one path is the other or lies beneath it.
-fn at_or_beneath(path: &str, folder: &str) -> bool {
+pub(super) fn at_or_beneath(path: &str, folder: &str) -> bool {
     path == folder
         || path
             .strip_prefix(folder)
@@ -164,7 +165,7 @@ pub(super) fn folders_shown(folders: &BTreeMap<String, usize>, redacted: bool) -
 /// The mount points beneath `/workspace` in the app container, relative to
 /// it: the dependency binds the adapter makes (ADR-042 D5), read from the
 /// kernel's `/proc/self/mountinfo` with its octal escapes undone.
-fn workspace_mounts(out: &Out, pods: &Pods, pod: &ReplicaPodId) -> Vec<String> {
+pub(super) fn workspace_mounts(out: &Out, pods: &Pods, pod: &ReplicaPodId) -> Vec<String> {
     let (status, text) = sh(
         out,
         pods,
@@ -297,6 +298,7 @@ impl Judge<'_> {
             changed,
             removed,
             added,
+            added_links,
         } = &changes;
         // On a redacted replica no path the open touched or listed is
         // named: a build's output can be named after a marked source
@@ -309,6 +311,19 @@ impl Judge<'_> {
             removed.len(),
             removed.iter().take(named).map(shown).collect::<Vec<_>>(),
             added.len()
+        ));
+        out.say(format!(
+            "open check ({which}): {} symlink(s) added (ADR-121) {:?}",
+            added_links.len(),
+            added_links
+                .iter()
+                .take(named)
+                .map(|l| format!(
+                    "{} -> {}",
+                    shown(&l.path),
+                    String::from_utf8_lossy(&l.target)
+                ))
+                .collect::<Vec<_>>()
         ));
         let (folders, single, metadata) = sorted_out(added, &tree);
         out.say(format!(
@@ -385,6 +400,7 @@ impl Judge<'_> {
         OpenAdded {
             exported: changes.added,
             skipped: exported.skipped,
+            links: changes.added_links,
         }
     }
 
@@ -427,6 +443,15 @@ impl Judge<'_> {
         ));
         out.check(a == b, || {
             "two opens of the base add different paths".to_owned()
+        });
+        out.say(format!(
+            "two base opens (ADR-121, R7): {} and {} symlink(s) added, the same {}",
+            first.links.len(),
+            second.links.len(),
+            first.links == second.links
+        ));
+        out.check(first.links == second.links, || {
+            "two opens of the base add different symlinks".to_owned()
         });
         out.check(first.skipped == second.skipped, || {
             "two opens of the base list different nodes the export skips".to_owned()
@@ -632,7 +657,7 @@ pub(super) fn outside_workspace(
 }
 
 /// One `/bin/sh -c` script in the app container, its status and output.
-fn sh(
+pub(super) fn sh(
     out: &Out,
     pods: &Pods,
     pod: &ReplicaPodId,

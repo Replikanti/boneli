@@ -96,6 +96,8 @@ mod shape;
 #[cfg(test)]
 mod tests;
 mod tsconfig;
+#[cfg(test)]
+mod unseen_links;
 
 use std::sync::Arc;
 

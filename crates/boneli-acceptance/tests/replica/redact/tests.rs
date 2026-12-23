@@ -321,9 +321,9 @@ fn hits(line: &str, word: &str) -> usize {
 /// open check, which the driver runs on every replica), `code_checks.rs`
 /// (the code checks' pods, #291), `snapshot_shapes.rs` (the snapshot
 /// counts every replica prints, #354), `twenty_checks.rs` (Twenty's own
-/// evidence of its checks, #291), `system_error_shapes.rs` (#374) and
-/// `execa_shapes.rs` (#396) print and fail only through `Out`, and only `redact.rs` writes to stdout. A
-/// word in a
+/// evidence of its checks, #291), `system_error_shapes.rs` (#374),
+/// `execa_shapes.rs` (#396) and `unseen_links.rs` (#321) print and fail
+/// only through `Out`, and only `redact.rs` writes to stdout. A word in a
 /// comment counts too, so the files spell none of them.
 #[test]
 fn driver_prints_only_through_out() {
@@ -338,6 +338,7 @@ fn driver_prints_only_through_out() {
         "twenty_checks.rs",
         "system_error_shapes.rs",
         "execa_shapes.rs",
+        "unseen_links.rs",
     ] {
         let text = std::fs::read_to_string(dir.join(file)).expect("read a replica test file");
         for word in forbidden() {

@@ -13,9 +13,9 @@ use boneli_app::check_probe::{
 };
 use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
-    Adoption, AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckCommand, CheckoutId,
-    CodeCheck, CodeCheckOutcome, CodeCheckRun, CommitInfo, ExcludedFiles, ExitStatus, FailureKind,
-    FaultOrigin, GateInputs, Git, GitError, Ids, Limits, NamedFiles, Phase, PodLimits,
+    AddedLink, Adoption, AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckCommand,
+    CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, CommitInfo, ExcludedFiles, ExitStatus,
+    FailureKind, FaultOrigin, GateInputs, Git, GitError, Ids, Limits, NamedFiles, Phase, PodLimits,
     PrepareReport, PreparedId, ProbeFile, ProbedChecks, Refusals, RelativePath, Replica,
     ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData, SandboxId, Selection, SkippedKind,
     SkippedNode, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, Verifier, WorkspaceBytes,
@@ -120,6 +120,11 @@ struct GitFaults {
     /// `snapshot` and `files` faults of the checkout with this id only.
     snapshot_of: BTreeMap<String, GitError>,
     files_of: BTreeMap<String, GitError>,
+    /// The symlinks every open of a pod added, as `(path, target)`:
+    /// `MemoryGit` holds none (ADR-121).
+    links: Vec<(&'static str, &'static [u8])>,
+    /// The same, only for the `n`-th open, counted from 1.
+    links_of: BTreeMap<usize, Vec<(&'static str, &'static [u8])>>,
     /// `push` goes to `MemoryGit`: `BuildCase`'s own pushes in the tests
     /// of #403 (the verifier never pushes).
     pushes: bool,
@@ -270,7 +275,22 @@ impl Git for TestGit {
         if let Some(e) = self.injected() {
             return Err(e);
         }
-        self.inner.changes_between(from, to)
+        let mut changes = self.inner.changes_between(from, to)?;
+        let nth = lock(&self.calls)
+            .iter()
+            .filter(|c| *c == "changes_between")
+            .count();
+        let links = self.faults.links_of.get(&nth).unwrap_or(&self.faults.links);
+        for (path, target) in links {
+            changes.added.push(tree_path(path));
+            changes.added_links.push(AddedLink {
+                path: tree_path(path),
+                target: target.to_vec(),
+            });
+        }
+        changes.added.sort();
+        changes.added_links.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(changes)
     }
 
     fn apply(&self, checkout: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {
@@ -11026,6 +11046,155 @@ fn fix_change_at_a_base_link_into_a_runner_path_is_refused() {
     assert_eq!(v.replica.opens(), 0);
 }
 
+/// The git of `gate` whose fix is these changes on a base with `links`.
+fn fix_patch_git(gate: &Gate, changes: Vec<Change>, links: &[(&str, &[u8])]) -> TestGit {
+    let mut git = gate.git();
+    git.faults
+        .patch_to
+        .insert(String::from("checkout-3"), structure_patch(changes, links));
+    git
+}
+
+/// The patch of these changes on a base with `links`.
+fn structure_patch(
+    changes: Vec<Change>,
+    links: &[(&str, &[u8])],
+) -> Result<Result<Patch, UnreadablePath>, GitError> {
+    let links = links
+        .iter()
+        .map(|(path, target)| BaseLink {
+            path: String::from(*path),
+            target: target.to_vec(),
+        })
+        .collect();
+    Ok(patch(changes, links))
+}
+
+/// #325's shape: `cfg` leads to a folder that holds a link to the runner
+/// path, and the fix retargets `cfg`.
+const CFG_LINKS: [(&str, &[u8]); 2] = [("cfg", b"x"), ("x/b", b"../setup/vitest.ts")];
+
+fn retargeted_cfg() -> Vec<Change> {
+    vec![change(
+        "cfg",
+        Some(file_entry(EntryKind::Symlink, b"x")),
+        Some(file_entry(EntryKind::Symlink, b"evil")),
+    )]
+}
+
+/// The folder `stage` of the base becomes a link.
+fn replaced_stage() -> Vec<Change> {
+    vec![
+        change("stage", None, Some(file_entry(EntryKind::Symlink, b"evil"))),
+        change(
+            "stage/keep.txt",
+            Some(file_entry(EntryKind::File, b"x")),
+            None,
+        ),
+    ]
+}
+
+/// K1 (ADR-121): a change at a symlink of the base opens no pod, though
+/// no rule on what the checkout shows refuses it.
+#[test]
+fn fix_gate_refuses_a_change_at_a_base_link() {
+    let gate = Gate::new();
+    let git = fix_patch_git(&gate, retargeted_cfg(), &CFG_LINKS);
+    let (got, v) = gate.verify_on(git, gate.replica());
+    let detail = got.expect_err("the base link");
+    assert!(
+        detail.starts_with("the fix: change 0 is at a symlink of the base"),
+        "{detail}"
+    );
+    assert!(detail.contains("(ADR-121, K1)"), "{detail}");
+    assert!(!detail.contains("cfg"), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
+}
+
+/// K2 (ADR-121): an entry where the base has a folder opens no pod.
+#[test]
+fn fix_gate_refuses_a_replaced_folder() {
+    let gate = Gate::new();
+    let git = fix_patch_git(&gate, replaced_stage(), &[]);
+    let (got, v) = gate.verify_on(git, gate.replica());
+    let detail = got.expect_err("the folder");
+    assert!(
+        detail.starts_with("the fix: change 0 puts an entry where the base has a folder"),
+        "{detail}"
+    );
+    assert!(detail.contains("(ADR-121, K2)"), "{detail}");
+    assert!(!detail.contains("stage"), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
+}
+
+/// R7 (ADR-121) in every pod after B: the links its open leaves are the
+/// ones pod B's left, or the job fails with no run in that pod. The other
+/// link lies in a folder B's open generates, where R4 passes any path.
+#[test]
+fn later_pods_must_add_the_links_of_pod_b() {
+    let of_b: Vec<(&'static str, &'static [u8])> = vec![("gen/a", b"../lib"), ("gen/l", b"../lib")];
+    // A file that is no code, so pod D opens (ADR-108).
+    let gate = || Gate::new().fixing("docs/n.md", Some(b"n\n"));
+    let mut git = gate().git();
+    git.faults.links = of_b.clone();
+    let (got, v) = gate().verify_on(git, gate().replica());
+    assert_eq!(fix_gate(&got.expect("the same links")), GateOutcome::Pass);
+    assert_eq!(v.replica.opens(), 6);
+    for (n, name) in [(2, "T"), (3, "F"), (4, "T2"), (5, "F2"), (6, "D")] {
+        for (what, links, counts) in [
+            (
+                "retargeted",
+                vec![("gen/a", &b"../lib"[..]), ("gen/l", b"../AGENT-BYTES")],
+                "0 new, 0 missing and 1 with another target",
+            ),
+            (
+                "missing",
+                vec![("gen/a", &b"../lib"[..])],
+                "0 new, 1 missing and 0 with another target",
+            ),
+            (
+                "new",
+                [of_b.clone(), vec![("gen/AGENT-BYTES", &b"/"[..])]].concat(),
+                "1 new, 0 missing and 0 with another target",
+            ),
+        ] {
+            let what = format!("{what} in {name}");
+            let mut git = gate().git();
+            git.faults.links = of_b.clone();
+            git.faults.links_of.insert(n, links);
+            let (got, v) = gate().verify_on(git, gate().replica());
+            let detail = got.expect_err(&what);
+            assert!(
+                detail.starts_with(&format!("the open of pod {name}: ")),
+                "{what}: {detail}"
+            );
+            assert!(detail.contains("(ADR-121, R7)"), "{what}: {detail}");
+            assert!(detail.contains(counts), "{what}: {detail}");
+            assert!(!detail.contains(MARK), "{what}: {detail}");
+            assert_eq!(v.replica.opens(), n, "{what}: no later pod");
+            let calls = v.replica.calls();
+            assert!(runs_by_pod(&calls)[n - 1].is_empty(), "{what}");
+            assert_eq!(closes(&calls), n, "{what}: closed");
+        }
+    }
+}
+
+/// R8 (ADR-121): the fix tracks a file where pod B's open made a folder.
+#[test]
+fn fix_gate_refuses_an_entry_where_pod_b_made_a_folder() {
+    let gate = Gate::new().fixing("gen", Some(MARK.as_bytes()));
+    let replica = gate
+        .replica()
+        .writing(1, &[("gen/sub/made.js", Some(b"x"))]);
+    let (got, v) = opened(&gate, replica);
+    let detail = got.expect_err("the folder");
+    assert!(detail.starts_with("the open of pod F: "), "{detail}");
+    assert!(detail.contains("(ADR-121, R8)"), "{detail}");
+    assert!(!detail.contains(MARK), "{detail}");
+    assert_eq!(v.replica.opens(), 3);
+    assert!(runs_by_pod(&v.replica.calls())[2].is_empty());
+}
+
 /// The base links of #316: `p/q/l` leaves the workspace by `proc` and
 /// comes back through the reader's working folder, where `a/b` reads the
 /// runner path `setup/vitest.ts` by way of `a -> x` and `x/b`.
@@ -16637,6 +16806,15 @@ fn input_refusals_are_the_workloads() {
     );
     let replica = linked.replica();
     assert_eq!(fix_origin(&linked, git, replica), workload);
+    // A fix at a base link and one that replaces a base folder (ADR-121).
+    for (changes, links) in [
+        (retargeted_cfg(), &CFG_LINKS[..]),
+        (replaced_stage(), &[][..]),
+    ] {
+        let diverting = Gate::new();
+        let git = fix_patch_git(&diverting, changes, links);
+        assert_eq!(fix_origin(&diverting, git, diverting.replica()), workload);
+    }
     // The test's patch in the fix gate, on a base link that may come back.
     let test_linked = Gate::new();
     let mut git = test_linked.git();
@@ -16976,6 +17154,8 @@ fn input_refusals_are_the_workloads() {
             'W',
             RULE,
         ),
+        // K1 and K2 (ADR-121).
+        ("fix.rs", ".map_err(input_refused)?;", 'W', RULE),
         (
             "fix.rs",
             ".excluded_files()?",
@@ -20977,6 +21157,17 @@ fn refused_rows() -> Vec<InputsRow> {
             Gate::new().fixing("apps/web/biome.json", Some(b"{\"root\": false}\n")),
         )
         .replica(|gate| gate.replica().checking(&[CodeCheck::Lint])),
+        InputsRow::new("fix at a base link", Gate::new()).faults(|faults, fix_at| {
+            faults.patch_to.insert(
+                String::from(fix_at),
+                structure_patch(retargeted_cfg(), &CFG_LINKS),
+            );
+        }),
+        InputsRow::new("fix replacing a base folder", Gate::new()).faults(|faults, fix_at| {
+            faults
+                .patch_to
+                .insert(String::from(fix_at), structure_patch(replaced_stage(), &[]));
+        }),
     ]
 }
 
@@ -21004,7 +21195,7 @@ fn passed_rows() -> Vec<InputsRow> {
 #[test]
 fn inputs_refuse_each_pod_less_rule() {
     let rows = refused_rows();
-    assert_eq!(rows.len(), 13);
+    assert_eq!(rows.len(), 15);
     for row in rows {
         let (got, git, replica) = row.inputs();
         let failure = got.expect_err(row.name);
@@ -21026,6 +21217,21 @@ fn inputs_refuse_each_pod_less_rule() {
             git.calls()
         );
     }
+}
+
+/// `BuildCase` refuses a fix that retargets a base link before its first
+/// push (ADR-116, ADR-121).
+#[test]
+fn check_inputs_refuses_a_change_at_a_base_link() {
+    let rows = refused_rows();
+    let row = rows
+        .iter()
+        .find(|row| row.name == "fix at a base link")
+        .expect("the row");
+    let (got, _, replica) = row.inputs();
+    let detail = String::from(got.expect_err("refused").detail());
+    assert!(detail.contains("(ADR-121, K1)"), "{detail}");
+    assert_eq!(replica.opens(), 0);
 }
 
 /// What the gates pass before their first pod passes here too.
@@ -21054,7 +21260,7 @@ fn pod_less_rules_agree_with_the_gates() {
         }
     }
     // Not vacuous: the gates refused every row of the first table.
-    assert_eq!(refused, 13);
+    assert_eq!(refused, 15);
 }
 
 /// A case both gates refuse is named by the reproduction gate's rule, as

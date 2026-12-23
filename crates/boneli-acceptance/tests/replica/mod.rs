@@ -91,6 +91,7 @@ mod system_error_shapes;
 mod twenty;
 mod twenty_checks;
 mod unhandled;
+mod unseen_links;
 
 use super::{
     NODE, OciRootfs, POSTGRES, Scratch, USER, dial, environment, parent, platform, workspace_plus,

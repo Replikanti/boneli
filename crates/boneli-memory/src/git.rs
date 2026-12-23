@@ -229,7 +229,8 @@ pub fn tree_patch(base: &Tree, after: &Tree) -> Result<Patch, UnreadablePath> {
 
 /// What differs from `from` to `to` (ADR-079, D3): a merge join of the two
 /// trees in path order, so each list is ascending. Every entry of a memory
-/// tree is a file, so a path in both differs only in its bytes.
+/// tree is a file, so a path in both differs only in its bytes and no
+/// added path is a symlink: `added_links` stays empty (ADR-121).
 pub fn tree_changes(from: &Tree, to: &Tree) -> WorkspaceChanges {
     let mut changes = WorkspaceChanges::default();
     let mut left = from.iter().peekable();

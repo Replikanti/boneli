@@ -93,6 +93,7 @@ fn changes_between_starts_no_process_and_writes_nothing() {
             changed: vec![tpath("f0")],
             removed: vec![tpath("f1")],
             added: vec![tpath(".git/config"), tpath("f2")],
+            added_links: Vec::new(),
         }
     );
     assert!(git.changes_between(&from[..from.len() - 1], &to).is_err());

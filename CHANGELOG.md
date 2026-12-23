@@ -5342,3 +5342,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   plus the walks. A folder the case links to is now judged by its
   ancestors against every directory of this repository, so one made here
   during the rule, in a store its `refs` or `logs` link to, is refused.
+- `boneli-verifier-replica` (#321, #325, ADR-121): the fix gate refuses
+  what could divert a symlink the checkout does not hold, one in a sealed
+  dependency folder, one the pod's open makes or one of the image. Before
+  any pod, a fix with a change at a symlink of the base (K1) or with an
+  entry where the base has a folder (K2) is a `JobFailure`; after the open
+  of the pods T, F, T2, F2 and D, so is an open that left other symlinks
+  than pod B's, by path and target (R7), or whose checkout tracks an entry
+  where pod B's open made a folder and this one did not (R8). A lookup that
+  ended at a runner path in pod B then ends there or fails. Before, a fix
+  could retarget `shared` in `node_modules/cfg -> ../shared` and have the
+  test runner load a file of its own, and so it could with two base links
+  in a row (#325). `Git::changes_between` reports the added symlinks with
+  their targets (`WorkspaceChanges::added_links`), with a contract mutant;
+  the ports `Replica` and `Sandbox` do not change. The replica acceptance
+  follows every sealed symlink of the shipped replicas and fails when a
+  base link leads through one to a tracked file no runner path covers.

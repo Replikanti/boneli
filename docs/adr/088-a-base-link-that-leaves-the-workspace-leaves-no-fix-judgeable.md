@@ -191,7 +191,8 @@ of the module stay crate-private.
      resolution goes through `node_modules/...` is treated as a plain
      path of the tree, so a path a sealed link leads it to is not
      protected. Planned closure: #321, which needs the dependency mount
-     points and their links from the `Replica` port.
+     points and their links from the `Replica` port. Closed by ADR-121
+     without either.
   2. **Links the pod's open adds inside the workspace.** A setup or data
      step may create a link the checkout does not hold, such as `m -> /`;
      a base link `p/q/l -> ../../m/proc/self/cwd/a/b` then comes back
@@ -201,12 +202,13 @@ of the module stay crate-private.
      added `gen -> a` under a base link `cfg -> gen/b`). Present on main
      before this ADR (review run 2 of PR #322, confirmed with real
      symlinks). Planned closure: #321, widened at #316 STOP 2 to every
-     link the checkout does not hold.
+     link the checkout does not hold. Closed by ADR-121.
   3. **A link leading to a folder that holds a protected link.** Each
      base link is resolved from its own target only (ADR-079 D4), so with
      `a -> x`, `x/b -> ../y`, runner path `y` and a reader of `a/b`, a fix
      at `a` passes. It needs no way out of the tree and is present on main
      before this ADR (review run 1 of PR #322). Planned closure: #325.
+     Closed by ADR-121.
 
 ## Alternatives considered
 

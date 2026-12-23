@@ -51,8 +51,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use boneli_app::{
-    BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl, TreeFiles, TreePath,
-    WorkspaceChanges,
+    AddedLink, BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl, TreeFiles,
+    TreePath, WorkspaceChanges,
 };
 use boneli_domain::{BaseLink, Change, CommitSha, Entry, EntryKind, Patch, UnreadablePath};
 
@@ -437,7 +437,8 @@ fn join(base: &[Listed], after: &[Listed]) -> Vec<Joined> {
 /// What differs from `from` to `to` (ADR-079, D3): the merge join of the
 /// two workspaces' entries, which both iterate in byte order of the paths,
 /// so each list is ascending. A path in both is changed when its kind or
-/// its bytes differ. Repository metadata is an entry like any other.
+/// its bytes differ. Repository metadata is an entry like any other. An
+/// added symlink is listed a second time with its target (ADR-121).
 fn workspace_changes(from: &Workspace, to: &Workspace) -> WorkspaceChanges {
     let mut changes = WorkspaceChanges::default();
     let mut left = from.iter().peekable();
@@ -451,9 +452,15 @@ fn workspace_changes(from: &Workspace, to: &Workspace) -> WorkspaceChanges {
                     .extend(left.next().map(|(p, _, _)| p.clone()));
             }
             (a, Some((b, _, _))) if a.is_none_or(|(a, _, _)| b < a) => {
-                changes
-                    .added
-                    .extend(right.next().map(|(p, _, _)| p.clone()));
+                if let Some((path, kind, data)) = right.next() {
+                    if kind == Kind::Symlink {
+                        changes.added_links.push(AddedLink {
+                            path: path.clone(),
+                            target: data.to_vec(),
+                        });
+                    }
+                    changes.added.push(path.clone());
+                }
             }
             _ => {
                 if let (Some((path, kind, data)), Some((_, now_kind, now))) =
@@ -1775,6 +1782,7 @@ mod tests {
             changed: paths(changed),
             removed: paths(removed),
             added: paths(added),
+            added_links: Vec::new(),
         }
     }
 
@@ -1856,6 +1864,74 @@ mod tests {
         assert_eq!(
             workspace_changes(&from, &to),
             changes(&[b"link", b"run.sh", b"to-link"], &[], &[])
+        );
+    }
+
+    /// An added symlink is in both lists, with the bytes of its target as
+    /// they are, not UTF-8 ones, an absolute one and one in repository
+    /// metadata included, in the order of the paths; an added file is in
+    /// one (ADR-121, R7).
+    #[test]
+    fn added_links_hold_path_and_target() {
+        let from = workspace(&[(b"src/a.ts", Kind::File, b"a")]);
+        let to = workspace(&[
+            (b".git/l", Kind::Symlink, b"/"),
+            (b"gen", Kind::Symlink, b"./src//../src"),
+            (b"gen-file", Kind::File, b"src"),
+            (b"src/a.ts", Kind::File, b"a"),
+            (b"src/run", Kind::Executable, b"src"),
+            (b"src/z", Kind::Symlink, b"\xff\xfe"),
+            (b"z\xff", Kind::Symlink, b"a"),
+        ]);
+        let mut want = changes(
+            &[],
+            &[],
+            &[
+                b".git/l",
+                b"gen",
+                b"gen-file",
+                b"src/run",
+                b"src/z",
+                b"z\xff",
+            ],
+        );
+        let links: [(&[u8], &[u8]); 4] = [
+            (b".git/l", b"/"),
+            (b"gen", b"./src//../src"),
+            (b"src/z", b"\xff\xfe"),
+            (b"z\xff", b"a"),
+        ];
+        want.added_links = links
+            .iter()
+            .map(|(path, target)| AddedLink {
+                path: TreePath::parse(path).expect("a tree path"),
+                target: target.to_vec(),
+            })
+            .collect();
+        assert_eq!(workspace_changes(&from, &to), want);
+    }
+
+    /// A symlink both workspaces hold, retargeted or not, one a file
+    /// became, one that became a file and one that is gone are no added
+    /// link (ADR-121): `changed` and `removed` name them.
+    #[test]
+    fn changed_and_removed_links_are_not_added() {
+        let from = workspace(&[
+            (b"gone", Kind::Symlink, b"x"),
+            (b"moved", Kind::Symlink, b"x"),
+            (b"same", Kind::Symlink, b"x"),
+            (b"to-file", Kind::Symlink, b"x"),
+            (b"to-link", Kind::File, b"x"),
+        ]);
+        let to = workspace(&[
+            (b"moved", Kind::Symlink, b"y"),
+            (b"same", Kind::Symlink, b"x"),
+            (b"to-file", Kind::File, b"x"),
+            (b"to-link", Kind::Symlink, b"x"),
+        ]);
+        assert_eq!(
+            workspace_changes(&from, &to),
+            changes(&[b"moved", b"to-file", b"to-link"], &[b"gone"], &[])
         );
     }
 

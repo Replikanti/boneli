@@ -47,16 +47,24 @@
 //!   `node_modules` folder, is refused by name, and so is a base link
 //!   there.
 //!
+//! - **Links the checkout does not hold** (ADR-121): a sealed dependency
+//!   folder, the pod's open and the image may hold symlinks that lead a
+//!   lookup into the workspace, and no patch shows them. So a fix may not
+//!   change what such a lookup could be led by: no change at a symlink of
+//!   the base (**K1**) and no entry where the base has a folder (**K2**),
+//!   wherever they are ([`check_link_structure`]). What the open itself
+//!   makes is judged after it ([`crate::open_writes`], R7 and R8).
+//!
 //! Every refusal is a [`JobFailure`] before any pod exists. It names the
 //! rule, the change's index and the operator's runner path, never the
 //! agent's path or bytes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use boneli_app::contract::isolation::WORKSPACE;
 use boneli_app::{JobFailure, RelativePath};
-use boneli_domain::Patch;
 use boneli_domain::patch::{MAX_HOPS, MAX_TARGET};
+use boneli_domain::{EntryKind, Patch};
 
 use crate::failure;
 
@@ -624,9 +632,86 @@ pub(crate) fn check_config_names(diff: &str, patch: &Patch) -> Result<(), JobFai
     Ok(())
 }
 
+/// Refuses a fix that could lead a link the checkout does not hold to
+/// other code (ADR-121, D1): one with a change at a symlink of the base
+/// (K1) or with an entry where the base has a folder (K2).
+///
+/// Every other step of a lookup that such a link starts or passes is the
+/// same with the fix as on the base, or gone: the image, the sealed layers
+/// and the kernel's own links are not the fix's, and R7 and R8 of
+/// [`crate::open_writes`] hold the open to pod B's links and folders. So
+/// the lookup ends where it ended on the base, or fails, and [`check`]
+/// keeps the runner paths it can end at from changing.
+///
+/// A symlink at a name the base lacks and a file of the base that becomes
+/// one pass: no lookup went through either. With no runner path nothing is
+/// refused, as in [`check`].
+pub fn check_link_structure(
+    diff: &str,
+    patch: &Patch,
+    runner: &[RelativePath],
+) -> Result<(), JobFailure> {
+    if runner.is_empty() {
+        return Ok(());
+    }
+    if let Some(index) = changed_base_link(patch) {
+        return Err(failure(
+            diff,
+            &format!(
+                "change {index} is at a symlink of the base, and a link the checkout does not \
+                 hold may lead the test runner through it, so no diff under verification may \
+                 change, remove or replace it (ADR-121, K1)"
+            ),
+        ));
+    }
+    if let Some(index) = replaced_folder(patch) {
+        return Err(failure(
+            diff,
+            &format!(
+                "change {index} puts an entry where the base has a folder, and a link the \
+                 checkout does not hold may lead the test runner through that folder, so no \
+                 diff under verification may replace it (ADR-121, K2)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The first change at a symlink of the base (K1).
+pub(crate) fn changed_base_link(patch: &Patch) -> Option<usize> {
+    let links: BTreeSet<&str> = patch.base_links.iter().map(|l| l.path.as_str()).collect();
+    patch.changes.iter().position(|c| {
+        links.contains(c.path.as_str())
+            || c.before
+                .as_ref()
+                .is_some_and(|e| e.kind == EntryKind::Symlink)
+    })
+}
+
+/// The first change that puts an entry where the base has a folder (K2):
+/// an entry takes the place of a folder only when everything beneath it
+/// goes, so another change beneath the path has a `before` side.
+pub(crate) fn replaced_folder(patch: &Patch) -> Option<usize> {
+    let held: BTreeSet<&str> = patch
+        .changes
+        .iter()
+        .filter(|c| c.before.is_some())
+        .map(|c| c.path.as_str())
+        .collect();
+    patch.changes.iter().position(|c| {
+        // Not the neighbour in byte order: `a-b` is between `a` and `a/x`.
+        let beneath = format!("{}/", c.path);
+        c.after.is_some()
+            && held
+                .range(beneath.as_str()..)
+                .next()
+                .is_some_and(|p| p.starts_with(&beneath))
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use boneli_domain::{BaseLink, Change};
+    use boneli_domain::{BaseLink, Change, Entry};
 
     use super::*;
 
@@ -1715,6 +1800,274 @@ mod tests {
             "a/.editorconfig/x.ts",
         ] {
             assert!(check_config_name(no).is_none(), "{no}");
+        }
+    }
+
+    /// One side of a change.
+    fn side(kind: EntryKind, data: &[u8]) -> Option<Entry> {
+        Some(Entry {
+            kind,
+            data: data.to_vec(),
+        })
+    }
+
+    fn file() -> Option<Entry> {
+        side(EntryKind::File, b"x\n")
+    }
+
+    fn link(target: &str) -> Option<Entry> {
+        side(EntryKind::Symlink, target.as_bytes())
+    }
+
+    /// A patch of these changes, `(path, before, after)`, on a base that
+    /// holds `links`, all in path order.
+    fn patch_of(changes: &[(&str, Option<Entry>, Option<Entry>)], links: &[(&str, &str)]) -> Patch {
+        let mut patch = Patch {
+            changes: changes
+                .iter()
+                .map(|(path, before, after)| Change {
+                    path: String::from(*path),
+                    before: before.clone(),
+                    after: after.clone(),
+                })
+                .collect(),
+            base_links: links
+                .iter()
+                .map(|(path, target)| BaseLink {
+                    path: String::from(*path),
+                    target: target.as_bytes().to_vec(),
+                })
+                .collect(),
+        };
+        patch.changes.sort_by(|a, b| a.path.cmp(&b.path));
+        patch.base_links.sort_by(|a, b| a.path.cmp(&b.path));
+        patch
+    }
+
+    /// What `check_link_structure` says of `patch` with the runner path
+    /// `runner`.
+    fn structure(patch: &Patch, runner: &str) -> Result<(), String> {
+        let runner = [RelativePath::parse(runner).expect("fixed path")];
+        check_link_structure("the fix", patch, &runner).map_err(|f| String::from(f.detail()))
+    }
+
+    /// `check` alone passes `patch`, the gap on main before ADR-121, and
+    /// `check_link_structure` refuses it by `rule` at the change of
+    /// `path`, with a detail that repeats no path and no target of the
+    /// patch.
+    fn only_structure_refuses(patch: &Patch, runner: &str, path: &str, rule: &str) {
+        let list = [RelativePath::parse(runner).expect("fixed path")];
+        assert_eq!(check("the fix", patch, &list), Ok(()), "{path}");
+        let detail = structure(patch, runner).expect_err(path);
+        let index = patch
+            .changes
+            .iter()
+            .position(|c| c.path == path)
+            .expect("a change");
+        assert!(
+            detail.starts_with(&format!("the fix: change {index} ")),
+            "{path}: {detail}"
+        );
+        assert!(detail.ends_with(&format!("(ADR-121, {rule})")), "{detail}");
+        for change in &patch.changes {
+            assert!(
+                !change.path.contains(['/', '.', '-']) || !detail.contains(&change.path),
+                "{detail}"
+            );
+        }
+    }
+
+    /// K1: a base link retargeted, removed, or replaced by a file, an
+    /// executable, a gitlink or a folder; also each of the links Cal.diy
+    /// has at its pin that lead to no runner path.
+    #[test]
+    fn fix_at_a_base_link_is_refused() {
+        let at = "docs/cfg";
+        let links = [(at, "../config")];
+        let was = || link("../config");
+        for after in [
+            link("../evil"),
+            None,
+            file(),
+            side(EntryKind::Executable, b"x"),
+            side(EntryKind::Gitlink, BASE_COMMIT.as_bytes()),
+        ] {
+            let patch = patch_of(
+                &[
+                    ("aa.ts", file(), None),
+                    (at, was(), after),
+                    ("zz.ts", None, file()),
+                ],
+                &links,
+            );
+            only_structure_refuses(&patch, "runner/entry.js", at, "K1");
+        }
+        let folder = patch_of(
+            &[(at, was(), None), ("docs/cfg/a.ts", None, file())],
+            &links,
+        );
+        only_structure_refuses(&folder, "runner/entry.js", at, "K1");
+        // Either side of the patch alone shows it.
+        let unlisted = patch_of(&[(at, was(), link("x"))], &[]);
+        only_structure_refuses(&unlisted, "runner/entry.js", at, "K1");
+        let listed = patch_of(&[(at, file(), file())], &links);
+        only_structure_refuses(&listed, "runner/entry.js", at, "K1");
+        for (path, target) in [
+            (".claude/rules", "../agents/rules"),
+            (".claude/skills", "../agents/skills"),
+            (".cursor/rules", "../agents/rules"),
+            (".cursor/skills", "../agents/skills"),
+            ("CLAUDE.md", "AGENTS.md"),
+            ("specs/_templates/CLAUDE.md", "AGENTS.md"),
+        ] {
+            let patch = patch_of(
+                &[(path, link(target), link("elsewhere"))],
+                &[(path, target)],
+            );
+            only_structure_refuses(&patch, "vitest.config.mts", path, "K1");
+        }
+    }
+
+    const BASE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// K2: a folder of the base becomes a file, a link or a gitlink, also
+    /// where a changed sibling `a-b` sorts between `a` and `a/x`, and where
+    /// only a path deeper in the folder was there.
+    #[test]
+    fn fix_replacing_a_base_folder_is_refused() {
+        for after in [
+            file(),
+            link("evil"),
+            side(EntryKind::Gitlink, BASE_COMMIT.as_bytes()),
+        ] {
+            for beneath in ["a/x", "a/deep/er/x"] {
+                let patch = patch_of(
+                    &[
+                        ("a", None, after.clone()),
+                        ("a-b", file(), file()),
+                        (beneath, file(), None),
+                    ],
+                    &[],
+                );
+                only_structure_refuses(&patch, "runner/entry.js", "a", "K2");
+            }
+        }
+        // Beneath another folder, with changes on both sides of it.
+        let patch = patch_of(
+            &[
+                ("p/a", file(), None),
+                ("p/stage", None, link("../evil")),
+                ("p/stage.ts", file(), None),
+                ("p/stage/x", file(), None),
+                ("p/stage0", file(), None),
+            ],
+            &[],
+        );
+        only_structure_refuses(&patch, "runner/entry.js", "p/stage", "K2");
+    }
+
+    /// What no lookup of the base went through may change: a link or a
+    /// file at a new name, a file that becomes a link or a folder, a
+    /// folder whose files go or move, a sibling with the folder's name as
+    /// a prefix.
+    #[test]
+    fn new_link_and_file_to_link_pass() {
+        for changes in [
+            vec![],
+            vec![("new", None, link("lib"))],
+            vec![("lib/a.ts", file(), link("b.ts"))],
+            vec![("a", file(), None), ("a/x", None, file())],
+            vec![("a/x", file(), None), ("a/y", file(), None)],
+            vec![("a/x", file(), None), ("b/x", None, file())],
+            vec![
+                ("a", None, link("b")),
+                ("a-b", file(), None),
+                ("ab/x", file(), None),
+            ],
+            vec![("a", None, None), ("a/x", file(), None)],
+            // Both sides beneath: `a` itself is no entry before.
+            vec![("a", None, file()), ("a/x", None, file())],
+        ] {
+            let patch = patch_of(&changes, &[("other", "lib")]);
+            assert_eq!(structure(&patch, "runner/entry.js"), Ok(()), "{changes:?}");
+        }
+    }
+
+    #[test]
+    fn no_runner_path_refuses_nothing() {
+        for patch in [
+            patch_of(&[], &[]),
+            patch_of(&[("l", link("a"), link("b"))], &[("l", "a")]),
+            patch_of(&[("a", None, link("b")), ("a/x", file(), None)], &[]),
+        ] {
+            assert_eq!(check_link_structure("the fix", &patch, &[]), Ok(()));
+        }
+    }
+
+    /// The first example of #321: a base link leads through a sealed
+    /// folder, where a link leads back to one the fix retargets, or into a
+    /// folder it is left again from with `..`.
+    #[test]
+    fn sealed_link_examples_are_refused() {
+        // node_modules/fixture-cfg -> ../shared, shared -> real.
+        let patch = patch_of(
+            &[
+                ("evil/entry.js", None, file()),
+                ("shared", link("real"), link("evil")),
+            ],
+            &[
+                ("shared", "real"),
+                ("tools/s", "../node_modules/fixture-cfg/entry.js"),
+            ],
+        );
+        only_structure_refuses(&patch, "runner/entry.js", "shared", "K1");
+        // node_modules/fixture-stage -> ../stage/sub.
+        let patch = patch_of(
+            &[
+                ("evil/entry.js", None, file()),
+                ("evil/sub/keep", None, file()),
+                ("stage/sub", None, link("../evil/sub")),
+                ("stage/sub/keep", file(), None),
+            ],
+            &[("tools/s", "../node_modules/fixture-stage/../entry.js")],
+        );
+        only_structure_refuses(&patch, "stage/entry.js", "stage/sub", "K2");
+    }
+
+    /// The examples #321 was widened by: the open adds `m -> /` or
+    /// `gen -> a`, and a base link reads through it.
+    #[test]
+    fn open_added_link_examples_are_refused() {
+        let root = [
+            ("a", "x"),
+            ("p/q/l", "../../m/proc/self/cwd/a/b"),
+            ("x/b", "../y"),
+        ];
+        let patch = patch_of(&[("a", link("x"), link("evil"))], &root);
+        only_structure_refuses(&patch, "y", "a", "K1");
+        let gen_link = [("a", "x"), ("cfg", "gen/b"), ("x/b", "../y")];
+        let patch = patch_of(&[("a", link("x"), link("evil"))], &gen_link);
+        only_structure_refuses(&patch, "y", "a", "K1");
+    }
+
+    /// #325: a base link leads to a folder that holds another one into a
+    /// runner path, and the fix retargets the first; then three links in a
+    /// row, each of them changed in turn.
+    #[test]
+    fn folder_before_a_protected_link_is_refused() {
+        let two = [("a", "x"), ("x/b", "../y")];
+        for after in [link("evil"), file(), None] {
+            let patch = patch_of(&[("a", link("x"), after)], &two);
+            only_structure_refuses(&patch, "y", "a", "K1");
+        }
+        let chain = [
+            ("first", "second"),
+            ("second", "third"),
+            ("third/b", "../y"),
+        ];
+        for (at, was) in [("first", "second"), ("second", "third")] {
+            let patch = patch_of(&[(at, link(was), link("evil"))], &chain);
+            only_structure_refuses(&patch, "y", at, "K1");
         }
     }
 }

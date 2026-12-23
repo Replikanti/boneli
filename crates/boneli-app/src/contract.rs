@@ -5795,10 +5795,11 @@ pub mod git {
     fn counts(got: &Result<WorkspaceChanges, GitError>) -> String {
         match got {
             Ok(c) => format!(
-                "{} changed, {} removed and {} added",
+                "{} changed, {} removed and {} added, {} of them link(s)",
                 c.changed.len(),
                 c.removed.len(),
-                c.added.len()
+                c.added.len(),
+                c.added_links.len()
             ),
             Err(error) => format!("{error:?}"),
         }
@@ -5924,7 +5925,8 @@ pub mod git {
     /// an `UnreadablePath`; the second check then wants such a path among
     /// the changes. Mode changes and symlinks are not cases here, because
     /// the `edit` hook writes file content only; each adapter's own tests
-    /// cover them. Details quote case names and counts, never path bytes
+    /// cover them. So no case adds a symlink, and `added_links` must be
+    /// empty in every one (ADR-121). Details quote case names and counts, never path bytes
     /// (ADR-004, D10).
     fn changes_agree_with_patch<G: Git>(
         r: &Repository<G>,

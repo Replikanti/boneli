@@ -1,5 +1,5 @@
 //! What opening a `Verify` pod may write into its workspace (ADR-079, D1
-//! and D2; ADR-089, D3).
+//! and D2; ADR-089, D3; ADR-121, D2).
 //!
 //! A pod's setup and data steps run code of the tree under verification,
 //! where the workspace is writable, before the gate's first run. So after
@@ -31,7 +31,20 @@
 //!   verifier refuses them in a diff. One passes when the checkout has no
 //!   path beneath the folder a lookup finds it from (its own, or the one
 //!   above a `.config` folder), unless that folder is the root or
-//!   repository metadata: it configures generated files only.
+//!   repository metadata: it configures generated files only;
+//! - **R7** (ADR-121, D2; after B, as R4) left other symlinks than pod B's
+//!   open: every link the open added must be one B's added, at the same
+//!   path with the same target bytes, and every one of B's must be there.
+//!   Generated folders are no exemption: a link in one may lead a reader
+//!   that starts anywhere to a runner path;
+//! - **R8** (ADR-121, D2; after B) could not make a folder B's open made,
+//!   because the checkout tracks an entry there: a file or a symlink stands
+//!   where a lookup of pod B passed a folder. A gitlink is no entry of the
+//!   workspace, so one whose folder this open made too passes.
+//!
+//! R7 and R8 keep every lookup of pod B that ended at a tracked file ending
+//! at the same one, or failing, whatever links the image, the sealed layers
+//! or the kernel put on its way (ADR-121, D1).
 //!
 //! The name rules R2, R3, R5 and R6 run over the export's additions and the
 //! listed nodes together: a listed node is an addition, as the opened
@@ -47,10 +60,11 @@
 //! `.git/refs/tags`) meet no name rule and pass R4 as B's own.
 
 use core::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
 use boneli_app::{
-    Git, JobFailure, RelativePath, Replica, ReplicaPodId, SkippedKind, SkippedNode, TreeFiles,
-    TreePath, WorkspaceBytes, WorkspaceChanges,
+    AddedLink, Git, JobFailure, RelativePath, Replica, ReplicaPodId, SkippedKind, SkippedNode,
+    TreeFiles, TreePath, WorkspaceBytes, WorkspaceChanges,
 };
 
 use crate::runner_paths::{macro_component, macro_name, related, tool_config_name};
@@ -59,14 +73,16 @@ use crate::{failure, git_failure, replica_failure};
 /// What a pod's open added to the workspace it was opened from: the
 /// export's additions, ascending as `Git::changes_between` lists them, and
 /// the nodes the export skipped, in the order of
-/// [`SkippedNode::tree_cmp`] (ADR-089, D3). Pod B's is what R4 judges the
-/// later pods' opens by.
+/// [`SkippedNode::tree_cmp`] (ADR-089, D3). Pod B's is what R4, R7 and R8
+/// judge the later pods' opens by.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenAdded {
     /// The paths the export holds and the opened workspace did not.
     pub exported: Vec<TreePath>,
     /// The nodes the export skipped, all of them additions.
     pub skipped: Vec<SkippedNode>,
+    /// The symlinks among `exported`, with their targets (ADR-121).
+    pub links: Vec<AddedLink>,
 }
 
 /// One addition of an open: a path of the export or a listed node.
@@ -119,7 +135,7 @@ fn listed_note(broke: &[Added<'_>]) -> String {
 /// from, by the rules of this module. `changes` compares the export with
 /// that workspace and `skipped` is the listing beside the export. `base`
 /// is what pod B's open added, and `None` in a pod of the base and in the
-/// reproduction gate's, where R4 does not apply; `tree` lists the checkout
+/// reproduction gate's, where R4, R7 and R8 do not apply; `tree` lists the checkout
 /// the pod's workspace is the snapshot of. The detail names the pod, the
 /// rule, how many paths broke it, how many of them are listed nodes by
 /// kind and, for R2, the operator's runner path; it never holds a path the
@@ -132,12 +148,13 @@ pub fn judge_open(
     tree: &TreeFiles,
     runner: &[RelativePath],
 ) -> Result<(), JobFailure> {
-    let fail = |rule: &str, why: &str| {
+    let fail_of = |adr: &str, rule: &str, why: &str| {
         Err(failure(
             &format!("the open of pod {pod}"),
-            &format!("{why}, so no test ran in it (ADR-079, {rule})"),
+            &format!("{why}, so no test ran in it ({adr}, {rule})"),
         ))
     };
+    let fail = |rule: &str, why: &str| fail_of("ADR-079", rule, why);
     // First: R4's lookup in B's listing relies on its order.
     if skipped
         .windows(2)
@@ -269,7 +286,119 @@ pub fn judge_open(
             ),
         );
     }
+    let links = LinkChanges::between(&base.links, &changes.added_links);
+    if links != LinkChanges::default() {
+        return fail_of(
+            "ADR-121",
+            "R7",
+            &format!(
+                "the pod's setup or data steps left other symlinks than the base's own open: \
+                 {} new, {} missing and {} with another target; one of them may lead the test \
+                 runner to other code than on the base",
+                links.new, links.missing, links.retargeted
+            ),
+        );
+    }
+    let blocked = blocked_folders(
+        tree,
+        &folders_made(&base.exported, &base.skipped),
+        &folders_made(&changes.added, skipped),
+    );
+    if blocked > 0 {
+        return fail_of(
+            "ADR-121",
+            "R8",
+            &format!(
+                "the checkout has {blocked} path(s) where the base's own open makes a folder \
+                 this open did not make, and what a link leads to through such a folder may be \
+                 other code than on the base"
+            ),
+        );
+    }
     Ok(())
+}
+
+/// How the symlinks a pod's open added differ from pod B's (R7), counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinkChanges {
+    /// Links at paths where B's open added none.
+    new: usize,
+    /// Paths of B's links where this open added none: nothing is there, a
+    /// file is, or the checkout tracks the path.
+    missing: usize,
+    /// Links at the path of one of B's, with another target.
+    retargeted: usize,
+}
+
+impl LinkChanges {
+    pub(crate) fn between(base: &[AddedLink], now: &[AddedLink]) -> LinkChanges {
+        let was: BTreeMap<&TreePath, &[u8]> = by_path(base);
+        let is: BTreeMap<&TreePath, &[u8]> = by_path(now);
+        let mut changes = LinkChanges {
+            missing: was.keys().filter(|p| !is.contains_key(*p)).count(),
+            ..LinkChanges::default()
+        };
+        for (path, target) in &is {
+            match was.get(path) {
+                None => changes.new += 1,
+                Some(old) if old != target => changes.retargeted += 1,
+                Some(_) => {}
+            }
+        }
+        changes
+    }
+}
+
+/// The targets of `links` by path.
+fn by_path(links: &[AddedLink]) -> BTreeMap<&TreePath, &[u8]> {
+    links
+        .iter()
+        .map(|l| (&l.path, l.target.as_slice()))
+        .collect()
+}
+
+/// Every folder an open made or added to: each one above a path it added or
+/// a node it listed, and each empty folder it left.
+pub(crate) fn folders_made<'a>(
+    exported: &'a [TreePath],
+    skipped: &'a [SkippedNode],
+) -> BTreeSet<&'a [u8]> {
+    let above = |path: &'a TreePath| {
+        let bytes = path.as_bytes();
+        bytes
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b == b'/')
+            .map(move |(at, _)| &bytes[..at])
+    };
+    exported
+        .iter()
+        .chain(skipped.iter().map(|n| &n.path))
+        .flat_map(above)
+        .chain(
+            skipped
+                .iter()
+                .filter(|n| n.kind == SkippedKind::EmptyDirectory)
+                .map(|n| n.path.as_bytes()),
+        )
+        .collect()
+}
+
+/// How many entries of the checkout are at a folder of `was`, which B's
+/// open made, that is none of `now`, this open's (R8). A file or a symlink
+/// at such a path keeps the open from making the folder; the workspace
+/// lacks a gitlink, so an open can make its folder.
+pub(crate) fn blocked_folders(
+    tree: &TreeFiles,
+    was: &BTreeSet<&[u8]>,
+    now: &BTreeSet<&[u8]>,
+) -> usize {
+    tree.files
+        .iter()
+        .map(|p| p.as_str().as_bytes())
+        .chain(tree.others.iter().map(TreePath::as_bytes))
+        .filter(|p| was.contains(p) && !now.contains(p))
+        .count()
 }
 
 /// Whether one of `paths`, ascending in byte order, lies beneath `folder`.
@@ -380,6 +509,7 @@ pub(crate) fn check<G: Git + ?Sized, R: Replica + ?Sized>(
     Ok(OpenAdded {
         exported: changes.added,
         skipped: exported.skipped,
+        links: changes.added_links,
     })
 }
 
@@ -471,6 +601,7 @@ mod tests {
         OpenAdded {
             exported: paths(exported),
             skipped: listing(listed),
+            links: Vec::new(),
         }
     }
 
@@ -823,7 +954,7 @@ mod tests {
         };
         let b = OpenAdded {
             exported: changes.added.clone(),
-            skipped: Vec::new(),
+            ..OpenAdded::default()
         };
         for base in [None, Some(&b)] {
             let detail = judge_open("F", &changes, &[], base, &checkout(), &[])
@@ -979,8 +1110,8 @@ mod tests {
                 kind,
             };
             let b = OpenAdded {
-                exported: Vec::new(),
                 skipped: vec![node.clone()],
+                ..OpenAdded::default()
             };
             for base in [None, Some(&b)] {
                 let detail = judge_open(
@@ -1244,5 +1375,306 @@ mod tests {
             ),
             "{detail}"
         );
+    }
+
+    /// Links as `(path, target)` pairs, in path order.
+    fn linked(links: &[(&str, &[u8])]) -> Vec<AddedLink> {
+        let mut links: Vec<AddedLink> = links
+            .iter()
+            .map(|(p, target)| AddedLink {
+                path: TreePath::parse(p.as_bytes()).expect("fixed path"),
+                target: target.to_vec(),
+            })
+            .collect();
+        links.sort_by(|a, b| a.path.cmp(&b.path));
+        links
+    }
+
+    /// What one open added: files, links and listed nodes.
+    type Opening<'a> = (
+        &'a [&'a str],
+        &'a [(&'a str, &'a [u8])],
+        &'a [(&'a str, SkippedKind)],
+    );
+
+    /// The verdict on the open `now` in a pod of `tree`, after pod B's open
+    /// `base`, or in a pod of the base.
+    fn judge_links(
+        now: Opening<'_>,
+        base: Option<Opening<'_>>,
+        tree: &TreeFiles,
+    ) -> Result<(), String> {
+        let opening = |(files, links, listed): Opening<'_>| {
+            let all: Vec<&str> = files
+                .iter()
+                .copied()
+                .chain(links.iter().map(|(p, _)| *p))
+                .collect();
+            OpenAdded {
+                links: linked(links),
+                ..base_of(&all, listed)
+            }
+        };
+        let now = opening(now);
+        let changes = WorkspaceChanges {
+            added: now.exported,
+            added_links: now.links,
+            ..WorkspaceChanges::default()
+        };
+        let base = base.map(opening);
+        judge_open(
+            "F",
+            &changes,
+            &now.skipped,
+            base.as_ref(),
+            tree,
+            &runner(&RUNNER),
+        )
+        .map_err(|f| String::from(f.detail()))
+    }
+
+    /// Refused by R7 with these counts, and no path or target of a link in
+    /// the detail.
+    fn refused_links(now: Opening<'_>, base: Opening<'_>, counts: [usize; 3]) {
+        let detail = judge_links(now, Some(base), &checkout()).expect_err("R7");
+        assert!(detail.starts_with("the open of pod F: "), "{detail}");
+        assert!(detail.ends_with("(ADR-121, R7)"), "{detail}");
+        let [new, missing, retargeted] = counts;
+        assert!(
+            detail.contains(&format!(
+                "{new} new, {missing} missing and {retargeted} with another target"
+            )),
+            "{detail}"
+        );
+        for (path, target) in now.1.iter().chain(base.1) {
+            assert!(!detail.contains(path), "{path} in {detail}");
+            let target = String::from_utf8_lossy(target);
+            assert!(!detail.contains(&*target), "{target} in {detail}");
+        }
+    }
+
+    #[test]
+    fn same_links_as_the_base_pass() {
+        let links: &[(&str, &[u8])] = &[
+            ("gen/link", b"../src/foo.ts"),
+            ("root-link", b"/"),
+            ("src/loop.lnk", b"loop.lnk"),
+        ];
+        let open = (&["gen/a.ts"][..], links, &[][..]);
+        assert_eq!(judge_links(open, Some(open), &checkout()), Ok(()));
+        let none = (&[][..], &[][..], &[][..]);
+        assert_eq!(judge_links(none, Some(none), &checkout()), Ok(()));
+        // Files B's open added and this one did not still pass, as before.
+        let fewer = (&[][..], links, &[][..]);
+        assert_eq!(judge_links(fewer, Some(open), &checkout()), Ok(()));
+    }
+
+    #[test]
+    fn retargeted_link_is_refused() {
+        refused_links(
+            (&[], &[("gen-link", b"evil.dir")], &[]),
+            (&[], &[("gen-link", b"shared.dir")], &[]),
+            [0, 0, 1],
+        );
+        // The first, one between and the last of three.
+        let base: &[(&str, &[u8])] = &[
+            ("gen/a.lnk", b"x.one"),
+            ("gen/b.lnk", b"x.one"),
+            ("gen/c.lnk", b"x.one"),
+        ];
+        for at in 0..3 {
+            let mut now = base.to_vec();
+            now[at].1 = b"x.two";
+            refused_links((&[], &now, &[]), (&[], base, &[]), [0, 0, 1]);
+        }
+    }
+
+    /// Nothing at the path, or an entry the checkout tracks there: R1 and
+    /// R4 say nothing of a path an open no longer adds.
+    #[test]
+    fn missing_link_is_refused() {
+        let base: Opening<'_> = (&["gen/a.ts"], &[("gen-link", b"shared.dir")], &[]);
+        refused_links((&["gen/a.ts"], &[], &[]), base, [0, 1, 0]);
+        let tracks = tree(&["package.json"], &["gen-link"]);
+        let detail =
+            judge_links((&["gen/a.ts"], &[], &[]), Some(base), &tracks).expect_err("tracked");
+        assert!(detail.ends_with("(ADR-121, R7)"), "{detail}");
+    }
+
+    #[test]
+    fn new_link_is_refused() {
+        // At a path of B's, where B's open made a file: R4 passes it.
+        refused_links(
+            (&[], &[("src/gen.ts", b"foo.other")], &[]),
+            (&["src/gen.ts"], &[], &[]),
+            [1, 0, 0],
+        );
+        // Beside one of B's.
+        refused_links(
+            (
+                &["gen/a.ts"],
+                &[("gen/k.lnk", b"x.one"), ("gen/l.lnk", b"x.one")],
+                &[],
+            ),
+            (&["gen/a.ts"], &[("gen/l.lnk", b"x.one")], &[]),
+            [1, 0, 0],
+        );
+    }
+
+    #[test]
+    fn file_in_place_of_a_link_is_refused() {
+        refused_links(
+            (&["gen-link"], &[], &[]),
+            (&[], &[("gen-link", b"shared.dir")], &[]),
+            [0, 1, 0],
+        );
+        // An empty folder in its place, in a generated folder.
+        refused_links(
+            (&["gen/a.ts"], &[], &[("gen/k.lnk", EmptyDirectory)]),
+            (&["gen/a.ts"], &[("gen/k.lnk", b"x.one")], &[]),
+            [0, 1, 0],
+        );
+    }
+
+    /// R4 passes any path in a folder B's open generated; R7 does not.
+    #[test]
+    fn link_in_a_generated_folder_is_compared() {
+        let base: Opening<'_> = (&["gen/a.ts"], &[], &[]);
+        assert_eq!(judge(&["gen/x/y.lnk"], Some(base.0)), Ok(()), "R4");
+        refused_links(
+            (&["gen/a.ts"], &[("gen/x/y.lnk", b"../../evil.dir")], &[]),
+            base,
+            [1, 0, 0],
+        );
+    }
+
+    /// Two targets are the same only as bytes: not after normalizing them,
+    /// and not after reading them as UTF-8 with replacements.
+    #[test]
+    fn link_targets_compare_as_bytes() {
+        for (was, now) in [
+            (&b"shared.dir"[..], &b"./shared.dir"[..]),
+            (b"shared.dir", b"shared.dir/"),
+            (b"\xff.dir", b"\xfe.dir"),
+            (b"\xff.dir", "\u{FFFD}.dir".as_bytes()),
+            ("e\u{301}.dir".as_bytes(), "\u{e9}.dir".as_bytes()),
+        ] {
+            let (b, f) = ([("gen-link", was)], [("gen-link", now)]);
+            let detail = judge_links((&[], &f, &[]), Some((&[], &b, &[])), &checkout())
+                .expect_err("another target");
+            assert!(detail.contains("0 new, 0 missing and 1 with"), "{detail}");
+            assert_eq!(
+                judge_links((&[], &b, &[]), Some((&[], &b, &[])), &checkout()),
+                Ok(())
+            );
+        }
+    }
+
+    /// A pod of the base and the reproduction gate's one pod have no
+    /// reference: neither R7 nor R8 says anything there.
+    #[test]
+    fn links_are_not_compared_without_a_base() {
+        let open: Opening<'_> = (
+            &["gen/a.ts"],
+            &[("m-link", b"/")],
+            &[("empty-dir", EmptyDirectory)],
+        );
+        let tracks = tree(&["package.json", "gen"], &["empty-dir"]);
+        assert_eq!(judge_links(open, None, &tracks), Ok(()));
+    }
+
+    /// Refused by R8 with this count, and no path of the tree in the
+    /// detail.
+    fn refused_entries(tree: &TreeFiles, now: Opening<'_>, base: Opening<'_>, count: usize) {
+        let detail = judge_links(now, Some(base), tree).expect_err("R8");
+        assert!(detail.starts_with("the open of pod F: "), "{detail}");
+        assert!(detail.ends_with("(ADR-121, R8)"), "{detail}");
+        assert!(
+            detail.contains(&format!("the checkout has {count} path(s) where")),
+            "{detail}"
+        );
+        assert!(!detail.contains("stage"), "{detail}");
+    }
+
+    /// The fix tracks a link, a file or a file at an uncitable path where
+    /// B's open made a folder, at any depth of it.
+    #[test]
+    fn entry_above_a_generated_path_is_refused() {
+        let base: Opening<'_> = (&["stage/sub/deep/made.txt"], &[], &[]);
+        for (files, others) in [
+            (&["stage/entry.js"][..], &["stage/sub"][..]),
+            (&["stage/entry.js", "stage/sub"], &[]),
+            (&["stage/sub/deep"], &[]),
+            (&[], &["stage"]),
+        ] {
+            refused_entries(&tree(files, others), (&[], &[], &[]), base, 1);
+        }
+        // Above a node B's export skips.
+        refused_entries(
+            &tree(&["stage/sub"], &[]),
+            (&[], &[], &[]),
+            (&[], &[], &[("stage/sub/pipe", Fifo)]),
+            1,
+        );
+        // Two of B's folders.
+        refused_entries(
+            &tree(&["stage/a"], &["stage/b"]),
+            (&[], &[], &[]),
+            (&["stage/a/x", "stage/b/x", "stage/c/x"], &[], &[]),
+            2,
+        );
+    }
+
+    #[test]
+    fn entry_at_an_empty_folder_is_refused() {
+        for listed in [
+            ("stage/sub", EmptyDirectory),
+            ("stage/sub/x", EmptyDirectory),
+        ] {
+            refused_entries(
+                &tree(&["stage/entry.js"], &["stage/sub"]),
+                (&[], &[], &[]),
+                (&[], &[], &[listed]),
+                1,
+            );
+        }
+        // At a FIFO B's open left there is no folder to pass through.
+        assert_eq!(
+            judge_links(
+                (&[], &[], &[]),
+                Some((&[], &[], &[("stage/sub", Fifo)])),
+                &tree(&["stage/sub"], &[])
+            ),
+            Ok(())
+        );
+    }
+
+    /// An entry beside what B's open made, one at the very path of a file
+    /// it made, and one beneath a folder it made take no folder away; nor
+    /// does a gitlink, which the workspace lacks, where this open makes the
+    /// folder too.
+    #[test]
+    fn entry_beside_a_generated_path_passes() {
+        let base: Opening<'_> = (
+            &["stage/sub/made.txt"],
+            &[],
+            &[("stage/empty", EmptyDirectory)],
+        );
+        for files in [
+            &["stage/sub.ts", "stage/sub-x", "stage/su"][..],
+            &["stage/sub/made.txt"],
+            &["stage/sub/other.txt", "stage/empty/x"],
+        ] {
+            assert_eq!(
+                judge_links((&[], &[], &[]), Some(base), &tree(files, &[])),
+                Ok(()),
+                "{files:?}"
+            );
+        }
+        let gitlinks = tree(&["package.json"], &["stage/empty", "stage/sub"]);
+        assert_eq!(judge_links(base, Some(base), &gitlinks), Ok(()));
+        refused_entries(&gitlinks, (&[], &[], &[]), base, 2);
+        // Only one of the two made again.
+        refused_entries(&gitlinks, (&["stage/sub/made.txt"], &[], &[]), base, 1);
     }
 }

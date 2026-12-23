@@ -1,0 +1,250 @@
+# ADR-121: A fix may not change what a link the checkout does not hold could be led by
+
+- Status: proposed
+- Date: 2026-12-23
+
+Amends ADR-079 D2 (two rules more after a pod's open) and D4 (two rules
+more before any pod). ADR-079 stays unchanged as a file.
+
+## Context
+
+Issues #321 and #325. The gates refuse a fix that changes a path a base
+symlink leads a runner path through (ADR-079 D4, ADR-088). That check
+resolves each base link over the base tree, so it sees only the links the
+checkout holds, each from its own target. A lookup in a pod passes other
+links too:
+
+- **Links in the sealed dependency folders.** With the base links
+  `shared -> real` and `real/entry.js -> ../runner/entry.js`, a sealed
+  `node_modules/cfg -> ../shared` and a reader of
+  `node_modules/cfg/entry.js`, the runner loads `runner/entry.js`, a
+  runner path. A fix that retargets `shared` sends it elsewhere.
+- **Links the pod's open adds.** The same through `gen -> shared` made by
+  a setup step, or through `m -> /` and `m/proc/self/cwd/shared/entry.js`.
+  ADR-079 R4 compares the added paths of a later pod with pod B's by name,
+  so it does not see a link whose target changed either.
+- **A base link to a folder that holds a protected link** (#325): a reader
+  of `shared/entry.js` itself, with no unseen link at all.
+
+`crates/boneli-acceptance/tests/verifier/links.rs` plants these on the real
+kernel, eight fixes in all. On main every one of them ended the fix gate
+as `Pass`, on x86_64 and arm64, beside the honest fix (run 51204095252 of
+the tests alone, before any rule of this ADR).
+
+The issue's own shape for a closure was to list the sealed links through
+the `Replica` port and to follow them as base links are followed.
+
+## Decision
+
+The gates do not look for the links the checkout does not hold. They
+freeze what such a link could be combined with. The image, the sealed
+layers and the kernel's links are the same in every pod of a gate, so a
+lookup that ended at a runner path in pod B can end elsewhere in the fix's
+pod only if the fix changes a symlink of the base, puts something else
+where a folder was, or makes the open leave other links or other folders.
+
+"The base" is the base checkout, "the fix" the fix's patch against it.
+
+### D1. Before any pod: K1 and K2
+
+`runner_paths::check_link_structure`, called for the fix's patch right
+after `runner_paths::check`:
+
+- **K1.** A fix with a change at a path that is a symlink of the base is
+  refused, whether it retargets, removes or replaces the link.
+- **K2.** A fix that puts an entry (file, symlink, gitlink) where the base
+  has a folder is refused. The patch alone shows it: a change at `p` has an
+  `after` side, and another change beneath `p/` has a `before` side.
+
+Both end in a `JobFailure` before any pod, whose detail names the rule and
+the change's index, never the agent's path or a target. With no runner path
+they refuse nothing, like the rest of ADR-079 D4. `check_inputs` (ADR-116)
+runs the same code, so `BuildCase` refuses such a case before its first
+push. The test's own diff needs neither rule: it is one new regular file
+(ADR-065 D4).
+
+A symlink at a name the base lacks and a regular file of the base that
+becomes a symlink pass both rules; the existing rules judge them.
+
+### D2. After the open of the pods T, F, T2, F2 and D: R7 and R8
+
+`open_writes::judge_open`, after R4 and like it only against pod B's open:
+
+- **R7.** The symlinks the open added are exactly those pod B's open
+  added, by path and by target bytes. A new, a missing or a retargeted
+  link, or a file in a link's place, fails the job. A generated folder is
+  no exemption, although R4 allows any path there: a link in one may be on
+  the way of a lookup that starts anywhere.
+- **R8.** Where pod B's open made a folder (above a path it added or a node
+  the export skips, or an empty folder it left), the pod's checkout has no
+  entry, unless this open made that folder too. The exception is for a
+  gitlink: git lists it as an entry of the checkout, but the workspace does
+  not hold it, so the open can still make its folder. A file or a symlink
+  at such a path cannot pass, since the open could not have made the folder
+  there.
+
+The details hold the pod, the rule and counts. `Git::changes_between`
+reports the added symlinks with their targets (`added_links`) for this;
+the two sides it compares hold the kind and the bytes already, so it costs
+no further read. The ports `Replica` and `Sandbox` do not change.
+
+Pod B is the reference because it is opened from the base checkout with no
+byte from the agent, as for R4. The reproduction gate opens one pod and
+has no reference, so R7 and R8 do not apply there; its diff is one new
+regular file.
+
+### D3. Why this covers every link nobody listed
+
+**Claim.** Take any path and any folder to start from, and let the lookup
+end at a tracked file `t` in pod B. If K1, K2, R7 and R8 pass and the fix
+does not change the entry at `t`, the same lookup in a pod with the fix
+ends at `t` or fails.
+
+Compare the two lookups step by step. As long as both stand in the same
+folder, the next name is one of these:
+
+- a symlink of the base: the same with the fix (K1), and the open does not
+  change it (ADR-079 R1);
+- a symlink the open made: the same (R7);
+- a folder: still a folder, or gone. If the base tracks files beneath it,
+  K2 keeps any other entry from its place; if only the open makes it, R8
+  does;
+- `t` itself, by the condition;
+- a file or a link of the image or of a sealed layer, or one of the
+  kernel's links: no byte of it is the fix's.
+
+So both take the same step, or the one with the fix finds nothing. `..`
+needs no case of its own, since both stand in the same folder when they
+take it.
+
+**The condition on `t`** does not weaken the rule for the runner. ADR-079
+D4 and ADR-065 D5 refuse any change at, above or beneath a runner path, so
+a runner path is never a `t` the fix changed. For any other file at the end
+of such a link the gate does what it does for a link it can see: a fix may
+edit the file, and it may turn it into a symlink. What the runner loads
+through an unseen link must therefore be listed by its real path, and D4's
+step fails when a base link shows one that is not.
+
+The argument uses no order of resolution, no hop limit and no bound on how
+many links are read, and it holds for chains, for loops (they fail in both
+pods), for a link to `/` and for `/proc/self/cwd`. A program that folds
+`..` itself, as Node's `realpath` does, reads the same targets in both pods
+and so asks the kernel for the same paths.
+
+**Checked by enumeration.** The unit test
+`unseen_links::lookups_reach_the_same_file_or_nothing` builds 6,000 small
+trees with a fixed seed: base, sealed and open-added links with `..`,
+loops, links to the root and to the working folder, and a random fix. Every
+lookup of a fix the rules pass must end at the same file or nowhere.
+`every_rule_is_needed` leaves out K1, K2, R7 and R8 in turn and requires a
+counterexample each time, so none of the four follows from the other
+three. The trees found one error in the first form of the claim, which
+lacked the condition on `t`.
+
+### D4. The acceptance step for a replica
+
+`tests/replica/unseen_links.rs` lists every symlink beneath each dependency
+mount of the main pod and follows it over the base's, the sealed and the
+open's links. Per mount it prints how many there are, dangle, lead back
+into the workspace, and of those lead at, above or beneath a runner path,
+to a folder or to nothing. It fails when a base link passes through a mount
+and comes back to a tracked file no runner path covers. Two opens of the
+base must add the same links, or every gate on the replica would fail by
+R7. On Twenty it prints counts only (ADR-077 D7).
+
+## Cost
+
+**K1**, measured at planning:
+
+- 1 of the 4,986 fix commits of ADR-075's corpus on Cal.diy changes one of
+  the 7 symlinks its pin holds (0.02 %; one-sided 95 % upper bound 0.095 %,
+  derived). That commit
+  changes no code, so the fix gate could not pass it anyway (ADR-108 D2).
+- 1 of the 769 merged human pull requests of ADR-013 retargets a link into
+  the tree (0.13 %; upper bound 0.62 %, derived).
+
+**K1 and K2 over the history**, measured on 2026-12-23 over the same
+corpus (16,072 non-merge commits up to the pin, 4,986 of them fixes; trees
+only, no rename detection; workflow run 51207258347, on a branch deleted
+since). Here K1 counts every symlink a commit's own parent held, so a link
+removed before the pin counts too:
+
+| Rule | All commits | Fix commits | Of 4,986 | One-sided 95 % upper bound |
+|---|---|---|---|---|
+| K1 | 1 | 1 (`642c3858`, the one above) | 0.02 % | 0.095 % |
+| K2 | 1 | 0 | 0 % | 0.060 % |
+| K1 or K2 | 2 | 1 | 0.02 % | 0.095 % |
+| Empties a folder (known limit 1, not refused) | 463 | 39 | 0.78 % | 1.02 % |
+
+**R7 and R8** cost no pod and no read; the comparison is within the time of
+the judgement the acceptance prints.
+
+**The shipped replicas.** To be filled in from the `replica-acceptance` run
+of this change (D4).
+
+**The 1 % line.** The plan stopped the rule and returned it to the operator
+if K1 and K2 together refused more than 1 % of the corpus' fix commits. The
+number is a choice, not a measurement: ten times K1's upper bound, and well
+below the 4.7 % of fix commits the per-fix probe leaves inconclusive
+(ADR-091). At a higher rate the gate would give up more honest fixes for
+this gap than for its most expensive existing check.
+
+## Consequences
+
+- An honest fix that changes a symlink of the base or replaces a folder by
+  a file ends as a `JobFailure` and cannot be verified. The rates are above.
+- A replica whose setup leaves links that differ between two opens, such as
+  a lock link that holds a process id, fails every fix gate by R7. That is
+  fail closed and shows at the replica's acceptance.
+- #325 is closed by K1 with no code of its own: its example retargets a
+  base link. Cases `l1` and `l2` (a chain of three) pin it. The narrower
+  rule #325 sketched, to follow every base link a base link's target meets,
+  is not built.
+- ADR-088's refusal of a base whose link leaves the tree stays as it is. K1
+  may make a narrower rule possible there; at 0 of 200 repositories nothing
+  asks for it.
+- **Known limits.**
+  1. **A folder the fix empties.** Where an unseen link enters a folder and
+     the reader leaves it again by `..`, removing every file in the folder
+     makes the lookup fail. The reader then finds nothing, never content the
+     fix chose. A runner that treats a missing preload as fine would run
+     without it; the operator's runner path is unchanged on disk.
+  2. **A path that finds nothing on the base.** Where an unseen link
+     dangles into the workspace, a fix can add the file it leads to. As for
+     every absent path the runner would load, the operator lists it as a
+     runner path (ADR-065 D5). D4 prints how many there are, and names them
+     where the replica's output is not redacted.
+  3. **Unchanged.** Links made while the tests run (ADR-065 known limit 2)
+     and the contents of generated files (ADR-079 known limit 2).
+
+## Alternatives considered
+
+1. **List the sealed and added links through the `Replica` port and follow
+   them as base links.** The issue's shape. It would refuse only the fixes
+   that touch a path on such a way. Rejected: it needs a port method, its
+   contract clause and mutant, and a walk in the adapter; it cannot run
+   before a pod exists, since all three shipped replicas find their sealed
+   folders during prepare; it would refuse every change beneath a
+   `packages/<x>` folder that holds a runner path and that a workspace link
+   leads to, which is where fixes are made; and it still could not follow
+   `/proc`. Its benefit is the honest fixes K1 and K2 refuse, at the rates
+   above.
+2. **Read AC 1 of #321 as "any change to the file the link ends at".**
+   Rejected at STOP 1 by the operator: the gate does not do it for a link
+   it can see, and a file the runner loads is listed as a runner path.
+3. **Only K1 and K2.** The open runs code of the tree, so a fix to a setup
+   script changes the links it makes without touching a link of the base
+   (cases `o3` and `o4`).
+4. **R7 for links outside generated folders only**, as R4 exempts paths
+   there. Rejected: a generated folder is where setup steps leave links,
+   and a reader reaches them like any other.
+5. **R8 without its exception.** Simpler by one set, but a base with a
+   submodule whose folder the setup fills would fail every gate.
+
+## Accept when
+
+- The planted cases end as `Pass` on main and as `JobFailure` with the
+  rules, on x86_64 and arm64, with the control `Pass` on both.
+- `replica-acceptance` is green on both architectures, with D4's counts in
+  this file.
+- K1 and K2 together refuse at most 1 % of the corpus' fix commits.
