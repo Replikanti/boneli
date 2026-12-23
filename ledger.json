@@ -4460,16 +4460,16 @@
    "title": "docs: SECURITY.md that says how to report a vulnerability and what counts as one",
    "epic": null,
    "order": 176,
-   "state": "pr-review",
-   "owner": "b1af0ffb",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 440,
    "note": "",
-   "updated_at": "2026-12-23T06:08:43+00:00",
+   "updated_at": "2026-12-23T06:18:59+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -4505,14 +4505,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-22T16:14:11+00:00",
-   "issue": 321,
-   "from": "ready",
-   "to": "claimed",
-   "by": "6a2379c6",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-22T16:15:31+00:00",
    "issue": 321,
@@ -4904,6 +4896,14 @@
    "to": "pr-review",
    "by": "b1af0ffb",
    "note": null
+  },
+  {
+   "at": "2026-12-23T06:18:59+00:00",
+   "issue": 437,
+   "from": "pr-review",
+   "to": "done",
+   "by": "b1af0ffb",
+   "note": null
   }
  ],
  "open": [
@@ -4932,12 +4932,11 @@
   418,
   427,
   436,
-  437,
   438,
   439
  ],
  "xopen": [],
- "updated_at": "2026-12-23T06:08:43+00:00",
+ "updated_at": "2026-12-23T06:19:03+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
