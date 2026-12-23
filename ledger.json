@@ -4183,16 +4183,16 @@
    "title": "feat(env-builder): prove jest rule (2) from outside the test process before offering JEST",
    "epic": null,
    "order": 165,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "95ee4b75",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "plan approved 12-23; PR 1 of 3",
-   "updated_at": "2026-12-23T15:53:06+00:00",
+   "pr": 452,
+   "note": "PR 1 of 3",
+   "updated_at": "2026-12-23T18:55:35+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -4632,14 +4632,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-23T06:42:14+00:00",
-   "issue": 441,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
    "at": "2026-12-23T06:44:22+00:00",
    "issue": 442,
    "from": null,
@@ -5030,6 +5022,14 @@
    "to": "pr-review",
    "by": "3199736c",
    "note": "QA findings fixed, rebased over #435 (795aacd2); waiting for CI, then merge"
+  },
+  {
+   "at": "2026-12-23T18:55:35+00:00",
+   "issue": 397,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "95ee4b75",
+   "note": "PR 1 of 3"
   }
  ],
  "open": [
@@ -5061,7 +5061,7 @@
   449
  ],
  "xopen": [],
- "updated_at": "2026-12-23T18:09:12+00:00",
+ "updated_at": "2026-12-23T18:55:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5071,7 +5071,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1798030366,
+  "at": 1798052135,
   "private": false
  },
  "schema": 2,
