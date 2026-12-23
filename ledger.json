@@ -4319,8 +4319,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 433,
-   "note": "mutants 16/16 killed, churn 0 refused, CI green on 41a088c7; QA running, then merge",
-   "updated_at": "2026-12-23T15:30:31+00:00",
+   "note": "QA findings (docs) fixed, rebased; waiting for CI, then merge",
+   "updated_at": "2026-12-23T17:39:58+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4631,14 +4631,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T03:31:17+00:00",
-   "issue": 437,
-   "from": "ready",
-   "to": "claimed",
-   "by": "b1af0ffb",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-23T03:35:19+00:00",
    "issue": 437,
@@ -5030,6 +5022,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #451 open"
+  },
+  {
+   "at": "2026-12-23T17:39:58+00:00",
+   "issue": 418,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "3199736c",
+   "note": "QA findings (docs) fixed, rebased; waiting for CI, then merge"
   }
  ],
  "open": [
@@ -5062,7 +5062,7 @@
   449
  ],
  "xopen": [],
- "updated_at": "2026-12-23T17:25:02+00:00",
+ "updated_at": "2026-12-23T17:39:58+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
