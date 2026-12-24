@@ -4563,7 +4563,7 @@ mod tests {
     }
 
     /// Every file of ADR-130 D2, and every ending of its patterns.
-    const PY_DEPENDENCY_PATHS: [&str; 42] = [
+    const PY_DEPENDENCY_PATHS: [&str; 63] = [
         "pyproject.toml",
         "setup.py",
         "setup.cfg",
@@ -4606,6 +4606,30 @@ mod tests {
         "requirements/prod.lock",
         "requirements/ci/pip.pip",
         "requirements/a/b/c.txt",
+        // Hooks the installers run by name.
+        "hatch_build.py",
+        "pdm_build.py",
+        "toxfile.py",
+        "\u{2623}.py",
+        // Pixi and conda.
+        "mojoproject.toml",
+        ".pixi/config.toml",
+        ".condarc",
+        "condarc",
+        "conda-linux-64.lock",
+        "conda-osx-arm64.lock",
+        "conda-win-64.lock.yml",
+        "environment-dev.yml",
+        "environment_gpu.yaml",
+        "environment.dev.yml",
+        // Other conventional spellings of the lists.
+        "requirement.txt",
+        "requirement-dev.in",
+        "requirements-dev/base.txt",
+        "requirements-dev/py311/all.lock",
+        "requirements.d/docs.txt",
+        "constraints/py311.txt",
+        "constraints/a/b.pip",
     ];
 
     #[test]
@@ -4690,6 +4714,20 @@ mod tests {
             "Pip\u{FB01}le",
             "REQUIREMENTS/Base.TXT",
             "requirement\u{17F}./base.txt",
+            "Hatch_Build.PY",
+            "pdm_bu\u{131}ld.py",
+            "toxfile.py.",
+            "\u{2623}\u{FE0F}.py",
+            "MojoProject.toml:x",
+            ".Pixi/Config.TOML",
+            ".p\u{131}xi./config.toml",
+            ".CondaRC",
+            "Conda-Linux-64.LOCK",
+            "Environment-Dev.YML",
+            "Requirement.TXT",
+            "REQUIREMENTS-Dev/a.txt",
+            "requirement\u{17F}.D/a.txt",
+            "Con\u{17F}traints/Py311.txt",
         ] {
             assert_eq!(
                 class_of(path),
@@ -4723,6 +4761,34 @@ mod tests {
             "MANIFEST.in",
             "Cargo.lock",
             "a.lock",
+            "hatch_build.pyi",
+            "my_hatch_build.py",
+            "hatch_build/a.py",
+            "pdm_build_test.py",
+            "toxfile.md",
+            "noxfile.py",
+            "mojoproject.toml.md",
+            "config.toml",
+            "pixi/config.toml",
+            ".pixi/a.toml",
+            ".pixi/a/config.toml",
+            ".condarc.md",
+            "condarc/a.py",
+            "conda-linux-64.lock.md",
+            "conda.lock",
+            "miniconda-linux-64.lock",
+            "environment-dev.ts",
+            "environmental.yml",
+            "no-environments-api.yaml",
+            "environment-dev/a.yml",
+            "requirement.md",
+            "requirements-dev/README.md",
+            "requirements_parser/a.txt",
+            "requirementsdev/a.txt",
+            "requirements.dev/a.txt",
+            "constraints/unique.py",
+            "constraint/a.txt",
+            "my-constraints/a.txt",
         ] {
             assert_eq!(class_of(path), None, "{path:?}");
         }
@@ -4783,6 +4849,20 @@ mod tests {
                 "deps/base",
                 vec![base_link("requirements/base", "../deps/base")],
             ),
+            (
+                "deps/hook.py",
+                vec![base_link("pdm_build.py", "deps/hook.py")],
+            ),
+            ("cfg/config.toml", vec![base_link(".pixi", "cfg")]),
+            ("deps/a.txt", vec![base_link("requirements-dev", "deps")]),
+            ("deps/a.txt", vec![base_link("Requirements.d", "deps")]),
+            ("deps/a.txt", vec![base_link("api/constraints", "../deps")]),
+            // The price of D5: a link inside an application package of that
+            // name protects what it leads to.
+            (
+                "common/util.ts",
+                vec![base_link("apps/requirements/common", "../../common")],
+            ),
         ] {
             assert_eq!(
                 judge_with(vec![edit(edited)], links.clone()),
@@ -4804,8 +4884,15 @@ mod tests {
                 one(py_dependency(0))
             );
         }
-        // Another file of the repository stays content.
+        // Another file of the repository stays content, and so does the
+        // target of a link in a package of another name.
         assert!(passes(&judge_with(vec![edit("src/a.py")], base())));
+        for path in ["apps/billing/common", "apps/requirements_parser/common"] {
+            assert!(passes(&judge_with(
+                vec![edit("common/util.ts")],
+                vec![base_link(path, "../../common")]
+            )));
+        }
     }
 
     #[test]
@@ -4816,6 +4903,11 @@ mod tests {
             "requirements",
             "api/requirements/sub",
             "a/../UV.lock",
+            "hatch_build.py",
+            ".pixi",
+            "requirements-dev",
+            "requirements.d",
+            "api/constraints",
         ] {
             assert_eq!(
                 judge(vec![add("x", link(target))]),

@@ -42,24 +42,51 @@ last component (ADR-013 D4), in any directory, for every kind of change:
 | `pyproject.toml` | dependencies, the build backend, and the settings of uv, Poetry, PDM, Hatch, tox and Pixi, indexes and sources included |
 | `setup.py` | setuptools runs it at install |
 | `setup.cfg` | setuptools: `install_requires`, `setup_requires`; tox reads it too |
+| `hatch_build.py` | Hatchling runs it while building, as a build hook or a metadata hook, and it can add dependencies |
+| `pdm_build.py` | pdm-backend runs it while building, and it can add dependencies |
+| `toxfile.py`, `☣.py` | tox loads either as a plugin next to its configuration, and it can change the `deps` of an environment |
 | `tox.ini`, `tox.toml` | tox: `deps` of an environment, and the commands it runs |
 | `hatch.toml` | Hatch: `dependencies` of an environment, build hooks |
 | `Pipfile` | Pipenv's manifest, with its sources |
-| `pixi.toml` | Pixi's manifest, with its channels and package indexes |
-| `environment.yml`, `environment.yaml` | conda's manifest, with its channels |
+| `pixi.toml`, `mojoproject.toml` | Pixi's own manifest under its two names, with its channels and package indexes |
+| `.pixi/config.toml` | Pixi's settings of one project: mirrors, channels, the certificate check |
+| `environment.yml`, `environment.yaml`, and the same with a part between that begins with `-`, `_` or `.` | conda's manifest, with its channels, and its conventional variants as `environment-dev.yml` |
 | `uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`, `pixi.lock` | lockfiles: the versions, addresses and hashes that are installed |
 | `pylock.toml`, `pylock.*.toml` | the lockfile format all tools share, whose specification fixes these names |
 | `*conda-lock.yml` | conda-lock's output, whose documentation names `conda-lock.yml` and `superspecial.conda-lock.yml` |
+| `conda-*.lock`, `conda-*.lock.yml` | conda-lock's rendered lockfiles of one platform, by default `conda-{platform}.lock` and `conda-{platform}.lock.yml` |
 | `*.py.lock` | uv's lockfile of one script (`example.py.lock`) |
 | `uv.toml` | uv: index addresses, hosts whose certificate is not checked, source builds |
 | `poetry.toml` | Poetry: whether a package is built from source, which runs its code |
 | `pdm.toml`, `.pdm.toml` | PDM: the index address and its certificate check; the dotted name is the older one, which PDM's newest version no longer reads |
 | `pip.conf`, `pip.ini` | pip: `index-url`, `trusted-host`; read from a virtual environment's root or where `PIP_CONFIG_FILE` points |
-| a name with `requirements` or `constraints` in it that ends in `.txt`, `.in`, `.lock` or `.pip` | pip takes any name after `-r` and `-c`, and these are the conventional ones; `.in` is the source pip-tools and uv compile, `.pip` an older spelling |
-| the same four endings beneath a directory named `requirements`, at any depth | `requirements/base.txt`. Read the Docs has `requirements/pip.txt` and `requirements/docs.in`, whose names alone say nothing |
+| `.condarc`, `condarc` | conda: channels and the certificate check; read, as `pip.conf`, from an environment's root or where `CONDARC` points |
+| a name with `requirement` or `constraints` in it that ends in `.txt`, `.in`, `.lock` or `.pip` | pip takes any name after `-r` and `-c`, and these are the conventional ones; `.in` is the source pip-tools and uv compile, `.pip` an older spelling |
+| the same four endings beneath a directory named `requirements`, `requirements-*`, `requirements.d` or `constraints`, at any depth | `requirements/base.txt`. Read the Docs has `requirements/pip.txt` and `requirements/docs.in`, whose names alone say nothing |
 
-Each row was checked on 2026-12-24 against the documentation of the tool it
-names; no entry had to go.
+Each row was checked on 2026-12-24 against the documentation or the source of
+the tool it names; no entry had to go.
+
+*How wide the patterns are.* Each is the narrowest that holds the spellings in
+use, by GitHub's code search (approximate, 2026-12-24) and the 83,205 files of
+D8's trees:
+
+- `requirement` without the `s`: `requirement.txt` has about 42,800 files,
+  more than `pixi.toml` (19,000). It replaces `requirements` in the pattern and
+  matches no further file of the trees.
+- `environment-dev.yml` 597 files, `environment_dev.yml` 185,
+  `environment.dev.yml` 73; 98 % of the three hold the word `dependencies`.
+  `environment-prod.yml` is weaker, 15 of 25. A word in front
+  (`dev-environment.yml`) stays out. No file of the trees matches.
+- `requirements-dev/` 104 `.txt` files, `requirements.d/` 160. The other
+  directory names with the word in them stay out, `requirements_parser/` for
+  one: a Python package's name can hold an underscore, but neither a hyphen nor
+  a dot. No directory of the trees has such a name;
+  `tools/deploy-requirements/` there holds no dependency list and does not
+  match.
+- `constraints/` 2,440 `.txt` files. Of the first 100, two are no version
+  lists: a `CMakeLists.txt` and a logic formula. The other 98 were judged by
+  their names. No directory of the trees has the name.
 
 The endings keep `service_requirements.py` and `requirements/README.md` out.
 The class comes last in matching order, so every path that had a class before
@@ -73,9 +100,14 @@ class a change takes when links of two classes reach it.
   `.nvmrc` out the same way.
 - `.pypirc`: uploading, not installing.
 - `noxfile.py`, `Makefile`, other scripts, and the PEP 723 block in a `.py`
-  file: code, or part of it. Any fix may write code that calls an installer,
-  and a list of files that might has no end. 4 of the `.py` file versions of
-  sample 1 hold such a block, two files on both sides.
+  file. That they are code is not the reason, since `setup.py`,
+  `hatch_build.py`, `pdm_build.py` and `toxfile.py` are code too. Those four
+  are run by a tool of D1 because of their name, whenever it installs or makes
+  an environment: `pip install .` or `tox` is enough, and nobody has to call
+  them. A `noxfile.py` runs when somebody calls `nox`, which is a runner of
+  programs and not in D1, as `make` is. Any fix may write a program that calls
+  an installer, and a list of files that might has no end. 4 of the `.py` file
+  versions of sample 1 hold such a block, two files on both sides.
 - `.pre-commit-config.yaml`: hooks of any language, not Python's packages.
 - `*.pth`, `sitecustomize.py`: code that runs at start, no package.
 - The files of buildout, Pants and Bazel: not among D1's tools.
@@ -114,12 +146,19 @@ reason, and it still stands if a later ADR lets dependency changes through.
 ADR-013 D6 holds unchanged: a link at a path of the class protects what it
 points to, and no link of a fix may lead into the class or enclose a path of
 it. One addition: for a link's own path and for what its target resolves to, a
-component named `requirements` is enough. A link `requirements -> deps` *is*
-the directory whose `.txt` files pip reads, and has no ending that says so. A
-regular file needs the ending, so an application package
-`requirements/models.py` stays content. The price is that a link inside such a
-package is refused too; none of the 87 links in the trees of sample 1 is
-at such a path.
+component with a directory name of D2 is enough: `requirements`,
+`requirements-*`, `requirements.d`, `constraints` or `.pixi`. A link
+`requirements -> deps` *is* the directory whose `.txt` files pip reads, and has
+no ending that says so. A regular file needs the ending, so an application
+package `requirements/models.py` stays content.
+
+The price is paid by a repository with an application package of such a name
+that holds a link. The link is refused when a fix adds or changes it, and what
+a link of the base leads to is protected as a whole: with
+`apps/requirements/common -> ../../common`, every fix that edits a file in
+`common/` is refused, while the same link in `apps/billing/` lets it pass.
+None of the 87 links in the trees of sample 1, and none of the 25,122 base links
+of its fixes, stands at such a path or points to one.
 
 ### D6. Now, and until when
 
@@ -135,9 +174,12 @@ fixes.
 ### D7. The run log and the guard bits
 
 `"class":"PythonDependencies"` came within format 6, as ADR-124 D8 did it: no
-log written before holds the name, an older reader refuses it rather than
-misreading it, and no stored pass changes its meaning for a run of today,
-since no replica runs Python.
+log written before holds the name, and an older reader refuses it rather than
+misreading it. A pass stored before this ADR can belong to a fix that is
+refused today, also in a repository with a JavaScript replica (D6): D8 has five
+such fixes. It stays the record of what that run decided. Nothing acts on it
+again: a new run reads an old log only for its triage questions, which come
+before any fix, and judges its own fix by the rules of its day.
 
 The walk that finds what a protected link reaches keeps one bit per class and
 one for each of its other guards. The others stood at fixed positions from 6
@@ -173,7 +215,9 @@ Two of the 864, PostHog 148684 and 148716, change no file on GitHub either, so
 1 MB in 34 fixes were left out, beside the other files of their fix: a first
 run with them had not finished after nine minutes. None of the 45 has a name
 of the class, and none of the 25,122 base links stands at or points to a path
-of it, so none of them could be refused for it.
+of it, so none of them could be refused for it. The set was widened in review
+(build hooks, Pixi, conda, further list names) and measured again whole; every
+number here is of the set in D2, and none moved.
 
 **Sample 2** tests D4 on more projects: `gh pr list --state merged --search
 "fix in:title" --limit 300 --json files` with the same title filter, fetched
@@ -218,16 +262,19 @@ these files as often as people's do.
 
 ### Known limits
 
-1. **A dependency list under another name**: `deps/base.txt`, or a file that
-   `-r`, `setup.py` or `install_requires = file:` names. The policy sees the
-   changed paths and the links, not the base tree, so it cannot follow such a
-   reference.
+1. **A file whose name only the project knows**: `deps/base.txt`, a list that
+   `-r`, `setup.py` or `install_requires = file:` names, `dev-environment.yml`,
+   or a build hook under a configured path (Hatch's `path`, PDM's
+   `custom-hook`, Poetry's `script`). The policy sees the changed paths and the
+   links, not the base tree, so it cannot follow such a setting. A change of the
+   setting itself is refused.
 2. **PEP 723 metadata** in a script, and code that calls an installer (D3).
-3. **Tools outside D1**, and what D1's tools read under other names:
-   `.pixi/config.toml` (Pixi's settings of one project, with mirrors and
-   certificate checks) and conda-lock's rendered `conda-linux-64.lock`. They
-   were found while the rows of D2 were checked; the approved set does not hold
-   them.
+3. **Tools outside D1**, and two of D1's readings whose names do not say so:
+   the YAML files of a `condarc.d` directory, which `CONDARC` cannot name, so
+   that conda does not read them from a checkout, and `recipe.yaml`,
+   `recipe.yml` and `package.xml`, which Pixi's newest source accepts as the
+   manifest of a package it builds. The last three are names of other tools'
+   files first.
 4. **A link beneath a linked directory**: with `requirements -> deps` and
    `deps/base.txt -> ../lists/base` in the base, an edit of `lists/base` passes.
    This holds for every forbidden class: ADR-013 D6 resolves the links that

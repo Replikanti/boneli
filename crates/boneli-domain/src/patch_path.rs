@@ -29,7 +29,8 @@ pub enum ForbiddenClass {
     /// JavaScript.
     Dependencies,
     /// The files Python's installers read by name: manifests, lockfiles,
-    /// requirements lists and installer configuration (ADR-130).
+    /// requirements lists, build hooks and installer configuration
+    /// (ADR-130).
     PythonDependencies,
 }
 
@@ -154,7 +155,7 @@ const DEPENDENCY_FILES: [&str; 12] = [
 ];
 
 /// Python's dependency files with a fixed name, folded (ADR-130, D2).
-const PYTHON_DEPENDENCY_FILES: [&str; 21] = [
+const PYTHON_DEPENDENCY_FILES: [&str; 26] = [
     // Manifests, three of which hold other settings too (D4).
     "pyproject.toml",
     "setup.py",
@@ -164,8 +165,12 @@ const PYTHON_DEPENDENCY_FILES: [&str; 21] = [
     "hatch.toml",
     "pipfile",
     "pixi.toml",
-    "environment.yml",
-    "environment.yaml",
+    "mojoproject.toml",
+    // Code that the build backends and tox run by its name.
+    "hatch_build.py",
+    "pdm_build.py",
+    "toxfile.py",
+    "\u{2623}.py",
     // Lockfiles.
     "uv.lock",
     "poetry.lock",
@@ -179,21 +184,43 @@ const PYTHON_DEPENDENCY_FILES: [&str; 21] = [
     ".pdm.toml",
     "pip.conf",
     "pip.ini",
+    ".condarc",
+    "condarc",
 ];
 
 const REQUIREMENTS_ENDINGS: [&str; 4] = [".txt", ".in", ".lock", ".pip"];
 
-/// The directory whose `.txt` files pip is given by convention.
-const REQUIREMENTS_DIRECTORY: &str = "requirements";
+/// The directory of Pixi's settings of one project, `config.toml`.
+const PIXI_DIRECTORY: &str = ".pixi";
+
+/// Whether a folded directory name is one whose `.txt` files pip is given
+/// by convention (ADR-130, D2). No name of a Python package but the two
+/// plain words: a package's name holds neither a hyphen nor a dot.
+fn is_requirements_directory(name: &str) -> bool {
+    matches!(name, "requirements" | "requirements.d" | "constraints")
+        || name.starts_with("requirements-")
+}
+
+/// Whether a folded name is conda's `environment.yml` or a variant of it,
+/// as `environment-dev.yml`.
+fn is_conda_environment(name: &str) -> bool {
+    name.strip_suffix(".yml")
+        .or_else(|| name.strip_suffix(".yaml"))
+        .and_then(|stem| stem.strip_prefix("environment"))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '_', '.']))
+}
 
 /// Whether a folded last component is a Python dependency file (ADR-130,
-/// D2). `in_requirements` says that a directory above it is named
-/// `requirements`.
-fn is_python_dependency(name: &str, in_requirements: bool) -> bool {
-    let listed = in_requirements || name.contains("requirements") || name.contains("constraints");
+/// D2). `parent` is the folded directory it is in, and `in_requirements`
+/// says that a directory above it is one of requirements lists.
+fn is_python_dependency(name: &str, parent: &str, in_requirements: bool) -> bool {
+    let listed = in_requirements || name.contains("requirement") || name.contains("constraints");
     PYTHON_DEPENDENCY_FILES.contains(&name)
+        || is_conda_environment(name)
+        || (parent == PIXI_DIRECTORY && name == "config.toml")
         || (name.starts_with("pylock.") && name.ends_with(".toml"))
         || name.ends_with("conda-lock.yml")
+        || (name.starts_with("conda-") && (name.ends_with(".lock") || name.ends_with(".lock.yml")))
         || name.ends_with(".py.lock")
         || (listed && REQUIREMENTS_ENDINGS.iter().any(|end| name.ends_with(end)))
 }
@@ -222,15 +249,16 @@ pub fn forbidden_class(path: &str) -> Option<ForbiddenClass> {
     let mut any_ci = false;
     let mut any_yarn = false;
     let mut in_requirements = false;
+    let mut parent = String::new();
     let mut last = String::new();
     for component in path.split('/') {
         // The directories only: `last` is still the component before.
-        in_requirements |= last == REQUIREMENTS_DIRECTORY;
+        in_requirements |= is_requirements_directory(&last);
         let folded = fold_component(component);
         any_metadata |= folded == ".git" || is_short_git(&folded);
         any_ci |= CI_DIRECTORIES.contains(&folded.as_str());
         any_yarn |= folded == ".yarn";
-        last = folded;
+        parent = core::mem::replace(&mut last, folded);
     }
     let name = last.as_str();
     if any_metadata {
@@ -245,7 +273,7 @@ pub fn forbidden_class(path: &str) -> Option<ForbiddenClass> {
         Some(ForbiddenClass::GitConfig)
     } else if any_yarn || DEPENDENCY_FILES.contains(&name) {
         Some(ForbiddenClass::Dependencies)
-    } else if is_python_dependency(name, in_requirements) {
+    } else if is_python_dependency(name, &parent, in_requirements) {
         Some(ForbiddenClass::PythonDependencies)
     } else {
         None
@@ -254,12 +282,13 @@ pub fn forbidden_class(path: &str) -> Option<ForbiddenClass> {
 
 /// The forbidden class of a path a link stands at or leads to (ADR-130,
 /// D5): its [`forbidden_class`], and else `PythonDependencies` when a
-/// component is named `requirements`. The link can be that directory, whose
-/// `.txt` files pip reads, so no ending is asked for.
+/// component is a directory that D2 names. The link can be that directory,
+/// whose files the installers read, so no file name is asked for.
 pub fn forbidden_link_class(path: &str) -> Option<ForbiddenClass> {
     forbidden_class(path).or_else(|| {
         path.split('/')
-            .any(|c| fold_component(c) == REQUIREMENTS_DIRECTORY)
+            .map(fold_component)
+            .any(|c| is_requirements_directory(&c) || c == PIXI_DIRECTORY)
             .then_some(ForbiddenClass::PythonDependencies)
     })
 }
