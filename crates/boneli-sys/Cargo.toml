@@ -47,7 +47,8 @@ boneli-json.workspace = true
 # fail as a read would, for the adapter's tests of its fail-closed outcome
 # (ADR-042, D5 and D8). Only `[dev-dependencies]` enable it; resolver 3
 # keeps dev-dependency features out of normal builds, as for
-# `boneli-private-dir` (ADR-030, D4).
+# `boneli-private-dir` (ADR-030, D4). `places::TABLE_OVERRIDE` gives
+# the tests of a caller a mount table no real host shows (ADR-095, D5).
 test-seam = []
 
 # Its own `main`: only the main thread can end itself with

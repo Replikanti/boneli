@@ -195,6 +195,9 @@ name: oci-acceptance
 # use the in-memory adapters. And for the two rules that wiring takes from
 # library crates (#359), the case repository rule and the private
 # directory rule: the first one's bind-mount tests are `case::files::` too.
+# And for `crates/boneli-sys/src/places.rs`, the mount table reader the
+# directory rule of the CLI is on (ADR-095, D5): its bind-mount tests are in
+# the CLI step.
 # And for `crates/boneli-tally-socket/**` (ADR-112, D1): the env builder's
 # counted pods write to the production tally only here.
 # Every other code path runs only weekly, so such an outage cannot block
@@ -225,6 +228,7 @@ on:
       - crates/boneli-domain/src/case_text.rs
       - crates/boneli-domain/src/bench.rs
       - crates/boneli-tally-socket/**
+      - crates/boneli-sys/src/places.rs
       - crates/boneli-git-cli/src/case_repository.rs
       - crates/boneli-private-dir/src/existing.rs
 

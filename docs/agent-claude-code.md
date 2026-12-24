@@ -141,6 +141,12 @@ tools. The constant settings refuse messages from other sessions.
 - **The workload variables are in the commands' environment**, not in
   claude's: `printenv` in a Bash command shows them, the token not.
 - **One instruction source:** the playbook's system text and task.
+- **Citations are into the base commit.** The schema of the root cause
+  job's answer says so, asks for at least one, and excludes the run's own
+  reproduction test: claude hands an answer that cites it back to the
+  agent, which costs a turn, and after 5 refused answers the job fails
+  (ADR-128; [`playbooks.md`](playbooks.md), "What the adapter tells a job
+  itself").
 - **Commands to run verbatim go in code spans**, numbered, one per item.
   In the live run `haiku` read "`probe.sh first`, then `cd src`, then
   `probe.sh second`" written as prose as ordinals and ran the script
@@ -278,15 +284,16 @@ secrets" (`docs/ARCHITECTURE.md`, "Isolation"):
 
 `crates/boneli-acceptance/tests/claude_code.rs` (target
 `boneli_acceptance_claude_code`, test
-`live_jobs_edit_and_store_transcripts`) runs three jobs, triage, the fix
-and then the environment job (ADR-072, D11), of the real adapter on the
-pinned binary in `node:22` pods,
+`live_jobs_edit_and_store_transcripts`) runs four jobs, triage, the root
+cause job (ADR-128), the fix and then the environment job (ADR-072, D11),
+of the real adapter on the pinned binary in `node:22` pods,
 through the static shim and the real `boneli-egress` with
 `api.anthropic.com:443` as its only allowed host, against the real API
 with the operator's token. It is `#[ignore = "network: ..."]`, runs in
 no workflow, and runs by hand: it calls the model and costs money. The
 jobs ask for mechanical steps on a small `file://` repository (probe
-scripts, a `cd`, one line appended to a file; for the environment job,
+scripts, a `cd`, one line appended to a file; for the root cause job,
+reading one file and citing its first line; for the environment job,
 reading the request file and answering with a fixed placeholder
 proposal); their texts are placeholders, not playbooks. The environment
 job is the first request with `ENVIRONMENT_SCHEMA` on the real Messages
@@ -297,7 +304,10 @@ prefixed `debug log: `, claude's debug log, whichever shows it first,
 and the test fails with `environment: the API refused
 ENVIRONMENT_SCHEMA` and the same text. An excerpt that holds the token
 is never printed: the line then reads `withheld: the excerpt from <its
-source> holds the token`.
+source> holds the token`. The root cause job is the same for the schema
+of its answer, which excludes the test's path with a `not`: a refusal gives
+`root_cause.api_refused_schema`, `root_cause.api_refusal` and the failure
+`root_cause: the API refused ROOT_CAUSE_SCHEMA`.
 
 **Variables.** A missing one fails the test, naming every one missing;
 the test never skips.
@@ -345,15 +355,16 @@ systemd-run --user --scope -q -p Delegate=yes \
 
 **What bounds it.** Each job runs with the model `haiku`,
 `--max-turns 10`, a cost cap of 1 USD (`--max-budget-usd 1`), a wall
-limit of 600 s and 16 MiB of output, in a pod of 4 GiB. A pass is three
-jobs, so it costs at most 3 USD and its jobs take at most 30 minutes,
-besides pulling `node:22` and sealing the binary. The environment job
-added the third USD and the third 10 minutes; it takes 3 turns like the
-triage job (670 to 1,149 µUSD measured, ADR-053), so about 1,000 µUSD is
-expected, an estimate until it runs.
+limit of 600 s and 16 MiB of output, in a pod of 4 GiB. A pass is four
+jobs, so it costs at most 4 USD and its jobs take at most 40 minutes,
+besides pulling `node:22` and sealing the binary. The root cause and the
+environment job add 1 USD and 10 minutes each to those caps; both take
+about 3 turns like the triage job (670 to 1,149 µUSD measured, ADR-053),
+so about 1,000 µUSD each was expected; the pass of 2026-12-24 measured
+1,158 and 1,368 µUSD (ADR-128).
 
 **Requests.** Counted two ways. *Answered:* at most 10 main-loop
-requests per job, one per turn, so 30 per pass: at `--max-turns 10` a
+requests per job, one per turn, so 40 per pass: at `--max-turns 10` a
 session that never ends makes 10 and ends with the result
 `error_max_turns`, and claude makes no side request (T5 and T11, on the
 fake). *Sent:* claude re-sends a request the API answers `529`
@@ -361,7 +372,7 @@ fake). *Sent:* claude re-sends a request the API answers `529`
 adapter sets no `CLAUDE_CODE_MAX_RETRIES` (T11: about 3 minutes of
 backoff on the fake), and a refused `system`-role message adds one
 request to a conversation (ADR-053 D5, "The fake and the role"); so at
-most 10 × 11 + 1 = 111 requests per job and 333 per pass. Three hard
+most 10 × 11 + 1 = 111 requests per job and 444 per pass. Three hard
 stops end a job before either bound when they come first: the turn
 limit, the cost cap (claude stops once its reported cost passes
 `--max-budget-usd 1`) and the 600 s wall limit (the pod is killed).

@@ -162,6 +162,7 @@ dependencies = [
  "boneli-app",
  "boneli-domain",
  "boneli-private-dir",
+ "boneli-sys",
  "boneli-workspace",
 ]
 
