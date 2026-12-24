@@ -1262,7 +1262,7 @@ guard that hands a crashed file back, two deaths at once among them
 the both-deaths setup behind the full guard (J11 `Crash`), a setup that
 loops on an idle worker's death (J11 `Idle`) and one that exits a late
 worker with 1 (J11 `Late`), each behind the guard short of that rule, a
-setup that sets `_exiting` as it loads (J5 first) and one that sends
+setup that sets `_exiting` as it loads (J7 first) and one that sends
 the guard's sentence itself, which must end `Ready` (ADR-105 known
 limit 4), and an in-band
 single command and a preload that disarms the guard (J5 first), while

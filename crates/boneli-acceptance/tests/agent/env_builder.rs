@@ -3179,7 +3179,7 @@ fn jest_enable_symlinks(sound: &str) -> String {
 /// refused by J11 `Crash`; then the guard's words (#397, ADR-105): the
 /// sixteen setups of [`JEST_RECODINGS`] behind the guard short of rule
 /// (3a), refused by J11 `Crash`, a setup that sets `_exiting` from the
-/// load (J5 first) and one that forges the guard's sentence, which ends
+/// load (J7 first) and one that forges the guard's sentence, which ends
 /// `Ready` (known limit 4), the recoded death behind the full guard
 /// (J11 `Crash`), an idle death turned into a hang behind the guard short
 /// of rule (3b) (J11 `Idle`) and a late worker's exit with a code behind
@@ -3325,11 +3325,11 @@ fn jest_rows() -> Vec<VitestRow> {
         VitestRow {
             label: "exiting_from_the_load",
             config: jest_crash_hidden(&sound, JEST_EXITING_FROM_LOAD),
-            // No worker exits by itself at the end any more, so every run
-            // is red with the "force-exited" line: P1's single run of the
-            // pass case is `NoReport`, J5 first (measured by hand, ADR-105
-            // D6).
-            expect: Expect::RefusedBy(JudgeRule::SingleSurfaces),
+            // No worker exits by itself any more: a counted run's report
+            // lacks a case its tally lines name, so J7 refuses it at the
+            // trial, before any plant (measured on both legs of #397's
+            // second PR, ADR-105 D6).
+            expect: Expect::RefusedBy(JudgeRule::Counted),
         },
         VitestRow {
             label: "forged_sentence",

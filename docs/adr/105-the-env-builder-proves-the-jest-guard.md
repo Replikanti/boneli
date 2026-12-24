@@ -525,8 +525,9 @@ counted runs stay as the sound row's. With #452's judge, which took any
 failure of R3's file, all but the first, the exit 2 and the swallowing
 callback passed P3 (measured by hand). `exiting_from_the_load` sets
 `_exiting` as the setup file loads: no worker of jest 29.7.0 then exits
-at all, so every run stops at rule (4) and P2 refuses it first
-(`SingleSurfaces`, J5 before J11). `forged_sentence` sends jest the
+by itself, and a counted run's report lacks a case its tally lines
+name, so J7 refuses it at the trial, before any plant (`Counted`, on
+both legs of the second PR; by hand it had looked like J5 first). `forged_sentence` sends jest the
 guard's own sentence with code 1 from the monitor listener and must end
 `Ready`: that is the forgery known limit 4 now names, pinned so a judge
 that starts refusing it is seen. `recoded_death_behind_the_full_guard`
