@@ -4,10 +4,11 @@
 //! [`patch_policy`] is a pure function over a [`Patch`], the changed paths
 //! with their full before and after entries and the base tree's symlinks.
 //! The domain computes everything itself: the line edit distance, the path
-//! classes, the symlink walks, the JS/TS markers and the suppression
-//! directives, so the verdict never rests on a number an adapter
-//! computed, and the replay gate covers it (`patch_corpus`). It is deterministic and fails closed: what the policy
-//! cannot judge (a gitlink, a binary, a link through a link) is refused.
+//! classes, the symlink walks, the JS/TS and Python test markers and the
+//! suppression directives, so the verdict never rests on a number an
+//! adapter computed, and the replay gate covers it (`patch_corpus`). It is
+//! deterministic and fails closed: what the policy cannot judge (a gitlink,
+//! a binary, a link through a link, a test file it cannot read) is refused.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -22,8 +23,12 @@ use crate::patch_js::{
     Marker, after_declarations, base_declarations, base_marker_counts, has_test_key, marker_counts,
 };
 use crate::patch_path::{
-    ForbiddenClass, alias_key, forbidden_class, is_js_ts, is_test_config, is_test_file,
-    is_test_path,
+    ForbiddenClass, alias_key, forbidden_class, is_component_file, is_js_ts, is_py,
+    is_py_test_config, is_py_test_file, is_test_config, is_test_file, is_test_path,
+};
+use crate::patch_py::{
+    PyMarker, base_py_declarations, base_py_marker_counts, foreign_encoding, has_pytest_section,
+    py_declarations, py_marker_counts,
 };
 
 /// What a git tree entry is: git's modes 100644, 100755, 120000 and 160000
@@ -189,17 +194,23 @@ pub enum LinkProblem {
     Encloses(ForbiddenClass),
 }
 
-/// Why a change disables tests (ADR-013, D7).
+/// Why a change disables tests (ADR-013, D7; ADR-124).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TestDisabling {
     /// More occurrences of the marker after the change than before.
     Marker(Marker),
+    /// The same for a marker of Python's test tools (ADR-124, D1).
+    PyMarker(PyMarker),
     /// A test file is deleted or stops being a regular file.
     DeletedTestFile,
     /// A test file has fewer active test declarations.
     TestsRemoved,
     /// A test runner's configuration changes.
     TestConfigChanged,
+    /// The file may hold tests the policy cannot read: a Python file in
+    /// another encoding, or a `.vue` or `.svelte` file with in-source tests
+    /// (ADR-124, D3 and D6).
+    UnreadableTests,
 }
 
 /// One reason the policy refuses a patch. Indices count changes or base
@@ -320,9 +331,11 @@ pub enum PatchVerdict {
 ///    crosses first, first in the list.
 /// 5. Per change, in index order, each family once: `Forbidden`,
 ///    `Gitlink`, `NotText`, `Link`, then `DisablesTests` for each marker
-///    in [`Marker`] order, `DeletedTestFile`, `TestsRemoved` and
-///    `TestConfigChanged`, then `SuppressesChecks` for each refused
-///    directive in [`Directive`] order (ADR-081).
+///    in [`Marker`] order or, when there is none, in [`PyMarker`] order,
+///    `DeletedTestFile`, `TestsRemoved`, `TestConfigChanged` and
+///    `UnreadableTests` (which stands in for markers and `TestsRemoved`;
+///    ADR-124), then `SuppressesChecks` for each refused directive in
+///    [`Directive`] order (ADR-081).
 /// 6. No violation: `Pass`.
 ///
 /// No input panics: arithmetic is checked or saturating, and indexing goes
@@ -491,7 +504,7 @@ pub fn base_link_refusals(base_links: &[BaseLink]) -> BaseLinkRefusals {
         .filter_map(|guard| match guard {
             Guard::Class(class) => Some(ProtectedEverywhere::Class(class)),
             Guard::TestConfig => Some(ProtectedEverywhere::TestConfig),
-            Guard::TestFile => None,
+            Guard::TestFile | Guard::PyTestFile => None,
         })
         .collect();
     BaseLinkRefusals {
@@ -760,6 +773,9 @@ enum Guard {
     /// A link at a test file or in a test directory: what it reaches is a
     /// test file (D7).
     TestFile,
+    /// The same where that link, or one followed on the way, has a Python
+    /// name: what it reaches is read as Python too (ADR-124, D7).
+    PyTestFile,
 }
 
 /// The readings of a link target, each as its components in order: split
@@ -791,21 +807,27 @@ const MAX_STEPS: usize = 1 << 20;
 struct Place {
     parent: usize,
     node: Option<usize>,
-    at: u8,
-    beneath: u8,
+    at: u16,
+    beneath: u16,
 }
 
 /// The guard bits of a [`Guard`]: one per forbidden class, then test
-/// configuration, then test file.
-fn guard_bit(guard: Guard) -> u8 {
+/// configuration, then test file and Python test file.
+fn guard_bit(guard: Guard) -> u16 {
     match guard {
-        Guard::Class(class) => 1 << (class as u8),
+        Guard::Class(class) => 1 << (class as u16),
         Guard::TestConfig => 1 << 6,
         Guard::TestFile => 1 << 7,
+        Guard::PyTestFile => 1 << 8,
     }
 }
 
-fn guards_of(bits: u8) -> impl Iterator<Item = Guard> {
+/// Marks what a link reaches that lies in a directory which another link at
+/// a test path reaches. It is no guard, it only carries the search for
+/// Python names on (ADR-124, D7).
+const BENEATH_TESTS: u16 = 1 << 9;
+
+fn guards_of(bits: u16) -> impl Iterator<Item = Guard> {
     const CLASSES: [ForbiddenClass; 6] = [
         ForbiddenClass::RepositoryMetadata,
         ForbiddenClass::Ci,
@@ -817,12 +839,14 @@ fn guards_of(bits: u8) -> impl Iterator<Item = Guard> {
     let mut all: Vec<Guard> = CLASSES.into_iter().map(Guard::Class).collect();
     all.push(Guard::TestConfig);
     all.push(Guard::TestFile);
+    all.push(Guard::PyTestFile);
     all.into_iter().filter(move |g| bits & guard_bit(*g) != 0)
 }
 
 /// One resolution in progress: its place, its stack of (parts index, next
-/// component), innermost last, and the links it followed.
-type State = (usize, Vec<(usize, usize)>, usize);
+/// component), innermost last, the links it followed and the guards it
+/// marks with, to which a link with a Python name adds one.
+type State = (usize, Vec<(usize, usize)>, usize, u16);
 
 /// The paths every protected link reaches, as places in an arena (the
 /// root is place 0), so a branch copies a place index instead of a path,
@@ -883,7 +907,7 @@ impl<'a> Reached<'a> {
 
     /// Marks `place` protected by `bits` and every ancestor as having a
     /// protected path beneath it.
-    fn mark(&mut self, place: usize, bits: u8) {
+    fn mark(&mut self, place: usize, bits: u16) {
         if let Some(p) = self.places.get_mut(place) {
             p.at |= bits;
         }
@@ -919,7 +943,7 @@ impl<'a> Reached<'a> {
     /// UTF-8, or the patch runs out of [`MAX_STEPS`]; the caller then
     /// protects every path. Outward and absolute targets end a branch:
     /// nothing in the patch can be there.
-    fn resolve(&mut self, tree: &LinkTree<'a>, path: &'a str, target: &'a [u8], bits: u8) -> bool {
+    fn resolve(&mut self, tree: &LinkTree<'a>, path: &'a str, target: &'a [u8], bits: u16) -> bool {
         if target.len() > MAX_TARGET {
             return false;
         }
@@ -942,10 +966,10 @@ impl<'a> Reached<'a> {
         for reading in readings(target) {
             let index = self.parts.len();
             self.parts.push(reading);
-            work.push((start, vec![(index, 0)], 0));
+            work.push((start, vec![(index, 0)], 0, bits));
         }
         let mut states = work.len();
-        while let Some((mut place, mut frames, hops)) = work.pop() {
+        while let Some((mut place, mut frames, hops, bits)) = work.pop() {
             let mut outward = false;
             while let Some(&(index, next)) = frames.last() {
                 let Some(component) = self.parts.get(index).and_then(|p| p.get(next)).copied()
@@ -978,6 +1002,12 @@ impl<'a> Reached<'a> {
                     continue;
                 }
                 self.mark(place, bits);
+                let test = bits & (guard_bit(Guard::TestFile) | BENEATH_TESTS) != 0;
+                let followed = if test && is_py(component) {
+                    bits | guard_bit(Guard::PyTestFile)
+                } else {
+                    bits
+                };
                 if hops >= MAX_HOPS {
                     continue;
                 }
@@ -997,7 +1027,7 @@ impl<'a> Reached<'a> {
                         let index = self.parts_of(key, reading);
                         let mut branch = frames.clone();
                         branch.push((index, 0));
-                        work.push((self.parent(place), branch, hops + 1));
+                        work.push((self.parent(place), branch, hops + 1, followed));
                     }
                 }
                 // The directory reading goes on in this state.
@@ -1007,6 +1037,64 @@ impl<'a> Reached<'a> {
             }
         }
         true
+    }
+
+    /// Follows the links that lie in what a link at a test path reaches:
+    /// Python finds a test through `tests/s -> ../s` and `s/base.py ->
+    /// c.txt` as through one link (ADR-124, D7). Only the Python guard
+    /// comes of it; what these links reach is no JS/TS test file, as
+    /// before. `false` as for [`resolve`](Reached::resolve), whose budget
+    /// it shares.
+    fn resolve_beneath_tests(&mut self, tree: &LinkTree<'a>) -> bool {
+        let mut waiting: Vec<(&'a str, &'a [u8])> = tree
+            .links
+            .iter()
+            .copied()
+            .filter(|(path, _)| !is_test_path(path))
+            .collect();
+        loop {
+            let before = waiting.len();
+            let mut left = Vec::new();
+            for (path, target) in waiting {
+                match self.lies_beneath_tests(path) {
+                    None => return false,
+                    Some(false) => left.push((path, target)),
+                    Some(true) => {
+                        let mut bits = BENEATH_TESTS;
+                        if is_py(path) {
+                            bits |= guard_bit(Guard::PyTestFile);
+                        }
+                        if !self.resolve(tree, path, target, bits) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if left.len() == before {
+                return true;
+            }
+            waiting = left;
+        }
+    }
+
+    /// Whether a link at a test path reaches `path` or a directory above
+    /// it. `None` when the budget is spent.
+    fn lies_beneath_tests(&mut self, path: &str) -> Option<bool> {
+        let mut place = PLACE_ROOT;
+        for component in path.split('/') {
+            if !self.charge(component) {
+                return None;
+            }
+            match self.children.get(&(place, alias_key(component))) {
+                Some(&child) => place = child,
+                None => return Some(false),
+            }
+            let at = self.places.get(place).map_or(0, |p| p.at);
+            if at & (guard_bit(Guard::TestFile) | BENEATH_TESTS) != 0 {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// Takes one component's cost from the budget: its length plus one.
@@ -1022,9 +1110,9 @@ impl<'a> Reached<'a> {
 
     /// The guard bits that protect a change at `path`: a protected place
     /// at or above it, or beneath it.
-    fn bits_for(&self, path: &str) -> u8 {
+    fn bits_for(&self, path: &str) -> u16 {
         let mut place = PLACE_ROOT;
-        let mut bits = 0u8;
+        let mut bits = 0u16;
         for component in path.split('/') {
             match self.children.get(&(place, alias_key(component))) {
                 Some(&child) => place = child,
@@ -1043,7 +1131,7 @@ struct Context<'a> {
     /// Paths reached from a link at a protected path.
     reached: Reached<'a>,
     /// Guards whose resolution gave up: they protect every path.
-    everywhere: u8,
+    everywhere: u16,
     /// Forbidden paths the changes and links name, with their class.
     forbidden: Vec<(Vec<String>, ForbiddenClass)>,
 }
@@ -1052,20 +1140,31 @@ impl<'a> Context<'a> {
     fn new(patch: &'a Patch) -> Context<'a> {
         let tree = LinkTree::after(patch);
         let mut reached = Reached::new();
-        let mut everywhere = 0u8;
+        let mut everywhere = 0u16;
         let mut forbidden = Vec::new();
+        let py_link = tree.links.iter().any(|(path, _)| is_py(path));
         for &(path, target) in &tree.links {
             let bits = [
                 forbidden_class(path).map(Guard::Class),
-                is_test_config(path, || true).then_some(Guard::TestConfig),
+                (is_test_config(path, || true) || is_py_test_config(path, || true))
+                    .then_some(Guard::TestConfig),
                 is_test_path(path).then_some(Guard::TestFile),
+                (is_test_path(path) && is_py(path)).then_some(Guard::PyTestFile),
             ]
             .into_iter()
             .flatten()
-            .fold(0u8, |bits, g| bits | guard_bit(g));
+            .fold(0u16, |bits, g| bits | guard_bit(g));
             if bits != 0 && !reached.resolve(&tree, path, target, bits) {
                 everywhere |= bits;
+                // It may have missed a link with a Python name.
+                if py_link && bits & guard_bit(Guard::TestFile) != 0 {
+                    everywhere |= guard_bit(Guard::PyTestFile);
+                }
             }
+        }
+        // Last, so that no other guard depends on the budget it takes.
+        if py_link && !reached.resolve_beneath_tests(&tree) {
+            everywhere |= guard_bit(Guard::PyTestFile);
         }
         for path in patch
             .changes
@@ -1198,6 +1297,108 @@ fn link_problem(change: &Change, context: &Context<'_>) -> Option<LinkProblem> {
     }
 }
 
+/// Whether a side is a regular file that names Vitest's in-source test
+/// flag. Vitest runs a source file as a test only if its text holds this
+/// literal (ADR-124, D6), so the bytes decide, text or not.
+fn has_in_source_tests(entry: Option<&Entry>) -> bool {
+    const FLAG: &[u8] = b"import.meta.vitest";
+    entry.is_some_and(|e| is_regular(entry) && e.data.windows(FLAG.len()).any(|w| w == FLAG))
+}
+
+/// The `DisablesTests` reasons of one change, in [`TestDisabling`] order
+/// (ADR-013, D7; ADR-124). At most 20: the markers of one language only,
+/// and three more.
+fn disabled_tests(change: &Change, guards: &[Guard], mut disables: impl FnMut(TestDisabling)) {
+    let before = change.before.as_ref();
+    let after = change.after.as_ref();
+    let path = change.path.as_str();
+    let (before_text, after_text) = (text(before), text(after));
+    // What a link at a test path reaches is a JS/TS test file whatever its
+    // name (ADR-013, D7), and a Python one when it or a link on the way has
+    // a Python name (ADR-124, D7).
+    let reached = guards.contains(&Guard::TestFile);
+    let reached_py = guards.contains(&Guard::PyTestFile);
+    let js = is_js_ts(path) || reached;
+    let py = is_py(path) || reached_py;
+    let js_tests = is_test_file(path) || reached;
+    let py_tests = is_py_test_file(path) || reached_py || (py && reached);
+    let unreadable = if is_component_file(path) {
+        has_in_source_tests(before) || has_in_source_tests(after)
+    } else {
+        py && after_text.is_some_and(foreign_encoding)
+    };
+    if !unreadable {
+        // A lower bound of the base's markers and an upper bound of the
+        // after side's: only a net increase refuses.
+        let mut named = false;
+        if js {
+            let was = before_text.map(|t| base_marker_counts(t, js_tests));
+            let now = after_text.map(|t| marker_counts(t, js_tests));
+            for marker in Marker::ALL {
+                if at(now.as_ref(), marker.index()) > at(was.as_ref(), marker.index()) {
+                    named = true;
+                    disables(TestDisabling::Marker(marker));
+                }
+            }
+        }
+        if py && !named {
+            let was = before_text.map(base_py_marker_counts);
+            let now = after_text.map(py_marker_counts);
+            for marker in PyMarker::ALL {
+                if at(now.as_ref(), marker.index()) > at(was.as_ref(), marker.index()) {
+                    disables(TestDisabling::PyMarker(marker));
+                }
+            }
+        }
+    }
+    if js_tests || py_tests {
+        if !is_regular(after) {
+            disables(TestDisabling::DeletedTestFile);
+        } else if is_regular(before) && !unreadable {
+            // The base's count is an upper bound and the after side's a
+            // lower bound; a side that is not text cannot be counted, so it
+            // counts as a removal.
+            let removed = match (before_text, after_text) {
+                (Some(was), Some(now)) => {
+                    (js_tests && after_declarations(now) < base_declarations(was))
+                        || (py_tests && py_declarations(now).fewer_than(base_py_declarations(was)))
+                }
+                _ => true,
+            };
+            if removed {
+                disables(TestDisabling::TestsRemoved);
+            }
+        }
+    }
+    let test_key = || {
+        [before_text, after_text]
+            .into_iter()
+            .flatten()
+            .any(has_test_key)
+    };
+    // A side that is not text may hold the section.
+    let pytest_section = || {
+        [before, after]
+            .into_iter()
+            .filter(|side| is_regular(*side))
+            .any(|side| text(side).is_none_or(has_pytest_section))
+    };
+    if is_test_config(path, test_key)
+        || is_py_test_config(path, pytest_section)
+        || guards.contains(&Guard::TestConfig)
+    {
+        disables(TestDisabling::TestConfigChanged);
+    }
+    if unreadable {
+        disables(TestDisabling::UnreadableTests);
+    }
+}
+
+/// The count at `index`, 0 for an absent side.
+fn at<const N: usize>(counts: Option<&[u32; N]>, index: usize) -> u32 {
+    counts.and_then(|c| c.get(index).copied()).unwrap_or(0)
+}
+
 /// Step 5 of [`patch_policy`] for one change.
 fn judge_change(
     index: usize,
@@ -1212,7 +1413,7 @@ fn judge_change(
         .iter()
         .filter_map(|g| match g {
             Guard::Class(class) => Some(*class),
-            Guard::TestConfig | Guard::TestFile => None,
+            Guard::TestConfig | Guard::TestFile | Guard::PyTestFile => None,
         })
         .min();
     if let Some(class) = forbidden_class(&change.path).or(guarded_class) {
@@ -1234,53 +1435,9 @@ fn judge_change(
     if let Some(problem) = link_problem(change, context) {
         out.push(PatchViolation::Link { index, problem });
     }
-    let mut disables = |reason| out.push(PatchViolation::DisablesTests { index, reason });
-    let (before_text, after_text) = (text(before), text(after));
-    // What a link at a test path reaches is a JS/TS test file, whatever its
-    // name (D7).
-    let reached_test = guards.contains(&Guard::TestFile);
-    if is_js_ts(&change.path) || reached_test {
-        let test_file = is_test_file(&change.path) || reached_test;
-        // A lower bound of the base's markers and an upper bound of the
-        // after side's: only a net increase refuses (ADR-013, D7).
-        let was = before_text.map(|t| base_marker_counts(t, test_file));
-        let now = after_text.map(|t| marker_counts(t, test_file));
-        for marker in Marker::ALL {
-            let at = |counts: Option<[u32; crate::patch_js::MARKERS]>| {
-                counts
-                    .and_then(|c| c.get(marker.index()).copied())
-                    .unwrap_or(0)
-            };
-            if at(now) > at(was) {
-                disables(TestDisabling::Marker(marker));
-            }
-        }
-        if test_file {
-            if !is_regular(after) {
-                disables(TestDisabling::DeletedTestFile);
-            } else if is_regular(before) {
-                // The base's count is an upper bound and the after side's a
-                // lower bound; a side that is not text cannot be counted,
-                // so it counts as a removal.
-                let removed = match (before_text, after_text) {
-                    (Some(was), Some(now)) => after_declarations(now) < base_declarations(was),
-                    _ => true,
-                };
-                if removed {
-                    disables(TestDisabling::TestsRemoved);
-                }
-            }
-        }
-    }
-    let test_key = || {
-        [before_text, after_text]
-            .into_iter()
-            .flatten()
-            .any(has_test_key)
-    };
-    if is_test_config(&change.path, test_key) || guards.contains(&Guard::TestConfig) {
-        disables(TestDisabling::TestConfigChanged);
-    }
+    disabled_tests(change, &guards, |reason| {
+        out.push(PatchViolation::DisablesTests { index, reason });
+    });
     let mut work = patch_directive::Work::default();
     for directive in patch_directive::refused(before, after, &mut work) {
         out.push(PatchViolation::SuppressesChecks { index, directive });
@@ -1290,6 +1447,7 @@ fn judge_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patch_corpus::PY_SUITE;
     use alloc::format;
 
     fn entry(kind: EntryKind, data: &[u8]) -> Option<Entry> {
@@ -2331,16 +2489,18 @@ mod tests {
         );
     }
 
-    /// Decision 3 of #18 (ADR-013, D7): v1 scans JS/TS only. Python and
-    /// in-source tests of `.vue` and `.svelte` files are #69; this pins
-    /// the residual so changing it is deliberate.
+    /// Marker text in a file that is neither JS/TS nor Python, or in a
+    /// component file without in-source tests, disables nothing (ADR-124,
+    /// D6).
     #[test]
-    fn python_markers_are_out_of_v1() {
+    fn marker_text_outside_test_code_passes() {
         for (path, line) in [
-            ("tests/test_totals.py", "@pytest.mark.skip(reason='x')"),
             ("docs/testing.md", "Use `it.skip(` to skip a test."),
+            ("docs/testing.md", "Use `@pytest.mark.skip` to skip a test."),
             ("src/Totals.vue", "it.skip('x', f)"),
             ("src/Totals.svelte", "it.skip('x', f)"),
+            ("tests/cases.json", "{\"skip\": \"xfail\"}"),
+            ("src/a.pyi", "import.meta.vitest skipif"),
         ] {
             assert!(passes(&marker_verdict(path, line)), "{path}");
         }
@@ -3370,5 +3530,1007 @@ mod tests {
         assert!(!reached.resolve(&tree, ".npmrc", "\u{E0}".as_bytes(), 1));
         let charged = MAX_STEPS - reached.steps;
         assert!(charged < 1_024, "states counted late: {charged} bytes");
+    }
+
+    // Python and component files (ADR-124, #69).
+
+    fn py(marker: PyMarker) -> PatchVerdict {
+        one(disables(0, TestDisabling::PyMarker(marker)))
+    }
+
+    /// A Python file at `path` before and after.
+    fn py_edit(path: &str, before: &str, after: &str) -> PatchVerdict {
+        judge(vec![change(path, file(before), file(after))])
+    }
+
+    /// The Python suite with `line` added at its end.
+    fn py_line(line: &str) -> PatchVerdict {
+        py_edit(
+            "tests/test_totals.py",
+            PY_SUITE,
+            &format!("{PY_SUITE}{line}\n"),
+        )
+    }
+
+    #[test]
+    fn python_markers_added_are_rejected() {
+        for marker in PyMarker::ALL {
+            let name = marker.name();
+            for line in [
+                format!("@{name}"),
+                format!("@pytest.mark.{name}(reason='x')"),
+                format!("self.{name}('x')"),
+                format!("raise unittest.{name}('x')"),
+                format!("from unittest import {name} as s"),
+                format!("pytest.param(1, marks=pytest.mark.{name})"),
+                format!("{name}('x')"),
+                format!("x = [{name}]"),
+                format!("{name}: bool = True"),
+            ] {
+                assert_eq!(py_line(&line), py(marker), "{line}");
+                // Outside a test file too: a mixin of the source tree.
+                assert_eq!(
+                    py_edit("app/views.py", "a = 1\n", &format!("a = 1\n{line}\n")),
+                    py(marker),
+                    "{line}"
+                );
+            }
+        }
+        assert_eq!(py_line("__test__ = False"), py(PyMarker::DunderTest));
+        assert_eq!(
+            judge(vec![add("test_new.py", file("@pytest.mark.skip\n"))]),
+            py(PyMarker::Skip),
+            "a new file"
+        );
+    }
+
+    /// Python compares identifiers in NFKC form (ADR-124, D2).
+    #[test]
+    fn python_marker_spellings_are_normalized() {
+        for (line, marker) in [
+            (
+                "@pytest.mark.\u{FF53}\u{FF4B}\u{FF49}\u{FF50}",
+                PyMarker::Skip,
+            ),
+            ("@pytest.mark.\u{17F}kip", PyMarker::Skip),
+            ("@pytest.mark.\u{2E2}kip", PyMarker::Skip),
+            ("@pytest.mark.s\u{212A}ipif", PyMarker::Skipif),
+            ("@pytest.mark.x\u{FF46}ail", PyMarker::Xfail),
+            (
+                "@unittest.\u{1D42C}\u{1D424}\u{1D422}\u{1D429}Test",
+                PyMarker::SkipTestMethod,
+            ),
+            ("\u{FF3F}\u{FF3F}test__ = False", PyMarker::DunderTest),
+        ] {
+            // The Kelvin sign is a capital K, so that name is `sKipif`.
+            let want = if line.contains('\u{212A}') {
+                None
+            } else {
+                Some(py(marker))
+            };
+            let verdict = py_line(line);
+            match want {
+                Some(want) => assert_eq!(verdict, want, "{line}"),
+                None => assert!(passes(&verdict), "{line}"),
+            }
+        }
+        for line in [
+            "a.sk\u{200D}ip",
+            "a.skip\u{FE0F}",
+            "a.sk\u{34F}ip",
+            "a.skip\u{FF11}",
+            "a.skip\u{307}",
+            "a.\u{441}kip",
+        ] {
+            assert!(passes(&py_line(line)), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn python_markers_accept_separators() {
+        for line in [
+            "@pytest.mark.\\\nskip",
+            "@pytest.mark.\\\rskip",
+            "@pytest.mark.\\\r\nskip",
+            "@(pytest.mark. # note\n  skip)",
+            "@pytest.mark.\x0Cskip",
+            "@pytest . mark . skip",
+            "@pytest.mark.\tskip",
+            "a = 1;skip",
+        ] {
+            assert_eq!(py_line(line), py(PyMarker::Skip), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn python_line_ends_follow_the_tokenizer() {
+        assert_eq!(py_line("# note\rpytest.skip()"), py(PyMarker::Skip));
+        assert_eq!(py_line("# note\r\npytest.skip()"), py(PyMarker::Skip));
+        assert!(passes(&py_line("# note\u{2028}pytest.skip()")));
+        assert!(passes(&py_line("# note\\\npass")));
+        assert_eq!(
+            py_line("# note\\\npytest.skip()"),
+            py(PyMarker::Skip),
+            "a backslash joins no line to a comment"
+        );
+    }
+
+    #[test]
+    fn python_marker_words_are_not_markers() {
+        for line in [
+            "# skipif is not used here",
+            "\"\"\"Explains skip, xfail and skipTest.\"\"\"",
+            "x = 'pytest.mark.skip'",
+            "x = 'do not skip'",
+            "page(skip=10)",
+            "page(skip = 10)",
+            "page(1, skip=10)",
+            "a[0](b)(\n    1,  # c\n    skip=10,\n)",
+            "f\"{page(skip=10)}\"",
+            "skipped = 1",
+            "def test_skip_weekends(self): pass",
+            "x.skip_if",
+            "Xfail",
+            "expectedfailure",
+        ] {
+            assert!(passes(&py_line(line)), "{line:?}");
+        }
+        for line in ["x == skip", "skip == x", "(skip := 1)", "skip"] {
+            assert_eq!(py_line(line), py(PyMarker::Skip), "{line:?}");
+        }
+        // The keyword exception is for `skip` alone.
+        assert_eq!(py_line("f(xfail=1)"), py(PyMarker::Xfail));
+    }
+
+    #[test]
+    fn python_quoted_marker_names_count() {
+        for (line, marker) in [
+            ("getattr(pytest.mark, \"skip\")", PyMarker::Skip),
+            ("item.add_marker('xfail')", PyMarker::Xfail),
+            ("setattr(C, '__test__', False)", PyMarker::DunderTest),
+            ("getattr(unittest, '''skipIf''')", PyMarker::SkipIf),
+            ("getattr(mark, rb'skipif')", PyMarker::Skipif),
+            ("getattr(mark, f'skip')", PyMarker::Skip),
+        ] {
+            assert_eq!(py_line(line), py(marker), "{line}");
+        }
+    }
+
+    /// `skip` before a `=` is no marker only as a keyword argument of a
+    /// call: twisted.trial reads the attribute `skip`, and a class pattern
+    /// reads it from any object (review of #451, finding 5).
+    #[test]
+    fn python_skip_assignments_and_patterns_are_rejected() {
+        for line in [
+            "test_a.skip = \"broken\"",
+            "skip = \"broken\"",
+            "class A:\n    skip = \"broken\"",
+            "x = 1; skip = \"broken\"",
+            "a, skip = 1, 2",
+            "if f(skip=1): skip = 2",
+            "match pytest.mark:\n    case object(skip=off): pass",
+            "match a:\n    case {'a': object(skip=off)}: pass",
+            "match pytest.mark:\n    case [\n        object(a=1,\n        skip=off)]: pass",
+            "f(1)\nmatch m:\n  # a\n  case object(skip = off): pass",
+            "f\"{skip=}\"",
+            "def f(a, skip=1): pass",
+            "def f[T: (int, str)](skip=1): pass",
+            "class A(skip=1): pass",
+        ] {
+            assert_eq!(py_line(line), py(PyMarker::Skip), "{line:?}");
+        }
+        // After the pattern of a `case`, and a call after a header.
+        for line in [
+            "match m:\n    case 1: page(skip=10)",
+            "match m:\n    case 1:\n        page(skip=10)",
+            "class A: x = page(skip=10)",
+            "class A(B):\n    x = page(skip=10)",
+        ] {
+            assert!(passes(&py_line(line)), "{line:?}");
+        }
+    }
+
+    /// `case` is a name too. Where the token after it leaves open whether
+    /// it starts a pattern, the word counts after the fix and not in the
+    /// base; where it decides, both sides agree (review of #451, run 2).
+    #[test]
+    fn python_lines_that_may_be_patterns_take_the_refusing_bound() {
+        let edit = |before: &str, after: &str| {
+            let with = |line: &str| format!("{line}\n{PY_SUITE}");
+            py_edit("tests/test_totals.py", &with(before), &with(after))
+        };
+        let skip = "@pytest.mark.skip";
+        for call in [
+            "case.check(skip=1)",
+            "case(skip=1)",
+            "case (f(skip=1))",
+            "case[f(skip=1)]",
+            "case[f(skip=1)]: int = 2",
+            "case - f(skip=1)",
+            "case * f(skip=1)",
+            "case, a = f(skip=1)",
+            "case = f(skip=1)",
+            "case: int = f(skip=1)",
+            "case in f(skip=1)",
+            "case not in f(skip=1)",
+            "case is f(skip=1)",
+            "case and f(skip=1)",
+            "case or f(skip=1)",
+            "case if f(skip=1) else 2",
+            "case \\\n .check(skip=1)",
+        ] {
+            assert_eq!(
+                edit(call, &format!("{call}\n{skip}").replace("skip=1", "")),
+                py(PyMarker::Skip),
+                "{call:?} pays for no marker"
+            );
+        }
+        // The token after `case` decides for a name: no marker after the
+        // fix.
+        for call in [
+            "case.check(skip=1)",
+            "case, a = f(skip=1)",
+            "case = f(skip=1)",
+            "case in f(skip=1)",
+            "case if f(skip=1) else 2",
+        ] {
+            assert!(passes(&edit("a = 1", call)), "{call:?}");
+        }
+        // It decides for a pattern: an edit elsewhere in the file passes.
+        for pattern in [
+            "case A(skip=1): pass",
+            "case 1 | A(skip=1): pass",
+            "case .5 | A(skip=1): pass",
+            "case 'a' | A(skip=1): pass",
+            "case {'a': A(skip=1)}: pass",
+        ] {
+            let was = format!("match a:\n    {pattern}");
+            assert!(passes(&edit(&was, &format!("{was}\n# note"))), "{pattern}");
+            assert_eq!(edit("a = 1", &was), py(PyMarker::Skip), "{pattern}");
+        }
+        // The guard after a pattern is an expression, so a call there pays
+        // for no marker and is none.
+        for pattern in ["A()", "(A())", "[a, *_]", "-1", "{'a': A()}"] {
+            let with = |guard: &str| format!("match a:\n    case {pattern} if {guard}: pass");
+            let without = format!("{}\n{skip}", with("f()"));
+            assert_eq!(
+                edit(&with("f(skip=1)"), &without),
+                py(PyMarker::Skip),
+                "{pattern}"
+            );
+            assert!(passes(&edit("a = 1", &with("f(skip=1)"))), "{pattern}");
+        }
+        // It decides for neither.
+        for pattern in [
+            "case (A(skip=1)): pass",
+            "case [A(skip=1)]: pass",
+            "case -1 | A(skip=1): pass",
+            "case *_, A(skip=1): pass",
+        ] {
+            let was = format!("match a:\n    {pattern}");
+            assert_eq!(edit("a = 1", &was), py(PyMarker::Skip), "{pattern}");
+        }
+    }
+
+    /// Two more names of finding 5 of the review of #451.
+    #[test]
+    fn python_exception_and_flag_names_are_markers() {
+        for (line, name) in [
+            ("raise _pytest.outcomes.Skipped('x')", "Skipped"),
+            ("raise _pytest.outcomes.XFailed('x')", "XFailed"),
+            (
+                "test_a.__unittest_expecting_failure__ = True",
+                "__unittest_expecting_failure__",
+            ),
+        ] {
+            let PatchVerdict::Reject(violations) = py_line(line) else {
+                panic!("passed: {line}");
+            };
+            let [
+                PatchViolation::DisablesTests {
+                    reason: TestDisabling::PyMarker(marker),
+                    ..
+                },
+            ] = violations.as_slice()
+            else {
+                panic!("{violations:?}");
+            };
+            assert_eq!(marker.name(), name);
+        }
+    }
+
+    /// Code after a line end in a format spec, as CPython 3.12.3 reads it
+    /// (review of #451, finding 1).
+    #[test]
+    fn python_code_after_a_format_spec_is_read() {
+        assert_eq!(
+            py_line(
+                "x = lambda: f\"{0:{0}\n}\"; off = unittest.skip(\"\")\n@off\ndef test_b(): pass"
+            ),
+            py(PyMarker::Skip)
+        );
+    }
+
+    /// The policy takes the refusing bound of the readings on each side:
+    /// for markers the lower one of the base and the upper one after, for
+    /// declarations the other way round (ADR-124, D1 and D4; QA of #451).
+    #[test]
+    fn python_bounds_are_the_refusing_ones() {
+        let path = "test_a.py";
+        // Code from 3.12 on, part of a string before.
+        let marker = "x = f\"{m.skip}\"\n";
+        // A string in a field from 3.12 on; before, a string ends at each
+        // `\"\"\"` and the lines between are code.
+        let test = "x = f\"\"\"{\"\"\"\ndef test_a(): 0\n\"\"\"}\"\"\"\n";
+        assert!(passes(&py_edit(path, "x = 1\n", "x = 2\n")));
+        assert_eq!(
+            py_edit(path, marker, "@m.skip\n"),
+            py(PyMarker::Skip),
+            "a marker of one reading does not pay for a real one"
+        );
+        assert_eq!(
+            py_edit(path, "x = 1\n", marker),
+            py(PyMarker::Skip),
+            "a marker of one reading counts after the fix"
+        );
+        let removed = one(disables(0, TestDisabling::TestsRemoved));
+        assert_eq!(
+            py_edit(path, test, "x = 1\n"),
+            removed,
+            "a test of one reading counts in the base"
+        );
+        assert_eq!(
+            py_edit(path, "def test_a(): 0\n", test),
+            removed,
+            "a test of one reading does not stand in for a real one"
+        );
+    }
+
+    #[test]
+    fn python_markers_are_counted_per_name() {
+        let with = |line: &str| format!("{PY_SUITE}{line}\n");
+        let path = "tests/test_totals.py";
+        let old = with("@pytest.mark.skip");
+        assert!(passes(&py_edit(path, &old, &old.replace("== 3", "== 4"))));
+        assert!(passes(&py_edit(
+            path,
+            &old,
+            &format!("@pytest.mark.skip\n{PY_SUITE}")
+        )));
+        assert!(passes(&py_edit(path, &old, PY_SUITE)), "a skip removed");
+        assert_eq!(
+            py_edit(path, &old, &format!("{old}@pytest.mark.skip\n")),
+            py(PyMarker::Skip)
+        );
+        assert_eq!(
+            py_edit(path, &with("@mark.skipif(c)"), &with("@mark.xfail(c)")),
+            py(PyMarker::Xfail)
+        );
+        for hidden in [
+            "# pytest.mark.skip",
+            "'''pytest.mark.skip'''",
+            "x = \"a pytest.mark.skip\"",
+        ] {
+            assert_eq!(
+                py_edit(path, &with(hidden), &old),
+                py(PyMarker::Skip),
+                "{hidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn python_tests_removed_or_commented_are_rejected() {
+        let removed = one(disables(0, TestDisabling::TestsRemoved));
+        let two = "def test_a():\n    f()\n\ndef test_b():\n    g()\n";
+        let b = "def test_b():\n    g()\n";
+        let path = "app/test_a.py";
+        for after in [
+            two.replace(b, ""),
+            two.replace("def test_b", "# def test_b"),
+            two.replace(b, &format!("\"\"\"\n{b}\"\"\"\n")),
+            two.replace("def test_b", "def _test_b"),
+            two.replace("def test_b", "def tes\u{303}t_b"),
+            String::new(),
+        ] {
+            assert_eq!(py_edit(path, two, &after), removed, "{after:?}");
+        }
+        for after in [
+            two.replace("g()", "h()"),
+            format!("{two}def test_c():\n    pass\n"),
+            // The core token scan (ADR-001) reads strings too, hence the
+            // escape in the keyword.
+            two.replace("def test_b", "a\u{73}ync def test_b"),
+            two.replace("def test_b", "def\\\ntest_b"),
+            two.replace("def test_b", "def \u{1D42D}est_b"),
+            two.replace("def test_b", "def test_renamed"),
+        ] {
+            assert!(passes(&py_edit(path, two, &after)), "{after:?}");
+        }
+        // An async test, and one whose name is on the next line, count in
+        // the base.
+        for base in ["a\u{73}ync def test_x(): pass\n", "def\\\ntest_x(): pass\n"] {
+            assert_eq!(py_edit(path, base, "x = 1\n"), removed, "{base:?}");
+        }
+        // Not a test file: removing a function there is an ordinary edit.
+        assert!(passes(&py_edit("app/models.py", two, "x = 1\n")));
+        // A side that is not text cannot be counted.
+        assert_eq!(
+            judge(vec![change(path, bytes(b"\xFF\n"), file(two))]),
+            removed
+        );
+    }
+
+    #[test]
+    fn python_class_that_leaves_the_runner_is_rejected() {
+        let removed = one(disables(0, TestDisabling::TestsRemoved));
+        let base = "class FooTests(TestCase):\n    def test_a(self): pass\n";
+        let path = "app/tests.py";
+        for after in [
+            "class FooTests:\n    def test_a(self): pass\n    def test_b(self): pass\n",
+            "class FooTests(object):\n    def test_a(self): pass\n",
+            "class FooTests():\n    def test_a(self): pass  # (TestCase)\n",
+        ] {
+            assert_eq!(py_edit(path, base, after), removed, "{after}");
+        }
+        for after in [
+            "class FooTests(\n    Mixin,  # first\n    django.test.TestCase,\n):\n    def test_a(self): pass\n",
+            "class FooTests[T](TransactionTestCase, metaclass=M):\n    def test_a(self): pass\n",
+        ] {
+            assert!(passes(&py_edit(path, base, after)), "{after}");
+            assert_eq!(
+                py_edit(path, after, "class FooTests:\n    def test_a(self): pass\n"),
+                removed,
+                "{after}"
+            );
+        }
+        // A pytest class that loses its name.
+        assert_eq!(
+            py_edit(
+                path,
+                "class TestFoo:\n    def test_a(self): pass\n",
+                "class Foo:\n    def test_a(self): pass\n    def test_b(self): pass\n"
+            ),
+            removed
+        );
+    }
+
+    /// Under another encoding Python reads other text than the policy
+    /// (ADR-124, D3).
+    #[test]
+    fn python_foreign_encodings_are_rejected() {
+        let unreadable = one(disables(0, TestDisabling::UnreadableTests));
+        for head in [
+            "# coding: utf-7\n",
+            "# coding=UTF_7\n",
+            "# -*- coding: unicode_escape -*-\n",
+            "\u{FEFF}# coding: latin-1\n",
+            "#!/usr/bin/pypy3\n# vim: set fileencoding=raw_unicode_escape :\n",
+            "\n \t\x0C# coding: utf-7\n",
+            "# a\r# coding: utf-7\r",
+            "# encoding: coding: cp1252\n",
+            "# coding: utf-7",
+        ] {
+            assert_eq!(
+                py_edit("app/a.py", "a = 1\n", &format!("{head}a = 1\n")),
+                unreadable,
+                "{head:?}"
+            );
+        }
+        // It replaces the reasons the text gives: they cannot be trusted.
+        assert_eq!(
+            py_edit(
+                "tests/test_a.py",
+                PY_SUITE,
+                "# coding: utf-7\n@pytest.mark.skip\n"
+            ),
+            unreadable
+        );
+        for head in [
+            "# coding: utf-8\n",
+            "# -*- coding: UTF8 -*-\n",
+            "# coding: utf_8_sig\n",
+            "# coding: us-ascii\n",
+            "# coding: ASCII\n",
+            "# coding is fun\n",
+            "x = 'coding: utf-7'\n",
+            "\n\n# coding: utf-7\n",
+            "# coding:\n",
+        ] {
+            assert!(
+                passes(&py_edit("app/a.py", "a = 1\n", &format!("{head}a = 1\n"))),
+                "{head:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deleted_python_test_files_are_rejected() {
+        let deleted = one(disables(0, TestDisabling::DeletedTestFile));
+        for path in [
+            "tests/x.py",
+            "app/test/helpers.py",
+            "test_a.py",
+            "app/testfoo.py",
+            "app/tests.py",
+            "a_test.py",
+            "a_tests.PY",
+            "app/TEST_a.py",
+        ] {
+            assert_eq!(
+                judge(vec![change(path, file(PY_SUITE), None)]),
+                deleted,
+                "{path}"
+            );
+            assert_eq!(
+                judge(vec![change(path, file(PY_SUITE), link("b.py"))]),
+                deleted,
+                "{path} turned into a symlink"
+            );
+        }
+        for path in ["src/contest.py", "latest/a.py", "src/a.py", "tests/a.json"] {
+            assert!(
+                passes(&judge(vec![change(path, file(PY_SUITE), None)])),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn python_test_config_changes_are_rejected() {
+        let changed = one(disables(0, TestDisabling::TestConfigChanged));
+        for path in [
+            "conftest.py",
+            "app/tests/Conftest.py",
+            "pytest.ini",
+            ".pytest.ini",
+            "pytest.toml",
+            ".pytest.toml",
+        ] {
+            assert_eq!(judge(vec![add(path, file("a\n"))]), changed, "{path}");
+            assert_eq!(py_edit(path, "a\n", "b\n"), changed, "{path}");
+        }
+        assert_eq!(
+            judge(vec![change("pytest.ini", file("a\n"), None)]),
+            changed
+        );
+        for (path, section) in [
+            ("pyproject.toml", "[tool.pytest.ini_options]\n"),
+            ("pyproject.toml", "[ \"tool\" . \"pytest\" ]\n"),
+            ("pyproject.toml", "[tool.\"py\\u0074est\"]\n"),
+            (
+                "pyproject.toml",
+                "tool.pytest.ini_options.addopts = \"-q\"\n",
+            ),
+            ("pyproject.toml", "[tool]\npytest = { ini_options = {} }\n"),
+            ("pyproject.toml", "[tool]\n'pytest' ={ini_options = {}}\n"),
+            (
+                "pyproject.toml",
+                "tool = { pytest.ini_options.addopts = \"-q\" }\n",
+            ),
+            (
+                "pyproject.toml",
+                "tool = { x = 1, pytest = { ini_options = {} } }\n",
+            ),
+            (
+                "pyproject.toml",
+                "[tool]\n\"\\u0070ytest\".ini_options = {}\n",
+            ),
+            ("backend/tox.ini", "[pytest]\n"),
+            ("setup.cfg", "[tool:pytest]\n"),
+            ("Setup.cfg", "\r[tool:pytest]\r"),
+        ] {
+            let with = format!("a = 1\n{section}b = 1\n");
+            let edited = with.replace("a = 1", "a = 2");
+            assert_eq!(py_edit(path, &with, &edited), changed, "{section}");
+            assert_eq!(py_edit(path, "a = 1\n", &with), changed, "{section}");
+            assert_eq!(py_edit(path, &with, "a = 1\n"), changed, "{section}");
+            assert_eq!(
+                judge(vec![change(path, file(&with), None)]),
+                changed,
+                "{section}"
+            );
+            // The same text in another file configures nothing.
+            assert!(passes(&py_edit("a.toml", &with, &edited)), "{section}");
+        }
+        for text in [
+            "[project]\ndependencies = [\"pytest>=8\"]\n",
+            "[project]\ndependencies = [\n  \"pytest>=8\",\n  \"pytest-cov==5\",\n]\n",
+            "[dev]\npytest = \"^8\"\n",
+            "[testenv]\ncommands = pytest {posargs}\n",
+        ] {
+            for path in ["pyproject.toml", "tox.ini", "setup.cfg"] {
+                assert!(
+                    passes(&py_edit(path, text, &format!("{text}x = 1\n"))),
+                    "{path}: {text}"
+                );
+            }
+        }
+        // iniconfig, which pytest reads these files with, ends a line where
+        // `str.splitlines()` does (review of #451, finding 2).
+        for end in [
+            "\n", "\r", "\r\n", "\x0B", "\x0C", "\x1C", "\x1D", "\x1E", "\u{85}", "\u{2028}",
+            "\u{2029}",
+        ] {
+            for (path, section) in [("tox.ini", "[pytest]"), ("setup.cfg", "[tool:pytest]")] {
+                let hidden = format!(
+                    "[a]\n# note{end}{section}{end}addopts = --deselect test_a.py::A::test_a\n"
+                );
+                assert_eq!(py_edit(path, "[a]\n", &hidden), changed, "{path} {end:?}");
+            }
+        }
+        // A byte order mark at the start is no part of the first line, and
+        // the forms QA ran pytest with (#451).
+        for (path, before, after) in [
+            (
+                "tox.ini",
+                None,
+                "\u{FEFF}[pytest]\naddopts = --collect-only\n",
+            ),
+            (
+                "tox.ini",
+                None,
+                "\u{FEFF}# note\u{2028}[pytest]\u{2028}addopts = --collect-only\n",
+            ),
+            (
+                "tox.ini",
+                None,
+                "# note\x0C[pytest]\x0Caddopts = --collect-only\n",
+            ),
+            (
+                "tox.ini",
+                None,
+                "# note\u{2028}[pytest]\u{2028}addopts = --collect-only\n",
+            ),
+            (
+                "tox.ini",
+                Some("[tox]\n"),
+                "[tox]\n# note\x0C[pytest]\x0Caddopts = --collect-only\n",
+            ),
+            (
+                "setup.cfg",
+                None,
+                "\u{FEFF}[tool:pytest]\naddopts = --collect-only\n",
+            ),
+            (
+                "setup.cfg",
+                Some("[metadata]\n"),
+                "[metadata]\n# note\x0C[tool:pytest]\x0Caddopts = --collect-only\n",
+            ),
+            (
+                "pyproject.toml",
+                None,
+                "\u{FEFF}tool.pytest.ini_options = {}\n",
+            ),
+        ] {
+            assert_eq!(
+                judge(vec![change(path, before.and_then(file), file(after))]),
+                changed,
+                "{path}: {after:?}"
+            );
+        }
+        // A side that is not text may hold the section.
+        assert_eq!(
+            judge(vec![change("tox.ini", bytes(b"\xFF\n"), file("a\n"))]),
+            changed
+        );
+    }
+
+    /// In-source tests of component files (ADR-124, D6).
+    #[test]
+    fn component_files_with_in_source_tests_are_rejected() {
+        let unreadable = one(disables(0, TestDisabling::UnreadableTests));
+        let with = "<script>\nif (import.meta.vitest) { it('a', f) }\n</script>\n";
+        let skipped = with.replace("it(", "it.skip(");
+        let without = "<script>\nlet a = 1\n</script>\n";
+        for path in ["src/Totals.vue", "src/Totals.svelte", "src/T.VUE"] {
+            for (before, after) in [
+                (file(with), file(without)),
+                (file(without), file(with)),
+                (file(with), file(&skipped)),
+                (file(with), None),
+                (None, file(with)),
+                (file(with), link("Other.vue")),
+            ] {
+                assert_eq!(
+                    judge(vec![change(path, before, after)]),
+                    unreadable,
+                    "{path}"
+                );
+            }
+            assert!(passes(&py_edit(path, without, "<p>it.skip('a')</p>\n")));
+        }
+        // A base that is not text still shows the literal.
+        assert_eq!(
+            judge(vec![change(
+                "a.vue",
+                bytes(b"\xFFimport.meta.vitest"),
+                file(without)
+            )]),
+            unreadable
+        );
+        // A `.ts` file is read, not refused.
+        assert!(passes(&py_edit(
+            "src/a.ts",
+            "a\n",
+            "if (import.meta.vitest) {}\n"
+        )));
+    }
+
+    #[test]
+    fn links_at_python_test_paths_protect_their_targets() {
+        let edit = |path: &str, before: &str, after: &str, base: &str, target: &str| {
+            judge_with(
+                vec![change(path, file(before), file(after))],
+                vec![base_link(base, target)],
+            )
+        };
+        let marked = format!("{PY_SUITE}@pytest.mark.xfail\n");
+        assert_eq!(
+            edit(
+                "shared/cases.txt",
+                PY_SUITE,
+                &marked,
+                "test_a.py",
+                "shared/cases.txt"
+            ),
+            py(PyMarker::Xfail)
+        );
+        assert_eq!(
+            edit(
+                "shared/cases.txt",
+                PY_SUITE,
+                &PY_SUITE.replace("def test_adds", "def adds"),
+                "app/a_test.py",
+                "../shared/cases.txt"
+            ),
+            one(disables(0, TestDisabling::TestsRemoved))
+        );
+        assert_eq!(
+            edit(
+                "shared/cases.txt",
+                PY_SUITE,
+                &format!("# coding: utf-7\n{PY_SUITE}"),
+                "test_a.py",
+                "shared/cases.txt"
+            ),
+            one(disables(0, TestDisabling::UnreadableTests))
+        );
+        assert_eq!(
+            edit("cfg.py", "a = 1\n", "a = 2\n", "conftest.py", "cfg.py"),
+            one(disables(0, TestDisabling::TestConfigChanged))
+        );
+        assert_eq!(
+            edit(
+                "shared.toml",
+                "a = 1\n",
+                "a = 2\n",
+                "pyproject.toml",
+                "shared.toml"
+            ),
+            one(disables(0, TestDisabling::TestConfigChanged))
+        );
+        // A link at an ordinary path protects nothing.
+        assert!(passes(&edit(
+            "shared/cases.txt",
+            PY_SUITE,
+            &marked,
+            "app/a.py",
+            "../shared/cases.txt"
+        )));
+    }
+
+    /// A file reached through a link at a test path is read as Python only
+    /// when it or a link on the way has a Python name (ADR-124, D7; review
+    /// of #451, finding 3).
+    #[test]
+    fn reached_files_without_a_python_name_are_not_python() {
+        let edit = |path: &str, line: &str, mut links: Vec<BaseLink>| {
+            links.sort_by(|a, b| a.path.cmp(&b.path));
+            judge_with(
+                vec![change(path, file("a\n"), file(&format!("a\n{line}\n")))],
+                links,
+            )
+        };
+        let shared = || vec![base_link("tests/shared", "../src/shared")];
+        for (path, line) in [
+            ("src/shared/p.ts", "const skip = page * size;"),
+            ("src/shared/p.ts", "// never skip rows"),
+            ("src/shared/p.md", "Do not skip rows."),
+            ("src/shared/p.json", "{\"mode\":\"skip\"}"),
+        ] {
+            assert!(passes(&edit(path, line, shared())), "{path}: {line}");
+        }
+        // It is still read as JS/TS.
+        assert_eq!(
+            edit("src/shared/p.md", "it.only('b', f)", shared()),
+            one(disables(0, TestDisabling::Marker(Marker::Only)))
+        );
+        // A Python file there is a test file, whatever its name.
+        assert_eq!(
+            edit("src/shared/p.py", "@xfail", shared()),
+            py(PyMarker::Xfail)
+        );
+        assert_eq!(
+            judge_with(
+                vec![change(
+                    "src/shared/p.py",
+                    file("def test_a(): 0\n"),
+                    file("def a(): 0\n")
+                )],
+                shared()
+            ),
+            one(disables(0, TestDisabling::TestsRemoved))
+        );
+        // A Python name on the way, at its start or in the middle, in any
+        // spelling a file system may take for it.
+        for links in [
+            vec![base_link("test_a.py", "data/cases.txt")],
+            vec![base_link("tests/a.PY", "../data/cases.txt")],
+            vec![
+                base_link("tests/a", "../mid.py"),
+                base_link("mid.py", "data/cases.txt"),
+            ],
+            vec![
+                base_link("tests/a", "../MID.py"),
+                base_link("mid.py", "data/cases.txt"),
+            ],
+            vec![
+                base_link("tests/a", "../mid.py"),
+                base_link("mid.py", "last"),
+                base_link("last", "data/cases.txt"),
+            ],
+        ] {
+            assert_eq!(
+                edit("data/cases.txt", "@xfail", links.clone()),
+                py(PyMarker::Xfail),
+                "{links:?}"
+            );
+        }
+        // A link beneath a directory that another link reaches is on the way
+        // as well, at any depth and in any order (review of #451, run 2).
+        for links in [
+            vec![
+                base_link("tests/s", "../data"),
+                base_link("data/base.py", "cases.txt"),
+            ],
+            vec![
+                base_link("tests/s", "../lib"),
+                base_link("lib/a/base.py", "../../data/cases.txt"),
+            ],
+            vec![
+                base_link("tests/s", "../lib"),
+                base_link("lib/d", "../kit"),
+                base_link("kit/base.py", "../data/cases.txt"),
+            ],
+            vec![
+                base_link("tests/s", "../a"),
+                base_link("a/d", "../z"),
+                base_link("z/e", "../b"),
+                base_link("b/base.py", "../data/cases.txt"),
+            ],
+            vec![
+                base_link("tests/s", "../lib"),
+                base_link("lib/a", "../mid.py"),
+                base_link("mid.py", "data/cases.txt"),
+            ],
+        ] {
+            assert_eq!(
+                edit("data/cases.txt", "@xfail", links.clone()),
+                py(PyMarker::Xfail),
+                "{links:?}"
+            );
+            // What it reaches is a test file, and only that is.
+            let mut sorted = links.clone();
+            sorted.sort_by(|a, b| a.path.cmp(&b.path));
+            assert_eq!(
+                judge_with(
+                    vec![change(
+                        "data/cases.txt",
+                        file("def test_a(): 0\n"),
+                        file("def a(): 0\n")
+                    )],
+                    sorted
+                ),
+                one(disables(0, TestDisabling::TestsRemoved)),
+                "{links:?}"
+            );
+            assert!(
+                passes(&edit("data/other.txt", "@xfail", links.clone())),
+                "{links:?}"
+            );
+            assert!(passes(&edit("lib/p.ts", "const skip = 1", links)));
+        }
+        // Not on the way: another link's name, or a Python name before the
+        // test path is entered.
+        for links in [
+            vec![
+                base_link("tests/a", "../data/cases.txt"),
+                base_link("app/b.py", "../c.txt"),
+            ],
+            vec![
+                base_link("tests/a", "../data"),
+                base_link("test_b.py", "other.txt"),
+            ],
+        ] {
+            assert!(
+                passes(&edit("data/cases.txt", "@xfail", links.clone())),
+                "{links:?}"
+            );
+        }
+        // A resolution that gives up may have missed a Python name only
+        // where some link has one.
+        let long = "a/".repeat(3000);
+        assert!(passes(&edit(
+            "x.txt",
+            "@xfail",
+            vec![base_link("tests/a", &long)]
+        )));
+        assert_eq!(
+            edit(
+                "x.txt",
+                "@xfail",
+                vec![base_link("tests/a", &long), base_link("lib/b.py", "c")]
+            ),
+            py(PyMarker::Xfail)
+        );
+    }
+
+    /// One change names the markers of one language only, which bounds the
+    /// verdict's length (ADR-124, D7).
+    #[test]
+    fn reached_file_names_one_language() {
+        let links = || vec![base_link("test_a.py", "shared/cases.txt")];
+        let judged = |after: &str| {
+            judge_with(
+                vec![change("shared/cases.txt", file("a\n"), file(after))],
+                links(),
+            )
+        };
+        assert_eq!(
+            judged("a\nit.only('b', f)\n@xfail\n"),
+            one(disables(0, TestDisabling::Marker(Marker::Only)))
+        );
+        assert_eq!(judged("a\n@xfail\n"), py(PyMarker::Xfail));
+        // Every marker of both languages, fewer tests and a protected
+        // configuration in one change: 17 markers and 3 more reasons.
+        let every: String = Marker::ALL
+            .iter()
+            .map(|m| format!("test.{0}('a', f)\n;{0}('a', f)\n", m.name()))
+            .chain(PyMarker::ALL.iter().map(|m| format!("@{}\n", m.name())))
+            .collect();
+        let PatchVerdict::Reject(violations) = judge_with(
+            vec![change("shared/cases.txt", file(PY_SUITE), file(&every))],
+            vec![
+                base_link("conftest.py", "shared/cases.txt"),
+                base_link("test_a.py", "shared/cases.txt"),
+            ],
+        ) else {
+            panic!("refused");
+        };
+        assert_eq!(violations.len(), Marker::ALL.len() + 2);
+        assert_eq!(
+            violations.last(),
+            Some(&disables(0, TestDisabling::TestConfigChanged))
+        );
+    }
+
+    /// Every reason of a change stands once and in the documented order.
+    #[test]
+    fn python_reasons_are_ordered() {
+        let after = "@pytest.mark.xfail\n@pytest.mark.skip\n@skipIf(a, 'b')\n";
+        assert_eq!(
+            judge(vec![
+                change("conftest.py", file("@xfail\n"), None),
+                change("tests/test_a.py", file(PY_SUITE), file(after)),
+            ]),
+            reject(vec![
+                disables(0, TestDisabling::TestConfigChanged),
+                disables(1, TestDisabling::PyMarker(PyMarker::Skip)),
+                disables(1, TestDisabling::PyMarker(PyMarker::Xfail)),
+                disables(1, TestDisabling::PyMarker(PyMarker::SkipIf)),
+                disables(1, TestDisabling::TestsRemoved),
+            ])
+        );
     }
 }

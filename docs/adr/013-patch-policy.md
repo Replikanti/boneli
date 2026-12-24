@@ -439,7 +439,8 @@ test written as JSX text in a `.jsx` or `.tsx` file still counts on the
 after side (telling JSX from a TypeScript generic or a comparison needs a
 parser; #17's dynamic check is the backstop), and every ecosystem other
 than JS/TS (Python and the in-source tests of `.vue` and `.svelte` files
-are #69). The cost of the bounds is over-refusal of an edit to a test file
+are #69; ADR-124 closes both).
+The cost of the bounds is over-refusal of an edit to a test file
 whose base holds a declaration in a string or template (the base counts
 it, the after side does not) or a marker in a comment or string (the
 after side counts it, the base does not); the diffs of D8 hold only
@@ -563,5 +564,6 @@ D3's.
 - **NFKC folding for Python identifiers.** Python normalizes identifiers
   with NFKC (`pytest.mark.ｓｋｉｐ` is `skip`), and a core crate without
   dependencies has no NFKC tables. Decided with the ecosystem scope: #69.
+  ADR-124 D2 decides it, with an own table.
 - **Rust as the language** was the only candidate: the policy is domain
   code (ADR-001), pure, `no_std` and without dependencies.
