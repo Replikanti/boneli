@@ -4660,16 +4660,16 @@
    "title": "Paid benchmark round test: check calibration before paying, allow a retry in the same directory, run without git",
    "epic": null,
    "order": 184,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "4056111e",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 464,
    "note": "",
-   "updated_at": "2026-12-23T23:23:16+00:00",
+   "updated_at": "2026-12-24T09:52:40+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4810,14 +4810,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T17:47:29+00:00",
-   "issue": 442,
-   "from": "ready",
-   "to": "claimed",
-   "by": "0fe93f55",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-23T17:54:12+00:00",
    "issue": 442,
@@ -5209,6 +5201,14 @@
    "to": "implementing",
    "by": "4a0cb97d",
    "note": null
+  },
+  {
+   "at": "2026-12-24T09:52:40+00:00",
+   "issue": 456,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "4056111e",
+   "note": null
   }
  ],
  "open": [
@@ -5243,7 +5243,7 @@
   460
  ],
  "xopen": [],
- "updated_at": "2026-12-24T09:47:56+00:00",
+ "updated_at": "2026-12-24T09:52:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
