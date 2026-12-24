@@ -6,7 +6,10 @@
 //! with `--json-schema`, but that check runs in the pod, so it is not
 //! trusted: [`triage_verdict`], [`root_cause`],
 //! [`environment_proposal`] and [`guessed_paths`] check every rule again,
-//! and the domain's blank rule on top.
+//! and the domain's blank rule on top. The one thing [`root_cause`] passes
+//! on is what the citation gate judges: an empty list, and a citation of
+//! the reproduction test, which [`root_cause_schema`] excludes in the pod
+//! so that the agent can correct it (ADR-128).
 
 use std::fmt;
 
@@ -23,7 +26,36 @@ pub const TRIAGE_SCHEMA: &str = r#"{"type":"object","properties":{"verdict":{"ty
 /// its citations into the base commit, each a repository-relative path, a
 /// 1-based line and the quoted text. The commit is the request's base and
 /// is set by the adapter, not by the model.
-pub const ROOT_CAUSE_SCHEMA: &str = r#"{"type":"object","properties":{"analysis":{"type":"string","minLength":1},"citations":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":4294967295},"quote":{"type":"string","minLength":1}},"required":["path","line","quote"],"additionalProperties":false}}},"required":["analysis","citations"],"additionalProperties":false}"#;
+///
+/// The descriptions tell the agent the rule of the citation gate, so it
+/// does not depend on the playbook: a citation names a file as it is at
+/// the base commit, never the reproduction test, which is only in the
+/// job's workspace. A job gets the schema of [`root_cause_schema`], which
+/// also excludes the test's path (ADR-128).
+pub const ROOT_CAUSE_SCHEMA: &str = r#"{"type":"object","properties":{"analysis":{"type":"string","minLength":1},"citations":{"type":"array","description":"The evidence for the analysis, at least one citation. Each citation is checked against the repository at the base commit, so it must name a file that exists there and quote it as it is there. The reproduction test (test_paths in the request file) is not at the base commit: do not cite it.","minItems":1,"items":{"type":"object","properties":{"path":{"type":"string","minLength":1,"description":"The file, relative to the repository root, as it is named at the base commit. Never the reproduction test."},"line":{"type":"integer","minimum":1,"maximum":4294967295,"description":"The line of the file at the base commit where the quote starts, from 1."},"quote":{"type":"string","minLength":1,"description":"The text of that line, or of the lines from it on, copied from the file at the base commit."}},"required":["path","line","quote"],"additionalProperties":false}}},"required":["analysis","citations"],"additionalProperties":false}"#;
+
+/// The `path` member of [`ROOT_CAUSE_SCHEMA`] up to its closing brace.
+const PATH_MEMBER: &str = r#""path":{"type":"string","minLength":1,"description":"The file, relative to the repository root, as it is named at the base commit. Never the reproduction test.""#;
+
+/// The schema of one root cause job: [`ROOT_CAUSE_SCHEMA`], and with
+/// `test_path`, the file the run's own reproduction test adds, a `not` on
+/// a citation's path that excludes exactly that string. Claude Code
+/// checks an answer against it in the pod and hands a citation of the
+/// test back to the agent, which corrects it in the same session; the
+/// citation gate judges whatever arrives (ADR-128).
+pub fn root_cause_schema(test_path: Option<&str>) -> String {
+    let Some(path) = test_path else {
+        return ROOT_CAUSE_SCHEMA.to_owned();
+    };
+    let Ok(path) = boneli_json::to_string(&Value::String(path.to_owned())) else {
+        return ROOT_CAUSE_SCHEMA.to_owned();
+    };
+    ROOT_CAUSE_SCHEMA.replacen(
+        PATH_MEMBER,
+        &format!(r#"{PATH_MEMBER},"not":{{"const":{path}}}"#),
+        1,
+    )
+}
 
 /// The schema of the environment job's `structured_output` (ADR-072,
 /// D11): a proposal, a configuration with one plan per suite, or a
@@ -193,6 +225,10 @@ pub fn triage_verdict(output: Option<&Value>) -> Result<TriageVerdict, OutputPro
 /// must not be blank, and a line is an integer lexeme of 1 to
 /// 4,294,967,295 (`1.0` and `1e0` are refused). The domain checks the
 /// citations against the commit afterwards (ADR-002).
+///
+/// An empty list and a citation of the reproduction test, which the
+/// schema refuses in the pod ([`root_cause_schema`]), are the one thing
+/// this passes on: the citation gate judges them and fails (ADR-128).
 pub fn root_cause(
     output: Option<&Value>,
     base: &CommitSha,
@@ -428,6 +464,110 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(false)
         );
+    }
+
+    /// The `path` member's own schema in a root cause schema.
+    fn path_schema(schema: &Value) -> &Object {
+        schema
+            .get("properties")
+            .and_then(|p| p.get("citations"))
+            .and_then(|c| c.get("items"))
+            .and_then(|i| i.get("properties"))
+            .and_then(|p| p.get("path"))
+            .and_then(Value::as_object)
+            .expect("the path's schema")
+    }
+
+    /// The path a root cause schema excludes.
+    fn excluded(schema: &str) -> String {
+        path_schema(&json(schema))
+            .get("not")
+            .and_then(|n| n.get("const"))
+            .and_then(Value::as_str)
+            .expect("not.const")
+            .to_owned()
+    }
+
+    #[test]
+    fn root_cause_schema_differs_by_the_excluded_path_only() {
+        assert_eq!(root_cause_schema(None), ROOT_CAUSE_SCHEMA);
+        let with = root_cause_schema(Some("tests/repro.test"));
+        let exclusion = r#","not":{"const":"tests/repro.test"}"#;
+        assert_eq!(with.matches(exclusion).count(), 1, "{with}");
+        assert_eq!(with.replacen(exclusion, "", 1), ROOT_CAUSE_SCHEMA);
+        // It is the last member of `path`, and of nothing else.
+        let value = json(&with);
+        let members: Vec<&str> = path_schema(&value).keys().collect();
+        assert_eq!(members, ["type", "minLength", "description", "not"]);
+        assert_eq!(excluded(&with), "tests/repro.test");
+        assert_eq!(boneli_json::to_string(&value).expect("serialize"), with);
+    }
+
+    /// What the request says (ADR-128): every part of a citation is about
+    /// the base commit, the test is named as what not to cite, and an
+    /// empty list is the agent's to correct.
+    #[test]
+    fn root_cause_schema_says_what_a_citation_is() {
+        let value = json(ROOT_CAUSE_SCHEMA);
+        let citations = value
+            .get("properties")
+            .and_then(|p| p.get("citations"))
+            .expect("citations");
+        assert_eq!(
+            citations
+                .get("minItems")
+                .and_then(Value::as_number)
+                .and_then(boneli_json::Number::as_u64),
+            Some(1)
+        );
+        let text = |of: Option<&Value>| -> String {
+            of.and_then(|v| v.get("description"))
+                .and_then(Value::as_str)
+                .expect("a description")
+                .to_owned()
+        };
+        let list = text(Some(citations));
+        assert!(list.contains("base commit") && list.contains("test_paths"));
+        assert!(list.contains("do not cite it"), "{list}");
+        let members = citations.get("items").and_then(|i| i.get("properties"));
+        for member in ["path", "line", "quote"] {
+            let description = text(members.and_then(|m| m.get(member)));
+            assert!(description.contains("base commit"), "{member}");
+        }
+        let path = text(members.and_then(|m| m.get("path")));
+        assert!(path.contains("Never the reproduction test"), "{path}");
+    }
+
+    #[test]
+    fn root_cause_schema_round_trips_hostile_paths() {
+        for path in [
+            "a\"b/'c'.js",
+            "a\\b.js",
+            "\"}}}}}}",
+            "line\nbreak.js",
+            "tab\tnul-free\u{1}\u{1f}.js",
+            "\u{202E}sj.tset",
+            "zero\u{200B}width.js",
+            "$(x)/`y`.js",
+            "-rf",
+            "test/\u{10FFFF}.js",
+        ] {
+            let schema = root_cause_schema(Some(path));
+            assert_eq!(excluded(&schema), path);
+            assert!(!schema.chars().any(char::is_control), "{path:?}");
+        }
+    }
+
+    /// One argument of an exec holds 131,071 bytes and a NUL; the longest
+    /// path is 4,095 bytes, every one a control character of 6 bytes when
+    /// escaped.
+    #[test]
+    fn root_cause_schema_fits_one_argument() {
+        assert_eq!(ROOT_CAUSE_SCHEMA.len(), 1_050);
+        let longest = root_cause_schema(Some(&"\u{1}".repeat(4_095)));
+        assert_eq!(longest.len(), 1_050 + 19 + 6 * 4_095);
+        assert_eq!(longest.len(), 25_639);
+        assert!(longest.len() <= 131_071);
     }
 
     #[test]

@@ -345,7 +345,7 @@ mod tests {
             .jobs
             .own_invocation()
             .expect("own pods")
-            .claude_command(JobKind::Environment, &config.playbook);
+            .claude_command(JobKind::Environment, &config.playbook, None);
         let result = ExecResult {
             status: claude.status,
             stdout: claude.stdout,

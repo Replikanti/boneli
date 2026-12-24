@@ -68,6 +68,11 @@ const WRONG: &str = "wrong";
 const GREET: &str = "util/greet.js";
 const BUGGY: &str = "module.exports = (name) => 'hello' + name;";
 
+/// The test [`REPRODUCTION`] writes and its first line, which the root
+/// cause job's first answer cites beside [`BUGGY`].
+const REPRO_TEST: &str = "test/greet.test.js";
+const REPRO_LINE: &str = "const test = require('node:test');";
+
 /// The four jobs, in the order `DebugTicket` runs them, by the names the
 /// egress sessions and the summary give them.
 const JOBS: [&str; 4] = ["triage", "reproduction", "root_cause", "fix"];
@@ -100,21 +105,29 @@ fn bash(command: &str) -> Turn {
     Turn::Tool("Bash", input(&[("command", command)]))
 }
 
-/// The scripts of the four jobs, each on its own fake API.
+/// The scripts of the four jobs, each on its own fake API. The root cause
+/// job first cites the reproduction test beside the base line, which
+/// claude's own check hands back (ADR-128), and then only the base line.
 fn scripts(fix: &str) -> [Vec<Turn>; 4] {
     let mut verdict = Object::new();
     verdict.insert("verdict", "ready");
     verdict.insert("questions", Value::Array(Vec::new()));
-    let mut citation = Object::new();
-    citation.insert("path", GREET);
-    citation.insert("line", Value::from(1u64));
-    citation.insert("quote", BUGGY);
-    let mut analysis = Object::new();
-    analysis.insert(
-        "analysis",
-        "greet joins hello and the name without a space between them.",
-    );
-    analysis.insert("citations", Value::Array(vec![Value::Object(citation)]));
+    let analysis = |cited: &[(&str, &str)]| {
+        let citations = cited.iter().map(|&(path, quote)| {
+            let mut citation = Object::new();
+            citation.insert("path", path);
+            citation.insert("line", Value::from(1u64));
+            citation.insert("quote", quote);
+            Value::Object(citation)
+        });
+        let mut analysis = Object::new();
+        analysis.insert(
+            "analysis",
+            "greet joins hello and the name without a space between them.",
+        );
+        analysis.insert("citations", Value::Array(citations.collect()));
+        Turn::Tool("StructuredOutput", Value::Object(analysis))
+    };
     let fix = if fix == RIGHT { RIGHT_FIX } else { WRONG_FIX };
     // A structured output ends its session: no turn after it.
     [
@@ -122,7 +135,8 @@ fn scripts(fix: &str) -> [Vec<Turn>; 4] {
         vec![bash(REPRODUCTION), Turn::Text("done".to_owned())],
         vec![
             Turn::Tool("Read", input(&[("file_path", "/workspace/util/greet.js")])),
-            Turn::Tool("StructuredOutput", Value::Object(analysis)),
+            analysis(&[(GREET, BUGGY), (REPRO_TEST, REPRO_LINE)]),
+            analysis(&[(GREET, BUGGY)]),
         ],
         vec![bash(fix), Turn::Text("done".to_owned())],
     ]
@@ -484,6 +498,19 @@ fn debugs_the_fixture() {
         let main_turns = api.exchanges().iter().filter(|e| e.turn.is_some()).count();
         assert!(main_turns >= 1, "{job}: no main-loop request");
     }
+    // The root cause job's first answer cited the test and was handed back
+    // in the pod; the gates below see the corrected one.
+    let handed_back: Vec<String> = apis[2]
+        .tool_results()
+        .into_iter()
+        .filter(|(_, is_error, _)| *is_error)
+        .map(|(_, _, text)| text)
+        .collect();
+    println!("debug-e2e: root_cause handed back {handed_back:?}");
+    assert!(
+        matches!(&handed_back[..], [one] if one.contains("/citations/1/path: must NOT be valid")),
+        "{handed_back:?}"
+    );
 
     // What the line says.
     let delivered = fix == RIGHT;

@@ -1,12 +1,13 @@
 //! The pinned Claude Code binary in pods, with no model call, and the
 //! read-only layer it runs from (ADR-053, D5; part 3's checks T1 to T3 and
 //! T5 to T10), what a command claude runs can reach of claude's
-//! descriptors (ADR-062, T12 and its measurement M4), and the environment
-//! job of the builder (ADR-072 D11, T13).
+//! descriptors (ADR-062, T12 and its measurement M4), the environment job
+//! of the builder (ADR-072 D11, T13), and a root cause answer that cites
+//! the run's own test (ADR-128, T15).
 //!
 //! The binary is the file `BONELI_CLAUDE_CODE_BINARY` names, checked
 //! against the pin of this platform by `prepare_binary` and sealed as the
-//! binary layer once: T1, T2 and T5 to T13 are checks of one test,
+//! binary layer once: T1, T2, T5 to T13 and T15 are checks of one test,
 //! `real_claude_in_the_pod`, which fails, naming the variable, when it is
 //! unset; it never skips. T3, `layer_is_read_only_in_the_pod`, is a test
 //! of its own and needs no binary: the layer's tree is the same around
@@ -41,13 +42,14 @@ use boneli_agent_claude_code::{
     Access, BuilderConfig, CONFIG_DIR, ClaudeCodeAgent, ClaudeCodeBuilder, ClaudeCodeGuesser,
     DEFAULT_PROXY_PORT, ENV_INDIRECTION, ENV_INDIRECTION_PATH, ENVIRONMENT_SCHEMA, GUESS_SCHEMA,
     GuesserConfig, HOME_DIR, JobKind, JobRecord, Playbook, Playbooks, TOKEN_VARIABLE, VERSION,
-    binary_tree, environment_request_json,
+    binary_tree, environment_request_json, root_cause_schema,
 };
 use boneli_app::{
     Agent, AgentPolicy, CatalogueImage, Command, ContaminationAgent, EnvironmentAgent,
     EnvironmentProposal, EnvironmentRequest, ExecResult, ExitStatus, FixRequest, GuessReport,
-    GuessRequest, JobFailure, LayerRef, Limits, PodLimits, ProposalReport, RelativePath, Sandbox,
-    SandboxError, SandboxId, SandboxSpec, ServiceRefusals, Written,
+    GuessRequest, JobFailure, LayerRef, Limits, PodLimits, ProposalReport, RelativePath,
+    RootCauseReport, RootCauseRequest, Sandbox, SandboxError, SandboxId, SandboxSpec,
+    ServiceRefusals, Written,
 };
 use boneli_domain::{
     AttemptFeedback, AttemptRefusal, EvidenceRef, JudgeRule, SuitePlan, Transcript, Unsound,
@@ -2530,7 +2532,7 @@ fn fake_counts(fake: &FakeApi) -> (usize, usize, Vec<u16>) {
     (main, all.len() - main, statuses)
 }
 
-/// T11 (part 3b): the live run's two jobs, as `claude_code.rs` runs them
+/// T11 (part 3b): the live run's four jobs, as `claude_code.rs` runs them
 /// on the real API (the same configuration, texts, repository, probes,
 /// analysis and assertions of `support::live`), on the fake with scripted
 /// turns that do what the tasks ask; then the two bounds on a job's
@@ -2571,17 +2573,27 @@ fn real_claude_runs_the_live_jobs(rig: &Rig) {
         bash("cat /tmp/boneli/request.json"),
         Turn::Tool("StructuredOutput", boneli_json::Value::Object(proposal)),
     ];
-    let (triage_len, fix_len, environment_len) = (
+    let root_cause_script = vec![
+        read("/workspace/src/a.js"),
+        root_cause_output(&[live::ROOT_CAUSE_CITATION]),
+    ];
+    let (triage_len, root_cause_len, fix_len, environment_len) = (
         triage_script.len(),
+        root_cause_script.len(),
         fix_script.len(),
         environment_script.len(),
     );
     let triage_fake = live_fake("triage", &texts, triage_script);
+    let root_cause_fake = live_fake("root-cause", &texts, root_cause_script);
     let fix_fake = live_fake("fix", &texts, fix_script);
     let environment_fake = live_fake("environment", &texts, environment_script);
     let triage: LiveJob = {
         let agent = live_agent(rig, &observed, &texts, &triage_fake);
         live::triage(&agent, &observed, &rig.evidence, &rig.git)
+    };
+    let root_cause: LiveJob = {
+        let agent = live_agent(rig, &observed, &texts, &root_cause_fake);
+        live::root_cause(&agent, &observed, &rig.evidence, &rig.git)
     };
     let fix: LiveJob = {
         let agent = live_agent(rig, &observed, &texts, &fix_fake);
@@ -2610,6 +2622,7 @@ fn real_claude_runs_the_live_jobs(rig: &Rig) {
     let mut extra = Vec::new();
     for (name, fake) in [
         ("triage", &triage_fake),
+        ("root_cause", &root_cause_fake),
         ("fix", &fix_fake),
         ("environment", &environment_fake),
     ] {
@@ -2619,7 +2632,12 @@ fn real_claude_runs_the_live_jobs(rig: &Rig) {
         extra.push((format!("fake.{name}.statuses"), format!("{statuses:?}")));
         extra.push((format!("fake.{name}.connects"), fake.connects().join(",")));
     }
-    let report = live::report(&[triage, fix, environment], &texts, rig.token(), extra);
+    let report = live::report(
+        &[triage, root_cause, fix, environment],
+        &texts,
+        rig.token(),
+        extra,
+    );
     report.print("fake");
     assert!(report.failures.is_empty(), "T11: {:#?}", report.failures);
     for (label, want) in [
@@ -2627,6 +2645,11 @@ fn real_claude_runs_the_live_jobs(rig: &Rig) {
         ("environment.proposal_as_asked", "true"),
         ("environment.read_the_request", "true"),
         ("environment.api_refused_schema", "false"),
+        ("root_cause.citations", "1"),
+        ("root_cause.citation_as_asked", "true"),
+        ("root_cause.cites_the_test", "false"),
+        ("root_cause.read_the_file", "true"),
+        ("root_cause.api_refused_schema", "false"),
     ] {
         let got = report
             .lines
@@ -2638,6 +2661,7 @@ fn real_claude_runs_the_live_jobs(rig: &Rig) {
     // One request per turn and nothing else, as T5 found.
     for (fake, len) in [
         (&triage_fake, triage_len),
+        (&root_cause_fake, root_cause_len),
         (&fix_fake, fix_len),
         (&environment_fake, environment_len),
     ] {
@@ -2645,7 +2669,37 @@ fn real_claude_runs_the_live_jobs(rig: &Rig) {
         assert_eq!((main, side), (len, 0), "T11: {statuses:?}");
         assert!(fake.connects().is_empty(), "T11: {:?}", fake.connects());
     }
-    drop((triage_fake, fix_fake, environment_fake));
+    drop((triage_fake, root_cause_fake, fix_fake, environment_fake));
+
+    // A refusal of the root cause schema by the API (ADR-128), named as
+    // one by the report the environment job shares.
+    let refusing = live_fake("root-cause-refused", &texts, vec![Turn::Invalid]);
+    let refused = {
+        let agent = live_agent(rig, &observed, &texts, &refusing);
+        live::root_cause(&agent, &observed, &rig.evidence, &rig.git)
+    };
+    let report = live::report(&[refused], &texts, rig.token(), Vec::new());
+    println!(
+        "real claude: T11 root cause schema refused: statuses {:?}, failures {:?}",
+        fake_counts(&refusing).2,
+        report.failures
+    );
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|(l, v)| l == "root_cause.api_refused_schema" && v == "true"),
+        "T11: {:?}",
+        report.lines
+    );
+    assert!(
+        report.failures.iter().any(|f| f
+            .starts_with("root_cause: the API refused ROOT_CAUSE_SCHEMA")
+            && f.contains("API Error: 400 tools.0.custom.input_schema: placeholder")),
+        "T11: {:#?}",
+        report.failures
+    );
+    drop(refusing);
 
     // A refusal of the environment schema by the API: the live report
     // names it as one.
@@ -2953,27 +3007,27 @@ fn env_output(kind: &str, config: &str, suites: Vec<(&str, &str)>, question: &st
     Turn::Tool("StructuredOutput", boneli_json::Value::Object(object))
 }
 
-/// What every environment session must show: one request per scripted
-/// turn and nothing else, no connection the fake could not read, no
+/// What every session of an answering job must show in test `t`: `turns`
+/// requests and nothing else, no connection the fake could not read, no
 /// `CONNECT`, and no request body that holds the token (it travels in
 /// the `authorization` header only, ADR-053 D3).
-fn check_env_session(what: &str, rig: &Rig, fake: &FakeApi, turns: usize) {
+fn check_answer_session(t: &str, what: &str, rig: &Rig, fake: &FakeApi, turns: usize) {
     let (main, side, statuses) = fake_counts(fake);
     println!(
-        "real claude: T13 {what}: {main} main-loop requests, {side} others, statuses \
+        "real claude: {t} {what}: {main} main-loop requests, {side} others, statuses \
          {statuses:?}"
     );
-    assert!(fake.broken().is_empty(), "T13 {what}: {:?}", fake.broken());
+    assert!(fake.broken().is_empty(), "{t} {what}: {:?}", fake.broken());
     assert!(
         fake.connects().is_empty(),
-        "T13 {what}: {:?}",
+        "{t} {what}: {:?}",
         fake.connects()
     );
-    assert_eq!((main, side), (turns, 0), "T13 {what}: {statuses:?}");
+    assert_eq!((main, side), (turns, 0), "{t} {what}: {statuses:?}");
     for exchange in fake.exchanges() {
         assert!(
             !String::from_utf8_lossy(&exchange.body).contains(rig.token()),
-            "T13 {what}: a request body holds the token"
+            "{t} {what}: a request body holds the token"
         );
     }
 }
@@ -3007,7 +3061,7 @@ fn real_claude_runs_the_environment_job(rig: &Rig) {
         ],
         &request,
     );
-    check_env_session("proposal", rig, &fake, 2);
+    check_answer_session("T13", "proposal", rig, &fake, 2);
     let record = record.expect("a record");
     println!(
         "real claude: T13 proposal: outcome {:?}, status {}, num_turns {:?}",
@@ -3088,7 +3142,7 @@ fn real_claude_runs_the_environment_job(rig: &Rig) {
         )],
         &request,
     );
-    check_env_session("question", rig, &fake, 1);
+    check_answer_session("T13", "question", rig, &fake, 1);
     assert_eq!(
         answer
             .map(|r| r.proposal)
@@ -3157,7 +3211,7 @@ fn real_claude_runs_the_environment_job(rig: &Rig) {
         let (answer, fake, _, _) = env_session(rig, tag, vec![wrong, valid.clone()], &request);
         let results = fake.tool_results();
         println!("real claude: T13 schema {tag}: tool results {results:?}");
-        check_env_session(tag, rig, &fake, 2);
+        check_answer_session("T13", tag, rig, &fake, 2);
         assert_eq!(results.len(), 1, "T13 {tag}: {results:?}");
         assert!(results[0].1, "T13 {tag}: not an error: {results:?}");
         assert!(
@@ -3190,7 +3244,7 @@ fn real_claude_runs_the_environment_job(rig: &Rig) {
         )],
         &request,
     );
-    check_env_session("unplantable", rig, &fake, 1);
+    check_answer_session("T13", "unplantable", rig, &fake, 1);
     assert_eq!(
         answer
             .map(|r| r.proposal)
@@ -3220,7 +3274,7 @@ fn real_claude_runs_the_environment_job(rig: &Rig) {
         )],
         &request,
     );
-    check_env_session("config-bytes", rig, &fake, 1);
+    check_answer_session("T13", "config-bytes", rig, &fake, 1);
     let failure = answer.expect_err("T13: refused");
     println!("real claude: T13 config-bytes: {}", failure.detail());
     assert!(
@@ -3240,6 +3294,252 @@ fn real_claude_runs_the_environment_job(rig: &Rig) {
     );
 }
 
+/// A `StructuredOutput` turn of the root cause schema with these
+/// citations: path, line and quote.
+fn root_cause_output(citations: &[(&str, u32, &str)]) -> Turn {
+    let mut object = boneli_json::Object::new();
+    object.insert("analysis", "A placeholder analysis.");
+    object.insert(
+        "citations",
+        boneli_json::Value::Array(
+            citations
+                .iter()
+                .map(|&(path, line, quote)| {
+                    let mut citation = boneli_json::Object::new();
+                    citation.insert("path", path);
+                    citation.insert("line", boneli_json::Value::from(u64::from(line)));
+                    citation.insert("quote", quote);
+                    boneli_json::Value::Object(citation)
+                })
+                .collect(),
+        ),
+    );
+    Turn::Tool("StructuredOutput", boneli_json::Value::Object(object))
+}
+
+/// One root cause job on the fake answering `script`, with the test that
+/// adds [`live::TEST_PATH`]. Returns the port's answer, the fake and the
+/// job's record.
+fn root_cause_session(
+    rig: &Rig,
+    tag: &str,
+    script: Vec<Turn>,
+) -> (
+    Result<RootCauseReport, JobFailure>,
+    FakeApi,
+    Option<JobRecord>,
+) {
+    let marker = random_marker();
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let fake = FakeApi::new(
+        base.join(format!(
+            "bacc-cause-{tag}-{}-{}",
+            std::process::id(),
+            next()
+        )),
+        marker.clone(),
+        script,
+        false,
+    );
+    let mut config = rig.config_on(&fake.path, &[]);
+    config.playbooks = marked_playbooks(&marker).0;
+    config.max_turns = 40;
+    let observed = Observed::new(&rig.sandbox, live::base_url_env());
+    let agent = ClaudeCodeAgent::new(config, &rig.git, &observed, &rig.evidence)
+        .unwrap_or_else(|e| panic!("agent: {e}"));
+    let answer = agent.analyze_root_cause(&RootCauseRequest {
+        ticket: ticket("real"),
+        base: rig.git.base.clone(),
+        test: b"test".to_vec(),
+    });
+    let record = agent.records().last().cloned();
+    (answer, fake, record)
+}
+
+/// The citations of a root cause answer as `(path, line, quote)`, or the
+/// failure's detail.
+fn cited(answer: &Result<RootCauseReport, JobFailure>) -> Result<Vec<(&str, u32, &str)>, &str> {
+    match answer {
+        Ok(report) => Ok(report
+            .citations
+            .iter()
+            .map(|c| (c.path.as_str(), c.line, c.quote.as_str()))
+            .collect()),
+        Err(failure) => Err(failure.detail()),
+    }
+}
+
+/// T15 (ADR-128): a root cause answer that cites the reproduction test is
+/// handed back to the agent by claude's own check, because the job's
+/// schema excludes that one path, and the port gets the corrected answer.
+///
+/// The API is told the rule in every request: the `StructuredOutput`
+/// tool's input schema is [`root_cause_schema`] of the test's path. The
+/// arms: the two answers of the evidence of #455 by their form (two
+/// verified citations and one of the test; three verified and two of the
+/// test), corrected after one more turn; an answer that cites only the
+/// test, then an empty list, both refused, then a citation of the base; an
+/// agent that never corrects, which claude ends after 5 refused answers; and
+/// a wrong quote and a path that is nowhere, which reach the port as
+/// answered, for the citation gate to judge.
+fn real_claude_refuses_a_citation_of_the_test(rig: &Rig) {
+    const REFUSED: &str = "Output does not match required schema";
+    let test = live::TEST_PATH;
+    let notes = ("notes.txt", 1, "one");
+    let a = live::ROOT_CAUSE_CITATION;
+    let app = ("src/app.js", 1, "module.exports = 2;");
+    let own = (test, 1, "assert notes");
+
+    let schema = boneli_json::parse(
+        root_cause_schema(Some(test)).as_bytes(),
+        &boneli_json::Limits::new(1 << 16, 16, 1 << 12).expect("limits"),
+    )
+    .expect("the schema");
+    // Every main-loop request offers the tool with exactly that schema.
+    let check_schema = |what: &str, fake: &FakeApi| {
+        let requests = fake.main_requests();
+        let sent: Vec<&boneli_json::Value> = requests
+            .iter()
+            .filter_map(|(_, body)| {
+                body.get("tools")
+                    .and_then(boneli_json::Value::as_array)?
+                    .iter()
+                    .find(|t| {
+                        t.get("name").and_then(boneli_json::Value::as_str)
+                            == Some("StructuredOutput")
+                    })
+                    .and_then(|t| t.get("input_schema"))
+            })
+            .collect();
+        assert_eq!(
+            sent.len(),
+            requests.len(),
+            "T15 {what}: a request without the tool"
+        );
+        assert!(!sent.is_empty(), "T15 {what}: no request");
+        assert!(
+            sent.iter().all(|v| **v == schema),
+            "T15 {what}: the schema as sent"
+        );
+        boneli_json::to_string(sent[0]).expect("serialize")
+    };
+
+    for (tag, first, corrected, refused_at) in [
+        (
+            "case1",
+            vec![notes, a, own],
+            vec![notes, a],
+            vec!["/citations/2/path"],
+        ),
+        (
+            "case2",
+            vec![notes, a, own, own, app],
+            vec![notes, a, app],
+            vec!["/citations/2/path", "/citations/3/path"],
+        ),
+    ] {
+        let script = vec![root_cause_output(&first), root_cause_output(&corrected)];
+        let (answer, fake, record) = root_cause_session(rig, tag, script);
+        let results = fake.tool_results();
+        println!(
+            "real claude: T15 {tag}: tool results {results:?}, outcome {:?}, num_turns {:?}",
+            cited(&answer),
+            record.as_ref().and_then(|r| r.num_turns)
+        );
+        check_answer_session("T15", tag, rig, &fake, 2);
+        let sent = check_schema(tag, &fake);
+        if tag == "case1" {
+            println!("real claude: T15 schema as sent: {sent}");
+            assert!(sent.contains("base commit"), "T15: {sent}");
+            assert!(sent.contains("Never the reproduction test"), "T15: {sent}");
+        }
+        assert_eq!(results.len(), 1, "T15 {tag}: {results:?}");
+        assert!(results[0].1, "T15 {tag}: not an error: {results:?}");
+        assert!(results[0].2.contains(REFUSED), "T15 {tag}: {results:?}");
+        for at in refused_at {
+            let named = format!("{at}: must NOT be valid");
+            assert!(results[0].2.contains(&named), "T15 {tag}: {results:?}");
+        }
+        assert_eq!(cited(&answer), Ok(corrected), "T15 {tag}");
+    }
+
+    let (answer, fake, _) = root_cause_session(
+        rig,
+        "only-the-test",
+        vec![
+            root_cause_output(&[own]),
+            root_cause_output(&[]),
+            root_cause_output(&[a]),
+        ],
+    );
+    let results = fake.tool_results();
+    println!(
+        "real claude: T15 only-the-test: tool results {results:?}, outcome {:?}",
+        cited(&answer)
+    );
+    check_answer_session("T15", "only-the-test", rig, &fake, 3);
+    check_schema("only-the-test", &fake);
+    assert_eq!(results.len(), 2, "T15 only-the-test: {results:?}");
+    for ((_, is_error, text), wanted) in results.iter().zip([
+        "/citations/0/path: must NOT be valid",
+        "/citations: must NOT have fewer than 1 items",
+    ]) {
+        assert!(is_error, "T15 only-the-test: {results:?}");
+        assert!(text.contains(REFUSED), "T15 only-the-test: {results:?}");
+        assert!(text.contains(wanted), "T15 only-the-test: {results:?}");
+    }
+    assert_eq!(cited(&answer), Ok(vec![a]), "T15 only-the-test");
+    drop(fake);
+
+    // Claude Code's own bound on refused answers, not one of the adapter.
+    let script = (0..8).map(|_| root_cause_output(&[notes, own])).collect();
+    let (answer, fake, record) = root_cause_session(rig, "never-corrected", script);
+    let record = record.expect("a record");
+    println!(
+        "real claude: T15 never-corrected: subtype {:?}, num_turns {:?}, outcome {:?}",
+        record.subtype,
+        record.num_turns,
+        cited(&answer)
+    );
+    check_answer_session("T15", "never-corrected", rig, &fake, 5);
+    check_schema("never-corrected", &fake);
+    assert_eq!(
+        record.subtype.as_deref(),
+        Some("error_max_structured_output_retries"),
+        "T15 never-corrected"
+    );
+    let failure = answer.expect_err("T15 never-corrected: the job fails");
+    assert!(
+        matches!(failure.transcript(), Transcript::Stored(_)),
+        "T15 never-corrected: {failure:?}"
+    );
+    assert_eq!(
+        failure.cost_micro_usd(),
+        record.charged_micro_usd,
+        "T15 never-corrected"
+    );
+    drop(fake);
+
+    let judged = vec![
+        a,
+        ("src/a.js", 1, "nowhere in this file"),
+        ("src/absent.js", 1, "x"),
+    ];
+    let (answer, fake, _) =
+        root_cause_session(rig, "judged-by-the-gate", vec![root_cause_output(&judged)]);
+    let results = fake.tool_results();
+    println!(
+        "real claude: T15 judged-by-the-gate: tool results {results:?}, outcome {:?}",
+        cited(&answer)
+    );
+    check_answer_session("T15", "judged-by-the-gate", rig, &fake, 1);
+    check_schema("judged-by-the-gate", &fake);
+    assert!(results.is_empty(), "T15 judged-by-the-gate: {results:?}");
+    assert_eq!(cited(&answer), Ok(judged), "T15 judged-by-the-gate");
+}
+
 /// How often the pinned build retries a request the API answers `529`:
 /// its default `maxRetries` (10, read in the binary; the adapter sets no
 /// `CLAUDE_CODE_MAX_RETRIES`), measured by T11.
@@ -3254,7 +3554,7 @@ const OVERLOADED_RETRIES: usize = 10;
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_CLAUDE_CODE_BINARY"]
 fn real_claude_in_the_pod() {
     let rig = real_rig();
-    let checks: [(&str, Check); 11] = [
+    let checks: [(&str, Check); 12] = [
         (
             "T1 real_claude_version_in_the_pod",
             real_claude_version_in_the_pod,
@@ -3298,6 +3598,10 @@ fn real_claude_in_the_pod() {
         (
             "T13 real_claude_runs_the_environment_job",
             real_claude_runs_the_environment_job,
+        ),
+        (
+            "T15 real_claude_refuses_a_citation_of_the_test",
+            real_claude_refuses_a_citation_of_the_test,
         ),
     ];
     let mut failed = Vec::new();

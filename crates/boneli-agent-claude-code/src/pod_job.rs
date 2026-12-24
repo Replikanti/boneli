@@ -27,7 +27,7 @@ use boneli_app::{
     Git, JobFailure, LayerRef, Limits, Phase, Refusals, RepoUrl, Sandbox, SandboxError, SandboxId,
     SandboxSpec, WorkspaceBytes, Written,
 };
-use boneli_domain::{CommitSha, EvidenceRef, Transcript};
+use boneli_domain::{CommitSha, EntryKind, EvidenceRef, Patch, Transcript};
 use boneli_workspace::{DEFAULT_MAX_NODES, Workspace};
 
 use crate::agent::{ConfigProblem, Environment, JobRecord};
@@ -151,6 +151,33 @@ pub(crate) struct Common<'c> {
     pub(crate) max_job_cost_micro_usd: u64,
 }
 
+/// The checkouts of a job on a commit and what its reproduction test is.
+struct Checkouts {
+    /// The base.
+    base: CheckoutId,
+    /// Where the job starts: the base with the test applied.
+    start: CheckoutId,
+    /// The paths the test changes, none without one.
+    test_paths: Vec<String>,
+    /// The file the test adds ([`added_test_file`]).
+    added_test: Option<String>,
+}
+
+/// The file `patch`, the run's reproduction test against the base, adds:
+/// its path when the patch is exactly one new regular file, the one shape
+/// the reproduction gate passes (ADR-065, D4). Anything else gives `None`,
+/// so a path that exists on the base is never taken for the run's own
+/// test, and a citation of it is judged on the base (ADR-128).
+fn added_test_file(patch: &Patch) -> Option<String> {
+    let [change] = patch.changes.as_slice() else {
+        return None;
+    };
+    match (&change.before, &change.after) {
+        (None, Some(after)) if after.kind == EntryKind::File => Some(change.path.clone()),
+        _ => None,
+    }
+}
+
 /// Where a job's workspace starts.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Start<'r> {
@@ -189,6 +216,15 @@ pub(crate) struct JobSpec<'r> {
     /// Its request file, from the paths the test touches (none without a
     /// test); an error is a failure before the pod.
     pub(crate) request: &'r dyn Fn(&[String]) -> Result<String, String>,
+}
+
+/// What a job's commands in the pod are made from besides its [`JobSpec`].
+struct Inputs {
+    /// The request file.
+    request: String,
+    /// The file the reproduction test adds, which the root cause job's
+    /// schema excludes from the citations (ADR-128).
+    added_test: Option<String>,
 }
 
 /// Where the adapter's pods come from, checked.
@@ -406,10 +442,10 @@ impl<'a> PodJobs<'a> {
         invocation: &Invocation,
         services: &[boneli_app::Command],
         job: &JobSpec<'_>,
-        request: &str,
+        inputs: &Inputs,
     ) -> InPod {
         let limits = job.limits;
-        for writer in invocation.setup_commands(request) {
+        for writer in invocation.setup_commands(&inputs.request) {
             let file = writer.args.last().cloned().unwrap_or_default();
             match self.sandbox.exec(id, &writer, &limits) {
                 Ok(out) if out.status == ExitStatus::Code(0) => {}
@@ -428,7 +464,8 @@ impl<'a> PodJobs<'a> {
                 return InPod::Setup(format!("starting service {index} failed: {e}"));
             }
         }
-        let command = invocation.claude_command(job.kind, job.playbook);
+        let command =
+            invocation.claude_command(job.kind, job.playbook, inputs.added_test.as_deref());
         let exec = self.sandbox.exec(id, &command, &limits);
         let export =
             (exec.is_ok() && job.kind.tools() == Tools::Write).then(|| self.sandbox.export(id));
@@ -449,27 +486,28 @@ impl<'a> PodJobs<'a> {
             .ok_or_else(|| self.before("the adapter has no repository for a job on a commit"))
     }
 
-    /// The checkouts of a job on `base`: the base and where the job starts
-    /// (the base with `test` applied), and the paths the test changes.
-    fn checkouts(
-        &self,
-        base: &CommitSha,
-        test: Option<&[u8]>,
-    ) -> Result<((CheckoutId, CheckoutId), Vec<String>), JobFailure> {
+    /// The checkouts of a job on `base`, with `test` applied where it
+    /// starts, and what the test changes.
+    fn checkouts(&self, base: &CommitSha, test: Option<&[u8]>) -> Result<Checkouts, JobFailure> {
         let git = self.git()?;
         let base = git
             .fetch_base(self.repo()?, base)
             .map_err(|e| self.before(&format!("fetching the base commit failed: {e}")))?;
         let Some(test) = test else {
-            return Ok(((base.clone(), base), Vec::new()));
+            return Ok(Checkouts {
+                start: base.clone(),
+                base,
+                test_paths: Vec::new(),
+                added_test: None,
+            });
         };
         let start = git.apply(&base, test).map_err(|e| {
             self.before(&format!(
                 "the reproduction test does not apply to the base commit: {e}"
             ))
         })?;
-        let paths = match git.patch_between(&base, &start) {
-            Ok(Ok(patch)) => patch.changes.into_iter().map(|c| c.path).collect(),
+        let patch = match git.patch_between(&base, &start) {
+            Ok(Ok(patch)) => patch,
             Ok(Err(unreadable)) => {
                 return Err(self.before(&format!(
                     "the reproduction test touches a path that is not UTF-8 ({unreadable:?})"
@@ -479,26 +517,42 @@ impl<'a> PodJobs<'a> {
                 return Err(self.before(&format!("reading the reproduction test failed: {e}")));
             }
         };
-        Ok(((base, start), paths))
+        Ok(Checkouts {
+            base,
+            start,
+            added_test: added_test_file(&patch),
+            test_paths: patch.changes.into_iter().map(|c| c.path).collect(),
+        })
     }
 
     /// Runs one job to the point where its method reads the result.
     pub(crate) fn run(&self, job: &JobSpec<'_>) -> Result<Done, JobFailure> {
-        let (checkouts, test_paths, request, snapshot) = match job.start {
+        let (checkouts, test_paths, inputs, snapshot) = match job.start {
             Start::Empty => {
                 // No `Git` call: the workspace is the empty tree, and the
                 // request is the job's alone.
-                let request = (job.request)(&[]).map_err(|e| self.before(&e))?;
-                (None, Vec::new(), request, empty_workspace())
+                let inputs = Inputs {
+                    request: (job.request)(&[]).map_err(|e| self.before(&e))?,
+                    added_test: None,
+                };
+                (None, Vec::new(), inputs, empty_workspace())
             }
             Start::Commit { base, test } => {
-                let (checkouts, test_paths) = self.checkouts(base, test)?;
-                let request = (job.request)(&test_paths).map_err(|e| self.before(&e))?;
+                let Checkouts {
+                    base,
+                    start,
+                    test_paths,
+                    added_test,
+                } = self.checkouts(base, test)?;
+                let inputs = Inputs {
+                    request: (job.request)(&test_paths).map_err(|e| self.before(&e))?,
+                    added_test,
+                };
                 let snapshot = self
                     .git()?
-                    .snapshot(&checkouts.1)
+                    .snapshot(&start)
                     .map_err(|e| self.before(&format!("the workspace snapshot failed: {e}")))?;
-                (Some(checkouts), test_paths, request, snapshot)
+                (Some((base, start)), test_paths, inputs, snapshot)
             }
         };
         let (in_pod, end_problem) = match &self.source {
@@ -512,7 +566,7 @@ impl<'a> PodJobs<'a> {
                     .create(&spec)
                     .map_err(|e| self.before(&format!("creating the pod failed: {e}")))?;
                 drop(spec);
-                let in_pod = self.in_pod(&id, invocation, &environment.services, job, &request);
+                let in_pod = self.in_pod(&id, invocation, &environment.services, job, &inputs);
                 let destroyed = self.sandbox.destroy(&id);
                 let problem = destroyed
                     .err()
@@ -533,7 +587,7 @@ impl<'a> PodJobs<'a> {
                     &pod.base_environment,
                     &self.redactor,
                 ) {
-                    Ok(invocation) => self.in_pod(&pod.sandbox, &invocation, &[], job, &request),
+                    Ok(invocation) => self.in_pod(&pod.sandbox, &invocation, &[], job, &inputs),
                     Err(problem) => InPod::Setup(format!("the pod's base environment: {problem}")),
                 };
                 let closed = provider.close(&pod.sandbox);
@@ -818,6 +872,88 @@ impl PodJobs<'_> {
                 &format!("the job changed the reproduction test at {}", change.path),
             )),
             None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boneli_domain::{Change, Entry, EntryKind};
+
+    fn entry(kind: EntryKind, data: &[u8]) -> Option<Entry> {
+        Some(Entry {
+            kind,
+            data: data.to_vec(),
+        })
+    }
+
+    fn change(path: &str, before: Option<Entry>, after: Option<Entry>) -> Change {
+        Change {
+            path: path.to_owned(),
+            before,
+            after,
+        }
+    }
+
+    /// Only exactly one added regular file is the run's own test: a path
+    /// that exists on the base is never excluded.
+    #[test]
+    fn added_test_file_table() {
+        let file = |data| entry(EntryKind::File, data);
+        let added = |path| change(path, None, file(b"x"));
+        let of = |changes| {
+            added_test_file(&Patch {
+                changes,
+                base_links: Vec::new(),
+            })
+        };
+        assert_eq!(of(vec![added("test/a.js")]), Some("test/a.js".to_owned()));
+        for (what, changes) in [
+            ("nothing", vec![]),
+            ("two files", vec![added("test/a.js"), added("test/b.js")]),
+            (
+                "a modified base file",
+                vec![change("test/a.js", file(b"x"), file(b"y"))],
+            ),
+            (
+                "a removed base file",
+                vec![change("test/a.js", file(b"x"), None)],
+            ),
+            (
+                "a file added beside a modified one",
+                vec![
+                    added("test/a.js"),
+                    change("src/a.js", file(b"x"), file(b"y")),
+                ],
+            ),
+            (
+                "a base symlink turned into a file",
+                vec![change(
+                    "test/a.js",
+                    entry(EntryKind::Symlink, b"b.js"),
+                    file(b"x"),
+                )],
+            ),
+            (
+                "a symlink",
+                vec![change("test/a.js", None, entry(EntryKind::Symlink, b"b"))],
+            ),
+            (
+                "an executable",
+                vec![change(
+                    "test/a.js",
+                    None,
+                    entry(EntryKind::Executable, b"x"),
+                )],
+            ),
+            (
+                "a gitlink",
+                vec![change("test/a", None, entry(EntryKind::Gitlink, b"0"))],
+            ),
+            ("no entry", vec![change("test/a.js", None, None)]),
+        ] {
+            assert_eq!(of(changes), None, "{what}");
         }
     }
 }
