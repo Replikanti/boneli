@@ -4556,16 +4556,16 @@
    "title": "Case repository rule: refuse links from a case's git directories into this repository's working trees",
    "epic": null,
    "order": 180,
-   "state": "pr-review",
-   "owner": "4bb96855",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 461,
    "note": "PR #461 open",
-   "updated_at": "2026-12-24T00:49:05+00:00",
+   "updated_at": "2026-12-24T11:32:25+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4634,7 +4634,7 @@
    "title": "Case repository rule: refuse a case whose own working tree reaches into a working tree of this repository",
    "epic": null,
    "order": 183,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -4643,7 +4643,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-23T20:25:04+00:00",
+   "updated_at": "2026-12-24T11:32:30+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -4810,22 +4810,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T18:02:42+00:00",
-   "issue": 442,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "0fe93f55",
-   "note": null
-  },
-  {
-   "at": "2026-12-23T18:09:12+00:00",
-   "issue": 418,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "3199736c",
-   "note": "QA findings fixed, rebased over #435 (795aacd2); waiting for CI, then merge"
-  },
   {
    "at": "2026-12-23T18:55:35+00:00",
    "issue": 397,
@@ -5209,6 +5193,22 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #465 open"
+  },
+  {
+   "at": "2026-12-24T11:32:25+00:00",
+   "issue": 445,
+   "from": "pr-review",
+   "to": "done",
+   "by": "4bb96855",
+   "note": null
+  },
+  {
+   "at": "2026-12-24T11:32:30+00:00",
+   "issue": 453,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -5231,7 +5231,6 @@
   427,
   436,
   438,
-  445,
   447,
   449,
   453,
@@ -5243,7 +5242,7 @@
   460
  ],
  "xopen": [],
- "updated_at": "2026-12-24T11:05:40+00:00",
+ "updated_at": "2026-12-24T11:32:30+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5265,5 +5264,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-24T10:55:34+00:00"
+ "synced_at": "2026-12-24T11:32:25+00:00"
 }
