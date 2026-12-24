@@ -1190,6 +1190,16 @@ impl Pod {
     pub(crate) fn fail_keeper(&self, errno: i32) {
         self.cgroup(|c| c.fail_stats_keeper(errno));
     }
+
+    /// Whether the pod's counts, read now, are those a check waits beside
+    /// once an anchor has ended ([`Counts::group_count_due`]).
+    pub(crate) fn group_count_due(&self) -> bool {
+        self.cgroup(|c| Counts {
+            kills: c.oom_kills(),
+            keeper: c.stats_keeper(),
+        })
+        .is_some_and(|counts| counts.group_count_due())
+    }
 }
 
 #[cfg(test)]

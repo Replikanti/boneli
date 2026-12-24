@@ -1004,8 +1004,11 @@ fn a_group_kill_counted_after_the_anchors_end_is_the_workloads() {
 /// of the anchor beside the kill of another process stays the host's, once
 /// the check has waited [`GROUP_COUNT_BOUND`] for it. `service_refusals`
 /// answers during that wait. Beside a keeper gap of a loaded host the check
-/// does not wait, by design, so such a pod is judged by the test's own
-/// [`Witness`] and repeated as in [`group_kill_origin`].
+/// does not wait, by design. The origin and the detail of such a pod are
+/// checked like any other's, but nothing is learned of the wait, so another
+/// pod is tried, five in all. That holds for a keeper that stalled alone
+/// too: its gap makes this failure no less the host's, and
+/// [`group_kill_origin`] is what fails for it (#370).
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn an_anchor_ended_beside_a_single_kill_is_the_hosts() {
@@ -1058,14 +1061,72 @@ fn an_anchor_ended_beside_a_single_kill_is_the_hosts() {
                 assert_failed(&host, &id, "an OOM kill");
                 return;
             }
-            Attempt::Inconclusive { .. } => {
+            Attempt::Inconclusive { .. } | Attempt::KeeperAlone { .. } => {
                 let _ = host.adapter.destroy(&id);
                 inconclusive.push((witness_gap, keeper_gap_ms(&detail)));
             }
-            Attempt::KeeperAlone { .. } => panic!("no host load to blame: {detail}"),
         }
     }
     eprintln!("{}", inconclusive_line(&inconclusive));
+}
+
+/// A `destroy` made while a check waits for the group count that never
+/// comes ends that wait (ADR-087, D2): it returns in under half of
+/// [`GROUP_COUNT_BOUND`], where a wait that did not see it would hold the
+/// pod's lock for the rest of the bound, 4.8 s.
+///
+/// The destroy came during the wait when, 200 ms into the operation (well
+/// over a read and its checks), it still ran, the counts were still those a
+/// check waits beside (they and the keeper's gap only grow, so they were at
+/// every read before), and it then ended as one that a destroy cut. A
+/// keeper gap past its bound ends the wait or skips it, by design: the
+/// destroy has to be as quick on such a pod, but shows nothing of the wait,
+/// so another pod is tried, five in all.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn a_destroy_cuts_the_wait_for_the_group_count() {
+    let _runs = exclusive();
+    let host = Host::new("oom-destroy-in-wait");
+    for attempt in 1..=5 {
+        let mut spec = spec();
+        spec.limits.memory_bytes = 96 << 20;
+        let id = host.pod(&spec);
+        end_the_anchor_beside_a_single_kill(&host, &id);
+        let pod = host.adapter.pod(&id).expect("a live pod");
+        let (due, running, destroyed, took, got) = std::thread::scope(|s| {
+            let operation = s.spawn(|| host.adapter.copy_out(&id, &path("none")));
+            std::thread::sleep(Duration::from_millis(200));
+            let due = pod.group_count_due();
+            let running = !operation.is_finished();
+            let started = Instant::now();
+            let destroyed = host.adapter.destroy(&id);
+            let took = started.elapsed();
+            let got = operation.join().expect("the operation returns");
+            (due, running, destroyed, took, got)
+        });
+        let why = detail(got);
+        eprintln!(
+            "attempt {attempt}: count due {due}, running {running}, destroy took {} ms: {why}",
+            took.as_millis()
+        );
+        assert_eq!(destroyed, Ok(()));
+        assert!(took < GROUP_COUNT_BOUND / 2, "the destroy waited {took:?}");
+        let cut = why.contains("destroyed while the operation ran");
+        if due && running && cut {
+            report(&format!(
+                "a destroy during the wait: verified at attempt {attempt}"
+            ));
+            return;
+        }
+        // Only the keeper's gap may have kept the check from waiting: the
+        // operation's own failure names it, and where the destroy cut the
+        // operation, the counts were no longer due.
+        assert!(
+            keeper_gap_ms(&why).is_some() || (cut && !due),
+            "the check did not wait: {why}"
+        );
+    }
+    report("a destroy during the wait: INCONCLUSIVE, a keeper gap past its bound in 5 of 5 pods");
 }
 
 #[test]

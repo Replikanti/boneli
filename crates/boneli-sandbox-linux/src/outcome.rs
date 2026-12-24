@@ -162,7 +162,7 @@ impl Counts {
     /// Whether these counts leave open whose an ended anchor is: a kill is
     /// counted, no group kill is, and the keeper is within its bound. Past
     /// the bound the end is the host's whatever count follows.
-    fn group_count_due(&self) -> bool {
+    pub(crate) fn group_count_due(&self) -> bool {
         matches!(&self.kills, Ok(kills) if kills.processes > 0 && kills.groups == 0)
             && self.keeper.max_gap <= STATS_KEEPER_PERIOD * STALE_PERIODS
     }

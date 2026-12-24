@@ -264,7 +264,8 @@ wherever an error type of a lower layer becomes a port error:
   Tests: `a_group_kill_is_the_workloads_at_every_point_of_the_checks` and
   the four unit tests beside it,
   `a_group_kill_counted_after_the_anchors_end_is_the_workloads`,
-  `an_anchor_ended_beside_a_single_kill_is_the_hosts` (host tests).
+  `an_anchor_ended_beside_a_single_kill_is_the_hosts` and
+  `a_destroy_cuts_the_wait_for_the_group_count` (host tests).
 - **The pod's admission** (`admit`, `Builder::build`). Limits that do not
   fit and two containers of one name (`SpecProblem::origin`), limits that
   leave no room, a dependency conflict and inodes are `Workload`: each
