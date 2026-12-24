@@ -473,10 +473,13 @@ in no workflow, at most 6 USD a run (ADR-112); its command is in
 `boneli bench` on three synthetic cases, with the token and the debugging
 playbooks (`BONELI_LIVE_DEBUG_PLAYBOOK_DIR`), by hand and in no workflow
 too, at most 0.45 USD and one model turn per case a run (ADR-119 D5). It
-keeps the round's evidence in `BONELI_LIVE_BENCH_OUT`, an empty private
-directory outside every clone of this project, checked before anything is
-paid. A miss passes; a round that measured not all three cases fails. Its
-command is in its doc comment, and `bench::dry_run_scores_and_controls`
+opens no session to the API unless all three cases were calibrated in that
+round. It keeps the round's evidence in `BONELI_LIVE_BENCH_OUT`, a private
+directory outside every clone of this project that is empty or holds only
+the `lock` of a try refused before its round started, checked before
+anything is paid. A miss passes; a round that measured not all three cases
+fails. Its command is in its doc comment, and
+`bench::dry_run_scores_and_controls`
 passes on the same host and commit first.
 
 ### Host tests (boneli-oci)
