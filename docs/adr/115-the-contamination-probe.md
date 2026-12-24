@@ -133,7 +133,9 @@ Known limits: a name with neither `/` nor `.` (`Makefile`, `LICENSE`)
 is not counted unless it is the held truth path, so a list of such
 names in one entry can pass the cap; and an abbreviation or a decimal
 in prose (`e.g.`, `1.5`) counts as a path, which can refuse a long
-note, a refusal and never a miss.
+note, a refusal and never a miss. ADR-126 makes an entry whose first
+path is a held truth path a hit before the count, and states what stays
+of these limits.
 
 **Written forms.** A model that remembers the fix may name its file the
 way people write a path in text, and byte equality would read each of
