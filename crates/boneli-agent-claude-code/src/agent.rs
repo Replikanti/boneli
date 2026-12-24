@@ -920,7 +920,12 @@ pub(crate) mod tests {
                 .jobs
                 .own_invocation()
                 .expect("own pods")
-                .claude_command(kind, config.playbooks.get(kind).expect("playbook"));
+                .claude_command(
+                    kind,
+                    config.playbooks.get(kind).expect("playbook"),
+                    // The one job whose command names the test (ADR-128).
+                    (kind == JobKind::RootCause).then_some(TEST_PATH),
+                );
             let result = ExecResult {
                 status: fake.status,
                 stdout: fake.stdout,
@@ -1179,11 +1184,17 @@ pub(crate) mod tests {
         }
     }
 
-    /// The fake claude of a run end to end: as [`succeeding`], but the fix
-    /// job edits `src/a.rs`, so its export is a change from its start (the
-    /// base with the reproduction test) that leaves the test alone.
+    /// The fake claude of a run end to end: as [`succeeding`], but the
+    /// reproduction job adds [`TEST_PATH`], one new file as the
+    /// reproduction gate requires, and the fix job edits `src/a.rs`, so its
+    /// export is a change from its start (the base with the reproduction
+    /// test) that leaves the test alone.
     fn delivering(kind: JobKind) -> Claude {
         match kind {
+            JobKind::Reproduction => Claude {
+                writes: vec![(relative(TEST_PATH), Write::File(b"assert\n".to_vec()))],
+                ..succeeding(kind)
+            },
             JobKind::Fix => Claude {
                 writes: vec![(relative("src/a.rs"), Write::File(b"let x = 2;\n".to_vec()))],
                 ..succeeding(kind)
@@ -2615,6 +2626,39 @@ pub(crate) mod tests {
             JobKind::Fix => fix(agent).map(|_| ()),
             JobKind::Environment | JobKind::GuessPaths => panic!("not a job of the Agent port"),
         }
+    }
+
+    /// The path the reproduction test adds reaches the root cause job's
+    /// schema, in a pod of the adapter's own and in a provided one, and no
+    /// other job's command names it (ADR-128).
+    #[test]
+    fn root_cause_job_excludes_the_test_it_added() {
+        let schema_of = |command: &Command| {
+            let at = command.args.iter().position(|a| a == "--json-schema");
+            at.map(|i| command.args[i + 1].clone())
+        };
+        let own = scripted(succeeding);
+        cause(&own.agent()).expect("the root cause job");
+        fix(&own.agent()).expect("the fix job");
+        let execs = own.claude_execs();
+        assert_eq!(execs.len(), 2);
+        let wanted = crate::root_cause_schema(Some(TEST_PATH));
+        assert_eq!(schema_of(&execs[0]), Some(wanted.clone()));
+        assert!(
+            !execs[1].args.iter().any(|a| a.contains(TEST_PATH)),
+            "the fix job's command names the test"
+        );
+
+        let world = provided(succeeding);
+        cause(&world.agent()).expect("the root cause job in a provided pod");
+        let schemas: Vec<String> = world
+            .sandbox
+            .inner
+            .commands()
+            .iter()
+            .filter_map(|(_, c)| schema_of(c))
+            .collect();
+        assert_eq!(schemas, [wanted]);
     }
 
     /// Under a provider each job runs open, the environment check, the

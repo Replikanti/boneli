@@ -21,7 +21,7 @@ use boneli_app::{
     SkippedNode, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, Verifier, WorkspaceBytes,
     WorkspaceExport,
 };
-use boneli_domain::gate::{fix_gate, reproduction_gate};
+use boneli_domain::gate::{fix_gate, reproduction_gate, root_cause_gate};
 use boneli_domain::patch::{MAX_TARGET, base_link_violations, patch_policy};
 use boneli_domain::{
     BaseLink, Change, CheckStatus, Citation, CitationStatus, CodeCheckFailure, CodeCheckStatus,
@@ -2323,6 +2323,54 @@ fn citation_reads_each_path_once() {
         v.git.calls(),
         vec!["fetch_base", "read b", "read a", "read absent"]
     );
+}
+
+/// The run's own test is not on the base (ADR-128 leaves the gate as it
+/// was): a citation of it is `Unverifiable`, and like a wrong quote and a
+/// path that is nowhere it fails the gate beside a verified citation.
+#[test]
+fn own_test_wrong_quote_and_absent_path_fail_the_gate() {
+    let files = base_files();
+    let citations = [
+        citation("lib/sum.js", 1, "module.exports = (a, b) => a + b + 1;"),
+        citation(REPRO, 1, "test('passes first', () => {});"),
+        citation("lib/sum.js", 1, "nowhere in this file"),
+        citation("lib/absent.js", 1, "x"),
+    ];
+    let got = statuses(&files, &citations);
+    assert_eq!(got, vec![Verified, Unverifiable, Mismatch, Unverifiable]);
+    let gate = |of: &[usize]| {
+        let cited: Vec<Citation> = of.iter().map(|&i| citations[i].clone()).collect();
+        let results: Vec<CitationStatus> = of.iter().map(|&i| got[i]).collect();
+        root_cause_gate(&cited, &results)
+    };
+    assert_eq!(gate(&[0]), GateOutcome::Pass, "the verified one alone");
+    for failing in 1..citations.len() {
+        for (order, index) in [([0, failing], 1), ([failing, 0], 0)] {
+            let failed = GateFailure::CitationsNotVerified {
+                indices: vec![index],
+            };
+            assert_eq!(gate(&order), GateOutcome::Fail(failed), "{order:?}");
+        }
+    }
+}
+
+/// An analysis whose only evidence is the run's own test never passes.
+#[test]
+fn own_test_alone_never_passes_the_gate() {
+    let own = [
+        citation(REPRO, 1, "test('passes first', () => {});"),
+        citation(REPRO, 2, "assert"),
+    ];
+    for count in [1, 2] {
+        let cited = &own[..count];
+        let got = statuses(&base_files(), cited);
+        assert_eq!(got, vec![Unverifiable; count]);
+        let failed = GateFailure::CitationsNotVerified {
+            indices: (0..count).collect(),
+        };
+        assert_eq!(root_cause_gate(cited, &got), GateOutcome::Fail(failed));
+    }
 }
 
 #[test]

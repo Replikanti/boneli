@@ -935,6 +935,32 @@ fn documented_example_loads() {
     assert_eq!(loaded.environment, None);
 }
 
+/// The author of a playbook reads what the adapter itself tells the root
+/// cause job about citations (ADR-128).
+#[test]
+fn playbook_docs_state_the_citation_rule() {
+    let docs = docs();
+    let section = docs
+        .split("\n## ")
+        .find(|s| s.starts_with("What the adapter tells a job itself\n"))
+        .expect("the section");
+    let text = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "at the base commit",
+        "never the reproduction test",
+        "`test_paths`",
+        "handed back",
+        "costs a turn",
+        "after 5 refused answers the job fails",
+        "fails the citation gate",
+        "need not repeat",
+        "must not ask for a citation of the test",
+        "ADR-128",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+}
+
 /// Runs `setfacl` with `args`; the test fails, naming the program, where
 /// it is missing or the file system takes no ACL.
 fn setfacl(args: &[&str], path: &Path) {
