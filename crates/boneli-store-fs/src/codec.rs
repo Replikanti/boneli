@@ -37,7 +37,9 @@
 //! a reader before it refuses the unknown kind, so no log reads two ways.
 //! The reasons `{"kind":"PyMarker","marker":"<name>"}` and
 //! `{"kind":"UnreadableTests"}` of a `DisablesTests` (ADR-124, D8) came
-//! within version 6 for the same two causes.
+//! within version 6 for the same two causes, and so did the class
+//! `PythonDependencies` of a `Forbidden`, an `Into` and an `Encloses`
+//! (ADR-130).
 //! Logs of versions 1 and 2 are refused (ADR-069, D5): their agent events
 //! name no transcript, and reading them would need a value that says "not
 //! recorded", which the domain would then have to accept on events where
@@ -266,14 +268,6 @@ const CITATION_PROBLEMS: [CitationProblem; 10] = [
     CitationProblem::BlankQuote,
     CitationProblem::NotOnBase,
 ];
-const FORBIDDEN_CLASSES: [ForbiddenClass; 6] = [
-    ForbiddenClass::RepositoryMetadata,
-    ForbiddenClass::Ci,
-    ForbiddenClass::ContainerBuild,
-    ForbiddenClass::CodeOwners,
-    ForbiddenClass::GitConfig,
-    ForbiddenClass::Dependencies,
-];
 const NOT_TEXT: [NotText; 3] = [NotText::Nul, NotText::NotUtf8, NotText::BidiControl];
 
 fn citation_problem_name(problem: CitationProblem) -> &'static str {
@@ -299,6 +293,7 @@ fn forbidden_class_name(class: ForbiddenClass) -> &'static str {
         ForbiddenClass::CodeOwners => "CodeOwners",
         ForbiddenClass::GitConfig => "GitConfig",
         ForbiddenClass::Dependencies => "Dependencies",
+        ForbiddenClass::PythonDependencies => "PythonDependencies",
     }
 }
 
@@ -1091,7 +1086,7 @@ fn link_problem(value: &Value, at: &'static str) -> Decoded<LinkProblem> {
     let unit = |problem| object(value, at, &["kind"]).map(|_| problem);
     let class = || {
         let o = object(value, at, &["kind", "class"])?;
-        named(o, "class", &FORBIDDEN_CLASSES, forbidden_class_name)
+        named(o, "class", &ForbiddenClass::ALL, forbidden_class_name)
     };
     match kind_of(value, at)? {
         "NotUtf8" => unit(LinkProblem::NotUtf8),
@@ -1180,7 +1175,7 @@ fn violation(value: &Value) -> Decoded<PatchViolation> {
             let o = with(&["kind", "index", "class"])?;
             PatchViolation::Forbidden {
                 index: index(o, "index")?,
-                class: named(o, "class", &FORBIDDEN_CLASSES, forbidden_class_name)?,
+                class: named(o, "class", &ForbiddenClass::ALL, forbidden_class_name)?,
             }
         }
         "Gitlink" => {
@@ -1724,7 +1719,8 @@ mod tests {
             C::ContainerBuild => Some(C::CodeOwners),
             C::CodeOwners => Some(C::GitConfig),
             C::GitConfig => Some(C::Dependencies),
-            C::Dependencies => None,
+            C::Dependencies => Some(C::PythonDependencies),
+            C::PythonDependencies => None,
         })
     }
 
@@ -3052,7 +3048,7 @@ mod tests {
     #[test]
     fn patch_checked_round_trips_every_variant() {
         assert_eq!(CITATION_PROBLEMS.to_vec(), every_citation_problem());
-        assert_eq!(FORBIDDEN_CLASSES.to_vec(), every_forbidden_class());
+        assert_eq!(ForbiddenClass::ALL.to_vec(), every_forbidden_class());
         assert_eq!(NOT_TEXT.to_vec(), every_not_text());
         assert_eq!(Marker::ALL.to_vec(), every_marker());
         assert_eq!(PyMarker::ALL.to_vec(), every_py_marker());
@@ -3062,11 +3058,11 @@ mod tests {
         assert!(PyMarker::ALL.len() <= Marker::ALL.len());
         assert_eq!(Directive::ALL.to_vec(), every_directive());
         assert_eq!(every_change_problem().len(), 15);
-        assert_eq!(every_link_problem().len(), 18);
+        assert_eq!(every_link_problem().len(), 20);
         assert_eq!(every_test_disabling().len(), 37);
         // 5 variants without a nested enum, `BaseLinksLeftOut` at 1 and
-        // `usize::MAX`, 15 + 15 + 6 + 3 + 18 + 37 + 17 with a nested enum.
-        assert_eq!(every_violation().len(), 118);
+        // `usize::MAX`, 15 + 15 + 7 + 3 + 20 + 37 + 17 with a nested enum.
+        assert_eq!(every_violation().len(), 121);
         for check in every_patch_check() {
             let event = RunEvent::PatchChecked {
                 check,
@@ -3138,6 +3134,8 @@ mod tests {
             reject(r#"{"kind":"Bogus","index":0}"#),
             reject(r#""Empty""#),
             reject(r#"{"kind":"Forbidden","index":0,"class":"Docs"}"#),
+            // The class is its variant name (ADR-130).
+            reject(r#"{"kind":"Forbidden","index":0,"class":"pythonDependencies"}"#),
             reject(r#"{"kind":"NotText","index":0,"reason":{"kind":"Nul"}}"#),
             reject(r#"{"kind":"Link","index":0,"problem":"TooLong"}"#),
             reject(r#"{"kind":"Link","index":0,"problem":{"kind":"Into"}}"#),

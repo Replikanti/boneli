@@ -352,6 +352,9 @@ const COMPONENTS: &[&str] = &[
     "conftest.py",
     "pyproject.toml",
     "x.vue",
+    "requirements",
+    "setup.cfg",
+    "uv.lock",
 ];
 
 const SNIPPETS: &[&str] = &[

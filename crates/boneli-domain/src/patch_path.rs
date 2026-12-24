@@ -1,5 +1,5 @@
 //! Path classes of the patch policy (ADR-013, D4 and D7; ADR-124, D4 to
-//! D6).
+//! D6; ADR-130, D2 to D5).
 //!
 //! Every class is matched on folded path components ([`fold_component`]),
 //! so a name that is a forbidden one on some file system is refused here
@@ -10,7 +10,8 @@ use alloc::string::String;
 
 use crate::values::is_default_ignorable;
 
-/// A class of paths a fix must not touch (ADR-013, D4), in matching order.
+/// A class of paths a fix must not touch (ADR-013, D4; ADR-130), in
+/// matching order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ForbiddenClass {
     /// A `.git` component, or its 8.3 short name `git~N`.
@@ -24,8 +25,25 @@ pub enum ForbiddenClass {
     CodeOwners,
     /// `.gitattributes` and `.gitmodules`.
     GitConfig,
-    /// Package manifests, lockfiles and package manager configuration.
+    /// Package manifests, lockfiles and package manager configuration of
+    /// JavaScript.
     Dependencies,
+    /// The files Python's installers read by name: manifests, lockfiles,
+    /// requirements lists and installer configuration (ADR-130).
+    PythonDependencies,
+}
+
+impl ForbiddenClass {
+    /// Every class, in matching order.
+    pub const ALL: [ForbiddenClass; 7] = [
+        ForbiddenClass::RepositoryMetadata,
+        ForbiddenClass::Ci,
+        ForbiddenClass::ContainerBuild,
+        ForbiddenClass::CodeOwners,
+        ForbiddenClass::GitConfig,
+        ForbiddenClass::Dependencies,
+        ForbiddenClass::PythonDependencies,
+    ];
 }
 
 /// One path component as a case-insensitive, normalizing or Windows file
@@ -135,6 +153,51 @@ const DEPENDENCY_FILES: [&str; 12] = [
     "bun.lockb",
 ];
 
+/// Python's dependency files with a fixed name, folded (ADR-130, D2).
+const PYTHON_DEPENDENCY_FILES: [&str; 21] = [
+    // Manifests, three of which hold other settings too (D4).
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "tox.ini",
+    "tox.toml",
+    "hatch.toml",
+    "pipfile",
+    "pixi.toml",
+    "environment.yml",
+    "environment.yaml",
+    // Lockfiles.
+    "uv.lock",
+    "poetry.lock",
+    "pdm.lock",
+    "pipfile.lock",
+    "pixi.lock",
+    // Configuration of the installers.
+    "uv.toml",
+    "poetry.toml",
+    "pdm.toml",
+    ".pdm.toml",
+    "pip.conf",
+    "pip.ini",
+];
+
+const REQUIREMENTS_ENDINGS: [&str; 4] = [".txt", ".in", ".lock", ".pip"];
+
+/// The directory whose `.txt` files pip is given by convention.
+const REQUIREMENTS_DIRECTORY: &str = "requirements";
+
+/// Whether a folded last component is a Python dependency file (ADR-130,
+/// D2). `in_requirements` says that a directory above it is named
+/// `requirements`.
+fn is_python_dependency(name: &str, in_requirements: bool) -> bool {
+    let listed = in_requirements || name.contains("requirements") || name.contains("constraints");
+    PYTHON_DEPENDENCY_FILES.contains(&name)
+        || (name.starts_with("pylock.") && name.ends_with(".toml"))
+        || name.ends_with("conda-lock.yml")
+        || name.ends_with(".py.lock")
+        || (listed && REQUIREMENTS_ENDINGS.iter().any(|end| name.ends_with(end)))
+}
+
 fn is_short_git(name: &str) -> bool {
     name.strip_prefix("git~")
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
@@ -158,8 +221,11 @@ pub fn forbidden_class(path: &str) -> Option<ForbiddenClass> {
     let mut any_metadata = false;
     let mut any_ci = false;
     let mut any_yarn = false;
+    let mut in_requirements = false;
     let mut last = String::new();
     for component in path.split('/') {
+        // The directories only: `last` is still the component before.
+        in_requirements |= last == REQUIREMENTS_DIRECTORY;
         let folded = fold_component(component);
         any_metadata |= folded == ".git" || is_short_git(&folded);
         any_ci |= CI_DIRECTORIES.contains(&folded.as_str());
@@ -179,9 +245,23 @@ pub fn forbidden_class(path: &str) -> Option<ForbiddenClass> {
         Some(ForbiddenClass::GitConfig)
     } else if any_yarn || DEPENDENCY_FILES.contains(&name) {
         Some(ForbiddenClass::Dependencies)
+    } else if is_python_dependency(name, in_requirements) {
+        Some(ForbiddenClass::PythonDependencies)
     } else {
         None
     }
+}
+
+/// The forbidden class of a path a link stands at or leads to (ADR-130,
+/// D5): its [`forbidden_class`], and else `PythonDependencies` when a
+/// component is named `requirements`. The link can be that directory, whose
+/// `.txt` files pip reads, so no ending is asked for.
+pub fn forbidden_link_class(path: &str) -> Option<ForbiddenClass> {
+    forbidden_class(path).or_else(|| {
+        path.split('/')
+            .any(|c| fold_component(c) == REQUIREMENTS_DIRECTORY)
+            .then_some(ForbiddenClass::PythonDependencies)
+    })
 }
 
 fn last_folded(path: &str) -> String {
@@ -303,7 +383,8 @@ pub fn is_test_config(path: &str, has_test_key: impl FnOnce() -> bool) -> bool {
 
 /// Whether a change of the path is a change of pytest's configuration
 /// (ADR-124, D5). `pyproject.toml`, `tox.ini` and `setup.cfg` count only
-/// when `has_section` says that either side configures pytest in it.
+/// when `has_section` says that either side configures pytest in it; as
+/// dependency files they are forbidden either way (ADR-130, D4).
 pub fn is_py_test_config(path: &str, has_section: impl FnOnce() -> bool) -> bool {
     match last_folded(path).as_str() {
         "conftest.py" | "pytest.ini" | ".pytest.ini" | "pytest.toml" | ".pytest.toml" => true,

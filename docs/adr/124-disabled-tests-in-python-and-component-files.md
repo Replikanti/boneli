@@ -386,7 +386,7 @@ counts would refuse such moves, so they are a decision of their own.
 8. **Compatibility letters newer than Unicode 18.0.0** (D2).
 9. **Python dependency files** (`requirements.txt`, lockfiles) are no
    forbidden path, unlike those of JS/TS: #449, split off at STOP 1. 8 of
-   the 864 fixes change one.
+   the 864 fixes change one. ADR-130 forbids them.
 10. **Lint and type suppressions** (`# noqa`, `# type: ignore`) belong to
     the PR that declares such a check for a replica (ADR-081 D1).
 
