@@ -31,16 +31,16 @@ const TSGOLINT: (&str, &str) = (
 /// from the runner's side: the largest `memory.current` and the largest
 /// unreclaimable part, `anon` + `shmem` + `kernel` of `memory.stat`
 /// (ADR-102 D5), and the `memory.events` counters the call added.
-struct Memory {
-    samples: u64,
-    current: u64,
-    unreclaimable: u64,
+pub(super) struct Memory {
+    pub(super) samples: u64,
+    pub(super) current: u64,
+    pub(super) unreclaimable: u64,
     /// `max`, `oom` and `oom_kill` added.
-    events: [u64; 3],
+    pub(super) events: [u64; 3],
 }
 
 /// Runs `f`, sampling the pods' memory meanwhile.
-fn sampled<T>(f: impl FnOnce() -> T) -> (T, Memory) {
+pub(super) fn sampled<T>(f: impl FnOnce() -> T) -> (T, Memory) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let read =
         |c: &std::path::Path, name: &str| std::fs::read_to_string(c.join(name)).unwrap_or_default();
