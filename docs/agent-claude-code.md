@@ -360,7 +360,8 @@ jobs, so it costs at most 4 USD and its jobs take at most 40 minutes,
 besides pulling `node:22` and sealing the binary. The root cause and the
 environment job add 1 USD and 10 minutes each to those caps; both take
 about 3 turns like the triage job (670 to 1,149 µUSD measured, ADR-053),
-so about 1,000 µUSD each is expected, an estimate until they run.
+so about 1,000 µUSD each was expected; the pass of 2026-12-24 measured
+1,158 and 1,368 µUSD (ADR-128).
 
 **Requests.** Counted two ways. *Answered:* at most 10 main-loop
 requests per job, one per turn, so 40 per pass: at `--max-turns 10` a

@@ -1158,8 +1158,8 @@ job (40 per pass), at most 111 sent per job (444 per pass) with
 claude's retries of an overloaded API, and at most 4 USD per pass. The
 root cause and the environment job add at most 1 USD and 600 s each by
 those caps; by the measured triage job, which also takes 3 turns (670 to
-1,149 µUSD, ADR-053), each is expected near 1,000 µUSD, an estimate until
-it runs. It is `#[ignore = "network: ..."]`, in no
+1,149 µUSD, ADR-053), each was expected near 1,000 µUSD; the pass of
+2026-12-24 measured 1,158 and 1,368 (ADR-128). It is `#[ignore = "network: ..."]`, in no
 workflow, and runs by hand before a change to
 `crates/boneli-agent-claude-code/**` or to the pin merges, on a prepared
 host as the host tests above. It fails, naming every missing one, when

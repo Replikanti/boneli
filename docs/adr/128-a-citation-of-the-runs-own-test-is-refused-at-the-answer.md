@@ -66,7 +66,8 @@ The gate, `CitationStatus`, the ports, the event log and the replay do not
 change. The check in the pod is not trusted (ADR-053 D1): a citation of the
 test that still arrives is `Unverifiable` and fails the gate, and so does an
 analysis that cites nothing else. The refusal only makes the agent answer
-again, so it cannot turn a failing answer into a passing one.
+again; the gate judges the new answer by the same rule, so every citation
+that counts is still verified on the base.
 
 ### The numbers
 
@@ -94,12 +95,13 @@ pinned Claude Code 2.1.332 on a scripted Messages API, no model.
   `error_max_structured_output_retries`, which is a failed job.
 - A wrong quote and a path that is nowhere were not refused.
 
-**Not yet verified: the real Messages API's acceptance of `not`.** No
-request with `not` in a tool's input schema has been sent to it. It has
-accepted `if`, `const` and `pattern` (ADR-072 D14). The live test
-`live_jobs_edit_and_store_transcripts` has a `root_cause` job for it; the
-line `root_cause.api_refused_schema` gives the answer. (This paragraph is
-the one place that says so.)
+**The real Messages API accepts `not`.** One pass of the live test
+`live_jobs_edit_and_store_transcripts` on 2026-12-24 (model
+`claude-haiku-5-5`, linux-x64): `root_cause.api_refused_schema: false`, and the
+`root_cause` job ended with the citation it was asked for after 3 turns and
+1,158 µUSD (the pass: 5,522 µUSD). The job asks for a citation of the base,
+so no answer was refused in it (0 schema refusals): that a real model obeys
+a refusal is not measured.
 
 ## Consequences
 
@@ -117,7 +119,16 @@ the one place that says so.)
   stood. The model gets it in the request file already; it is a JSON
   string there, and no shell reads it.
 - A refused answer uses up a turn, so at a tight `--max-turns` a job can
-  fail where the gate would have failed.
+  fail where the gate would have failed. A job that fails this way, or after
+  5 refused answers, logs no analysis and no citations, so `boneli bench`
+  scores its localization as missed, where a run that ended at the gate could
+  still score a hit.
+- An agent whose only evidence was its own test can swap that citation for
+  any line that is on the base, leave the analysis as it was, and pass the
+  gate. The gate checks that a citation is true, not that it supports the
+  analysis; that was so before, but the refusal now prompts for another
+  citation. How often a real model does this is not measured. The fix still
+  has to pass its own gate.
 - Another spelling of the test's path (`./test/x`, an absolute path) is not
   excluded. The gate fails it as before.
 - Benchmark rounds from before and after this change are not comparable for
