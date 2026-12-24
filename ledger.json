@@ -4807,25 +4807,35 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 467,
+   "title": "Git adapter: a push into a local case repository runs the hooks of that repository",
+   "epic": null,
+   "order": 190,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-24T11:53:07+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [
+    453
+   ],
+   "xdeps": [],
+   "areas": [
+    "bench"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T19:00:18+00:00",
-   "issue": 445,
-   "from": "ready",
-   "to": "claimed",
-   "by": "4bb96855",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-23T19:24:51+00:00",
-   "issue": 445,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "4bb96855",
-   "note": null
-  },
   {
    "at": "2026-12-23T20:23:28+00:00",
    "issue": 445,
@@ -5209,6 +5219,22 @@
    "to": "implementing",
    "by": "363dd18e",
    "note": null
+  },
+  {
+   "at": "2026-12-24T11:53:07+00:00",
+   "issue": 467,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-24T11:53:07+00:00",
+   "issue": 467,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -5239,10 +5265,11 @@
   457,
   458,
   459,
-  460
+  460,
+  467
  ],
  "xopen": [],
- "updated_at": "2026-12-24T11:43:52+00:00",
+ "updated_at": "2026-12-24T11:53:07+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5264,5 +5291,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-24T11:33:07+00:00"
+ "synced_at": "2026-12-24T11:53:00+00:00"
 }
