@@ -49,7 +49,7 @@ shortest of every area next, and so on until the budget is full. A file's
 time is the slower leg's with a cold cache, which is what a gate's pod
 has. An area is a folder of `test/integration`, and below the `suites` of
 `graphql` and `metadata` a folder there; the files that lie loose in those
-two are one area each. `tests/replica/twenty_part.rs` does it from the
+two are one area per suite. `tests/replica/twenty_part.rs` does it from the
 logs, so the same logs give the same part. 8 of the 128 areas have no
 eligible file.
 
@@ -70,31 +70,95 @@ by the slower leg.
 
 **It is stable.** 60 baselines of the part in 20 `Verify` pods, 30 per
 leg, had no red one: each passed the same 761 cases, skipped 9, and had a
-passed case in all 188 files (m, run 51451840397). With 0 red ones in 60,
-the chance of a red baseline is below 4.9 % at 95 % confidence (d,
-`1 - 0.05^(1/60)`); 10 would only show 26 %. This matters because a red
-baseline blocks a good fix. A whole baseline took 219.8-369.9 s /
-254.3-389.9 s, the start of the servers and the application included.
-Without that start the files took 199.1-318.9 s / 242.8-334.2 s (d, the
-first baseline of each of the 10 jobs): the budget bounds the measured
-choice, and a slow runner goes 12 % over it.
+passed case in all 188 files (m, run 51451840397). This matters because a
+red baseline blocks a good fix.
 
-**What the part does not see.** Of upstream's last 200 failed CI runs on
-2026-12-23, 85 had a failed integration file (m). In 12 of these the part
-holds at least one of them, 14 % (95 % interval 8 to 23 %, d). That is no
-better than chance, 188 of 1,245 being 15 %. By number of failed files: 6
-of the 72 runs with one and 6 of the 13 with several. 9 of the 85 name
-only files that the pinned commit does not have. So a green part means
-that the server still boots, migrates and answers in those 120 areas, not
-that the suite is green, and the sentence in the pull request is needed.
+**It is stable only with a longer grace at the end of the run.** The
+measurement ran with a changed guard: the worker that holds the
+application had 10 s to close it and end, where jest force-exits it after
+500 ms and the shipped guard then fails the run (ADR-077 D4). In 28 of the
+60 baselines jest's 500 ms ran out: 22 of 30 on x86_64 and 6 of 30 on
+arm64 (m, run 51451840397, jest's own notice of a forced exit). With the
+shipped guard those 28 would be red (d). None needed the 10 s: the slowest
+worker ended after 667 ms / 584 ms on x86_64 / arm64 (m). So the longer
+grace, part 3 of #292, is a precondition for an integration baseline, not
+an improvement of it. The 10 s are those the guard already gives a restart
+for memory. 1 s would have held for these 60 runs, but it is only 1.5 times
+the slowest of them, too little for a shared runner. A longer grace hides
+nothing: a late rejection within it still fails the run, and so does a
+worker that is still there after it.
+
+How far 0 red ones in 60 carries depends on what counts as independent (d,
+`1 - 0.05^(1/n)`, 95 % confidence; a gate runs two baselines,
+`1 - (1 - p)^2`):
+
+| Independent are | n | One baseline is red in less than | One of a gate's two |
+|---|---|---|---|
+| all baselines | 60 | 4.9 % | 9.5 % |
+| the baselines of one leg | 30 | 9.5 % | 18 % |
+| the runners, 6 baselines each | 10 | 26 % | 45 % |
+
+The first row assumes 60 independent runs, and they are not: they come
+from 10 runners, and what differs between them clusters. The forced exits
+above were 6, 6, 4, 0 and 6 per runner on x86_64 and 3, 0, 2, 0 and 1 on
+arm64. So this run excludes a baseline that is often red, not one that is
+red on one runner in ten.
+
+**Its time.** A whole baseline took 219.8-369.9 s / 254.3-389.9 s, the
+start of the servers and the application included. Without that start the
+files took 199.1-318.9 s / 242.8-334.2 s (d, the first baseline of each of
+the 10 jobs): the budget bounds the measured choice, and a slow runner goes
+11 % over it.
+
+**What the part does not see.** The query: the 200 newest runs of
+upstream's workflow "CI Server" (`ci-server.yaml`) with the conclusion
+`failure`, created up to 2026-12-23 20:00 UTC, of every event and branch
+(all are pull requests, from 2026-12-15 on), read on 2026-12-24. A failed
+file is a path in a `FAIL` line of the log of a failed job whose name
+holds "integration", in the run's last attempt. A run that upstream
+repeats later can leave the list.
+
+94 of the 200 had such a job and 84 named a failed file (m). In 13 of the
+84 the part holds at least one of them, 15 % (95 % interval 8 to 25 %, d).
+That is no better than chance, 188 of 1,245 being 15 %. By number of
+failed files: 6 of the 70 runs with one and 7 of the 14 with several. 10
+of the 84 name only files that the pinned commit does not have. So a green
+part means that the server still boots, migrates and answers in those 120
+areas, not that the suite is green, and the sentence in the pull request
+is needed.
+
+**Where it applies.** Everything that runs a baseline runs the part:
+
+| Place | Effect |
+|---|---|
+| Fix gate, the two pods with a baseline | both suites; "previously green" compares the unit cases as today and the part's cases, by the same rules |
+| Fix gate, its other pods | no baseline; the open gains the database, and a run of an integration reproduction boots the application |
+| The fix's probe pods and the code checks | PostgreSQL starts; no data steps, no Redis, no ClickHouse |
+| Reproduction gate | no baseline; the open and the runs cost the same as above |
+| Base check of `boneli debug` (ADR-114), case build, bench | one or two baselines each, with the same added time per baseline |
+| Environment builder | none: a configuration that an agent wrote may not declare `baseline_files`, because it could shrink its own baseline with it |
+| `replica-acceptance.yml` | new matrix entries for the suite |
 
 ### D2. Redis and ClickHouse belong to the run, not to the pod
 
 PostgreSQL stays the one declared, locked service (ADR-092). The suite's
 own command starts Redis and ClickHouse on a new, empty directory and they
 end with it, because every exec is PID 1 of its own PID namespace
-(ADR-086). So no state passes from one run to the next and there is
-nothing more to lock.
+(ADR-086). So no state of these two servers passes from one run to the
+next. Other state does, as today: `/tmp` and `/dev/shm` are not emptied
+between the runs of a pod (ADR-086 D1), and jest's transform cache lies in
+`/tmp`, so a pod's second run has a warm one.
+
+**ADR-092 D5 does not cover them.** It asks for an own lock and an ADR
+before a replica gets another service. It counts `[[service]]` entries,
+and its reason is that a server the lock does not close "would stay
+unlocked for the pod's life", so a fix's setup could use it to reach the
+gate's later runs. A server the run starts is no such entry and is gone
+when the run ends, and the next run removes its directory and starts on a
+new one. It runs in the application's container as the application's user,
+so it gives the fix's code no right that the run does not have already.
+PostgreSQL stays in its own container and locked. D5 stays in force for a
+`[[service]]`: Redis or ClickHouse as one would need the lock.
 
 Measured in a `Verify` pod as uid 999 (m, run 51387711348, green on both
 legs), arm64 / x86_64:
@@ -140,6 +204,11 @@ and 6.5-15.2 s / 7.9-12.3 s with a warm one. Jest's largest heap was
 The run pods keep 14 GiB. An unreclaimable peak may reach 10,737,418,240 B
 there (ADR-102, the limit over 1.4).
 
+Every row was measured without a unit baseline before it. A gate's pod
+runs the unit suite first, whose cache stays in `/tmp`, which is memory,
+so its peaks can be higher. That was not measured; the gate's own
+measurement ("Accept when") runs both suites in that order.
+
 | What | arm64 | x86_64 | Run |
 |---|---|---|---|
 | Whole suite in 8 pods, unreclaimable, worst of 24 runs | 8,864,624,640 B | 8,672,702,464 B | 51429745587, 51441523561 |
@@ -150,6 +219,20 @@ there (ADR-102, the limit over 1.4).
 
 So ClickHouse stays, and PostgreSQL may start before the checks as it does
 today. Redis and ClickHouse never run beside the lint.
+
+**The run pods' disks were larger than the shipped ones.** The measurement
+raised two limits of the run pods:
+
+- `workspace_bytes` from 1 to 2 GiB. After an open, `/workspace` held
+  998,532 to 1,005,320 KiB (m, 40 opens in runs 51425355819,
+  51429745587, 51441523561 and 51451840397), 95 to 96 % of the shipped
+  1 GiB, which leaves a run less than 50 MiB. The pull request that ships
+  the suite has to raise it too.
+- `tmp_bytes` from 1 to 4 GiB, **assumed**. `/tmp` was read only after an
+  open, when it is empty, never during or after a run, so whether the
+  shipped 1 GiB would do is not known.
+
+Both are memory, so what the runs wrote there is in the peaks above.
 
 The sealed workspace takes 3,371,130,880 B of the Prepare pod's
 4,294,967,296 B, 78 % (m, x86_64, run 51441523561), so that limit stays
@@ -175,8 +258,8 @@ x86_64 it took longer, and prepare failed.
 |---|---|---|---|---|---|---|
 | 51399115425 | x86_64 | 207.0 s | ClickHouse: 1,733 of 1,889 | 0.119 s (d) | 0.145 s | failed |
 | 51399115425 | arm64 | 191.9 s (d) | both artifacts: 1,975 in 131.22 s | 0.066 s | 0.078 s | placed |
-| the four later ones | x86_64 | 738.0 s | both: 2,137 in 94.02-270.12 s, 15 pods | 0.044-0.126 s (d) | 0.180 s | placed |
-| the four later ones | arm64 | 677.6 s (d) | both: 1,975 in 73.19-146.46 s, 15 pods | 0.037-0.074 s (d) | 0.144 s | placed |
+| the four later ones | x86_64 | 738.0 s | both: 2,137 in 94.02-270.12 s, 16 pods | 0.044-0.126 s (d) | 0.180 s | placed |
+| the four later ones | arm64 | 677.6 s (d) | both: 1,975 in 73.19-146.46 s, 16 pods | 0.037-0.074 s (d) | 0.144 s | placed |
 
 The later runs (51425355819, 51429745587, 51441523561 and 51451840397)
 measured with the longer deadline proposed below. At the worst of their
@@ -245,6 +328,7 @@ measured by the pull request that ships the suite.
 - A configuration can hold a suite that is too long for a gate, at the
   price that a test outside the part is not compared.
 - Every integration run starts two servers and boots the application.
+- The guard's longer grace (D1) has to ship before a suite with a part.
 - The list belongs to one commit of Twenty. A new pin needs the whole
   suite and the 60 baselines again.
 - The placement deadline of every artifact becomes longer: Documenso's
@@ -261,8 +345,16 @@ measured by the pull request that ships the suite.
   path, so the agent would pick what the gate checks.
 - **Naming the files that do not run.** The format allows 5 excluded files
   per architecture; more than 1,000 would be needed.
-- **Redis and ClickHouse as services of the pod.** Each needs a lock, a
-  wipe before every run, and memory beside the lint.
+- **Redis and ClickHouse as services of the pod.** Each needs a lock
+  (ADR-092 D5), a wipe before every run, and memory beside the lint.
+- **Rust for the helpers in the pod.** The jest configuration, the test
+  environment, the order of the files, the reporter and the preload are
+  modules that jest or Node.js loads into its own process, so they are
+  JavaScript. The wrapper that starts the servers could be a Rust binary.
+  It would have to be built and released for both architectures and
+  fetched by hash as an artifact, to do what the image's `sh` and `node`
+  do from a text that stays readable in the configuration. What runs
+  outside the pod, the choice of the files among it, is Rust.
 
 ## Record
 
@@ -286,6 +378,6 @@ and counts of known phrases, and none of its words.
 
 ## Accept when
 
-The measurements are done (Record). What is left: the fix gate's time on
-Twenty is measured with the part, by the pull request that ships the
-suite.
+The measurements are done (Record). What is left: the guard's longer grace
+is shipped (D1), and the pull request that ships the suite has measured
+the fix gate's time and memory on Twenty with the part.

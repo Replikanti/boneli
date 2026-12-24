@@ -32,6 +32,7 @@
 //! the functions here that keep numbers and words of a fixed list.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env::VarError;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,8 +40,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use boneli_app::{
-    CaseOutcome, Command, ExecResult, ExitStatus, Limits, Phase, RelativePath, Replica,
-    ReplicaPodId, Sandbox, Selection, TestReport,
+    CaseOutcome, Command, ExecResult, ExitStatus, FaultOrigin, Limits, Phase, Refusals,
+    RelativePath, Replica, ReplicaError, ReplicaPodId, Sandbox, SandboxError, Selection,
+    TestReport,
 };
 use boneli_domain::RunId;
 use boneli_replica_toml::artifact::ArtifactTimeouts;
@@ -59,9 +61,13 @@ use super::{
 /// The variable that names what a job measures.
 const MODE: &str = "BONELI_TWENTY_MEASURE";
 
+/// What it takes, as [`measure`] reads it.
+const MODES: &str = "servers, small, shard, lint, part or choose";
+
 /// The run pods' `/tmp`: the shipped 1 GiB holds jest's cache and the
 /// report of the unit suite; the integration suite adds the servers' data
-/// directories and a second transform cache. Assumed, measured here.
+/// directories and a second transform cache. Assumed: the measurement read
+/// `/tmp` only after an open, when it is empty, never during or after a run.
 const RUN_TMP: (&str, &str) = ("tmp_bytes = 1073741824", "tmp_bytes = 4294967296");
 
 /// The wrapper every command of the suite runs under.
@@ -170,6 +176,38 @@ impl Run {
     fn errors(&self) -> String {
         String::from_utf8_lossy(&self.got.stderr).trim().to_owned()
     }
+
+    /// Its exit, its time, what the pod held and what it was refused; its
+    /// error output as our own lines and counts.
+    fn say(&self, out: &Out, what: &str) {
+        out.say(format!(
+            "{what}: {:?} in {:.1} s; the pod held {} B at most, {} B of it unreclaimable \
+             ({} samples); events {:?}; throttled {}",
+            self.got.status,
+            self.seconds,
+            self.memory.current,
+            self.memory.unreclaimable,
+            self.memory.samples,
+            self.memory.events,
+            self.got.throttled
+        ));
+        for line in own_lines(&self.got.stderr) {
+            out.say(format!("  {line}"));
+        }
+        if !self.got.stderr.is_empty() {
+            out.say(format!("  stderr: {}", codes(&self.errors())));
+        }
+        let refusals = &self.got.refusals;
+        if !refusals.complete {
+            out.say("  the refusals' record is incomplete");
+        }
+        for r in &refusals.entries {
+            out.say(format!(
+                "  refused {} x {} ({}) {} by {:?} [{}]",
+                r.count, r.syscall, r.arguments, r.errno, r.comm, r.row
+            ));
+        }
+    }
 }
 
 /// The servers' pod, whose output holds nothing of Twenty.
@@ -225,33 +263,7 @@ impl<S: Sandbox> Servers<'_, S> {
             memory,
             seconds: started.elapsed().as_secs_f64(),
         };
-        out.say(format!(
-            "{what}: {:?} in {:.1} s; the pod held {} B at most, {} B of it unreclaimable \
-             ({} samples); events {:?}; throttled {}",
-            run.got.status,
-            run.seconds,
-            run.memory.current,
-            run.memory.unreclaimable,
-            run.memory.samples,
-            run.memory.events,
-            run.got.throttled
-        ));
-        for line in own_lines(&run.got.stderr) {
-            out.say(format!("  {line}"));
-        }
-        if !run.got.stderr.is_empty() {
-            out.say(format!("  stderr: {}", codes(&run.errors())));
-        }
-        let refusals = &run.got.refusals;
-        if !refusals.complete {
-            out.say("  the refusals' record is incomplete");
-        }
-        for r in &refusals.entries {
-            out.say(format!(
-                "  refused {} x {} ({}) {} by {:?} [{}]",
-                r.count, r.syscall, r.arguments, r.errno, r.comm, r.row
-            ));
-        }
+        run.say(out, what);
         run
     }
 
@@ -465,7 +477,8 @@ const LOGS: &str = "BONELI_TWENTY_LOGS";
 const LIST_FILE: &str = "fixtures/twenty-integration-part.txt";
 
 /// The run pods' workspace: the server's `dist` joins the setup's builds.
-/// Assumed, measured here.
+/// After an open it holds 998,532 to 1,005,320 KiB, 95 to 96 % of the
+/// shipped 1 GiB (ADR-125, D4). The 2 GiB are assumed.
 const RUN_WORKSPACE: (&str, &str) = (
     "workspace_bytes = 1073741824",
     "workspace_bytes = 2147483648",
@@ -733,6 +746,71 @@ fn overlay_results(printed: &str) -> Option<Vec<(&'static str, bool)>> {
         .collect()
 }
 
+/// What a run of the suite's command gave, in figures; and counts of what
+/// its outputs hold when a file is not green.
+fn summary(out: &Out, what: &str, got: &ExecResult, rows: &BTreeMap<String, Row>) {
+    let green = rows.values().filter(|r| r.green()).count();
+    let ms: u64 = rows.values().map(|r| r.ms).sum();
+    out.say(format!(
+        "{what}: {:?}, {} files reported, {green} green, cases passed {}, failed {}, files \
+         in error {}, skipped {}, {:.1} s in the files, heap {} MB at most",
+        got.status,
+        rows.len(),
+        rows.values().map(|r| r.passed).sum::<u64>(),
+        rows.values().filter_map(|r| r.failed).sum::<u64>(),
+        rows.values().filter(|r| r.failed.is_none()).count(),
+        rows.values().map(|r| r.skipped).sum::<u64>(),
+        ms as f64 / 1_000.0,
+        rows.values().map(|r| r.heap).max().unwrap_or(0),
+    ));
+    if green < rows.len() || rows.is_empty() {
+        for (name, bytes) in [("output", &got.stdout), ("errors", &got.stderr)] {
+            out.say(format!(
+                "  codes in the withheld {name}: {}",
+                codes(&String::from_utf8_lossy(bytes))
+            ));
+        }
+    }
+}
+
+/// What the port made of a selection: counts, or the error's kind.
+fn port_line(out: &Out, what: &str, seconds: f64, got: &Result<TestReport, ReplicaError>) {
+    match got {
+        Ok(report) => {
+            let cases: Vec<CaseOutcome> = report
+                .runs
+                .iter()
+                .flat_map(|r| &r.cases)
+                .map(|c| c.outcome)
+                .collect();
+            let of = |o: CaseOutcome| cases.iter().filter(|c| **c == o).count();
+            out.say(format!(
+                "{what} through the port: green {}, {seconds:.1} s, cases passed {}, failed \
+                 {}, errored {}, skipped {}",
+                report.green,
+                of(CaseOutcome::Passed),
+                of(CaseOutcome::Failed),
+                of(CaseOutcome::Errored),
+                of(CaseOutcome::Skipped)
+            ));
+        }
+        Err(e) => out.say(format!(
+            "{what} through the port: {} after {seconds:.1} s",
+            out.error(e)
+        )),
+    }
+}
+
+/// One line per file of the part that is not green, or per file of it with
+/// `all`. A path the reporter wrote is printed only if we listed it.
+fn file_lines(out: &Out, files: &[String], times: &BTreeMap<String, Row>, all: bool) {
+    for (f, row) in times.iter().filter(|(f, _)| files.contains(f)) {
+        if !row.green() || all {
+            out.say(format!("file {f}: {}/{:?}", row.ms, row.cases()));
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Way {
     /// In jest's worker, as the suite declares it.
@@ -990,7 +1068,7 @@ impl Suited {
     }
 
     fn shard(&self) {
-        let part = self.out.must(std::env::var(PART), PART);
+        let part = given(&self.out, std::env::var(PART), PART, "a share as i/n");
         let numbers = part
             .split_once('/')
             .and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?)))
@@ -1069,14 +1147,7 @@ impl Suited {
                     files.len()
                 ));
                 red += usize::from(!green);
-                let times = pod.times();
-                // A path the reporter wrote is printed only if we listed it.
-                for (f, row) in times.iter().filter(|(f, _)| files.contains(f)) {
-                    if !row.green() || (p, r) == (1, 1) {
-                        self.out
-                            .say(format!("file {f}: {}/{:?}", row.ms, row.cases()));
-                    }
-                }
+                file_lines(&self.out, &files, &pod.times(), (p, r) == (1, 1));
             }
             self.close(&mut held, pod);
         }
@@ -1240,7 +1311,7 @@ impl Pod<'_> {
         self.ours(&got);
         let mut rows = self.times();
         without_start(&mut rows, &got.stderr);
-        self.summary(what, &got, &rows);
+        summary(out, what, &got, &rows);
         rows
     }
 
@@ -1260,31 +1331,6 @@ impl Pod<'_> {
             refusals.join(", "),
             got.throttled
         ));
-    }
-
-    fn summary(&self, what: &str, got: &ExecResult, rows: &BTreeMap<String, Row>) {
-        let green = rows.values().filter(|r| r.green()).count();
-        let ms: u64 = rows.values().map(|r| r.ms).sum();
-        self.of.out.say(format!(
-            "{what}: {:?}, {} files reported, {green} green, cases passed {}, failed {}, files \
-             in error {}, skipped {}, {:.1} s in the files, heap {} MB at most",
-            got.status,
-            rows.len(),
-            rows.values().map(|r| r.passed).sum::<u64>(),
-            rows.values().filter_map(|r| r.failed).sum::<u64>(),
-            rows.values().filter(|r| r.failed.is_none()).count(),
-            rows.values().map(|r| r.skipped).sum::<u64>(),
-            ms as f64 / 1_000.0,
-            rows.values().map(|r| r.heap).max().unwrap_or(0),
-        ));
-        if green < rows.len() || rows.is_empty() {
-            for (name, bytes) in [("output", &got.stdout), ("errors", &got.stderr)] {
-                self.of.out.say(format!(
-                    "  codes in the withheld {name}: {}",
-                    codes(&String::from_utf8_lossy(bytes))
-                ));
-            }
-        }
     }
 
     /// A selection through the port, as a gate runs it: its report, or
@@ -1310,34 +1356,8 @@ impl Pod<'_> {
         {
             self.of.window(seen);
         }
-        match got {
-            Ok(report) => {
-                let cases: Vec<CaseOutcome> = report
-                    .runs
-                    .iter()
-                    .flat_map(|r| &r.cases)
-                    .map(|c| c.outcome)
-                    .collect();
-                let of = |o: CaseOutcome| cases.iter().filter(|c| **c == o).count();
-                out.say(format!(
-                    "{what} through the port: green {}, {seconds:.1} s, cases passed {}, failed \
-                     {}, errored {}, skipped {}",
-                    report.green,
-                    of(CaseOutcome::Passed),
-                    of(CaseOutcome::Failed),
-                    of(CaseOutcome::Errored),
-                    of(CaseOutcome::Skipped)
-                ));
-                Some(report)
-            }
-            Err(e) => {
-                out.say(format!(
-                    "{what} through the port: {} after {seconds:.1} s",
-                    out.error(&e)
-                ));
-                None
-            }
-        }
+        port_line(out, what, seconds, &got);
+        got.ok()
     }
 
     /// The preload's edge cases, on texts of ours in place of the server's
@@ -1388,7 +1408,7 @@ cmp -s "$file" /tmp/env.before && echo 'the file after the runs: ok' || echo 'th
 
 /// Writes the part the two legs' logs give.
 fn chosen(out: &Out) {
-    let logs = out.must(std::env::var(LOGS), LOGS);
+    let logs = given(out, std::env::var(LOGS), LOGS, "the folder of the logs");
     let leg = |arch: &str| {
         let text = out.must(fs::read_to_string(Path::new(&logs).join(arch)), arch);
         out.must(twenty_part::leg(&text), arch)
@@ -1409,10 +1429,19 @@ fn chosen(out: &Out) {
     out.must(fs::write(to, part.files.join("\n") + "\n"), LIST_FILE);
 }
 
+/// The variable `name`, or a failure in a text of ours that names it and
+/// what it takes: `Out::must` would print the error's length and no name.
+fn given(out: &Out, got: Result<String, VarError>, name: &str, takes: &str) -> String {
+    match got {
+        Ok(value) => value,
+        Err(_) => out.fail(format!("{name} is not set; it takes {takes}")),
+    }
+}
+
 /// What `BONELI_TWENTY_MEASURE` names.
 pub(super) fn measure() {
     let out = Out::measuring();
-    let mode = out.must(std::env::var(MODE), MODE);
+    let mode = given(&out, std::env::var(MODE), MODE, MODES);
     match mode.as_str() {
         "servers" => servers(&out),
         "small" => Suited::prepare().small(),
@@ -1420,7 +1449,7 @@ pub(super) fn measure() {
         "lint" => Suited::prepare().lint(),
         "part" => Suited::prepare().part(),
         "choose" => chosen(&out),
-        other => out.fail(format!("{MODE}: no measurement is called {other:?}")),
+        other => out.fail(format!("{MODE} is {other:?}; it takes {MODES}")),
     }
 }
 
@@ -1583,4 +1612,106 @@ fn lines_are_built_of_known_words() {
     ] {
         equal(&out, &overlay_results(wrong), &None);
     }
+}
+
+/// What `f` prints and fails with in a measurement holds each of `kept` and
+/// no word of a test's title or of a file we did not list.
+fn withholds(kept: &[&str], f: impl FnOnce(&Out)) {
+    let out = Out::measuring();
+    let ((), lines) = out.capture(|| f(&out));
+    let shown = lines.join("\n");
+    let plain = Out::plain();
+    for word in kept {
+        plain.check(shown.contains(word), || format!("no {word:?} in {shown:?}"));
+    }
+    for word in ["Sum", "seat", "price", "sum.spec", "util"] {
+        plain.check(!shown.contains(word), || format!("{word:?} in {shown:?}"));
+    }
+}
+
+/// An output that names a case and a file, as jest writes a failure.
+const FAILURE: &str = "SumService adds the seat price (src/util/sum.spec.ts): ECONNREFUSED\n";
+
+fn failed_exec() -> ExecResult {
+    ExecResult {
+        status: ExitStatus::Code(1),
+        stdout: FAILURE.into(),
+        stderr: FAILURE.into(),
+        refusals: Refusals::none(),
+        throttled: false,
+    }
+}
+
+const COUNTED: &str = "\"ECONNREFUSED\" x 1";
+
+/// Every line the measurement makes of a command's output, of an error and
+/// of the reporter's paths is counts, with the text itself given to it.
+#[test]
+fn no_line_holds_an_output_an_error_or_a_foreign_path() {
+    let failed = failed_exec();
+    withholds(&["servers: Code(1)", "stderr: ", COUNTED], |out| {
+        let run = Run {
+            got: failed_exec(),
+            memory: Memory {
+                samples: 1,
+                current: 2,
+                unreclaimable: 1,
+                events: [0; 3],
+            },
+            seconds: 1.0,
+        };
+        run.say(out, "servers");
+    });
+    withholds(
+        &["withheld output: ", "withheld errors: ", COUNTED],
+        |out| {
+            summary(out, "pass", &failed, &BTreeMap::new());
+        },
+    );
+    withholds(
+        &["one case through the port: Selection (", COUNTED],
+        |out| {
+            let error = ReplicaError::Selection {
+                detail: FAILURE.to_owned(),
+            };
+            port_line(out, "one case", 1.0, &Err(error));
+        },
+    );
+    withholds(&["--- stdout tail of baseline", COUNTED], |out| {
+        out.say(driver::output_tails(out, "baseline", &failed));
+    });
+    withholds(&["--- egress.log", COUNTED], |out| {
+        out.say(driver::egress_file(out, "egress.log", FAILURE));
+    });
+    withholds(&["error: ", COUNTED], |out| {
+        let error = SandboxError::Failed {
+            detail: FAILURE.to_owned(),
+            origin: FaultOrigin::Workload,
+        };
+        out.say(driver::error_status(out, &error));
+    });
+    let listed = "packages/x/a.integration-spec.ts";
+    withholds(&["file packages/x/a.integration-spec.ts: 5/"], |out| {
+        let row = "5\t1\t0\t0\t9\t";
+        let text = format!("{listed}\t{row}\npackages/x/util/sum.spec.ts\t{row}\n");
+        let times = out.must(rows(&text), "the rows");
+        file_lines(out, &[listed.to_owned()], &times, true);
+    });
+}
+
+/// A variable that is not set is named, with what it takes.
+#[test]
+fn a_missing_variable_is_named() {
+    let failed = std::panic::catch_unwind(|| {
+        given(&Out::measuring(), Err(VarError::NotPresent), MODE, MODES)
+    });
+    let out = Out::plain();
+    let text = failed.err().and_then(|e| e.downcast::<String>().ok());
+    let text = out.some(text, "a text of ours");
+    equal(
+        &out,
+        &text.as_str(),
+        &"replica acceptance: BONELI_TWENTY_MEASURE is not set; it takes servers, small, \
+          shard, lint, part or choose",
+    );
 }

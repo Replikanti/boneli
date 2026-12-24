@@ -40,7 +40,7 @@ environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
 # The wrapper that gives one run its own Redis and ClickHouse. Every exec
 # of a pod is the first process of its own PID namespace, so both servers
 # end with the run, and each run starts them on a new directory: no state
-# passes from one run to the next, and the pod's one declared service, the
+# of theirs passes to the next run, and the pod's one declared service, the
 # locked PostgreSQL, is the only server that outlives a run.
 [[prepare.step]]
 container = "app"

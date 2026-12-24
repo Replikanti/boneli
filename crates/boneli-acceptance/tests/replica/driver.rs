@@ -421,6 +421,25 @@ fn guard_kinds(stderr: &[u8]) -> (BTreeMap<String, usize>, GuardCounts) {
     (kinds, counts)
 }
 
+/// The status of an exec the sandbox failed, as `out` may print it.
+pub(super) fn error_status(out: &Out, error: &SandboxError) -> String {
+    format!("error: {}", out.detail(error))
+}
+
+/// The ends of a failed command's two outputs, as `out` may print them.
+pub(super) fn output_tails(out: &Out, what: &str, got: &ExecResult) -> String {
+    format!(
+        "--- stdout tail of {what}\n{}\n--- stderr tail\n{}",
+        out.detail(&Recorder::tail(&got.stdout)),
+        out.detail(&Recorder::tail(&got.stderr))
+    )
+}
+
+/// A file of the egress's after a failed install, as `out` may print it.
+pub(super) fn egress_file(out: &Out, file: &str, text: &str) -> String {
+    format!("--- {file}\n{}", out.detail(&text))
+}
+
 /// One exec as the recorder saw it.
 #[derive(Clone)]
 pub(crate) struct Seen {
@@ -1382,7 +1401,7 @@ impl Sandbox for Recorder {
                 what,
                 data_step,
                 millis,
-                status: format!("error: {}", self.out.detail(e)),
+                status: error_status(&self.out, e),
                 stdout: 0,
                 stderr: 0,
                 pod_peak: pod_peak(),
@@ -1447,12 +1466,7 @@ impl Sandbox for Recorder {
             && got.status != ExitStatus::Code(0)
             && !seen.what.starts_with("pg_isready")
         {
-            self.out.say(format!(
-                "--- stdout tail of {}\n{}\n--- stderr tail\n{}",
-                seen.what,
-                self.out.detail(&Recorder::tail(&got.stdout)),
-                self.out.detail(&Recorder::tail(&got.stderr))
-            ));
+            self.out.say(output_tails(&self.out, &seen.what, got));
         }
         if let Ok(got) = &result
             && quiet
@@ -2369,7 +2383,7 @@ pub(crate) fn shipped_text(
             // its stderr, whole.
             for file in ["egress.log", "egress.err"] {
                 let text = fs::read_to_string(scratch.path(file)).unwrap_or_default();
-                out.say(format!("--- {file}\n{}", out.detail(&text)));
+                out.say(egress_file(&out, file, &text));
             }
             out.say(format!(
                 "artifact placement so far: {}",
