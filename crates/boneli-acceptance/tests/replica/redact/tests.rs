@@ -156,6 +156,140 @@ fn verify_pod_errors_print_their_kind() {
     );
 }
 
+/// The title of a case of an unmarked file, as a report gives it: the
+/// screen knows only marked ones, so it passes every other mode.
+const TITLE: &str = "SumService adds the seat price of a lodger";
+
+/// Every variant of an adapter error, its detail holding `detail`.
+fn every_error(detail: &str) -> Vec<ReplicaError> {
+    let detail = || detail.to_owned();
+    let origin = FaultOrigin::Workload;
+    let timed_out = false;
+    vec![
+        ReplicaError::Config { detail: detail() },
+        ReplicaError::Prepare {
+            detail: detail(),
+            origin,
+            timed_out,
+        },
+        ReplicaError::Unhealthy {
+            service: detail(),
+            detail: detail(),
+        },
+        ReplicaError::Setup {
+            detail: detail(),
+            origin,
+            timed_out,
+        },
+        ReplicaError::Data {
+            detail: detail(),
+            origin,
+            timed_out,
+        },
+        ReplicaError::NoReport {
+            detail: detail(),
+            origin,
+        },
+        ReplicaError::Selection { detail: detail() },
+        ReplicaError::Failed {
+            detail: detail(),
+            origin,
+            timed_out,
+        },
+    ]
+}
+
+/// What `f` fails with.
+fn failure(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
+    let payload = std::panic::catch_unwind(f).expect_err("it fails");
+    payload
+        .downcast_ref::<String>()
+        .expect("a text of ours")
+        .clone()
+}
+
+/// A measurement (#292) prints no word of an error, of any variant, whether
+/// or not a marked file is in it: a refused selection names the case of an
+/// unmarked file, which the redacted mode lets through.
+#[test]
+fn a_measurement_prints_no_word_of_an_error() {
+    let out = Out::measuring();
+    let detail = format!("the report holds the case {TITLE:?} in {PLAIN:?}, ECONNREFUSED");
+    for error in every_error(&detail) {
+        let ((), lines) = out.capture(|| out.say(format!("one file: {}", out.error(&error))));
+        let line = lines.join("\n");
+        assert!(line.contains(super::kind(&error)), "{line}");
+        assert!(line.contains("\"ECONNREFUSED\" x "), "{line}");
+        for secret in ["Sum", "seat", "lodger", "sum.spec", "util"] {
+            assert!(!line.contains(secret), "{secret:?} in {line:?}");
+        }
+    }
+    let shown = out.detail(&detail);
+    assert!(
+        !shown.contains("seat") && !shown.contains("sum.spec"),
+        "{shown}"
+    );
+    // The other modes show it, as before.
+    assert_eq!(Out::redacted().detail(&detail), detail);
+    assert_eq!(Out::plain().detail(&detail), detail);
+}
+
+/// The same for what a measurement fails with: the panic's text is in the
+/// log too.
+#[test]
+fn a_measurement_fails_without_a_word_of_an_error() {
+    let detail = format!("the report holds the case {TITLE:?} in {PLAIN:?}");
+    let mut texts: Vec<String> = every_error(&detail)
+        .into_iter()
+        .map(|error| {
+            failure(move || {
+                Out::measuring().must_replica::<()>(Err(error), "one file");
+            })
+        })
+        .collect();
+    let plain = detail.clone();
+    texts.push(failure(move || {
+        Out::measuring().must::<(), String>(Err(plain), "one file");
+    }));
+    assert_eq!(texts.len(), 9);
+    for text in texts {
+        assert!(text.contains("one file"), "{text}");
+        for secret in ["Sum", "seat", "lodger", "sum.spec", "util"] {
+            assert!(!text.contains(secret), "{secret:?} in {text:?}");
+        }
+    }
+}
+
+/// The code of `twenty_integration.rs` before its tests formats no error
+/// and takes no output type but the measuring one.
+#[test]
+fn the_measurement_formats_no_error_itself() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/replica/twenty_integration.rs");
+    let text = std::fs::read_to_string(file).expect("read the measurement");
+    let code = text.split("#[test]").next().expect("the code");
+    assert!(code.contains("Out::measuring()"));
+    for word in [
+        "{e}",
+        "{e:",
+        "{error",
+        "e.to_string()",
+        "Out::plain()",
+        "Out::redacted()",
+    ] {
+        assert!(!code.contains(word), "{word}");
+    }
+}
+
+/// `codes` names a fixed list with counts and the length, never the text.
+#[test]
+fn codes_hold_no_text_of_the_output() {
+    let got = super::codes("secret name: connect ECONNREFUSED 127.0.0.1\nTypeError: secret");
+    assert_eq!(got, "61 B, \"ECONNREFUSED\" x 1, \"TypeError\" x 1");
+    assert_eq!(super::codes(""), "0 B");
+    let got = super::codes("its standard output passed output_bytes 5; it was killed");
+    assert_eq!(got, "56 B, \"standard output passed output_bytes\" x 1");
+}
+
 /// `capture` keeps every line, screened, and prints none of them.
 #[test]
 fn capture_keeps_screened_lines() {
@@ -321,7 +455,8 @@ fn hits(line: &str, word: &str) -> usize {
 /// open check, which the driver runs on every replica), `code_checks.rs`
 /// (the code checks' pods, #291), `snapshot_shapes.rs` (the snapshot
 /// counts every replica prints, #354), `twenty_checks.rs` (Twenty's own
-/// evidence of its checks, #291), `system_error_shapes.rs` (#374),
+/// evidence of its checks, #291), `twenty_integration.rs` (the
+/// measurement of its integration suite, #292), `system_error_shapes.rs` (#374),
 /// `execa_shapes.rs` (#396) and `unseen_links.rs` (#321) print and fail
 /// only through `Out`, and only `redact.rs` writes to stdout. A word in a
 /// comment counts too, so the files spell none of them.
@@ -336,6 +471,7 @@ fn driver_prints_only_through_out() {
         "code_checks.rs",
         "snapshot_shapes.rs",
         "twenty_checks.rs",
+        "twenty_integration.rs",
         "system_error_shapes.rs",
         "execa_shapes.rs",
         "unseen_links.rs",
