@@ -1,0 +1,421 @@
+# Twenty's integration suite as a prototype (#292, ADR-125): what a
+# measurement of the suite in a real `Verify` pod adds to
+# `replicas/twenty.toml`. `replica::twenty_integration_measure` joins the
+# two files and sets the pod limits it names (`twenty_integration.rs`), so
+# nothing of the shipped configuration is repeated here. No file of the
+# repository is copied, and nothing names a file marked `@license
+# Enterprise` (ADR-077, D7).
+
+# servers:begin
+# Redis 8.12.2 and ClickHouse 25.8.8.26, the versions upstream's CI runs
+# (Redis by its major version), each pinned by hash as the runner fetches
+# it (ADR-070). Redis publishes sources only for a glibc image: one file
+# for both architectures, built below. ClickHouse's archive of the static
+# binary is on GitHub, which redirects once. Together 209,928,694 B on
+# amd64, of the 268,435,456 B ADR-070 allows.
+[[prepare.artifact]]
+name = "redis"
+destination = "/tmp/boneli-artifacts/redis.tar.gz"
+amd64 = { url = "https://download.redis.io/releases/redis-8.12.2.tar.gz", sha256 = "4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00", bytes = 24320937 }
+arm64 = { url = "https://download.redis.io/releases/redis-8.12.2.tar.gz", sha256 = "4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00", bytes = 24320937 }
+
+[[prepare.artifact]]
+name = "clickhouse"
+destination = "/tmp/boneli-artifacts/clickhouse.tgz"
+amd64 = { url = "https://github.com/ClickHouse/ClickHouse/releases/download/v25.8.8.26-lts/clickhouse-common-static-25.8.8.26-amd64.tgz", sha256 = "810fb773259d63c7c05748f50e21eace03ebcc2655ea99d36851a8abef1c4c75", bytes = 185607757 }
+arm64 = { url = "https://github.com/ClickHouse/ClickHouse/releases/download/v25.8.8.26-lts/clickhouse-common-static-25.8.8.26-arm64.tgz", sha256 = "f980482e0eabc4b3a3efeaffd41391a4a0f8d3c0224ff8ba6638e1aedde8eb59", bytes = 169761114 }
+redirect_hosts = ["release-assets.githubusercontent.com"]
+
+# Both binaries into the sealed tools folder. Redis with the image's own
+# compiler and libc's allocator: jemalloc and Redis' modules would only
+# add build time, and no test measures the allocator. The archives go
+# once they are unpacked: the pod's /tmp is memory.
+[[prepare.step]]
+container = "app"
+run = ["/bin/sh", "-c", "set -e; cd boneli-tools/node_modules; mkdir /tmp/boneli-redis; tar --no-same-owner -xzf \"$1\" -C /tmp/boneli-redis --strip-components=1; make -C /tmp/boneli-redis/src -j4 MALLOC=libc BUILD_TLS=no redis-server >/tmp/boneli-redis.log 2>&1 || {{ tail -n 40 /tmp/boneli-redis.log; exit 1; }}; strip -o boneli-redis-server /tmp/boneli-redis/src/redis-server; tar -xzOf \"$2\" clickhouse-common-static-25.8.8.26/usr/bin/clickhouse >boneli-clickhouse; chmod 755 boneli-redis-server boneli-clickhouse; rm -rf /tmp/boneli-redis /tmp/boneli-redis.log \"$1\" \"$2\"; ./boneli-redis-server --version; ./boneli-clickhouse server --version; ls -l boneli-redis-server boneli-clickhouse", "servers", "/tmp/boneli-artifacts/redis.tar.gz", "/tmp/boneli-artifacts/clickhouse.tgz"]
+wall_ms = 1200000
+output_bytes = 1048576
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+# The wrapper that gives one run its own Redis and ClickHouse. Every exec
+# of a pod is the first process of its own PID namespace, so both servers
+# end with the run, and each run starts them on a new directory: no state
+# of theirs passes to the next run, and the pod's one declared service, the
+# locked PostgreSQL, is the only server that outlives a run.
+[[prepare.step]]
+container = "app"
+run = ["/bin/sh", "-c", "set -e; cd boneli-tools/node_modules; printf %s \"$SERVICES\" >boneli-services.sh; printf %s \"$PORTS\" >boneli-ports.js; printf %s \"$CLICKHOUSE\" >boneli-clickhouse.xml"]
+wall_ms = 60000
+output_bytes = 65536
+
+[prepare.step.environment]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+SERVICES = '''
+#!/bin/sh
+# boneli-services.sh [--migrate] program [argument...]
+# Redis and ClickHouse on 127.0.0.1 and on empty directories of this run,
+# then the program (#292). Both end with the run: its PID namespace does.
+# Exit: the program's code; 70 when a server or the migration fails.
+tools=/workspace/boneli-tools/node_modules
+fail() {{
+  echo "boneli services: $1" >&2
+  exit 70
+}}
+migrate=
+if [ "${{1-}}" = --migrate ]; then
+  migrate=1
+  shift
+fi
+[ $# -gt 0 ] || fail "no program"
+/bin/rm -rf /tmp/boneli-services.* || fail "an old server directory stays"
+dir=$(/usr/bin/mktemp -d /tmp/boneli-services.XXXXXXXXXX) || fail "no directory"
+/bin/mkdir "$dir/redis" "$dir/clickhouse" || fail "no directory"
+ports=6379
+[ -z "${{CLICKHOUSE_URL-}}" ] || ports="6379 8123"
+/usr/local/bin/node "$tools/boneli-ports.js" free "$dir" $ports || fail "a port is taken"
+start=$(/bin/date +%s%3N)
+(
+  "$tools/boneli-redis-server" --bind 127.0.0.1 --port 6379 --save '' --appendonly no \
+    --daemonize no --dir "$dir/redis" --logfile "$dir/redis.log" >"$dir/redis.out" 2>&1
+  echo $? >"$dir/6379.exit"
+) &
+if [ -n "${{CLICKHOUSE_URL-}}" ]; then
+  /bin/sed "s|@DIR@|$dir/clickhouse|g" "$tools/boneli-clickhouse.xml" >"$dir/config.xml" ||
+    fail "no ClickHouse configuration"
+  (
+    CLICKHOUSE_WATCHDOG_ENABLE=0 "$tools/boneli-clickhouse" server \
+      --config-file="$dir/config.xml" >"$dir/clickhouse.out" 2>&1
+    echo $? >"$dir/8123.exit"
+  ) &
+fi
+/usr/local/bin/node "$tools/boneli-ports.js" up "$dir" $ports || fail "a server did not start"
+up=$(/bin/date +%s%3N)
+if [ -n "$migrate" ] && [ -n "${{CLICKHOUSE_URL-}}" ]; then
+  (cd /workspace/packages/twenty-server &&
+    exec /usr/local/bin/node dist/database/clickhouse/migrations/run-migrations.js) \
+    >"$dir/migrate.out" 2>&1 || fail "the ClickHouse migrations failed"
+fi
+echo "boneli services: up in $((up - start)) ms, migrated in $(($(/bin/date +%s%3N) - up)) ms" >&2
+"$@"
+code=$?
+for port in $ports; do
+  [ ! -e "$dir/$port.exit" ] || fail "the server on port $port ended during the run"
+done
+exit $code
+'''
+PORTS = '''
+// free: every port refuses a connection. up: each server answers within
+// 30 s and has not ended, which <directory>/<port>.exit would show.
+"use strict";
+const fs = require("fs");
+const net = require("net");
+const [mode, dir, ...ports] = process.argv.slice(2);
+const ask = (port, text, want) =>
+  new Promise((done) => {{
+    let got = "";
+    const socket = net.connect({{ host: "127.0.0.1", port: Number(port) }});
+    const end = (value) => {{
+      socket.destroy();
+      done(value);
+    }};
+    socket.setTimeout(1000, () => end("silent"));
+    socket.on("error", (e) => end(e.code));
+    socket.on("connect", () => (text ? socket.write(text) : end("open")));
+    socket.on("close", () => end("closed"));
+    socket.on("data", (d) => {{
+      got += d;
+      if (got.includes(want)) end("up");
+    }});
+  }});
+const PING = {{
+  6379: ["PING\r\n", "+PONG"],
+  8123: ["GET /ping HTTP/1.0\r\n\r\n", "Ok."],
+}};
+const say = (text) => process.stderr.write(`boneli services: ${{text}}\n`);
+(async () => {{
+  const limit = Date.now() + 30000;
+  for (const port of ports) {{
+    for (;;) {{
+      const got = await ask(port, ...(mode === "up" ? PING[port] : []));
+      if (mode === "free") {{
+        if (got === "ECONNREFUSED") break;
+        say(`port ${{port}}: ${{got}}`);
+        process.exit(1);
+      }}
+      if (fs.existsSync(`${{dir}}/${{port}}.exit`)) {{
+        say(`the server on port ${{port}} ended with ${{fs.readFileSync(`${{dir}}/${{port}}.exit`, "utf8").trim()}}`);
+        process.exit(1);
+      }}
+      if (got === "up") break;
+      if (Date.now() > limit) {{
+        say(`port ${{port}} after 30 s: ${{got}}`);
+        process.exit(1);
+      }}
+      await new Promise((r) => setTimeout(r, 50));
+    }}
+  }}
+}})();
+'''
+# Loopback, HTTP only, no system log tables, small caches and pools, and
+# 1 GiB for the whole server: the pod's memory is the test process's.
+CLICKHOUSE = '''
+<clickhouse>
+<logger><level>warning</level><log>@DIR@.log</log><errorlog>@DIR@.err</errorlog><size>10M</size><count>1</count></logger>
+<listen_host>127.0.0.1</listen_host>
+<http_port>8123</http_port>
+<path>@DIR@/</path>
+<tmp_path>@DIR@/tmp/</tmp_path>
+<user_files_path>@DIR@/user_files/</user_files_path>
+<format_schema_path>@DIR@/format_schemas/</format_schema_path>
+<max_server_memory_usage>1073741824</max_server_memory_usage>
+<mark_cache_size>16777216</mark_cache_size>
+<uncompressed_cache_size>0</uncompressed_cache_size>
+<index_mark_cache_size>0</index_mark_cache_size>
+<index_uncompressed_cache_size>0</index_uncompressed_cache_size>
+<mmap_cache_size>0</mmap_cache_size>
+<compiled_expression_cache_size>16777216</compiled_expression_cache_size>
+<background_pool_size>2</background_pool_size>
+<background_schedule_pool_size>4</background_schedule_pool_size>
+<background_common_pool_size>2</background_common_pool_size>
+<background_fetches_pool_size>1</background_fetches_pool_size>
+<background_move_pool_size>1</background_move_pool_size>
+<background_message_broker_schedule_pool_size>1</background_message_broker_schedule_pool_size>
+<background_distributed_schedule_pool_size>1</background_distributed_schedule_pool_size>
+<timezone>UTC</timezone>
+<merge_tree><number_of_free_entries_in_pool_to_execute_mutation>1</number_of_free_entries_in_pool_to_execute_mutation><number_of_free_entries_in_pool_to_lower_max_size_of_merge>1</number_of_free_entries_in_pool_to_lower_max_size_of_merge><number_of_free_entries_in_pool_to_execute_optimize_entire_partition>1</number_of_free_entries_in_pool_to_execute_optimize_entire_partition></merge_tree>
+<users><default><password></password><networks><ip>127.0.0.1</ip></networks><profile>default</profile><quota>default</quota></default></users>
+<profiles><default><max_threads>2</max_threads></default></profiles>
+<quotas><default></default></quotas>
+</clickhouse>
+'''
+# servers:end
+
+# The suite's PostgreSQL 18, upstream's major version: the pod's one
+# declared server, locked as on Documenso (ADR-092, ADR-097). Its image's
+# architecture-independent index digest.
+[[container]]
+name = "db"
+image = "library/postgres"
+digest = "sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579"
+
+[[service]]
+name = "postgres"
+container = "db"
+postgresql = { bin = "/usr/lib/postgresql/18/bin", max_wal_size = "128MB" }
+health_ms = 120000
+
+# The run's addresses, jest's configuration, the order of the files, the
+# environment that holds the app, and the measurement's own reporter.
+[[prepare.step]]
+container = "app"
+run = ["/bin/sh", "-c", "set -e; cd boneli-tools/node_modules; printf %s \"$ENV_FILE\" >boneli-env-file.js; printf %s \"$CONFIG\" >boneli-integration-config.js; printf %s \"$SEQUENCER\" >boneli-sequencer.js; printf %s \"$APP\" >boneli-app-environment.js; printf %s \"$FILES\" >boneli-files-reporter.js"]
+wall_ms = 60000
+output_bytes = 65536
+
+[prepare.step.environment]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+ENV_FILE = '''
+// A preload: the server's .env.test, read by its own path, ends in this
+// run's addresses, and the last value of a key wins (#292). Upstream loads
+// the file over the environment, so nothing else can point it at the run's
+// own database. The file on disk stays as it is.
+"use strict";
+const fs = require("fs");
+const path = require("path");
+const FILE = "/workspace/packages/twenty-server/.env.test";
+const KEYS = ["PG_DATABASE_URL", "REDIS_URL", "CLICKHOUSE_URL"];
+// Encoded, so the value reads the same quoted, expanded or as it is.
+const safe = (url) =>
+  url.replace(/[$'"`\\\s]/g, (c) => `%${{c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}}`);
+const own = KEYS.map((key) => [key, process.env[key]]);
+const overlay = (text) => {{
+  let out = text;
+  for (const [key, value] of own) {{
+    // No address: the line goes, and with it the tests that need it.
+    if (!value) out = out.replace(new RegExp(`^[ \\t]*(export[ \\t]+)?${{key}}[ \\t]*[=:].*$`, "gm"), "");
+  }}
+  const lines = own.filter(([, value]) => value).map(([key, value]) => `${{key}}='${{safe(value)}}'\n`);
+  return `${{out}}\n${{lines.join("")}}`;
+}};
+const read = fs.readFileSync;
+fs.readFileSync = function (file, options) {{
+  const got = read.apply(this, arguments);
+  if (typeof file !== "string" || path.resolve(file) !== FILE) return got;
+  return typeof got === "string" ? overlay(got) : Buffer.from(overlay(got.toString("utf8")));
+}};
+require("module").syncBuiltinESMExports();
+'''
+CONFIG = '''
+// Upstream's integration configuration with four things replaced (#292):
+// the app boots in the test environment, in jest's worker, instead of in
+// globalSetup, in the process that writes the report; and the files run
+// in the order of their paths. BONELI_FILES names a file that lists the
+// tests, by path from the workspace root. BONELI_IN_BAND=1 keeps
+// upstream's globalSetup, for the comparison.
+"use strict";
+const fs = require("fs");
+const path = require("path");
+const tools = "/workspace/boneli-tools/node_modules";
+const {{ readInitialOptions }} = require("/workspace/node_modules/jest-config");
+const utils = "<rootDir>/test/integration/utils";
+module.exports = async () => {{
+  const {{ config }} = await readInitialOptions("jest-integration.config.ts");
+  const want = {{
+    globalSetup: `${{utils}}/setup-test.ts`,
+    globalTeardown: `${{utils}}/teardown-test.ts`,
+    testEnvironment: "node",
+    testRegex: "\\.integration-spec\\.ts$",
+  }};
+  for (const [key, value] of Object.entries(want)) {{
+    if (config[key] !== value) throw new Error(`boneli: ${{key}} is not the one this was written for`);
+  }}
+  const {{ globalSetup, globalTeardown, testEnvironment, ...rest }} = config;
+  const out = {{ ...rest, testSequencer: `${{tools}}/boneli-sequencer.js` }};
+  out.rootDir = "/workspace/packages/twenty-server";
+  if (process.env.BONELI_IN_BAND === "1") Object.assign(out, {{ globalSetup, globalTeardown, testEnvironment }});
+  else out.testEnvironment = `${{tools}}/boneli-app-environment.js`;
+  if (process.env.BONELI_FILES) {{
+    const files = fs.readFileSync(process.env.BONELI_FILES, "utf8").split("\n").filter(Boolean);
+    out.testRegex = files.map((f) => `^${{path.join("/workspace", f).replace(/[\\^$.*+?()[\]{{}}|]/g, "\\$&")}}$`);
+  }}
+  return out;
+}};
+'''
+SEQUENCER = '''
+// The files by their path's bytes: every run has the same order.
+"use strict";
+const {{ default: Sequencer }} = require("/workspace/node_modules/@jest/test-sequencer");
+module.exports = class extends Sequencer {{
+  sort(tests) {{
+    return [...tests].sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
+  }}
+}};
+'''
+APP = '''
+// The app of upstream's globalSetup, booted once inside the jest worker
+// (#292, ADR-077 D4), and its globals handed to every test file. In the
+// process that writes the report no code of the repository runs then.
+"use strict";
+const root = "/workspace/packages/twenty-server";
+const {{ createScriptTransformer }} = require("/workspace/node_modules/@jest/transform");
+const Base = require(require.resolve("jest-environment-node", {{ paths: [root] }})).TestEnvironment;
+const GLOBALS = ["app", "workflowTestServices", "testDataSource", "jobDrainState"];
+const END = 2; // jest-worker's CHILD_MESSAGE_END
+const say = (text) => process.stderr.write(`boneli app: ${{text}}\n`);
+const state = (globalThis[Symbol.for("boneli.app")] ??= {{}});
+// As jest's runGlobalHook runs a globalSetup or globalTeardown.
+async function hook(name, {{ globalConfig, projectConfig }}) {{
+  const transformer = await createScriptTransformer(projectConfig);
+  await transformer.requireAndTranspileModule(`${{root}}/test/integration/utils/${{name}}`, (f) =>
+    f(globalConfig, projectConfig),
+  );
+}}
+async function boot(config) {{
+  const start = Date.now();
+  await hook("setup-test.ts", config);
+  say(`up in ${{Date.now() - start}} ms`);
+  process.on("message", async (m) => {{
+    if (!Array.isArray(m) || m[0] !== END) return;
+    const end = Date.now();
+    try {{
+      await hook("teardown-test.ts", config);
+    }} catch {{
+      say("the app did not close");
+      process.exit(1);
+    }}
+    say(`closed in ${{Date.now() - end}} ms`);
+    process.exit(0);
+  }});
+}}
+module.exports = class extends Base {{
+  constructor(config, context) {{
+    super(config, context);
+    this.boneliConfig = config;
+  }}
+  async setup() {{
+    await super.setup();
+    await (state.app ??= boot(this.boneliConfig));
+    for (const name of GLOBALS) {{
+      if (globalThis[name] === undefined) throw new Error(`boneli: the setup left no ${{name}}`);
+      this.global[name] = globalThis[name];
+    }}
+  }}
+}};
+'''
+FILES = '''
+// One line per test file for the measurement (#292): its path, its time
+// and its counts, and nothing of its text. The last column says why a
+// file failed, in numbers: `w<i>=<n>`, how often word <i> of our own list
+// stands in its failures.
+"use strict";
+const fs = require("fs");
+const path = require("path");
+const out = process.env.BONELI_FILES_REPORT || "/tmp/boneli-files.tsv";
+const WORDS = [
+  "stalled", "busy", "timeout", "ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "ENOENT", "EACCES", "EPERM",
+  "ENOSPC", "EROFS", "TypeError", "ReferenceError", "permission denied", "superuser", "does not exist", "already exists",
+  "UNAUTHENTICATED", "FORBIDDEN", "BAD_USER_INPUT", "INTERNAL_SERVER_ERROR", "NOT_FOUND", " 400", " 401", " 403", " 404",
+  " 429", " 500", "undefined", "null", "toBe", "toEqual", "toBeDefined", "toMatchSnapshot", "snapshot", "ENETUNREACH",
+  "Exceeded timeout", "ClickHouse", "docker", "Cannot find module", "SyntaxError",
+];
+const why = (text) =>
+  WORDS.map((w, i) => [i, text.split(w).length - 1]).filter(([, n]) => n).map(([i, n]) => `w${{i}}=${{n}}`).join(",");
+module.exports = class {{
+  onRunStart() {{
+    fs.writeFileSync(out, "");
+  }}
+  onTestResult(test, r) {{
+    const failed = r.testExecError && r.numFailingTests === 0 ? "error" : r.numFailingTests;
+    const heap = Math.round((r.memoryUsage || 0) / 1048576);
+    const time = r.perfStats.end - r.perfStats.start;
+    const row = [path.relative("/workspace", test.path), time, r.numPassingTests, failed];
+    const text = r.failureMessage || "";
+    fs.appendFileSync(out, `${{[...row, r.numPendingTests + r.numTodoTests, heap, why(text)].join("\t")}}\n`);
+  }}
+}};
+'''
+
+# The template database: the server built as upstream's `build` target
+# does, then upstream's `database:reset` with its seed, each command
+# without nx. Both are data steps, so the code checks see neither.
+# Billing stays off, as in upstream's own runs: its workflow writes the
+# variables that switch it on into a file jest does not read, and none of
+# the 1,341 files in upstream's published times (run 50557843860) is a
+# billing test. With it on, jobs no test completes stall every later file.
+[data]
+container = "db"
+environment = { PGHOST = "127.0.0.1", PGPORT = "5432", PGUSER = "postgres" }
+maintenance_database = "postgres"
+seed_database = "twenty_seed"
+url = "postgresql://postgres@127.0.0.1:5432/{database}"
+max_live_copies = 3
+
+[[data.step]]
+container = "app"
+run = ["/bin/sh", "-c", "set -e; cd packages/twenty-server; /usr/local/bin/node /workspace/node_modules/@nestjs/cli/bin/nest.js build --path ./tsconfig.build.json; to=dist/assets/twenty-client-sdk; mkdir -p $to; cp ../twenty-client-sdk/package.json $to/; cp -r ../twenty-client-sdk/dist $to/dist", "build"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/workspace/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", SEED_URL = "{seed_url}" }
+
+[[data.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-server && exec /bin/sh /workspace/boneli-tools/node_modules/boneli-services.sh --migrate /bin/sh -c 'set -e; for s in truncate-clickhouse truncate-db setup-db; do node dist/database/scripts/$s.js; done; node dist/command/command.js run-instance-commands --force --include-slow; node dist/command/command.js cache:flush; node dist/command/command.js workspace:seed:dev'", "reset"]
+wall_ms = 1200000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", PG_DATABASE_URL = "{seed_url}", NODE_ENV = "test", NODE_OPTIONS = "--max-old-space-size=6144 --require /workspace/boneli-tools/node_modules/boneli-env-file.js", REDIS_URL = "redis://127.0.0.1:6379", CLICKHOUSE_URL = "http://default@127.0.0.1:8123/twenty", ANALYTICS_ENABLED = "true" }
+
+# The suite. The app runs in jest's one worker, whose heap upstream bounds
+# at 6 GB: a restart for memory would boot the app again, so the limit
+# for one lies above that bound. `BONELI_APP_WORKER` gives that worker 10 s
+# to close the app at the end (the guard).
+# jest runs in the server's folder, so the report's paths get that folder
+# in front: a selection names a file from the workspace root.
+[[tests.suite]]
+name = "integration"
+suffixes = [".integration-spec.ts"]
+baseline = ["/bin/sh", "-c", "cd packages/twenty-server && exec /bin/sh /workspace/boneli-tools/node_modules/boneli-services.sh --migrate \"$@\"", "integration", "/usr/local/bin/node", "/workspace/node_modules/jest/bin/jest.js", "--config", "/workspace/boneli-tools/node_modules/boneli-integration-config.js", "--ci", "--maxWorkers=1", "--workerIdleMemoryLimit=8GB", "--cacheDirectory=/tmp/jest-cache-integration", "--logHeapUsage", "--reporters", "/workspace/boneli-tools/node_modules/boneli-jest-guard.js", "/workspace/boneli-tools/node_modules/jest-junit", "/workspace/boneli-tools/node_modules/boneli-files-reporter.js"]
+single = ["/bin/sh", "-c", "f=/workspace/$1 q=$2; shift 2; case $q in '^ '*) q=\"^ ?${{q#'^ '}}\";; esac; cd packages/twenty-server && exec /bin/sh /workspace/boneli-tools/node_modules/boneli-services.sh --migrate \"$@\" --runTestsByPath \"$f\" -t \"$q\"", "integration", "{test_file}", "{test_name_pattern}", "/usr/local/bin/node", "/workspace/node_modules/jest/bin/jest.js", "--config", "/workspace/boneli-tools/node_modules/boneli-integration-config.js", "--ci", "--maxWorkers=1", "--workerIdleMemoryLimit=8GB", "--cacheDirectory=/tmp/jest-cache-integration", "--logHeapUsage", "--reporters", "/workspace/boneli-tools/node_modules/boneli-jest-guard.js", "/workspace/boneli-tools/node_modules/jest-junit", "/workspace/boneli-tools/node_modules/boneli-files-reporter.js"]
+wall_ms = 7200000
+output_bytes = 268435456
+min_passed = 1
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", JEST_SUITE_NAME = "jest tests", JEST_JUNIT_OUTPUT_DIR = "/tmp", JEST_JUNIT_OUTPUT_NAME = "junit.xml", JEST_JUNIT_OUTPUT_FILE = "{junit}", JEST_JUNIT_UNIQUE_OUTPUT_NAME = "false", JEST_JUNIT_CLASSNAME = "{{classname}} {{title}}", JEST_JUNIT_TITLE = "{{classname}} {{title}}", JEST_JUNIT_SUITE_NAME = "{{filepath}}", JEST_JUNIT_ANCESTOR_SEPARATOR = " ", JEST_JUNIT_ADD_FILE_ATTRIBUTE = "true", JEST_JUNIT_FILE_PATH_PREFIX = "packages/twenty-server", JEST_JUNIT_INCLUDE_CONSOLE_OUTPUT = "false", JEST_JUNIT_INCLUDE_SHORT_CONSOLE_OUTPUT = "false", JEST_JUNIT_REPORT_TEST_SUITE_ERRORS = "true", JEST_JUNIT_NO_STACK_TRACE = "false", JEST_USE_PATH_FOR_SUITE_NAME = "false", JEST_JUNIT_TEST_CASE_PROPERTIES_JSON_FILE = "junitTestCaseProperties.js", JEST_JUNIT_TEST_CASE_PROPERTIES_DIR = "/workspace/boneli-tools/node_modules", JEST_JUNIT_TEST_SUITE_PROPERTIES_JSON_FILE = "junitProperties.js", JEST_JUNIT_TEST_SUITE_PROPERTIES_DIR = "/workspace/boneli-tools/node_modules", TS_NODE_TRANSPILE_ONLY = "true", BONELI_APP_WORKER = "1", PG_DATABASE_URL = "{database_url}", NODE_ENV = "test", NODE_OPTIONS = "--max-old-space-size=6144 --require /workspace/boneli-tools/node_modules/boneli-env-file.js", REDIS_URL = "redis://127.0.0.1:6379", CLICKHOUSE_URL = "http://default@127.0.0.1:8123/twenty", ANALYTICS_ENABLED = "true" }

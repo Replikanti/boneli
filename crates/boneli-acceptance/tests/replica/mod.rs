@@ -90,6 +90,8 @@ mod start_command;
 mod system_error_shapes;
 mod twenty;
 mod twenty_checks;
+mod twenty_integration;
+mod twenty_part;
 mod unhandled;
 mod unseen_links;
 
@@ -1785,6 +1787,16 @@ fn jest_fixture_end_to_end() {
 #[ignore = "network: GitHub, Docker Hub and registry.yarnpkg.com; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn twenty() {
     twenty::twenty();
+}
+
+/// What Twenty's integration suite needs in a real `Verify` pod (#292,
+/// ADR-125, `twenty_integration.rs`): a measurement, run by hand with
+/// `BONELI_TWENTY_MEASURE` naming the part. No scheduled workflow runs
+/// it, and `oci-acceptance` skips it by name.
+#[test]
+#[ignore = "a measurement: needs BONELI_TWENTY_MEASURE; network: GitHub, Docker Hub, download.redis.io and registry.yarnpkg.com; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn twenty_integration_measure() {
+    twenty_integration::measure();
 }
 
 // ------------------------------------------------- artifacts (ADR-070, D4)
