@@ -4183,7 +4183,7 @@
    "title": "feat(env-builder): prove jest rule (2) from outside the test process before offering JEST",
    "epic": null,
    "order": 165,
-   "state": "pr-review",
+   "state": "plan-review",
    "owner": "95ee4b75",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4191,8 +4191,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 452,
-   "note": "PR 1 of 3",
-   "updated_at": "2026-12-23T18:55:35+00:00",
+   "note": "plan revision for limit 4 waits for approval; PR 1 #452 merging on green CI",
+   "updated_at": "2026-12-24T02:14:06+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -4811,14 +4811,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-23T14:13:31+00:00",
-   "issue": 292,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "d1d8b99a",
-   "note": "plan approved 12-23; PR 1 of 4: measurement + proposed ADR"
-  },
-  {
    "at": "2026-12-23T14:27:01+00:00",
    "issue": 397,
    "from": "claimed",
@@ -5209,6 +5201,14 @@
    "to": "implementing",
    "by": "bd2caf9d",
    "note": null
+  },
+  {
+   "at": "2026-12-24T02:14:06+00:00",
+   "issue": 397,
+   "from": "pr-review",
+   "to": "plan-review",
+   "by": "95ee4b75",
+   "note": "plan revision for limit 4 waits for approval; PR 1 #452 merging on green CI"
   }
  ],
  "open": [
@@ -5244,7 +5244,7 @@
   460
  ],
  "xopen": [],
- "updated_at": "2026-12-24T01:35:39+00:00",
+ "updated_at": "2026-12-24T02:14:06+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
