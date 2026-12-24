@@ -421,20 +421,41 @@ fn guard_kinds(stderr: &[u8]) -> (BTreeMap<String, usize>, GuardCounts) {
     (kinds, counts)
 }
 
+/// The status of an exec the sandbox failed, as `out` may print it.
+pub(super) fn error_status(out: &Out, error: &SandboxError) -> String {
+    format!("error: {}", out.detail(error))
+}
+
+/// The ends of a failed command's two outputs, as `out` may print them.
+pub(super) fn output_tails(out: &Out, what: &str, got: &ExecResult) -> String {
+    format!(
+        "--- stdout tail of {what}\n{}\n--- stderr tail\n{}",
+        out.detail(&Recorder::tail(&got.stdout)),
+        out.detail(&Recorder::tail(&got.stderr))
+    )
+}
+
+/// A file of the egress's after a failed install, as `out` may print it.
+pub(super) fn egress_file(out: &Out, file: &str, text: &str) -> String {
+    format!("--- {file}\n{}", out.detail(&text))
+}
+
 /// One exec as the recorder saw it.
 #[derive(Clone)]
 pub(crate) struct Seen {
     pub(crate) what: String,
     /// Whether it is a data step: a command with the seed database's URL
     /// in its environment.
-    data_step: bool,
+    pub(super) data_step: bool,
     pub(crate) millis: u64,
-    status: String,
+    pub(super) status: String,
     pub(crate) stdout: usize,
     pub(crate) stderr: usize,
     /// The pod's `memory.peak` after the command: its own cgroup's peak
     /// so far, tmpfs pages included, the figure `memory_bytes` bounds.
     pub(crate) pod_peak: u64,
+    /// When it ended: with `millis`, the window its memory is read in.
+    pub(crate) ended: Instant,
 }
 
 /// The `boneli-*` cgroups beside the test's own: the pods'.
@@ -1208,7 +1229,7 @@ impl Recorder {
                 out.status,
                 Recorder::tail(&out.stderr)
             )),
-            Err(e) => printer.fail(format!("listing the scratch: {e}")),
+            Err(e) => printer.fail(format!("listing the scratch: {}", printer.detail(&e))),
         };
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         printer.check(text.ends_with("end\n"), || {
@@ -1337,6 +1358,7 @@ impl Sandbox for Recorder {
         let started = Instant::now();
         let result = self.pod.exec(id, command, limits);
         let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let ended = Instant::now();
         if let Some((folders, entries)) = listed {
             let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
             scratch.push(ScratchListing {
@@ -1373,15 +1395,17 @@ impl Sandbox for Recorder {
                 stdout: got.stdout.len(),
                 stderr: got.stderr.len(),
                 pod_peak: pod_peak(),
+                ended,
             },
             Err(e) => Seen {
                 what,
                 data_step,
                 millis,
-                status: format!("error: {e}"),
+                status: error_status(&self.out, e),
                 stdout: 0,
                 stderr: 0,
                 pod_peak: pod_peak(),
+                ended,
             },
         };
         let phase = self
@@ -1420,10 +1444,15 @@ impl Sandbox for Recorder {
             let notice = String::from_utf8_lossy(&got.stderr)
                 .matches(JEST_FORCE_EXIT)
                 .count();
+            let kinds = if self.out.is_measuring() {
+                kinds.values().sum::<usize>().to_string()
+            } else {
+                format!("{kinds:?}")
+            };
             self.out.say(format!(
                 "{}: workers the guard counted force-exited {}, restarted for memory {}, \
                  the slowest exit in a restart and at the end {:?} ms, jest's force-exit \
-                 notice {notice} time(s), guard messages by kind {kinds:?}",
+                 notice {notice} time(s), guard messages by kind {kinds}",
                 seen.what, counts.forced, counts.restarted, counts.slowest
             ));
             self.forced
@@ -1437,12 +1466,7 @@ impl Sandbox for Recorder {
             && got.status != ExitStatus::Code(0)
             && !seen.what.starts_with("pg_isready")
         {
-            self.out.say(format!(
-                "--- stdout tail of {}\n{}\n--- stderr tail\n{}",
-                seen.what,
-                Recorder::tail(&got.stdout),
-                Recorder::tail(&got.stderr)
-            ));
+            self.out.say(output_tails(&self.out, &seen.what, got));
         }
         if let Ok(got) = &result
             && quiet
@@ -2199,7 +2223,18 @@ pub(crate) struct Shipped {
 /// the caller's to release.
 pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>, out: Arc<Out>) -> Shipped {
     let text = config_text(&out, file);
-    let config = operator(&text);
+    shipped_text(&text, sealed_file, ArtifactTimeouts::default(), out)
+}
+
+/// [`shipped`] on a configuration's text: a shipped one with what a
+/// measurement adds to it, with its own limits for the artifacts (#292).
+pub(crate) fn shipped_text(
+    text: &str,
+    sealed_file: Option<SealedFile>,
+    timeouts: ArtifactTimeouts,
+    out: Arc<Out>,
+) -> Shipped {
+    let config = operator(text);
     let loaded = out.must(
         load(&config, &LoadPolicy::default()),
         "the configuration loads",
@@ -2317,7 +2352,7 @@ pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>, out: Arc<Out>
             inner: dial(),
             hops: Arc::clone(&hops),
         }),
-        timeouts: ArtifactTimeouts::default(),
+        timeouts,
     });
     let pods: Pods = out.must(ReplicaPods::new(parts), "the parts");
     let mut held = Held {
@@ -2347,11 +2382,13 @@ pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>, out: Arc<Out>
             // The egress's side of a failed install: its connection log and
             // its stderr, whole.
             for file in ["egress.log", "egress.err"] {
-                out.say(format!(
-                    "--- {file}\n{}",
-                    fs::read_to_string(scratch.path(file)).unwrap_or_default()
-                ));
+                let text = fs::read_to_string(scratch.path(file)).unwrap_or_default();
+                out.say(egress_file(&out, file, &text));
             }
+            out.say(format!(
+                "artifact placement so far: {}",
+                placement_summary(&recorder.seen())
+            ));
             out.fail(format!("prepare: {}", out.error(&e)))
         }
     };
