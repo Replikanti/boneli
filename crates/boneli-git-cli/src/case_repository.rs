@@ -26,6 +26,8 @@ use std::time::Duration;
 
 use boneli_app::RepoUrl;
 use boneli_domain::CommitSha;
+use boneli_sys::Error as SysError;
+use boneli_sys::fs::mount_id;
 use boneli_sys::places::Mounts;
 
 /// Why a case repository is refused before any fetch (ADR-100, D11).
@@ -539,8 +541,13 @@ pub struct Unreadable;
 /// What the write-path walk found beneath one side's git directories.
 #[derive(Debug, Default)]
 pub struct WritePaths {
-    /// Device and inode of every directory walked, each once.
+    /// Device and inode of every directory walked.
     dirs: BTreeSet<(u64, u64)>,
+    /// The same with the id of the mount it was reached on: what the walk
+    /// has read. A directory has one place on one mount, so this names the
+    /// place its relative links start from, and one shown at two places is
+    /// read at both (ADR-127, D2).
+    walked: BTreeSet<(u64, (u64, u64))>,
     /// Where each link to something other than a directory resolves: git
     /// appends to a reflog through its link (ADR-113, D3).
     linked: Vec<PathBuf>,
@@ -636,6 +643,15 @@ fn read<T>(result: std::io::Result<T>, tolerant: bool) -> Result<Option<T>, Fail
     }
 }
 
+/// The id of the mount the directory `path` is on, a resolved path or one
+/// that is no link itself ([`mount_id`] follows none at its end).
+fn mount_of(path: &Path) -> std::io::Result<u64> {
+    mount_id(path).map_err(|e| match e {
+        SysError::Sys { errno, .. } => std::io::Error::from_raw_os_error(errno),
+        other => std::io::Error::other(other.to_string()),
+    })
+}
+
 fn identity(meta: &fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
@@ -657,9 +673,10 @@ struct Reading {
 }
 
 /// Records the device and inode of `root` and of every directory beneath
-/// it in `seen`, through links to directories too, each identity once,
-/// so a loop ends; a link to anything else is recorded where it resolves
-/// (`seen.linked`), a plain file is not read. A link that resolves to
+/// it in `seen`, through links to directories too, each once per mount it
+/// is reached on, so a loop ends, one of bind mounts too; a link to
+/// anything else is recorded where it resolves (`seen.linked`), a plain
+/// file is not read. A link that resolves to
 /// nothing or loops, a directory that cannot be listed, and the
 /// `budget`'s directory past its last are [`Unreadable`]: nothing is
 /// skipped that a push could write through.
@@ -686,7 +703,8 @@ pub fn directory_ids(
 ///
 /// With `objects_last`, a folder beneath `objects` that a link elsewhere
 /// in the root names has been read with its files by the time `objects`
-/// is, whatever the listing order, since [`enter`] records a folder once.
+/// is, whatever the listing order, since [`enter`] records a folder once
+/// per mount.
 fn walk(
     root: &Path,
     seen: &mut WritePaths,
@@ -702,12 +720,12 @@ fn walk(
     if !meta.is_dir() {
         return Err(Failed::Unreadable);
     }
-    seen.resolved
-        .push(root.canonicalize().map_err(|_| Unreadable)?);
+    let place = root.canonicalize().map_err(|_| Unreadable)?;
     let objects = reading.objects_last.then(|| root.join("objects"));
     let mut put_aside: Option<(PathBuf, fs::FileType)> = None;
     let mut stack = Vec::new();
-    enter(root, &meta, seen, budget, &mut stack)?;
+    enter(root, &place, &meta, seen, budget, tolerant, &mut stack)?;
+    seen.resolved.push(place);
     loop {
         let Some(dir) = stack.pop() else {
             let Some((path, kind)) = put_aside.take() else {
@@ -757,7 +775,7 @@ fn entry(
     if kind.is_dir() {
         at(WalkStep::Entry, path);
         if let Some(meta) = read(fs::symlink_metadata(path), tolerant)? {
-            enter(path, &meta, seen, budget, stack)?;
+            enter(path, path, &meta, seen, budget, tolerant, stack)?;
         }
     } else if kind.is_symlink() {
         at(WalkStep::Entry, path);
@@ -769,8 +787,8 @@ fn entry(
             return Ok(());
         };
         if meta.is_dir() {
+            enter(path, &target, &meta, seen, budget, tolerant, stack)?;
             seen.resolved.push(target);
-            enter(path, &meta, seen, budget, stack)?;
         } else {
             seen.linked.push(target);
             if reading.files {
@@ -786,16 +804,26 @@ fn entry(
     Ok(())
 }
 
-/// Records the directory `path` and queues it for listing, unless its
-/// identity was seen; one more directory than `budget` is [`Unreadable`].
+/// Records the directory `path`, which resolves to `place`, and queues it
+/// for listing, unless it was read on the same mount already; one more
+/// directory than `budget` is [`Unreadable`]. By its identity alone a
+/// folder of the case that is also bind-mounted over `logs/refs/heads`
+/// would be read at whichever place is listed first, and a relative link in
+/// it judged from there only (ADR-127, D2).
 fn enter(
     path: &Path,
+    place: &Path,
     meta: &fs::Metadata,
     seen: &mut WritePaths,
     budget: &mut usize,
+    tolerant: bool,
     stack: &mut Vec<PathBuf>,
-) -> Result<(), Unreadable> {
-    if seen.dirs.insert(identity(meta)) {
+) -> Result<(), Failed> {
+    let Some(mount) = read(mount_of(place), tolerant)? else {
+        return Ok(());
+    };
+    seen.dirs.insert(identity(meta));
+    if seen.walked.insert((mount, identity(meta))) {
         *budget = budget.checked_sub(1).ok_or(Unreadable)?;
         stack.push(path.to_path_buf());
     }
