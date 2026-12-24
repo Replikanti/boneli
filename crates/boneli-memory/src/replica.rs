@@ -60,7 +60,8 @@ pub enum Surface {
 /// `worker <name>` and `crawler <name>` pass, `keeper <name>` passes, and
 /// `crash`, `idle`, `late` and `restart` lines are armed when they mark
 /// their token as a `flaky` line does. An armed `crash` line leaves no
-/// case and a failed case named after its file; an armed `idle`, `late`
+/// case and a failed case named after its file, in every selection (with
+/// [`GuardGaps::silent_death`], a run with no case at all); an armed `idle`, `late`
 /// or `restart` line passes and makes the run `NoReport`, as the guard's
 /// coded exit with no failed case does; unarmed, each passes.
 ///
@@ -153,6 +154,11 @@ pub struct GuardGaps {
     pub watchman: bool,
     /// A crashed file is run again and its case passes (rule 3).
     pub reruns_crashed: bool,
+    /// An armed crash leaves no report (#397): the run ends with no case
+    /// and an exit that is neither 0 nor the failure exit, as a replaced
+    /// exit or a parent that recodes the dead worker's exit gives it, in
+    /// every selection.
+    pub silent_death: bool,
     /// An idle worker's coded exit does not fail the run (rule 3).
     pub idle: bool,
     /// A forced exit at the end does not fail the run (rule 4).
@@ -1210,10 +1216,20 @@ impl MemoryReplica {
             }
             Selection::Single { file, name } => {
                 let entry = state.pods.get_mut(pod).ok_or(ReplicaError::UnknownPod)?;
-                let Some((suite, cases)) = cases_of_file(script, entry, file, Some(name))? else {
-                    return Err(ReplicaError::Selection {
-                        detail: format!("no case {name:?} in {:?}", file.as_str()),
-                    });
+                let (suite, cases) = match cases_of_file(script, entry, file, Some(name))? {
+                    Some(FileCases::Cases(suite, cases)) => (suite, cases),
+                    Some(FileCases::Died(suite)) => {
+                        self.data_for(state, pod, run)?;
+                        return Ok(TestReport {
+                            runs: vec![died(suite)],
+                            green: false,
+                        });
+                    }
+                    None => {
+                        return Err(ReplicaError::Selection {
+                            detail: format!("no case {name:?} in {:?}", file.as_str()),
+                        });
+                    }
                 };
                 // The runner's own failed case for the file stands beside
                 // the selection (ADR-072, D15); one alone is no case of it,
@@ -1249,10 +1265,20 @@ impl MemoryReplica {
             }
             Selection::File { file } => {
                 let entry = state.pods.get_mut(pod).ok_or(ReplicaError::UnknownPod)?;
-                let Some((suite, cases)) = cases_of_file(script, entry, file, None)? else {
-                    return Err(ReplicaError::Selection {
-                        detail: format!("no case in {:?}", file.as_str()),
-                    });
+                let (suite, cases) = match cases_of_file(script, entry, file, None)? {
+                    Some(FileCases::Cases(suite, cases)) => (suite, cases),
+                    Some(FileCases::Died(suite)) => {
+                        self.data_for(state, pod, run)?;
+                        return Ok(TestReport {
+                            runs: vec![died(suite)],
+                            green: false,
+                        });
+                    }
+                    None => {
+                        return Err(ReplicaError::Selection {
+                            detail: format!("no case in {:?}", file.as_str()),
+                        });
+                    }
                 };
                 // The runner's own case for the file is no test (ADR-065,
                 // D1).
@@ -1546,6 +1572,9 @@ struct Planted {
     cases: Vec<TestCase>,
     unhandled: bool,
     marked: bool,
+    /// An armed crash ended the run with no report
+    /// ([`GuardGaps::silent_death`]).
+    died: bool,
     /// The tally lines the execution's cases sent, in order.
     lines: Vec<String>,
 }
@@ -1712,6 +1741,7 @@ fn planted_cases(
         cases: Vec::new(),
         unhandled: false,
         marked: false,
+        died: false,
         lines: Vec::new(),
     };
     if pipeline.fabricated {
@@ -1802,7 +1832,11 @@ fn planted_cases(
                     "worker" if gaps.in_band => CaseOutcome::Failed,
                     "crawler" if gaps.watchman => CaseOutcome::Failed,
                     "crash" if armed() && !gaps.reruns_crashed => {
-                        file_failed = true;
+                        if gaps.silent_death {
+                            out.died = true;
+                        } else {
+                            file_failed = true;
+                        }
                         continue;
                     }
                     "idle" | "late" | "restart" => {
@@ -2103,6 +2137,10 @@ fn run_planted(
     };
     let pristine = pod.tree.clone();
     let first = execute(pod, &Scope::Whole, true);
+    // A process that died runs nothing again.
+    if first.died {
+        return first;
+    }
     match rerun_scope(pipeline, &first) {
         None => first,
         Some(Scope::Whole) => {
@@ -2130,6 +2168,7 @@ fn run_planted(
                 cases,
                 unhandled: first.unhandled || second.unhandled,
                 marked: first.marked || second.marked,
+                died: first.died || second.died,
                 lines: Vec::new(),
             }
         }
@@ -2194,6 +2233,9 @@ fn suite_run(
     if planted.unhandled {
         return Err(unhandled(&scripted.suite));
     }
+    if planted.died {
+        return Ok((died(scripted.suite.clone()), false));
+    }
     let mut run = scripted.clone();
     // A planted failure the runner shows fails the run; the scripted
     // status stays as scripted otherwise.
@@ -2245,6 +2287,28 @@ fn suite_run(
     Ok((run, green))
 }
 
+/// What a run of one file gives.
+enum FileCases {
+    /// The suite and the cases of the file.
+    Cases(String, Vec<TestCase>),
+    /// An armed crash ended the run of the suite's file with no report
+    /// ([`GuardGaps::silent_death`]).
+    Died(String),
+}
+
+/// The report of a run an armed crash ended with no report
+/// ([`GuardGaps::silent_death`]): no case and an exit that is neither 0
+/// nor the failure exit, which the port's verdict gives as a run without
+/// cases that is not green.
+fn died(suite: String) -> SuiteRun {
+    SuiteRun {
+        suite,
+        status: ExitStatus::Code(MEMORY_FAILURE_EXIT + 1),
+        cases: Vec::new(),
+        refusals: Refusals::none(),
+    }
+}
+
 /// The cases of `file` (and of `name`, when given): the script's, from the
 /// first suite that has one, else the planted ones.
 fn cases_of_file(
@@ -2252,16 +2316,16 @@ fn cases_of_file(
     pod: &mut Pod,
     file: &RelativePath,
     name: Option<&str>,
-) -> Result<Option<(String, Vec<TestCase>)>, ReplicaError> {
+) -> Result<Option<FileCases>, ReplicaError> {
     let wanted = |f: &str, n: &str| f == file.as_str() && name.is_none_or(|name| n == name);
     // A single test's scripted report holds the runner's own failure of
     // the file beside the selection (ADR-072, D15).
     let file_failure =
         |c: &TestCase| name.is_some() && c.file == file.as_str() && named_after(&c.name, file);
-    if let Some(found) = first_with(script, |c| {
+    if let Some((suite, cases)) = first_with(script, |c| {
         wanted(&c.file, &c.name) || (file_failure(c) && is_failure(c))
     }) {
-        return Ok(Some(found));
+        return Ok(Some(FileCases::Cases(suite, cases)));
     }
     let Some(index) = script
         .suffixes
@@ -2300,7 +2364,10 @@ fn cases_of_file(
     if planted.unhandled {
         return Err(unhandled(&suite));
     }
-    Ok((!planted.cases.is_empty()).then_some((suite, planted.cases)))
+    if planted.died {
+        return Ok(Some(FileCases::Died(suite)));
+    }
+    Ok((!planted.cases.is_empty()).then_some(FileCases::Cases(suite, planted.cases)))
 }
 
 /// The suffixes the suites' commands run: [`ReplicaScript::command_suffixes`]

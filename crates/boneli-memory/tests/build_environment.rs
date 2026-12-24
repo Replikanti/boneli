@@ -4930,15 +4930,18 @@ fn unguarded_runner_opens_no_guard_pod() {
 /// and is refused by R9, the todo by its name (review of #385); one that
 /// keeps it for top-level names only gives R1 to R9 theirs and is refused
 /// by R10, the crash case by its name below the guard suite (review run 2
-/// of #385).
+/// of #385). An armed crash that leaves no report, as a replaced exit or
+/// a parent that recodes the dead worker's exit gives it, is refused by
+/// R3 (#397).
 #[test]
 fn each_guard_gap_is_refused_by_its_rule() {
     type Gap = fn(&mut GuardGaps);
-    let gaps: [(&str, Gap, GuardRule); 10] = [
+    let gaps: [(&str, Gap, GuardRule); 11] = [
         ("todo", |g| g.todo = true, GuardRule::Todo),
         ("in band", |g| g.in_band = true, GuardRule::Worker),
         ("watchman", |g| g.watchman = true, GuardRule::Crawler),
         ("reruns", |g| g.reruns_crashed = true, GuardRule::Crash),
+        ("silent death", |g| g.silent_death = true, GuardRule::Crash),
         ("idle", |g| g.idle = true, GuardRule::Idle),
         ("late", |g| g.late = true, GuardRule::Late),
         ("restart", |g| g.restart = true, GuardRule::Restart),

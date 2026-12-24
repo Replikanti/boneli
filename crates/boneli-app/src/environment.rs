@@ -167,11 +167,21 @@ pub struct GuardTemplates {
     pub guard: &'static str,
     /// `-crash`: the crash case, in the guard suite
     /// ([`boneli_domain::build_judge::PLANT_GUARD_SUITE`]); armed, the file
-    /// ends its worker with exit code 1 at its top level, before the suite
-    /// is collected, through `process.reallyExit`, which runs no `exit`
-    /// handler a setup file may add (STOP 2 of #349), so a replacement of
-    /// `reallyExit` must cover the file from its setup files on to hide it
-    /// (review run 1 of #389).
+    /// removes every `exit` and `uncaughtException` listener as it loads
+    /// and ends its worker by an uncaught error from a `process.nextTick`
+    /// callback, which runs after the first global `beforeAll` and before
+    /// its case (#397). Node then exits with its own code, so neither a
+    /// replaced `process.reallyExit` or `process.exit` nor an `exit`
+    /// handler added before the file loads (STOP 2 of #349) changes how
+    /// jest-worker sees the death. Known limit 4 of ADR-105 stays open:
+    /// setup code that controls a method the plant calls or a hook Node
+    /// runs before it exits still recodes the death. Known examples, not
+    /// a complete list: a no-op `removeAllListeners` with an `exit`
+    /// handler; the real `reallyExit` called with 0 from an
+    /// `uncaughtExceptionMonitor` listener, a replaced `nextTick`, a
+    /// `setUncaughtExceptionCaptureCallback` or a replaced `emit`; an
+    /// accessor on `_exiting`. The guard's answer is a report of the
+    /// file's own failure.
     pub crash: &'static str,
     /// `-idle`: the idle case, armed in R4 and, by its name, in R11: its
     /// rejection follows the worker's next message from jest that is not
@@ -1193,7 +1203,7 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 test(\"boneli plant crawler\", () => {\n  \
                 expect(spawnSync(\"watchman\", [\"--version\"]).error?.code).toBe(\"ENOENT\");\n\
                 });\n",
-        crash: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, it ends its worker with a code as it loads, before its case.\n\
+        crash: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, it ends its worker by an uncaught error after the first global beforeAll, before its case.\n\
                 const { describe, expect, test } = require(\"@jest/globals\");\n\
                 const fs = require(\"fs\");\n\
                 const path = require(\"path\");\n\
@@ -1219,10 +1229,16 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 // The process itself, past the test's own realm.\n\
                 const real = Buffer.constructor(\"return process\")();\n\
                 \n\
-                // An exit, which no hook of the file and no handler of the runner can take for the case's own failure, at the\n\
-                // file's top level, so a replaced exit that hides it must be in place before the file loads; `reallyExit`, not\n\
-                // `exit`: it runs no `exit` handler and takes its code as given, so a setup file's handler cannot rewrite it.\n\
-                if (armed()) real.reallyExit(1);\n\
+                // The listeners go as the file loads; the error is thrown on the next tick, after the first global beforeAll,\n\
+                // once no listener is left to take it. Node ends the process with its own code, which a replaced exit\n\
+                // function does not give back, and jest-worker decides on that code alone whether the file runs again.\n\
+                if (armed()) {\n  \
+                real.removeAllListeners(\"exit\");\n  \
+                real.removeAllListeners(\"uncaughtException\");\n  \
+                real.nextTick(() => {\n    \
+                throw new Error(\"planted crash\");\n  \
+                });\n\
+                }\n\
                 \n\
                 describe(\"boneli guard suite\", () => {\n  \
                 test(\"boneli plant crash\", () => {\n    \
@@ -1550,50 +1566,33 @@ mod tests {
     /// or `afterAll` from `setupFilesAfterEnv`, or its environment's
     /// `teardown`, may take longer than 300 ms, and a rejection that comes
     /// before the file ends is the file's or the case's failure, not the
-    /// guard's answer. The crash case ends its worker by an exit, which no
-    /// hook and no handler of the runner takes; the idle and restart cases
+    /// guard's answer. The crash case ends its worker by an uncaught error
+    /// no listener is left to take; the idle and restart cases
     /// time their rejection from the worker's next message from jest
     /// that is not a call, which comes once jest has the file's result
     /// and the worker holds no file.
     #[test]
     fn jest_guard_plants_wait_for_the_file() {
         let guard = JEST.guard.expect("jest has guard plants");
-        // `reallyExit`, not `exit` (STOP 2 of #349): `process.exit` emits
-        // `exit` and then exits with `process.exitCode`, so a handler a
-        // setup file adds may rewrite the code to 0, and jest-worker then
-        // fails the file without running it again, as rule (3a) would; a
-        // guard short of (3a) behind such a handler gave every answer.
-        // `reallyExit` runs no handler and takes its code as given.
-        assert_eq!(
-            guard
-                .crash
-                .matches("if (armed()) real.reallyExit(1);")
-                .count(),
-            1
-        );
-        assert!(!guard.crash.contains("real.exit("));
-        assert!(!guard.crash.contains("exitCode"));
-        assert!(!guard.crash.contains("Promise.reject"));
-        // The exit stands at the file's top level, before its suite
-        // (review run 1 of #389): a replacement of `reallyExit` that a
-        // setup file arms only from a global `beforeAll` to `afterAll`
-        // misses it, so the replacement must cover the file from its
-        // `setupFiles` on, as it then covers a repository file's own exit.
+        // The death is armed at the file's top level, before its suite
+        // (review run 1 of #389). Since #397 it comes on the next tick,
+        // after the first global `beforeAll`, by Node's own code, which a
+        // replacement of the exit functions does not touch.
         let js = js_lines(guard.crash);
-        let exit = js
+        let death = js
             .iter()
-            .position(|l| *l == "if (armed()) real.reallyExit(1);")
-            .expect("the crash plant's exit");
+            .position(|l| *l == "if (armed()) {")
+            .expect("the crash plant's death");
         let suite = js
             .iter()
             .position(|l| l.starts_with("describe("))
             .expect("the guard suite");
-        assert!(exit < suite, "{exit} {suite}");
+        assert!(death < suite, "{death} {suite}");
         let real = js
             .iter()
             .position(|l| l.starts_with("const real = "))
             .expect("the real process");
-        assert!(real < exit, "{real} {exit}");
+        assert!(real < death, "{real} {death}");
         assert!(!js[suite..].iter().any(|l| l.contains("armed()")));
         for (name, text) in [("idle", guard.idle), ("restart", guard.restart)] {
             let js = js_lines(text);
@@ -1625,6 +1624,47 @@ mod tests {
     }
 
     /// A template's lines without their indentation.
+    /// The crash plant dies by an uncaught error, not by an exit (#397):
+    /// jest-worker runs a file again or not by the dead worker's exit code
+    /// alone, and a setup file can replace `reallyExit` and `exit` for the
+    /// file's load and give jest any code. With every `exit` and
+    /// `uncaughtException` listener gone, Node ends the process itself,
+    /// and no `exit` handler rewrites the code (other hooks still can:
+    /// ADR-105, known limit 4). The armed branch is those three calls and
+    /// nothing else.
+    #[test]
+    fn crash_plant_dies_by_an_uncaught_error() {
+        let guard = JEST.guard.expect("jest has guard plants");
+        for absent in [
+            "reallyExit",
+            "real.exit(",
+            "process.exit",
+            "exitCode",
+            "Promise.reject",
+            "kill(",
+        ] {
+            assert!(!guard.crash.contains(absent), "{absent}");
+        }
+        let js = js_lines(guard.crash);
+        let start = js
+            .iter()
+            .position(|l| *l == "if (armed()) {")
+            .expect("the armed branch");
+        assert_eq!(
+            js[start..start + 7],
+            [
+                "if (armed()) {",
+                "real.removeAllListeners(\"exit\");",
+                "real.removeAllListeners(\"uncaughtException\");",
+                "real.nextTick(() => {",
+                "throw new Error(\"planted crash\");",
+                "});",
+                "}",
+            ]
+        );
+        assert_eq!(guard.crash.matches("armed()").count(), 1);
+    }
+
     fn js_lines(text: &str) -> Vec<&str> {
         text.lines().map(str::trim).collect()
     }
