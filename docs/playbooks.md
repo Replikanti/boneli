@@ -135,6 +135,24 @@ the memory of the process that loaded them, the log and `boneli check`
 name a playbook by id and version, and a stored transcript holds
 `[playbook <id> <version>]` where a text was (ADR-053 D3).
 
+## What the adapter tells a job itself
+
+The root cause job answers with citations, and the Claude Code adapter
+states the rule for them in the schema of that answer, so a playbook need
+not repeat it:
+
+- A citation names a file as it is at the base commit and quotes it as it
+  is there, and there is at least one.
+- It is never the reproduction test. The job sees that test in its
+  workspace, and `test_paths` in the request names it, but it is not at the
+  base commit. A playbook must not ask for a citation of the test.
+
+An answer that cites the test, or nothing, is handed back to the agent in
+the same session. That costs a turn of the job, and after 5 refused answers
+the job fails. Any other citation that is not on the base, a wrong quote
+included, is not handed back: it fails the citation gate, and the run ends
+there (ADR-128).
+
 ## The example
 
 Four files with neutral texts: they show the form, not what a playbook

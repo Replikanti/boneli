@@ -29,10 +29,11 @@
 //! limit (ADR-042, D8). It applies
 //! Landlock to the calling process ([`Ruleset`], ADR-007 D10), and it
 //! checks that a host has what the runtime needs ([`Features::probe`],
-//! ADR-007 D3, the floor Linux 6.1 by ADR-044). For tests that need a
-//! process whose main thread has exited while another thread runs, it
-//! can end the main thread alone
-//! ([`exit_main_thread`], ADR-015 D10). The kernel is reached through `libc` only.
+//! ADR-007 D3, the floor Linux 6.1 by ADR-044). It tells where a directory
+//! lies in its file system from the mount table ([`places`], ADR-095 D5).
+//! For tests that need a process whose main thread has exited while another
+//! thread runs, it can end the main thread alone ([`exit_main_thread`],
+//! ADR-015 D10). The kernel is reached through `libc` only.
 //!
 //! The crate builds only for little-endian Linux on x86_64 and aarch64:
 //! the syscall tables and the `seccomp_data` layout the runtime relies on
@@ -59,6 +60,7 @@ mod keeper;
 mod landlock;
 mod layer;
 mod mount;
+pub mod places;
 mod privileges;
 mod release;
 mod report;

@@ -2,10 +2,12 @@
 //! files under `/tmp/boneli`, before any service starts, and the claude
 //! exec under the shim (ADR-053, D2 to D5).
 //!
-//! Argv carries the playbook's task and system text, constant flags and
-//! the constant JSON schemas, nothing else: the ticket, which the reporter
-//! controls, goes into the request file, and the token goes into the
-//! claude exec's environment only. A file is written by `/bin/sh` from one
+//! Argv carries the playbook's task and system text, constant flags, the
+//! constant JSON schemas and, in the root cause job's schema, the path of
+//! the run's own reproduction test ([`crate::root_cause_schema`], ADR-128),
+//! nothing else: the ticket, which the reporter controls, goes into the
+//! request file, and the token goes into the claude exec's environment
+//! only. A file is written by `/bin/sh` from one
 //! environment variable `C` per chunk, because argv is world-readable in
 //! `/proc/<pid>/cmdline` and the environment only to the same uid.
 //!
@@ -20,6 +22,7 @@
 //! before each Bash command in that command's shell (`CLAUDE_ENV_FILE`),
 //! so it never enters the claude process (ADR-053, D5).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -28,7 +31,9 @@ use boneli_domain::values::is_blank;
 use boneli_https::Sha256;
 
 use crate::credential::{Access, CREDENTIAL_MARKER, Redactor, TOKEN_VARIABLE, access_environment};
-use crate::output::{ENVIRONMENT_SCHEMA, GUESS_SCHEMA, ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA};
+use crate::output::{
+    ENVIRONMENT_SCHEMA, GUESS_SCHEMA, ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA, root_cause_schema,
+};
 
 /// The job's request, `request_json` (`crate::request`).
 pub const REQUEST_PATH: &str = "/tmp/boneli/request.json";
@@ -238,6 +243,17 @@ impl JobKind {
             JobKind::Environment => Some(ENVIRONMENT_SCHEMA),
             JobKind::GuessPaths => Some(GUESS_SCHEMA),
             JobKind::Reproduction | JobKind::Fix => None,
+        }
+    }
+
+    /// The schema of one job of this kind: [`JobKind::schema`], but for
+    /// the root cause job with `test_path`, the file the run's own
+    /// reproduction test adds, [`root_cause_schema`], which excludes that
+    /// path from the citations (ADR-128).
+    pub fn schema_for(self, test_path: Option<&str>) -> Option<Cow<'static, str>> {
+        match (self, test_path) {
+            (JobKind::RootCause, Some(_)) => Some(Cow::Owned(root_cause_schema(test_path))),
+            _ => self.schema().map(Cow::Borrowed),
         }
     }
 
@@ -1373,7 +1389,15 @@ impl Invocation {
     /// swallow a prompt placed after them, so they come last. Its
     /// environment is `PATH`, the credential and the adapter's own names,
     /// nothing else of the base environment (ADR-053, D5).
-    pub(crate) fn claude_command(&self, job: JobKind, playbook: &Playbook) -> Command {
+    ///
+    /// `test_path` is the file the run's own reproduction test adds, which
+    /// the root cause job's schema excludes ([`JobKind::schema_for`]).
+    pub(crate) fn claude_command(
+        &self,
+        job: JobKind,
+        playbook: &Playbook,
+        test_path: Option<&str>,
+    ) -> Command {
         let tools = job.tools().as_str();
         let mut args: Vec<String> = [
             // ADR-062 D1: the stream the result comes on is the shim's.
@@ -1412,9 +1436,9 @@ impl Invocation {
         .into_iter()
         .map(str::to_owned)
         .collect();
-        if let Some(schema) = job.schema() {
+        if let Some(schema) = job.schema_for(test_path) {
             args.push("--json-schema".to_owned());
-            args.push(schema.to_owned());
+            args.push(schema.into_owned());
         }
         for flag in ["--tools", "--allowedTools"] {
             args.push(flag.to_owned());
@@ -1496,6 +1520,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::credential::OauthToken;
     use crate::credential::tests::{holds_part_of, random_token};
+    use crate::output::root_cause_schema;
     use crate::request::{JobRequest, request_json};
     use boneli_domain::{CommitSha, Ticket, TicketSource};
 
@@ -1699,7 +1724,7 @@ pub(crate) mod tests {
         let env = base();
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
         for job in JobKind::ALL {
-            let command = invocation.claude_command(job, set.get(job).expect("playbook"));
+            let command = invocation.claude_command(job, set.get(job).expect("playbook"), None);
             let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
             let playbook = set.get(job).expect("playbook");
             assert_eq!(
@@ -2039,7 +2064,7 @@ pub(crate) mod tests {
         let set = playbooks();
         let env = base();
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
-        let command = invocation.claude_command(JobKind::Fix, set.fix());
+        let command = invocation.claude_command(JobKind::Fix, set.fix(), None);
         assert_eq!(command.environment[0].0, "PATH");
         for (name, _) in command.environment.iter().skip(1) {
             let entries = vec![pair("PATH", "/bin"), pair(name, "x")];
@@ -2471,7 +2496,7 @@ pub(crate) mod tests {
         let access = Access::Subscription(random_token());
         let set = playbooks();
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
-        let claude = invocation.claude_command(JobKind::Fix, set.fix());
+        let claude = invocation.claude_command(JobKind::Fix, set.fix(), None);
         let file = written(&invocation.setup_commands("{}"), WORKLOAD_ENV_PATH);
         let read = read_workload_file(&file);
         for name in names {
@@ -2497,7 +2522,7 @@ pub(crate) mod tests {
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
         let owned = owned_names();
         for job in JobKind::ALL {
-            let command = invocation.claude_command(job, set.get(job).expect("playbook"));
+            let command = invocation.claude_command(job, set.get(job).expect("playbook"), None);
             let names: Vec<&str> = command
                 .environment
                 .iter()
@@ -2524,7 +2549,7 @@ pub(crate) mod tests {
         let env = base();
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
         for job in JobKind::ALL {
-            let command = invocation.claude_command(job, set.get(job).expect("playbook"));
+            let command = invocation.claude_command(job, set.get(job).expect("playbook"), None);
             // Configuration, HOME and the env script: all on the sealed
             // layer, under the binary's own directory.
             for (name, path) in [
@@ -2601,7 +2626,7 @@ pub(crate) mod tests {
             .expect("invocation");
             for job in JobKind::ALL.into_iter().chain([JobKind::GuessPaths]) {
                 let playbook = set.get(job).unwrap_or(&set.triage);
-                let command = invocation.claude_command(job, playbook);
+                let command = invocation.claude_command(job, playbook, None);
                 for name in [
                     "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK",
                     "CLAUDE_CODE_NO_MODEL_FALLBACK",
@@ -2853,7 +2878,7 @@ pub(crate) mod tests {
         let env = base();
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
         for job in JobKind::ALL {
-            let command = invocation.claude_command(job, set.get(job).expect("playbook"));
+            let command = invocation.claude_command(job, set.get(job).expect("playbook"), None);
             assert_eq!(command.program, "/run/boneli/shim");
             // ADR-062 D1: the shim relays claude's output through sockets
             // of its own, so no command claude runs can reopen it.
@@ -2952,6 +2977,44 @@ pub(crate) mod tests {
         }
     }
 
+    /// The excluded path is the root cause job's alone (ADR-128): the
+    /// other jobs' commands do not change with it, the fix job's
+    /// included, which has a test too.
+    #[test]
+    fn only_the_root_cause_job_excludes_the_test() {
+        let access = Access::Subscription(random_token());
+        let set = playbooks();
+        let env = base();
+        let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
+        let test = "test/a \"b\".js";
+        for job in JobKind::ALL
+            .into_iter()
+            .chain([JobKind::Environment, JobKind::GuessPaths])
+        {
+            let playbook = set.get(job).unwrap_or(set.fix());
+            assert_eq!(job.schema_for(None).as_deref(), job.schema(), "{job:?}");
+            let plain = invocation.claude_command(job, playbook, None);
+            let with = invocation.claude_command(job, playbook, Some(test));
+            if job == JobKind::RootCause {
+                let schema = root_cause_schema(Some(test));
+                assert_eq!(job.schema_for(Some(test)).as_deref(), Some(&*schema));
+                assert_eq!(after(&with, "--json-schema"), Some(&*schema));
+                let differ: Vec<&String> = with
+                    .args
+                    .iter()
+                    .zip(&plain.args)
+                    .filter_map(|(a, b)| (a != b).then_some(a))
+                    .collect();
+                assert_eq!(differ, [&schema]);
+                assert_eq!(with.args.len(), plain.args.len());
+                assert_eq!(with.environment, plain.environment);
+            } else {
+                assert_eq!(job.schema_for(Some(test)).as_deref(), job.schema());
+                assert_eq!(with, plain, "{job:?}");
+            }
+        }
+    }
+
     #[test]
     fn instruction_source_switches_are_all_set() {
         let access = Access::Subscription(random_token());
@@ -2959,7 +3022,7 @@ pub(crate) mod tests {
         let env = base();
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
         for job in JobKind::ALL {
-            let command = invocation.claude_command(job, set.get(job).expect("playbook"));
+            let command = invocation.claude_command(job, set.get(job).expect("playbook"), None);
             assert_eq!(after(&command, "--setting-sources"), Some("user"));
             assert!(command.args.contains(&"--strict-mcp-config".to_owned()));
             assert!(
@@ -3063,7 +3126,7 @@ pub(crate) mod tests {
         let env = base();
         let invocation = Invocation::new(config(&access, &set, &env)).expect("invocation");
         for job in JobKind::ALL {
-            let claude = invocation.claude_command(job, set.get(job).expect("playbook"));
+            let claude = invocation.claude_command(job, set.get(job).expect("playbook"), None);
             let mut commands = invocation.setup_commands("{\"job\":1}");
             commands.push(claude);
             let mut holders = Vec::new();
@@ -3090,8 +3153,8 @@ pub(crate) mod tests {
     #[test]
     fn ticket_text_never_reaches_argv() {
         // The command builder never sees the ticket: argv is a function of
-        // the configuration and the job only, and the ticket reaches the pod
-        // in the request file, byte for byte.
+        // the configuration, the job and the reproduction test's path only,
+        // and the ticket reaches the pod in the request file, byte for byte.
         let access = Access::Subscription(random_token());
         let set = playbooks();
         let env = base();
@@ -3115,7 +3178,7 @@ pub(crate) mod tests {
             .expect("request");
             let mut commands = invocation.setup_commands(&request);
             assert_eq!(written(&commands, REQUEST_PATH), request);
-            commands.push(invocation.claude_command(job, set.get(job).expect("playbook")));
+            commands.push(invocation.claude_command(job, set.get(job).expect("playbook"), None));
             for command in &commands {
                 for arg in &command.args {
                     for text in ["--model opus", "$(id)", "`id`", "--dangerously", "quoted"] {

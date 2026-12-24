@@ -348,7 +348,7 @@ mod tests {
             };
             programs.push(program(&command, result, 0));
         }
-        let command = invocation.claude_command(JobKind::GuessPaths, &config.playbook);
+        let command = invocation.claude_command(JobKind::GuessPaths, &config.playbook, None);
         let result = ExecResult {
             status: claude.status,
             stdout: claude.stdout,

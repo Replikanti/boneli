@@ -1,9 +1,10 @@
-//! The case repository rule (ADR-100 D11, ADR-113, ADR-117, ADR-120):
-//! which local git repositories a build of benchmark cases may push into.
-//! A build creates two branches per case, so a case must live in a
-//! repository of its own: never in the repository the build runs from
+//! The case repository rule (ADR-100 D11, ADR-113, ADR-117, ADR-120,
+//! ADR-127): which local git repositories a build of benchmark cases may
+//! push into. A build creates two branches per case, so a case must live in
+//! a repository of its own: never in the repository the build runs from
 //! ("this repository" below, named by a checkout of it), nor in one whose
-//! git directories share a write path or a file with its git directories.
+//! git directories share a write path or a file with its git directories
+//! or lead into one of its working trees.
 //!
 //! [`repository_rule`] judges a case's URL against [`Outside`], the
 //! directories a case must lie outside of; [`working_trees`] gives the
@@ -18,13 +19,16 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirEntryExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use boneli_app::RepoUrl;
 use boneli_domain::CommitSha;
+use boneli_sys::Error as SysError;
+use boneli_sys::fs::mount_id;
+use boneli_sys::places::Mounts;
 
 /// Why a case repository is refused before any fetch (ADR-100, D11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,10 +54,19 @@ pub enum RepoRule {
     /// to, has the device and inode of a file in this repository's git
     /// directories, or of one a link there leads to: a hard link of it, a
     /// bind mount, or one file elsewhere that both link to (ADR-120).
-    /// Files beneath the case's own object store, which a local `git
-    /// clone` hard-links, do not count, and files of this repository's
-    /// working trees are not compared.
+    /// Or it is a hard link of a file in one of this repository's working
+    /// trees (ADR-127). Files beneath the case's own object store, which a
+    /// local `git clone` hard-links, do not count.
     SharesFile,
+    /// A push to the case reaches a working tree of this repository through
+    /// a link or a bind mount in its git directories, or one of these
+    /// directories lies in a working tree itself (ADR-127).
+    LeadsIntoWorkingTree,
+    /// Whether the rule above, or [`RepoRule::SharesFile`] for a file of a
+    /// working tree, holds cannot be told: the mount table does not say
+    /// where a path lies, or the working trees cannot be searched whole
+    /// (ADR-127).
+    TreesUncompared,
     /// git resolves no git directory at the case path (the push would
     /// fail anyway), so the rule above cannot be judged.
     GitDirUnresolved,
@@ -89,6 +102,10 @@ impl RepoRule {
             RepoRule::OtherOwner => "owned by another user",
             RepoRule::ThisRepository => "this repository's git directory",
             RepoRule::SharesFile => "a file in its git directories is also this repository's",
+            RepoRule::LeadsIntoWorkingTree => {
+                "a path in its git directories leads into a working tree of this repository"
+            }
+            RepoRule::TreesUncompared => "cannot be compared with this repository's working trees",
             RepoRule::GitDirUnresolved => "git resolves no git directory there",
             RepoRule::GitDirUnreadable => "a path git writes in a git directory cannot be read",
             RepoRule::RefStoreNamed => "its configuration names where git keeps its refs",
@@ -502,6 +519,8 @@ fn within_by_identity(path: &Path, dirs: &[PathBuf]) -> bool {
 /// and one per distinct loose ref folder under `refs` and `logs`; this
 /// repository's whole git directory had 285 when it was set. One
 /// directory costs one listing, so the bound is a hang bound, not a size.
+/// It bounds the search of this repository's working trees too, for a
+/// reason of its own (ADR-127, D3).
 pub const MAX_WALKED_DIRS: usize = 100_000;
 
 /// The folders a push writes its refs and objects into, which the case's
@@ -522,17 +541,35 @@ pub struct Unreadable;
 /// What the write-path walk found beneath one side's git directories.
 #[derive(Debug, Default)]
 pub struct WritePaths {
-    /// Device and inode of every directory walked, each once.
+    /// Device and inode of every directory walked.
     dirs: BTreeSet<(u64, u64)>,
+    /// The same with the id of the mount it was reached on: what the walk
+    /// has read. A directory has one place on one mount, so this names the
+    /// place its relative links start from, and one shown at two places is
+    /// read at both (ADR-127, D2).
+    walked: BTreeSet<(u64, (u64, u64))>,
     /// Where each link to something other than a directory resolves: git
     /// appends to a reflog through its link (ADR-113, D3).
     linked: Vec<PathBuf>,
     /// Device and inode of every file read, a linked one's target among
     /// them; empty when the walk reads no files (ADR-120).
     files: BTreeSet<(u64, u64)>,
+    /// Those of `files` that have more than one name, so that one of them
+    /// may lie in a working tree of this repository (ADR-127, D3).
+    several: BTreeSet<(u64, u64)>,
     /// Where each walk root and each directory reached through a link
     /// resolves, judged by its path's ancestors too (ADR-113, D4).
     resolved: Vec<PathBuf>,
+}
+
+impl WritePaths {
+    /// Records a file the walk read.
+    fn file(&mut self, meta: &fs::Metadata) {
+        self.files.insert(identity(meta));
+        if meta.nlink() > 1 {
+            self.several.insert(identity(meta));
+        }
+    }
 }
 
 /// Why a walk stopped: what it was reading vanished (`ENOENT`), so the
@@ -606,6 +643,15 @@ fn read<T>(result: std::io::Result<T>, tolerant: bool) -> Result<Option<T>, Fail
     }
 }
 
+/// The id of the mount the directory `path` is on, a resolved path or one
+/// that is no link itself ([`mount_id`] follows none at its end).
+fn mount_of(path: &Path) -> std::io::Result<u64> {
+    mount_id(path).map_err(|e| match e {
+        SysError::Sys { errno, .. } => std::io::Error::from_raw_os_error(errno),
+        other => std::io::Error::other(other.to_string()),
+    })
+}
+
 fn identity(meta: &fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
@@ -627,9 +673,10 @@ struct Reading {
 }
 
 /// Records the device and inode of `root` and of every directory beneath
-/// it in `seen`, through links to directories too, each identity once,
-/// so a loop ends; a link to anything else is recorded where it resolves
-/// (`seen.linked`), a plain file is not read. A link that resolves to
+/// it in `seen`, through links to directories too, each once per mount it
+/// is reached on, so a loop ends, one of bind mounts too; a link to
+/// anything else is recorded where it resolves (`seen.linked`), a plain
+/// file is not read. A link that resolves to
 /// nothing or loops, a directory that cannot be listed, and the
 /// `budget`'s directory past its last are [`Unreadable`]: nothing is
 /// skipped that a push could write through.
@@ -656,7 +703,8 @@ pub fn directory_ids(
 ///
 /// With `objects_last`, a folder beneath `objects` that a link elsewhere
 /// in the root names has been read with its files by the time `objects`
-/// is, whatever the listing order, since [`enter`] records a folder once.
+/// is, whatever the listing order, since [`enter`] records a folder once
+/// per mount.
 fn walk(
     root: &Path,
     seen: &mut WritePaths,
@@ -672,12 +720,12 @@ fn walk(
     if !meta.is_dir() {
         return Err(Failed::Unreadable);
     }
-    seen.resolved
-        .push(root.canonicalize().map_err(|_| Unreadable)?);
+    let place = root.canonicalize().map_err(|_| Unreadable)?;
     let objects = reading.objects_last.then(|| root.join("objects"));
     let mut put_aside: Option<(PathBuf, fs::FileType)> = None;
     let mut stack = Vec::new();
-    enter(root, &meta, seen, budget, &mut stack)?;
+    enter(root, &place, &meta, seen, budget, tolerant, &mut stack)?;
+    seen.resolved.push(place);
     loop {
         let Some(dir) = stack.pop() else {
             let Some((path, kind)) = put_aside.take() else {
@@ -727,7 +775,7 @@ fn entry(
     if kind.is_dir() {
         at(WalkStep::Entry, path);
         if let Some(meta) = read(fs::symlink_metadata(path), tolerant)? {
-            enter(path, &meta, seen, budget, stack)?;
+            enter(path, path, &meta, seen, budget, tolerant, stack)?;
         }
     } else if kind.is_symlink() {
         at(WalkStep::Entry, path);
@@ -739,33 +787,43 @@ fn entry(
             return Ok(());
         };
         if meta.is_dir() {
+            enter(path, &target, &meta, seen, budget, tolerant, stack)?;
             seen.resolved.push(target);
-            enter(path, &meta, seen, budget, stack)?;
         } else {
             seen.linked.push(target);
             if reading.files {
-                seen.files.insert(identity(&meta));
+                seen.file(&meta);
             }
         }
     } else if reading.files {
         at(WalkStep::File, path);
         if let Some(meta) = read(fs::symlink_metadata(path), tolerant)? {
-            seen.files.insert(identity(&meta));
+            seen.file(&meta);
         }
     }
     Ok(())
 }
 
-/// Records the directory `path` and queues it for listing, unless its
-/// identity was seen; one more directory than `budget` is [`Unreadable`].
+/// Records the directory `path`, which resolves to `place`, and queues it
+/// for listing, unless it was read on the same mount already; one more
+/// directory than `budget` is [`Unreadable`]. By its identity alone a
+/// folder of the case that is also bind-mounted over `logs/refs/heads`
+/// would be read at whichever place is listed first, and a relative link in
+/// it judged from there only (ADR-127, D2).
 fn enter(
     path: &Path,
+    place: &Path,
     meta: &fs::Metadata,
     seen: &mut WritePaths,
     budget: &mut usize,
+    tolerant: bool,
     stack: &mut Vec<PathBuf>,
-) -> Result<(), Unreadable> {
-    if seen.dirs.insert(identity(meta)) {
+) -> Result<(), Failed> {
+    let Some(mount) = read(mount_of(place), tolerant)? else {
+        return Ok(());
+    };
+    seen.dirs.insert(identity(meta));
+    if seen.walked.insert((mount, identity(meta))) {
         *budget = budget.checked_sub(1).ok_or(Unreadable)?;
         stack.push(path.to_path_buf());
     }
@@ -861,13 +919,14 @@ const WALK_PAUSE: Duration = Duration::from_millis(100);
 
 /// The rule that refuses a case whose git directories are `case_git`, if
 /// one does, because a push there could write into this repository's
-/// (ADR-113) or a file there is a file of this repository's git
-/// directories (ADR-120). Judged by [`walk_shares`], and judged again from
-/// the start, at most [`WALK_ATTEMPTS`] times, when an entry of the case
-/// vanished under the walk: the case's own gc removes folders after a push
-/// (ADR-117). So the answer always comes from one whole strict walk of the
-/// case, compared with this repository as read just before it; when no
-/// walk ended, or anything else cannot be read, it is [`Unreadable`].
+/// (ADR-113) or its working trees (ADR-127), or a file there is a file of
+/// this repository's (ADR-120, ADR-127). Judged by [`walk_shares`], and
+/// judged again from the start, at most [`WALK_ATTEMPTS`] times, when an
+/// entry of the case vanished under the walk: the case's own gc removes
+/// folders after a push (ADR-117). So the answer always comes from one
+/// whole strict walk of the case, compared with this repository as read
+/// just before it; when no walk ended, or anything else cannot be read, it
+/// is [`Unreadable`].
 fn shares_write_path(
     case_git: &[PathBuf],
     outside: &Outside,
@@ -896,7 +955,9 @@ fn shares_write_path(
 /// and inode (a bind mount of the file). Else [`RepoRule::SharesFile`]
 /// when a file of the case's, those beneath its object store left out, is
 /// a file of this repository's git directories by device and inode
-/// (ADR-120); its working trees are not compared.
+/// (ADR-120). Last, what the case shares with this repository's working
+/// trees ([`shares_working_tree`], ADR-127); a program with no checkout to
+/// compare with has none.
 ///
 /// Paths are judged by their ancestors, so what was made here after this
 /// repository was read counts too, also in a store outside its git
@@ -942,7 +1003,152 @@ fn walk_shares(
     if !case.files.is_disjoint(&this.files) {
         return Ok(Some(RepoRule::SharesFile));
     }
-    Ok(None)
+    if outside.trees.is_empty() {
+        return Ok(None);
+    }
+    Ok(shares_working_tree(&case, outside).unwrap_or(Some(RepoRule::TreesUncompared)))
+}
+
+/// What of [`walk_shares`] concerns this repository's working trees
+/// (ADR-127), on the finished walk `case` of a case.
+/// [`RepoRule::LeadsIntoWorkingTree`] when the case's git directories
+/// reach one: by identity, a directory walked is a tree's root, or a path
+/// the walk resolved or a linked file has one among its ancestors (D1);
+/// else by place, through a bind mount ([`mounted_in_trees`], D2). Else
+/// [`RepoRule::SharesFile`] when a file of the case's with more than one
+/// name is a file of a tree (D3): one bound over a name there, or one
+/// [`tree_has_file`] finds. That search comes last and only for such a
+/// case, so it runs at most once per call of the rule: no walk starts over
+/// after it. What cannot be told is [`Unreadable`].
+///
+/// A linked file that vanished after its `stat` in [`walk_shares`] is
+/// judged by its ancestors and its place, which both take a path that does
+/// not exist.
+fn shares_working_tree(
+    case: &WritePaths,
+    outside: &Outside,
+) -> Result<Option<RepoRule>, Unreadable> {
+    let roots: BTreeSet<(u64, u64)> = outside
+        .trees
+        .iter()
+        .filter_map(|tree| fs::metadata(tree).ok())
+        .map(|meta| identity(&meta))
+        .collect();
+    let beneath_root = |path: &PathBuf| {
+        path.ancestors()
+            .any(|dir| fs::metadata(dir).is_ok_and(|m| roots.contains(&identity(&m))))
+    };
+    if !case.dirs.is_disjoint(&roots)
+        || case.resolved.iter().any(beneath_root)
+        || case.linked.iter().any(beneath_root)
+    {
+        return Ok(Some(RepoRule::LeadsIntoWorkingTree));
+    }
+    let Some(points) = mounted_in_trees(case, &outside.trees).map_err(|_| Unreadable)? else {
+        return Ok(Some(RepoRule::LeadsIntoWorkingTree));
+    };
+    if case.several.is_empty() {
+        return Ok(None);
+    }
+    let bound = points
+        .iter()
+        .any(|point| fs::metadata(point).is_ok_and(|m| case.several.contains(&identity(&m))));
+    let shared = bound
+        || tree_has_file(
+            &outside.trees,
+            &outside.git_dirs,
+            &case.several,
+            MAX_WALKED_DIRS,
+        )?;
+    Ok(shared.then_some(RepoRule::SharesFile))
+}
+
+/// Whether the case reaches one of `trees` through a bind mount (ADR-127,
+/// D2): `None` when it does, else the points of the mounts in the trees.
+/// Every path the case's walk resolved, every linked file and every mount
+/// beneath one of these paths has a place, its file system and its path in
+/// it (ADR-095, D5), and so has every tree and every mount beneath one. The
+/// case reaches a tree when one of its places lies in one of theirs, or has
+/// a mount of a tree's beneath it: the walk read that folder too, so a push
+/// may write there. The same relation to a tree's own root is told by
+/// identity ([`shares_working_tree`]); a tree that is gone has only its
+/// place. A mount table that cannot be read, or that places no such path,
+/// is an error.
+fn mounted_in_trees(case: &WritePaths, trees: &[PathBuf]) -> Result<Option<Vec<PathBuf>>, String> {
+    let mounts = Mounts::read()?;
+    let mut roots = Vec::new();
+    let mut mounted = Vec::new();
+    for tree in trees {
+        roots.push(mounts.locate(tree)?);
+        mounted.extend(mounts.beneath(tree)?);
+    }
+    let mut places = Vec::new();
+    for path in case.resolved.iter().chain(&case.linked) {
+        places.push(mounts.locate(path)?);
+    }
+    for dir in &case.resolved {
+        places.extend(mounts.beneath(dir)?.into_iter().map(|(_, place)| place));
+    }
+    let reached = places.iter().any(|place| {
+        roots.iter().any(|tree| tree.holds(place))
+            || mounted
+                .iter()
+                .any(|(_, shown)| shown.holds(place) || place.holds(shown))
+    });
+    Ok((!reached).then(|| mounted.into_iter().map(|(point, _)| point).collect()))
+}
+
+/// Whether one of the working trees `trees` has a file of the device and
+/// inode `wanted` in it (ADR-127, D3). Every tree that lies beneath no
+/// other one is listed whole, without `skip`, this repository's git
+/// directories, whose files are compared already; no symlink is followed,
+/// since what one leads to is not the tree's. A listing's inode number is
+/// compared, and only an entry with a wanted one is asked for its device,
+/// which on a cold cache takes about a third of the time of a `stat` per
+/// file. An entry that vanished is gone; any other error, and more
+/// directories than `budget`, is [`Unreadable`], since what was not read
+/// may be the file.
+pub fn tree_has_file(
+    trees: &[PathBuf],
+    skip: &[PathBuf],
+    wanted: &BTreeSet<(u64, u64)>,
+    budget: usize,
+) -> Result<bool, Unreadable> {
+    let numbers: BTreeSet<u64> = wanted.iter().map(|(_, ino)| *ino).collect();
+    let mut stack: Vec<PathBuf> = trees
+        .iter()
+        .filter(|tree| !trees.iter().any(|t| t != *tree && tree.starts_with(t)))
+        .cloned()
+        .collect();
+    stack.sort();
+    stack.dedup();
+    let mut left = budget;
+    while let Some(dir) = stack.pop() {
+        if skip.contains(&dir) {
+            continue;
+        }
+        let Some(entries) = read(fs::read_dir(&dir), true)? else {
+            continue;
+        };
+        left = left.checked_sub(1).ok_or(Unreadable)?;
+        for listed in entries {
+            let Some(listed) = read(listed, true)? else {
+                continue;
+            };
+            let Some(kind) = read(listed.file_type(), true)? else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(listed.path());
+            } else if numbers.contains(&listed.ino())
+                && let Some(meta) = read(fs::symlink_metadata(listed.path()), true)?
+                && wanted.contains(&identity(&meta))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The case repository's rules: `file:///<absolute path>`, a git
@@ -960,10 +1166,11 @@ fn walk_shares(
 /// directories' or resolves beneath one, no file linked in them or as
 /// `packed-refs` lies in one, and no file of them outside the case's
 /// object store is a file of this repository's git directories by device
-/// and inode ([`shares_write_path`], ADR-113, ADR-120; files and folders
-/// of its working trees are not compared); and its configuration names
-/// no ref store elsewhere ([`ref_storage_moved`], ADR-113 D6); what cannot
-/// be read there is refused. When an entry vanished under the walk, as one
+/// and inode ([`shares_write_path`], ADR-113, ADR-120); nor do they lead
+/// into one of its working trees, through a link, a bind mount or a hard
+/// link of a file there (ADR-127); and its configuration names no ref store
+/// elsewhere ([`ref_storage_moved`], ADR-113 D6); what cannot be read there
+/// is refused. When an entry vanished under the walk, as one
 /// does while the case's own gc runs, it is refused only after
 /// [`WALK_ATTEMPTS`] walks (ADR-117): 4.9 s of pauses plus the walks,
 /// which add little in a small case, brought one of 20,100 folders to
@@ -1009,16 +1216,8 @@ pub fn repository_rule_watched(
     {
         return Err(RepoRule::ThisRepository);
     }
-    match ref_storage_moved(git, &resolved) {
-        Ok(false) => {}
-        Ok(true) => return Err(RepoRule::RefStoreNamed),
-        Err(Unreadable) => return Err(RepoRule::GitDirUnreadable),
-    }
-    match shares_write_path(&case_git, outside, at) {
-        Ok(None) => {}
-        Ok(Some(rule)) => return Err(rule),
-        Err(Unreadable) => return Err(RepoRule::GitDirUnreadable),
-    }
+    // Before the walk, which would name a case in the target directory by
+    // the checkout that directory lies in (ADR-127, D4).
     if inside(&outside.target) {
         return Err(RepoRule::InsideTarget);
     }
@@ -1030,6 +1229,16 @@ pub fn repository_rule_watched(
     }
     if inside(&outside.work) {
         return Err(RepoRule::InsideWork);
+    }
+    match ref_storage_moved(git, &resolved) {
+        Ok(false) => {}
+        Ok(true) => return Err(RepoRule::RefStoreNamed),
+        Err(Unreadable) => return Err(RepoRule::GitDirUnreadable),
+    }
+    match shares_write_path(&case_git, outside, at) {
+        Ok(None) => {}
+        Ok(Some(rule)) => return Err(rule),
+        Err(Unreadable) => return Err(RepoRule::GitDirUnreadable),
     }
     Ok(resolved)
 }
