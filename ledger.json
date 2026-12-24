@@ -1107,11 +1107,11 @@
    "title": "Patch policy: disabled-test detection for Python and in-source .vue/.svelte tests",
    "epic": null,
    "order": 42,
-   "state": "pr-review",
-   "owner": "b7b04507",
+   "state": "done",
+   "owner": null,
    "pr": 451,
    "note": "PR #451 open",
-   "updated_at": "2026-12-23T17:25:02+00:00",
+   "updated_at": "2026-12-24T06:10:42+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -1123,10 +1123,10 @@
     "debugger"
    ],
    "manual": false,
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null
   },
   {
@@ -4608,7 +4608,7 @@
    "title": "Patch policy: add a Python dependency-file class to the forbidden paths",
    "epic": null,
    "order": 182,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -4617,7 +4617,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-23T13:51:16+00:00",
+   "updated_at": "2026-12-24T06:10:47+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -4709,7 +4709,7 @@
    "title": "Python (Django with Postgres) replica: per-test fix gates for ADR-124 limits 1 to 3",
    "epic": null,
    "order": 186,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -4718,7 +4718,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-23T23:47:00+00:00",
+   "updated_at": "2026-12-24T06:10:47+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -4810,30 +4810,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T15:30:31+00:00",
-   "issue": 418,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "3199736c",
-   "note": "mutants 16/16 killed, churn 0 refused, CI green on 41a088c7; QA running, then merge"
-  },
-  {
-   "at": "2026-12-23T15:53:06+00:00",
-   "issue": 397,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "95ee4b75",
-   "note": "plan approved 12-23; PR 1 of 3"
-  },
-  {
-   "at": "2026-12-23T15:56:06+00:00",
-   "issue": 441,
-   "from": "pr-review",
-   "to": "done",
-   "by": "e0ff4e5e",
-   "note": null
-  },
   {
    "at": "2026-12-23T16:01:46+00:00",
    "issue": 359,
@@ -5209,6 +5185,30 @@
    "to": "implementing",
    "by": "95ee4b75",
    "note": "PR 1 merged (#452); PR 2 of 4 (limit 4 by guard sentence + exit code)"
+  },
+  {
+   "at": "2026-12-24T06:10:42+00:00",
+   "issue": 69,
+   "from": "pr-review",
+   "to": "done",
+   "by": "b7b04507",
+   "note": null
+  },
+  {
+   "at": "2026-12-24T06:10:47+00:00",
+   "issue": 449,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-24T06:10:47+00:00",
+   "issue": 458,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -5219,7 +5219,6 @@
   25,
   26,
   33,
-  69,
   251,
   266,
   292,
@@ -5244,7 +5243,7 @@
   460
  ],
  "xopen": [],
- "updated_at": "2026-12-24T03:05:17+00:00",
+ "updated_at": "2026-12-24T06:10:47+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5266,5 +5265,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-24T00:50:34+00:00"
+ "synced_at": "2026-12-24T06:10:42+00:00"
 }
