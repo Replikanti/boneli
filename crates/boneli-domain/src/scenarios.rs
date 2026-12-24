@@ -1406,7 +1406,11 @@ fn b_guarded_plants(restart_green: bool) -> BuildEvent {
         return b_sound_plants(JOB);
     };
     let guard_file = vec![(Todo, Skipped), (Worker, Passed), (Crawler, Passed)];
-    let mut whole = guard_file.clone();
+    // The crash armed: no crash case, the other files' cases, and the
+    // runner's own failure of the crash file, which has no planted name.
+    let mut crashed = guard_file.clone();
+    crashed.extend([(Idle, Passed), (Late, Passed)]);
+    let mut whole = crashed.clone();
     whole.push((Crash, Passed));
     let ran = |green: bool, cases: Vec<(PlantCase, PlantedOutcome)>| PlantRun::Ran {
         green,
@@ -1414,13 +1418,19 @@ fn b_guarded_plants(restart_green: bool) -> BuildEvent {
         cases,
         unplanted_failures: 0,
     };
+    let file_failed = |cases: Vec<(PlantCase, PlantedOutcome)>| PlantRun::Ran {
+        green: false,
+        suites: vec![String::from("unit")],
+        cases,
+        unplanted_failures: 1,
+    };
     let runs = [
         (GuardArm::None, Suite, ran(true, whole.clone())),
         (GuardArm::None, File, ran(false, guard_file.clone())),
-        (GuardArm::Crash, File, ran(false, Vec::new())),
+        (GuardArm::Crash, File, file_failed(Vec::new())),
         (GuardArm::Idle, File, ran(false, Vec::new())),
         (GuardArm::Late, File, PlantRun::NoReport),
-        (GuardArm::Crash, Suite, ran(false, guard_file)),
+        (GuardArm::Crash, Suite, file_failed(crashed)),
         (GuardArm::Restart, Suite, ran(restart_green, whole.clone())),
         (GuardArm::Late, Suite, ran(false, whole)),
         (
