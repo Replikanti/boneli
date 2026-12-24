@@ -3036,7 +3036,7 @@
    "title": "Twenty replica: services, data and an integration baseline",
    "epic": null,
    "order": 119,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "d1d8b99a",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3044,8 +3044,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 450,
-   "note": "PR 1 of 4 (measurement + ADR-125 proposed); PRs 2-4 follow, the issue stays open",
-   "updated_at": "2026-12-24T07:06:08+00:00",
+   "note": "PR 1 of 4 merged (#450); PRs 2 and 3 in work",
+   "updated_at": "2026-12-24T18:50:54+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -4837,14 +4837,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-23T21:15:07+00:00",
-   "issue": 442,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #454 open"
-  },
-  {
    "at": "2026-12-23T21:58:55+00:00",
    "issue": 359,
    "from": "pr-review",
@@ -5235,6 +5227,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #468 open"
+  },
+  {
+   "at": "2026-12-24T18:50:54+00:00",
+   "issue": 292,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "d1d8b99a",
+   "note": "PR 1 of 4 merged (#450); PRs 2 and 3 in work"
   }
  ],
  "open": [
@@ -5268,7 +5268,7 @@
   467
  ],
  "xopen": [],
- "updated_at": "2026-12-24T15:31:33+00:00",
+ "updated_at": "2026-12-24T18:50:54+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
