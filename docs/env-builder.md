@@ -246,15 +246,27 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
   for jest's next message that is not the next file), so a slow
   `afterEach`, `afterAll` or environment `teardown` of the repository,
   or a baseline without `--workerIdleMemoryLimit`, does not change an
-  answer. The crash plant ends its worker through `process.reallyExit`,
-  which runs no `exit` handler, so a setup file that rewrites
-  `process.exitCode` cannot hide the crash from a guard short of rule
-  (3a) (STOP 2 of #349), and it does so at its file's top level, so a
-  `reallyExit` replaced only while a case runs cannot hide it either
-  (review run 1 of #389; ADR-105 known limit 4). The unarmed runs must report the todo case
+  answer. The crash plant removes every `exit` and `uncaughtException`
+  listener as its file loads and ends its worker by an uncaught error on
+  the next tick, after the first global `beforeAll` and before its case
+  (#397): Node exits by its own code, so neither an `exit` handler that
+  rewrites `process.exitCode` (STOP 2 of #349) nor a replaced
+  `reallyExit` or `exit` (review run 1 of #389) hides the crash from a
+  guard short of rule (3a) (ADR-105 D1). Setup code that controls a
+  method the plant calls or a hook Node runs before it exits still
+  does, for example a no-op `removeAllListeners` with an `exit` handler,
+  or the real `reallyExit` called with 0 from an
+  `uncaughtExceptionMonitor` listener, a replaced `nextTick` or `emit`,
+  or a `setUncaughtExceptionCaptureCallback`. That is known limit 4,
+  which stays open; how it gets closed is open for the operator before
+  #397's second PR. The unarmed runs must report the todo case
   skipped and the worker and crawler cases passed (and the first, a
-  suite run, green); the todo by its name must be skipped; an
-  armed crash case must not pass; the idle, late and restart runs must
+  suite run, green); the todo by its name must be skipped; the armed
+  crash case must be absent, with the file's own failure in the file
+  run, the other guard cases each once with their answers in the suite
+  run, and by its name the file's failure alone, so a run that left no
+  report, as a replaced exit or a parent that recodes the death gives,
+  proves no crash; the idle, late and restart runs must
   not be green and must hold no failed or errored case, so their red is
   the guard's and not a test's; and no guard case may run twice in a
   suite run (a followed symlink). The rule that fails names the guard rule: `guard_control`,

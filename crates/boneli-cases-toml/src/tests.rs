@@ -2559,6 +2559,35 @@ fn racing_probe_writers_write_one_record() {
     }
 }
 
+/// A stored hit by the first path of a list (#442) reads while the truth
+/// is unchanged; once the truth is edited and the case built again, the
+/// list is more than five paths and no hit, so the guess rule refuses it
+/// and the read names `probes.paths`, not `probes.hit`.
+#[test]
+fn stale_probe_list_refused_by_its_paths() {
+    let (f, case) = built_one();
+    let truth = case.hidden.truth()[0].path().to_string();
+    let list = format!("{truth}, a.js, b.js, c.js, d.js, e.js");
+    f.write_probe(
+        &id("case-1"),
+        &case.stamp,
+        &probe("model-x", &[&list], true),
+    )
+    .expect("write_probe");
+    assert!(f.read(&id("case-1")).expect("read").probes[0].hit());
+    let dir = f.dir("case-1");
+    fs::remove_file(dir.join("built.toml")).expect("unbuild");
+    let toml = fs::read_to_string(dir.join("case.toml")).expect("case.toml");
+    let edited = toml.replace(&format!("\"{truth}\""), "\"lib/rate.js\"");
+    assert_ne!(toml, edited, "the truth path is edited");
+    fs::write(dir.join("case.toml"), edited).expect("edit");
+    let got = f.read(&id("case-1"));
+    assert!(
+        matches!(&got, Err(CasesError::Invalid { key, .. }) if key == "probes.paths"),
+        "{got:?}"
+    );
+}
+
 /// A stored hit that the current truth no longer gives: the record was
 /// written against one truth, then the truth was edited and the case
 /// built again; its read refuses the record, naming `probes.hit`.
