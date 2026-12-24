@@ -4754,25 +4754,36 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 459,
+   "title": "fix(contamination): judge a written-prefixed truth path before a note as a hit",
+   "epic": null,
+   "order": 188,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-24T00:07:38+00:00",
+   "priority": "P2",
+   "size": "small",
+   "deps": [
+    442,
+    454
+   ],
+   "xdeps": [],
+   "areas": [
+    "bench"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T11:18:00+00:00",
-   "issue": 447,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-23T11:18:00+00:00",
-   "issue": 447,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-23T11:42:02+00:00",
    "issue": 69,
@@ -5156,6 +5167,22 @@
    "to": "claimed",
    "by": "4d2fc0fa",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-24T00:07:38+00:00",
+   "issue": 459,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-24T00:07:38+00:00",
+   "issue": 459,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -5187,10 +5214,11 @@
   455,
   456,
   457,
-  458
+  458,
+  459
  ],
  "xopen": [],
- "updated_at": "2026-12-23T23:47:36+00:00",
+ "updated_at": "2026-12-24T00:07:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5212,5 +5240,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-23T23:47:31+00:00"
+ "synced_at": "2026-12-24T00:07:30+00:00"
 }
