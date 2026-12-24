@@ -80,13 +80,27 @@ application had 10 s to close it and end, where jest force-exits it after
 60 baselines jest's 500 ms ran out: 22 of 30 on x86_64 and 6 of 30 on
 arm64 (m, run 51451840397, jest's own notice of a forced exit). With the
 shipped guard those 28 would be red (d). None needed the 10 s: the slowest
-worker ended after 667 ms / 584 ms on x86_64 / arm64 (m). So the longer
-grace, part 3 of #292, is a precondition for an integration baseline, not
-an improvement of it. The 10 s are those the guard already gives a restart
-for memory. 1 s would have held for these 60 runs, but it is only 1.5 times
-the slowest of them, too little for a shared runner. A longer grace hides
-nothing: a late rejection within it still fails the run, and so does a
-worker that is still there after it.
+worker ended after 667 ms / 584 ms on x86_64 / arm64 (m). A worker that is
+still there after the 10 s fails the run, as today.
+
+**The measured setup lost the check for late rejections.** ADR-077 D4
+fails a run whose test leaves a rejection that fires within 500 ms after
+the end. Here the test environment closed the application on jest's end
+message and then called `process.exit(0)`, so a rejection due after the
+close never fired and the run stayed green. The close took 50 to 138 ms (m,
+36 ends in runs 51425355819, 51429745587 and 51441523561; the 60 baselines
+did not print it). So the 60 green baselines do not show that the part
+leaves no such rejection.
+
+**Part 3 of #292 is therefore a precondition for an integration baseline,
+not an improvement of it, and it has two halves.** The guard gives the
+worker 10 s. And after the close the environment lets the worker end by
+itself; if something keeps it alive, it waits 500 ms more, the time
+ADR-077 D4 gives a late rejection today, and only then exits. A shorter
+wait would check less than the unit suite's. The 10 s are those the guard
+already gives a restart for memory. 1 s would not do: the slowest worker
+above and the wait make 1.2 s (d). The part has not run with the wait, so
+part 4 has to confirm that it stays green with it.
 
 How far 0 red ones in 60 carries depends on what counts as independent (d,
 `1 - 0.05^(1/n)`, 95 % confidence; a gate runs two baselines,
@@ -144,7 +158,8 @@ is needed.
 PostgreSQL stays the one declared, locked service (ADR-092). The suite's
 own command starts Redis and ClickHouse on a new, empty directory and they
 end with it, because every exec is PID 1 of its own PID namespace
-(ADR-086). So no state of these two servers passes from one run to the
+(ADR-086). The open's data step starts both the same way, and they end
+with that exec too. So no state of these two servers passes from one run to the
 next. Other state does, as today: `/tmp` and `/dev/shm` are not emptied
 between the runs of a pod (ADR-086 D1), and jest's transform cache lies in
 `/tmp`, so a pod's second run has a warm one.
@@ -224,7 +239,7 @@ today. Redis and ClickHouse never run beside the lint.
 raised two limits of the run pods:
 
 - `workspace_bytes` from 1 to 2 GiB. After an open, `/workspace` held
-  998,532 to 1,005,320 KiB (m, 40 opens in runs 51425355819,
+  998,532 to 1,006,100 KiB (m, 42 opens in runs 51425355819,
   51429745587, 51441523561 and 51451840397), 95 to 96 % of the shipped
   1 GiB, which leaves a run less than 50 MiB. The pull request that ships
   the suite has to raise it too.
@@ -328,7 +343,8 @@ measured by the pull request that ships the suite.
 - A configuration can hold a suite that is too long for a gate, at the
   price that a test outside the part is not compared.
 - Every integration run starts two servers and boots the application.
-- The guard's longer grace (D1) has to ship before a suite with a part.
+- The guard's longer grace and the 500 ms wait before the worker's exit
+  (D1) have to ship before a suite with a part.
 - The list belongs to one commit of Twenty. A new pin needs the whole
   suite and the 60 baselines again.
 - The placement deadline of every artifact becomes longer: Documenso's
@@ -379,5 +395,7 @@ and counts of known phrases, and none of its words.
 ## Accept when
 
 The measurements are done (Record). What is left: the guard's longer grace
-is shipped (D1), and the pull request that ships the suite has measured
-the fix gate's time and memory on Twenty with the part.
+and the 500 ms wait before the worker's exit are shipped (D1), and the pull
+request that ships the suite has confirmed that the part stays green with
+that wait and has measured the fix gate's time and memory on Twenty with
+the part.

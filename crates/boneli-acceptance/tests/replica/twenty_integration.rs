@@ -477,7 +477,7 @@ const LOGS: &str = "BONELI_TWENTY_LOGS";
 const LIST_FILE: &str = "fixtures/twenty-integration-part.txt";
 
 /// The run pods' workspace: the server's `dist` joins the setup's builds.
-/// After an open it holds 998,532 to 1,005,320 KiB, 95 to 96 % of the
+/// After an open it holds 998,532 to 1,006,100 KiB, 95 to 96 % of the
 /// shipped 1 GiB (ADR-125, D4). The 2 GiB are assumed.
 const RUN_WORKSPACE: (&str, &str) = (
     "workspace_bytes = 1073741824",
