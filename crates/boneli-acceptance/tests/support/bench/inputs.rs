@@ -547,7 +547,7 @@ pub fn parse_list(
     let screen = screen_counts(table(&top, "screen", At::Top)?)?;
     let rows = match top.get("row") {
         None => Vec::new(),
-        Some(Value::Array(items)) => items.as_slice().to_vec(),
+        Some(Value::Array(items)) => items.to_vec(),
         Some(_) => return Err(field(At::Top, "row", "is not an array of tables")),
     };
     match (exhausted, rows.len()) {
