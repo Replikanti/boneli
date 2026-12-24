@@ -522,13 +522,17 @@ the case repository made with `cp -a` passes. "cannot be compared with this
 repository's working trees" means that the mount table does not say where a
 path lies, or that the case has a file with a second name and the working
 trees could not be searched for it: a folder there cannot be read, or they
-have more than 100,000 folders. For the second, `cp -a` helps as well. The
-rule does not read the case's own working trees, which a push writes when
-the case has `receive.denyCurrentBranch=updateInstead`: keep them, its
-linked worktrees too, out of this checkout. A case whose configuration
-names where git keeps its refs (`extensions.refStorage` with a path, read by
-git with includes) is refused too ("its configuration names where git keeps
-its refs"), whatever the path. A case repository whose store is a link of
+have more than 100,000 folders. For the second, `cp -a` helps as well. A
+case whose configuration has `receive.denyCurrentBranch=updateInstead` is
+refused ("its configuration lets a push write a working tree", ADR-131),
+wherever its working trees lie: a push would write them, and one of them, or
+a folder in it, can be in this checkout. The value counts from an included
+file and from `config.worktree` too, and also with another value after it.
+This names the file it is in, where it can be removed:
+`git -C <case> config --show-origin --get-all receive.denyCurrentBranch`.
+A case whose configuration names where git keeps its refs
+(`extensions.refStorage` with a path, read by git with includes) is refused
+too ("its configuration names where git keeps its refs"), whatever the path. A case repository whose store is a link of
 its own passes. An `info/alternates` entry naming this repository's objects is
 allowed: a push only reads through it and writes its objects into the
 case's own store (an object this repository already holds only gets its

@@ -1,10 +1,11 @@
 //! The case repository rule (ADR-100 D11, ADR-113, ADR-117, ADR-120,
-//! ADR-127): which local git repositories a build of benchmark cases may
-//! push into. A build creates two branches per case, so a case must live in
-//! a repository of its own: never in the repository the build runs from
-//! ("this repository" below, named by a checkout of it), nor in one whose
-//! git directories share a write path or a file with its git directories
-//! or lead into one of its working trees.
+//! ADR-127, ADR-131): which local git repositories a build of benchmark
+//! cases may push into. A build creates two branches per case, so a case
+//! must live in a repository of its own: never in the repository the build
+//! runs from ("this repository" below, named by a checkout of it), nor in
+//! one whose git directories share a write path or a file with its git
+//! directories or lead into one of its working trees, nor in one whose
+//! configuration lets a push write a working tree.
 //!
 //! [`repository_rule`] judges a case's URL against [`Outside`], the
 //! directories a case must lie outside of; [`working_trees`] gives the
@@ -82,6 +83,10 @@ pub enum RepoRule {
     /// (`extensions.refStorage` with a path): a push would write them
     /// there, wherever that is (ADR-113, D6).
     RefStoreNamed,
+    /// The case's configuration lets a push write a working tree:
+    /// `receive.denyCurrentBranch` has the value `updateInstead`. Which
+    /// working tree that would be is not judged (ADR-131).
+    PushUpdatesWorkingTree,
     /// Inside the target directory.
     InsideTarget,
     /// Inside a working tree of this repository.
@@ -109,6 +114,9 @@ impl RepoRule {
             RepoRule::GitDirUnresolved => "git resolves no git directory there",
             RepoRule::GitDirUnreadable => "a path git writes in a git directory cannot be read",
             RepoRule::RefStoreNamed => "its configuration names where git keeps its refs",
+            RepoRule::PushUpdatesWorkingTree => {
+                "its configuration lets a push write a working tree"
+            }
             RepoRule::InsideTarget => "inside the target directory",
             RepoRule::InsideWorkingTree => "inside a working tree of this repository",
             RepoRule::InsideCaseSet => "inside the case set",
@@ -496,6 +504,28 @@ fn ref_storage_moved(git: &Path, dir: &Path) -> Result<bool, Unreadable> {
             .split(|b| *b == b'\n')
             .filter(|l| !l.is_empty())
             .any(|value| value != b"files" && value != b"reftable")),
+        Some(1) => Ok(false),
+        _ => Err(Unreadable),
+    }
+}
+
+/// Whether the case's configuration lets a push write a working tree:
+/// `receive.denyCurrentBranch` has the value `updateInstead`, in any
+/// spelling, as git compares it (ADR-131). Read as [`ref_storage_moved`]
+/// reads its key, includes and `config.worktree` followed. Any of several
+/// values counts, not the last one only: an include may be read here and
+/// not by the push (`includeIf` with a symlinked path). A read git fails is
+/// [`Unreadable`].
+fn push_updates_working_tree(git: &Path, dir: &Path) -> Result<bool, Unreadable> {
+    let out = case_git(git, dir)
+        .args(["config", "-z", "--get-all", "receive.denyCurrentBranch"])
+        .output()
+        .map_err(|_| Unreadable)?;
+    match out.status.code() {
+        Some(0) => Ok(out
+            .stdout
+            .split(|b| *b == 0)
+            .any(|value| value.eq_ignore_ascii_case(b"updateInstead"))),
         Some(1) => Ok(false),
         _ => Err(Unreadable),
     }
@@ -1169,8 +1199,9 @@ pub fn tree_has_file(
 /// and inode ([`shares_write_path`], ADR-113, ADR-120); nor do they lead
 /// into one of its working trees, through a link, a bind mount or a hard
 /// link of a file there (ADR-127); and its configuration names no ref store
-/// elsewhere ([`ref_storage_moved`], ADR-113 D6); what cannot be read there
-/// is refused. When an entry vanished under the walk, as one
+/// elsewhere ([`ref_storage_moved`], ADR-113 D6) and lets no push write a
+/// working tree ([`push_updates_working_tree`], ADR-131); what cannot be
+/// read there is refused. When an entry vanished under the walk, as one
 /// does while the case's own gc runs, it is refused only after
 /// [`WALK_ATTEMPTS`] walks (ADR-117): 4.9 s of pauses plus the walks,
 /// which add little in a small case, brought one of 20,100 folders to
@@ -1233,6 +1264,11 @@ pub fn repository_rule_watched(
     match ref_storage_moved(git, &resolved) {
         Ok(false) => {}
         Ok(true) => return Err(RepoRule::RefStoreNamed),
+        Err(Unreadable) => return Err(RepoRule::GitDirUnreadable),
+    }
+    match push_updates_working_tree(git, &resolved) {
+        Ok(false) => {}
+        Ok(true) => return Err(RepoRule::PushUpdatesWorkingTree),
         Err(Unreadable) => return Err(RepoRule::GitDirUnreadable),
     }
     match shares_write_path(&case_git, outside, at) {
