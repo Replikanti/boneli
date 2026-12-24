@@ -4631,7 +4631,7 @@
   },
   {
    "issue": 453,
-   "title": "Case repository rule: refuse a case whose core.worktree names a working tree of this repository",
+   "title": "Case repository rule: refuse a case whose own working tree reaches into a working tree of this repository",
    "epic": null,
    "order": 183,
    "state": "blocked",
@@ -5243,7 +5243,7 @@
   460
  ],
  "xopen": [],
- "updated_at": "2026-12-24T08:14:46+00:00",
+ "updated_at": "2026-12-24T09:34:05+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5265,5 +5265,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-24T07:01:48+00:00"
+ "synced_at": "2026-12-24T09:34:01+00:00"
 }
