@@ -360,7 +360,7 @@ impl GitHubForge {
                 output,
             )
         };
-        let reply = self.call(&endpoint, None).map_err(&both)?;
+        let reply = self.call(&endpoint, None).map_err(both)?;
         if reply.status != endpoint.expected_status() {
             return Err(both(self.failure(&reply, &endpoint)));
         }
