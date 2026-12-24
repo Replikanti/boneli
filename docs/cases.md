@@ -464,7 +464,9 @@ temporary file and its removal) is never read; the author removes it.
 
 The rule of this section is `boneli_git_cli::case_repository`. Each
 case's `[base] repository` must be `file:///<absolute path>`, else
-the case is refused before any fetch, so no case touches a forge. There
+the case is refused before any fetch, so no case touches a forge. A `%` in
+the path is refused ("named by a URL with a %, which git decodes", ADR-131):
+rename the folder, or name it by a link without one. There
 must be a git repository there, bare or with a working tree, owned by
 the user and resolved outside the case set, the out directory and the
 program's work directory. It may not have a root commit of this project ("a
@@ -528,8 +530,15 @@ refused ("its configuration lets a push write a working tree", ADR-131),
 wherever its working trees lie: a push would write them, and one of them, or
 a folder in it, can be in this checkout. The value counts from an included
 file and from `config.worktree` too, and also with another value after it.
-This names the file it is in, where it can be removed:
-`git -C <case> config --show-origin --get-all receive.denyCurrentBranch`.
+One of these two names the file it is in, where it can be removed; the second
+sees an `includeIf "gitdir:..."` that only a push follows:
+
+```sh
+git -C <case> config --show-origin --get-all receive.denyCurrentBranch
+git -C "$(git -C <case> rev-parse --absolute-git-dir)" --git-dir=. --work-tree=. \
+  config --show-origin --get-all receive.denyCurrentBranch
+```
+
 A case whose configuration names where git keeps its refs
 (`extensions.refStorage` with a path, read by git with includes) is refused
 too ("its configuration names where git keeps its refs"), whatever the path. A case repository whose store is a link of
