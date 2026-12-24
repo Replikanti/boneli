@@ -4760,16 +4760,16 @@
    "title": "fix(contamination): judge a written-prefixed truth path before a note as a hit",
    "epic": null,
    "order": 188,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "bd2caf9d",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-24T00:49:51+00:00",
+   "note": "",
+   "updated_at": "2026-12-24T00:50:02+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -4810,14 +4810,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T13:45:25+00:00",
-   "issue": 69,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "b7b04507",
-   "note": null
-  },
   {
    "at": "2026-12-23T13:51:16+00:00",
    "issue": 449,
@@ -5209,6 +5201,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-24T00:50:02+00:00",
+   "issue": 459,
+   "from": "ready",
+   "to": "claimed",
+   "by": "bd2caf9d",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -5244,7 +5244,7 @@
   460
  ],
  "xopen": [],
- "updated_at": "2026-12-24T00:49:51+00:00",
+ "updated_at": "2026-12-24T00:50:02+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5266,5 +5266,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-24T00:49:46+00:00"
+ "synced_at": "2026-12-24T00:49:58+00:00"
 }
