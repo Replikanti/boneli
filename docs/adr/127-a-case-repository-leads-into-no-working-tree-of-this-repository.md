@@ -79,6 +79,18 @@ the place of a working tree.
   be read, one that does not place a path, or a line beneath one of these
   directories that names no directory. Such a line elsewhere (`nsfs`, which
   every container host has) says nothing about them and is passed over.
+- **A folder is read once per mount it is reached on.** The walk of ADR-113
+  read each device and inode once, so that a loop ends. A folder of the case
+  that is also bind-mounted over its `logs/refs/heads` was then read at the
+  place listed first only, and a relative link in it leads elsewhere from
+  the other: whether the case was refused depended on the listing order, and
+  a push wrote into the checkout. The mount table does not tell it, since
+  the mount shows the case itself. The key is now the mount's id with the
+  device and inode. A directory has one path in its file system and a mount
+  shows a part of that once, so the key names the place from which the
+  kernel resolves `..`. There are finitely many mounts, so a loop still
+  ends, one of bind mounts too, and `MAX_WALKED_DIRS` counts each reading.
+  The comparison with the git directories (ADR-113) uses the same walk.
 - **The reader moves from `boneli-cli` to `boneli-sys`** (`places`), whose
   `fs::mount_id` it needs. `boneli-git-cli` is an adapter and cannot depend
   on the composition root, and a copy would be one more parser of mountinfo
@@ -149,12 +161,12 @@ other entries, build output included:
 The first pass was not on a cache dropped on purpose, so 12.2 s is what this
 host gave and no upper bound.
 
-**On the final code** (git 2.56.1, a bare clone of this repository as the
-case), by then 11 working trees with 17,077 directories and 164,903 other
-entries. Before and after ran in turn; the CPU time is the calling thread's,
-without the git processes the rule starts. In wall time the quota held the
-runs up, so the CPU column is the one to compare; load average 1.3 to 1.8 on
-the host.
+**On the code before the review** (git 2.56.1, a bare clone of this
+repository as the case), by then 11 working trees with 17,077 directories
+and 164,903 other entries. Before and after ran in turn; the CPU time is the
+calling thread's, without the git processes the rule starts. In wall time the
+quota held the runs up, so the CPU column is the one to compare; load average
+1.3 to 1.8 on the host.
 
 | What | How | CPU, medians of the runs | Wall, medians of the runs |
 |---|---|---|---|
@@ -168,6 +180,22 @@ time per call, and a case with a second name most of a second, or several
 when the listings are not in the cache. Derived, not run: a set of 100 such
 cases takes one to two minutes more.
 
+**The mount's id in the walk's key** (D2, last point) came after these runs
+and adds one `statx` per folder. It was measured on 2026-12-24, while the
+host held its CPU clock at 1.4 of 5.0 GHz, so these times compare with each
+other only and not with the table above. The three versions ran in turn, on
+a case with 265 folders and this repository's git directory with 343:
+
+| What | How | CPU, medians of the runs |
+|---|---|---|
+| `repository_rule` before this change | 3 x 60 calls | 16.1, 16.2, 17.2 ms |
+| with it, the walk keyed by device and inode | 3 x 60 calls | 16.2, 16.5, 17.3 ms |
+| with it, the mount's id in the key | 3 x 60 calls | 17.1, 17.4, 17.7 ms |
+
+So the id adds 0.4 to 1.2 ms on that slow clock, 2 to 7 % of the call. On a
+case with a second name the two keys do not differ (3 x 7 calls each, 616 to
+639 ms against 609 to 646 ms).
+
 
 The repositories with a second name were counted with `find <git dir> -path
 <git dir>/objects -prune -o -type f -links +1 -print`.
@@ -175,7 +203,9 @@ The repositories with a second name were counted with `find <git dir> -path
 ## Consequences
 
 - A push of a build reaches no working tree of this repository through a
-  link, a bind mount or a hard link in the case, up to the limits below.
+  link, a bind mount or a hard link in the case's git directories, up to the
+  limits below. The rule reads those directories only, not the case's own
+  working trees.
 - A case with a hook that is a link to a script in this checkout is refused,
   although a push writes no hook. ADR-120 D1 made the same choice: a list of
   the names git writes is the shape ADR-113 had to extend three times. The
@@ -201,6 +231,18 @@ Known limits:
   file would be overwritten). It is neither a link nor a git directory but a
   value in the configuration, as the ref store of ADR-113 D6 is. Tracked in
   #453.
+- **The case's own working trees are not read.** With
+  `receive.denyCurrentBranch=updateInstead` a push writes them too. Two
+  forms are accepted, and the push wrote into the checkout (both run in the
+  review): a folder of the checkout that is bind-mounted into the case's
+  working tree, with `HEAD` on the case's branch, and a linked worktree of
+  the case, on that branch, that lies in the checkout. The second needs
+  neither a link nor a mount. Both are tracked in #453, with the form above.
+- **A link through `/proc/self`** (`/proc/self/cwd/..`) leads elsewhere in
+  each process: the rule judges where it leads in the runner, and git
+  follows it in its own process, which runs in the case repository. Such a
+  case is accepted when the runner's reading is a harmless folder that
+  exists (run in the review).
 - **A file system that shows another one's files as its own**: the merged
   view of an overlay, FUSE, two NFS mounts of one export (ADR-095, known
   limit 1). Neither the place nor the identity agrees there. The numbers of a
@@ -223,7 +265,13 @@ Known limits:
 - `case::files::a_bind_mount_of_a_working_tree_is_refused` and the host tests
   of `boneli-cli` that cover the moved reader passed on both `acceptance`
   legs (run 51476021386).
-- The cost of the whole rule on the final code is recorded above.
+- That run was before the review of the pull request, so it did not cover the
+  key of the walk (D2, last point).
+  `case::files::a_folder_shown_at_two_places_of_the_case_is_judged_from_both`
+  covers it, in both listing orders and with the push. It failed on the old
+  key and passed with the new one on the development host (x86_64), and it
+  runs on both legs with the others.
+- The cost of the whole rule, and of the new key, is recorded above.
 
 ## Alternatives considered
 
@@ -238,6 +286,9 @@ Known limits:
   needs no mount table, and misses a link to a bound folder and a case
   beneath one, where nothing is covered in a listing the rule reads.
   Rejected.
+- **The resolved path as the key of the walk**: tells the two places of a
+  folder apart as well, and costs a `realpath` per folder where the mount's
+  id costs one `statx`. Rejected.
 - **Links and hard links only**, with bind mounts as a known limit: half the
   diff. Every mount in the table above but the one of the whole checkout
   would still pass, and telling them costs 0.14 ms. Rejected (operator,
