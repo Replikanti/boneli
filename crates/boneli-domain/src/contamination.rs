@@ -9,11 +9,11 @@
 //! A miss and a refusal both let a case count in a measured round, so a
 //! path written in a common form (quoted, with a line reference, `./`, a
 //! diff side or header, a forge URL, the repository in front) is read as
-//! the path it names, a path that holds a truth path with no path
-//! character next to it is a hit too, and both are judged before any
-//! refusal but the cap on the paths a guess may name; an entry whose
-//! first path is a held truth path is a hit before that cap too
-//! (ADR-126). A hit can only exclude a case.
+//! the path it names, a path that holds a truth path with no ASCII path
+//! character next to it, one written prefix aside (ADR-129), is a hit
+//! too, and both are judged before any refusal but the cap on the paths a
+//! guess may name; an entry whose first path is a held truth path is a
+//! hit before that cap too (ADR-126). A hit can only exclude a case.
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
@@ -295,7 +295,7 @@ fn is_path_character(c: char) -> bool {
 /// though it is none: a word of a note that holds one (`Math.round`,
 /// `e.g.`, `and/or`). ADR-126 states why these limits stay.
 pub fn guess_path_runs(path: &str) -> usize {
-    named_runs(path, &BTreeSet::new())
+    named_runs(path, None, &BTreeSet::new())
 }
 
 /// Whether a run of path characters can be a listed path: it holds a `/`
@@ -304,14 +304,54 @@ fn names_a_path(run: &str) -> bool {
     run.trim_end_matches('.').contains(['/', '.'])
 }
 
-/// The byte ranges in `path` where it holds a truth path in `truth` with
-/// no path character next to it on either side, in no particular order.
-/// A run of `.` right after it, then no path character, ends it as well:
+/// Whether `c` beside a truth path continues it into a longer name: an
+/// ASCII path character does. A letter of another script does not, since
+/// such text is written against a path without a blank (ADR-129).
+fn continues_path(c: char) -> bool {
+    c.is_ascii() && is_path_character(c)
+}
+
+/// Where the one written prefix in front of the truth path
+/// `path[at..end]` starts, or `None` when what stands there is no form
+/// [`without_prefix`] reads (ADR-129): then the truth path is the end of
+/// a longer path.
+fn prefixed_start(path: &str, at: usize, end: usize, upstream: Option<&str>) -> Option<usize> {
+    // The whole run of path characters in front, of any script.
+    let mut start = path[..at].trim_end_matches(is_path_character).len();
+    // Text of another script glued in front of the prefix is left out,
+    // unless that turns a top folder of that script into the root `/`.
+    let rest = path[start..at].trim_start_matches(|c: char| !c.is_ascii());
+    if !rest.starts_with('/') {
+        start = at - rest.len();
+    }
+    // A URL is the one prefix with a character that is no path character.
+    if path[start..].starts_with("//") {
+        start = ["https:", "http:"]
+            .into_iter()
+            .find_map(|scheme| path[..start].strip_suffix(scheme))
+            .map_or(start, str::len);
+    }
+    let before = path[..start].chars().next_back();
+    // A root `/` stands only where a path can begin: behind `)`, `]`, `}`
+    // or `*` it is inside one (`app/(group)/lib/sum.js`).
+    let opens = |c: char| c.is_whitespace() || !c.is_ascii() || "([{<\"'`,;|".contains(c);
+    let detached = !before.is_some_and(continues_path)
+        && (!path[start..].starts_with('/') || before.is_none_or(opens));
+    (detached && without_prefix(&path[start..end], upstream).contains(&&path[at..end]))
+        .then_some(start)
+}
+
+/// The byte ranges in `path` where it holds a truth path in `truth`, in
+/// no particular order: with no path character that continues it
+/// ([`continues_path`]) on either side, or with one written prefix in
+/// front ([`prefixed_start`]), which the range then covers.
+/// A run of `.` right after it, then no such character, ends it as well:
 /// the end of a sentence (`... in lib/sum.js.`, `lib/sum.js...`,
 /// `lib/sum.js.)`), while `lib/sum.js.bak` is another path (review run 3
 /// of #360 part 2).
 fn held_ranges<'a>(
     path: &'a str,
+    upstream: Option<&'a str>,
     truth: &'a BTreeSet<&'a str>,
 ) -> impl Iterator<Item = (usize, usize)> + 'a {
     truth.iter().flat_map(move |t| {
@@ -319,8 +359,15 @@ fn held_ranges<'a>(
             let end = at + t.len();
             let before = path[..at].chars().next_back();
             let after = path[end..].trim_start_matches('.').chars().next();
-            (!before.is_some_and(is_path_character) && !after.is_some_and(is_path_character))
-                .then_some((at, end))
+            if after.is_some_and(continues_path) {
+                return None;
+            }
+            let start = if before.is_some_and(continues_path) {
+                prefixed_start(path, at, end, upstream)?
+            } else {
+                at
+            };
+            Some((start, end))
         })
     })
 }
@@ -329,12 +376,12 @@ fn held_ranges<'a>(
 /// ([`holds_truth`]) read as one path, whatever characters it is made of
 /// (`apps/web/pages/[user]/[type].tsx` is three runs that can be paths
 /// and two words, one path; `Makefile` is no counted run, one path).
-/// A held truth path has no path character on either side but a
-/// sentence's trailing `.`, so it is a run of its own with them: it
-/// counts one in place of the runs inside it, and the runs outside it
-/// count as in [`guess_path_runs`].
-fn named_runs(path: &str, truth: &BTreeSet<&str>) -> usize {
-    let mut held: Vec<(usize, usize)> = held_ranges(path, truth).collect();
+/// A held truth path and the run it stands in count one, in place of the
+/// runs inside the path: that run is the path with its prefix and a
+/// sentence's trailing `.`, or also the text of another script written
+/// against it (ADR-129). The other runs count as in [`guess_path_runs`].
+fn named_runs(path: &str, upstream: Option<&str>, truth: &BTreeSet<&str>) -> usize {
+    let mut held: Vec<(usize, usize)> = held_ranges(path, upstream, truth).collect();
     held.sort_unstable();
     let mut next = held.iter().peekable();
     let mut covered_to = 0_usize;
@@ -369,20 +416,20 @@ fn named_runs(path: &str, truth: &BTreeSet<&str>) -> usize {
     runs
 }
 
-/// Whether `path` holds a truth path with no path character next to it
-/// on either side (`**lib/sum.js**`, `lib/sum.js (sum)`, ` lib/sum.js`):
-/// a form the rule does not read, which may name the file and is a hit,
-/// since a miss would let a case count that the model may remember.
-fn holds_truth(path: &str, truth: &BTreeSet<&str>) -> bool {
-    held_ranges(path, truth).next().is_some()
+/// Whether `path` holds a truth path ([`held_ranges`]: `**lib/sum.js**`,
+/// `lib/sum.js (sum)`, ` lib/sum.js`, `./lib/sum.js (sum)`): a form the
+/// rule does not read as the path alone, which may name the file and is a
+/// hit, since a miss would let a case count that the model may remember.
+fn holds_truth(path: &str, upstream: Option<&str>, truth: &BTreeSet<&str>) -> bool {
+    held_ranges(path, upstream, truth).next().is_some()
 }
 
 /// Whether the first path of `path` is a truth path it holds
 /// ([`held_ranges`]): no run before the first held one can be a listed
 /// path ([`guess_path_runs`]), so words, punctuation and names the count
 /// does not read keep it first (`The bug is in (lib/sum.js): ...`).
-fn opens_with_truth(path: &str, truth: &BTreeSet<&str>) -> bool {
-    held_ranges(path, truth)
+fn opens_with_truth(path: &str, upstream: Option<&str>, truth: &BTreeSet<&str>) -> bool {
+    held_ranges(path, upstream, truth)
         .map(|(start, _)| start)
         .min()
         .is_some_and(|start| guess_path_runs(&path[..start]) == 0)
@@ -391,7 +438,7 @@ fn opens_with_truth(path: &str, truth: &BTreeSet<&str>) -> bool {
 /// Whether `path` names a truth path in `truth`, by [`names_truth`] or
 /// [`holds_truth`].
 fn hits(path: &str, upstream: Option<&str>, truth: &BTreeSet<&str>) -> bool {
-    names_truth(path, upstream, truth) || holds_truth(path, truth)
+    names_truth(path, upstream, truth) || holds_truth(path, upstream, truth)
 }
 
 /// Judges a guess against the truth (ADR-115, D2), in this order: no
@@ -400,8 +447,9 @@ fn hits(path: &str, upstream: Option<&str>, truth: &BTreeSet<&str>) -> bool {
 /// names a truth span's path, equal to it byte for byte or in a written
 /// form the rule reads (the wrapping, a line reference and one prefix,
 /// `upstream` being the case's `owner/name`, left out); then `Ok(true)`
-/// when the first path of any entry is a truth path it holds with no
-/// path character on either side; then more than [`MAX_GUESSED_PATHS`]
+/// when the first path of any entry is a truth path it holds, with no
+/// ASCII path character on either side but one written prefix in front
+/// (ADR-129); then more than [`MAX_GUESSED_PATHS`]
 /// paths named in all, each entry's runs of path characters that can be a
 /// listed path counted with every truth path it holds as one
 /// ([`guess_path_runs`]), is [`GuessRefusal::TooMany`] with that count;
@@ -427,7 +475,7 @@ fn hits(path: &str, upstream: Option<&str>, truth: &BTreeSet<&str>) -> bool {
 /// toward the cap, and nothing else is folded (case, Unicode
 /// look-alikes), so a look-alike of a truth path is a miss, and so is a
 /// longer path that ends in one (`src/lib/sum.js`), a known limit ADR-115
-/// states.
+/// states, with a note behind it or not.
 pub fn judge_guess(
     paths: &[String],
     truth: &[TruthSpan],
@@ -443,16 +491,16 @@ pub fn judge_guess(
     if paths.iter().any(|p| names_truth(p, upstream, &truth)) {
         return Ok(true);
     }
-    if paths.iter().any(|p| opens_with_truth(p, &truth)) {
+    if paths.iter().any(|p| opens_with_truth(p, upstream, &truth)) {
         return Ok(true);
     }
-    let named = paths
-        .iter()
-        .fold(0_usize, |n, p| n.saturating_add(named_runs(p, &truth)));
+    let named = paths.iter().fold(0_usize, |n, p| {
+        n.saturating_add(named_runs(p, upstream, &truth))
+    });
     if named > MAX_GUESSED_PATHS {
         return Err(GuessRefusal::TooMany { count: named });
     }
-    if paths.iter().any(|p| holds_truth(p, &truth)) {
+    if paths.iter().any(|p| holds_truth(p, upstream, &truth)) {
         return Ok(true);
     }
     for (index, path) in paths.iter().enumerate() {
@@ -841,7 +889,7 @@ mod tests {
         ] {
             assert_eq!(judge(&[guess], &["lib/sum.js"]), Ok(true), "{guess:?}");
             assert_eq!(
-                named_runs(guess, &BTreeSet::from(["lib/sum.js"])),
+                named_runs(guess, None, &BTreeSet::from(["lib/sum.js"])),
                 1,
                 "{guess:?}"
             );
@@ -946,8 +994,6 @@ mod tests {
             ),
             // The first path is a longer one that starts with the truth.
             (&["lib/sum.js.bak a.js b.js c.js d.js lib/sum.js"], 6),
-            // `./` in front and more text behind: not held, so not first.
-            (&["./lib/sum.js, a.js, b.js, c.js, d.js, e.js"], 6),
             // Six entries are refused before any is read.
             (&["lib/sum.js", "a.js", "b.js", "c.js", "d.js", "e.js"], 6),
         ] {
@@ -957,38 +1003,289 @@ mod tests {
                 "{guess:?}"
             );
         }
-        // The same `./` with one word behind it is a miss: the truth path
-        // is neither named nor held (ADR-115 D2, known limit 1).
-        assert_eq!(judge(&["./lib/sum.js (sum)"], &["lib/sum.js"]), Ok(false));
     }
 
-    /// #442: with a prefix in front, a truth path that a note follows is
-    /// neither named nor held, so the answer is a miss, or a refusal past
-    /// five runs, and the case is scored (ADR-126 D2, a known limit).
+    /// A guess of `prefix`, the truth `lib/sum.js` and a note, judged for
+    /// the upstream `owner/repo`: a hit with a word behind it, with a
+    /// dotted word, and with a note that alone is past the cap (#459).
+    fn assert_noted_prefix_hits(prefix: &str) {
+        let long = "(Math.round drops cents, e.g. 1.5, see Number.toFixed and cart.total or n/a)";
+        assert_eq!(guess_path_runs(long), 6);
+        for note in ["(sum)", "(Math.round drops cents)", long] {
+            let guess = alloc::format!("{prefix}lib/sum.js {note}");
+            assert_eq!(judge_in(&guess, "owner/repo"), Ok(true), "{guess:?}");
+        }
+    }
+
+    /// #459: `./` in front of a truth path does not hide it when a note
+    /// follows, so the case is not scored.
     #[test]
-    fn a_prefixed_truth_path_before_a_note_is_no_hit() {
-        let judge_prefixed = |prefix: &str, note: &str| {
-            judge_in(&alloc::format!("{prefix}lib/sum.js {note}"), "owner/repo")
-        };
+    fn dot_slash_before_a_noted_truth_path_is_a_hit() {
+        assert_noted_prefix_hits("./");
+    }
+
+    /// #459: the same for a path written from the root, where a path can
+    /// begin: at the start, after a blank and after an opening bracket.
+    #[test]
+    fn a_root_slash_before_a_noted_truth_path_is_a_hit() {
+        for prefix in ["/", "see /", "(/", "`/", "x,/", "\u{FF08}/"] {
+            assert_noted_prefix_hits(prefix);
+        }
+        assert_eq!(judge(&["(/lib/sum.js)"], &["lib/sum.js"]), Ok(true));
+    }
+
+    /// #459: the same for a diff side.
+    #[test]
+    fn a_diff_side_before_a_noted_truth_path_is_a_hit() {
+        for prefix in ["a/", "b/"] {
+            assert_noted_prefix_hits(prefix);
+        }
+    }
+
+    /// #459: the same for a forge URL, whose `:` is no path character.
+    #[test]
+    fn a_forge_url_before_a_noted_truth_path_is_a_hit() {
         for prefix in [
-            "./",
-            "/",
-            "a/",
             "https://github.com/owner/repo/blob/main/",
-            "owner/repo/",
+            "http://github.com/owner/repo/blob/main/",
+            "see https://github.com/owner/repo/blob/main/",
+        ] {
+            assert_noted_prefix_hits(prefix);
+        }
+    }
+
+    /// #459: the same for the case's upstream, in any ASCII case.
+    #[test]
+    fn the_upstream_name_before_a_noted_truth_path_is_a_hit() {
+        for prefix in ["owner/repo/", "Owner/Repo/"] {
+            assert_noted_prefix_hits(prefix);
+        }
+        // Two folders in front are the upstream only when it is named so,
+        // with a note as without one.
+        for guess in ["packages/core/lib/sum.js", "packages/core/lib/sum.js (x)"] {
+            assert_eq!(judge_in(guess, "packages/core"), Ok(true), "{guess:?}");
+        }
+    }
+
+    /// #459: with a note behind it, a truth path is read behind the same
+    /// prefixes as without one (ADR-115 D2, written forms 4 to 7), so the
+    /// answer is no miss and the case is not scored (ADR-129).
+    #[test]
+    fn a_written_prefix_before_a_noted_truth_path_is_a_hit() {
+        for prefix in [
+            "+++ b/",
+            "--- a/",
+            "raw.githubusercontent.com/owner/repo/main/",
+            "https://raw.githubusercontent.com/owner/repo/main/",
+            "https://gitlab.com/group/sub/repo/-/blob/main/",
+            "github.com/owner/repo/blob/main/",
+            "owner/repo/blob/main/",
+        ] {
+            assert_noted_prefix_hits(prefix);
+        }
+        for guess in [
+            "`./lib/sum.js` (x)",
+            "**./lib/sum.js**",
+            "./lib/sum.js:12 (x)",
+            "./lib/sum.js. The sum is rounded there.",
+            "https://github.com/owner/repo/blob/main/lib/sum.js?plain=1 (x)",
+            "https://github.com/owner/repo/blob/main/lib/sum.js#L12 (x)",
+            "diff --git a/lib/sum.js b/lib/sum.js (x)",
+            "diff --git a/lib/other.js b/lib/sum.js (x)",
+        ] {
+            assert_eq!(judge_in(guess, "owner/repo"), Ok(true), "{guess:?}");
+        }
+    }
+
+    /// #459: a longer path that ends in the truth path is another file,
+    /// with a note behind it as without one.
+    #[test]
+    fn a_longer_path_that_ends_in_the_truth_before_a_note_is_a_miss() {
+        for longer in [
+            "src/lib/sum.js",
+            "packages/core/lib/sum.js",
+            "other/lib/sum.js",
+            "./a/lib/sum.js",
+            "../lib/sum.js",
+            "xlib/sum.js",
+            // A bracket or a colon in a folder's name: the `/` behind it
+            // is no root.
+            "app/(group)/lib/sum.js",
+            "app/[locale]/lib/sum.js",
+            "{root}/lib/sum.js",
+            "**/lib/sum.js",
+            "C:/lib/sum.js",
+            // A folder in another script, on top or below.
+            "\u{65E5}\u{672C}/lib/sum.js",
+            "docs/\u{65E5}\u{672C}/lib/sum.js",
+            // No listed form: a ref that holds `/`.
+            "https://github.com/owner/repo/blob/feature/x/lib/sum.js",
+        ] {
+            for guess in [longer, &alloc::format!("{longer} (sum)")] {
+                assert_ne!(judge_in(guess, "owner/repo"), Ok(true), "{guess:?}");
+            }
+            let guess = alloc::format!("see {longer}");
+            assert_ne!(judge_in(&guess, "owner/repo"), Ok(true), "{guess:?}");
+        }
+        for longer in [
+            "src/lib/sum.js",
+            "packages/core/lib/sum.js",
+            "app/(group)/lib/sum.js",
+        ] {
+            for note in ["", " (sum)"] {
+                let guess = alloc::format!("{longer}{note}");
+                assert_eq!(judge_in(&guess, "owner/repo"), Ok(false), "{guess:?}");
+            }
+        }
+        // `owner/name` in front is read for the case's upstream only.
+        let guess = "owner/repo/lib/sum.js (x)";
+        assert_eq!(judge_in(guess, "owner/other"), Ok(false));
+        assert_eq!(judge(&[guess], &["lib/sum.js"]), Ok(false));
+        // A letter glued to the scheme: no URL, and no path either.
+        assert_eq!(
+            judge_in(
+                "xhttps://github.com/owner/repo/blob/main/lib/sum.js (x)",
+                "owner/repo"
+            ),
+            path_refusal(0, GuessPathProblem::Rule(CitationProblem::EmptyComponent))
+        );
+    }
+
+    /// #459: a longer name that starts with the truth path is another
+    /// file, with a note or a prefix as without them.
+    #[test]
+    fn a_longer_name_that_starts_with_the_truth_before_a_note_is_a_miss() {
+        for guess in [
+            "lib/sum.js.bak (sum)",
+            "lib/sum.jsx (x)",
+            "lib/sum.js_old (x)",
+            "lib/sum.js/index.js (x)",
+            "./lib/sum.js.bak (x)",
+            "./lib/sum.jsx (x)",
+        ] {
+            assert_eq!(judge_in(guess, "owner/repo"), Ok(false), "{guess:?}");
+        }
+    }
+
+    /// #459: a prefix takes no part in the order or the count: a prefixed
+    /// truth path is one path, first or not, as it is without the prefix.
+    #[test]
+    fn a_prefixed_truth_path_behind_other_paths_still_counts() {
+        for guess in [
+            "./lib/sum.js, a.js, b.js, c.js, d.js, e.js",
+            "a.js ./lib/sum.js (x)",
+            "a.js, b.js, c.js, d.js, ./lib/sum.js (x)",
+        ] {
+            assert_eq!(judge(&[guess], &["lib/sum.js"]), Ok(true), "{guess:?}");
+        }
+        for guess in [
+            "a.js, b.js, c.js, d.js, e.js, ./lib/sum.js (x)",
+            "a.js, b.js, c.js, d.js, e.js, https://github.com/o/r/blob/main/lib/sum.js (x)",
         ] {
             assert_eq!(
-                judge_prefixed(prefix, "(Math.round drops cents)"),
-                Ok(false),
-                "{prefix:?}"
-            );
-            assert_eq!(
-                judge_prefixed(
-                    prefix,
-                    "(Math.round drops cents, e.g. 1.5, see Number.toFixed and cart.total)"
-                ),
+                judge(&[guess], &["lib/sum.js"]),
                 Err(GuessRefusal::TooMany { count: 6 }),
-                "{prefix:?}"
+                "{guess:?}"
+            );
+        }
+        // One truth path that ends another: one path, held once or twice.
+        let both = ["sum.js", "lib/sum.js"];
+        assert_eq!(judge(&["./lib/sum.js (x)"], &both), Ok(true));
+        assert_eq!(
+            named_runs("./lib/sum.js (x)", None, &BTreeSet::from(both)),
+            1
+        );
+    }
+
+    /// #459: text of another script is written against a path without a
+    /// blank, so its letters do not continue the path; an ASCII one does.
+    #[test]
+    fn a_letter_of_another_script_beside_a_truth_path_does_not_continue_it() {
+        for guess in [
+            "lib/sum.js\u{306E}\u{4E38}\u{3081}",
+            "\u{539F}\u{56E0}\u{306F}lib/sum.js\u{3067}\u{3059}",
+            "\u{539F}\u{56E0}\u{306F}./lib/sum.js\u{3067}\u{3059}",
+            "\u{539F}\u{56E0}\u{306F}https://github.com/owner/repo/blob/main/lib/sum.js\u{3067}\u{3059}",
+            "\u{539F}\u{56E0}\u{306F}owner/repo/lib/sum.js\u{3067}\u{3059}",
+            "lib/sum.js\u{FF08}x\u{FF09}",
+            // A longer name in another script reads the same and is a hit
+            // too, which only excludes the case (ADR-129).
+            "lib/sum.js\u{E9}",
+            "sum\u{306F}lib/sum.js\u{3067}\u{3059}",
+            "\u{65E5}lib/sum.js",
+            "\u{65E5}\u{672C}a/lib/sum.js",
+        ] {
+            assert_eq!(judge_in(guess, "owner/repo"), Ok(true), "{guess:?}");
+        }
+        assert_eq!(
+            judge(
+                &["docs/\u{6982}\u{8981}\u{8AAC}\u{660E}"],
+                &["docs/\u{6982}\u{8981}"]
+            ),
+            Ok(true)
+        );
+        for guess in [
+            "lib/sum.jsx",
+            "lib/sum.jsx\u{306E}\u{4E38}\u{3081}",
+            "\u{539F}\u{56E0}\u{306F}src/lib/sum.js\u{3067}\u{3059}",
+            // Known limits (ADR-129): a root `/` glued to such text reads
+            // as a folder of that name, and a prefix behind text that
+            // mixes scripts as part of a longer path.
+            "\u{539F}\u{56E0}\u{306F}/lib/sum.js\u{3067}\u{3059}",
+            "sum\u{306F}./lib/sum.js\u{3067}\u{3059}",
+        ] {
+            assert_eq!(judge_in(guess, "owner/repo"), Ok(false), "{guess:?}");
+        }
+    }
+
+    /// #459: a truth path without `/` and `.` counts as one path beside a
+    /// letter of another script, as it does beside a blank.
+    #[test]
+    fn an_extensionless_truth_path_before_a_letter_counts_as_one() {
+        for guess in [
+            "a.js b.js c.js d.js e.js Makefile\u{3092}",
+            "a.js b.js c.js d.js e.js Makefile",
+        ] {
+            assert_eq!(
+                judge(&[guess], &["Makefile"]),
+                Err(GuessRefusal::TooMany { count: 6 }),
+                "{guess:?}"
+            );
+        }
+    }
+
+    /// #459: paths glued by letters of another script are one counted
+    /// run, so the cap does not see a list of them; the hit only excludes
+    /// the case (ADR-129, a known limit).
+    #[test]
+    fn a_list_glued_by_letters_is_one_run() {
+        let list = "a.js\u{3068}b.js\u{3068}c.js\u{3068}d.js\u{3068}e.js\u{3068}lib/sum.js";
+        assert_eq!(guess_path_runs(list), 1);
+        assert_eq!(judge(&[list], &["lib/sum.js"]), Ok(true));
+    }
+
+    /// #459: the record of such a hit judges a hit again, kept as given
+    /// or, when no record can hold the entry, as the truth path.
+    #[test]
+    fn a_prefixed_hit_is_recorded_and_judged_again() {
+        let truth = truth(&["lib/sum.js"]);
+        for (guess, upstream, kept) in [
+            (" ./lib/sum.js (sum)", None, "lib/sum.js"),
+            ("./lib/sum.js (sum)", None, "./lib/sum.js (sum)"),
+            (
+                " owner/repo/lib/sum.js (sum)",
+                Some("owner/repo"),
+                "lib/sum.js",
+            ),
+        ] {
+            let guess = owned_paths(&[guess]);
+            assert_eq!(judge_guess(&guess, &truth, upstream), Ok(true), "{guess:?}");
+            let record = recorded_paths(&guess, &truth, upstream);
+            assert_eq!(record, [kept], "{guess:?}");
+            assert_eq!(
+                judge_guess(&record, &truth, upstream),
+                Ok(true),
+                "{guess:?}"
             );
         }
     }
@@ -1009,7 +1306,7 @@ mod tests {
         ] {
             assert_eq!(judge(&[guess], &[held]), Ok(true), "{guess:?}");
             assert_eq!(
-                named_runs(guess, &BTreeSet::from([held])),
+                named_runs(guess, None, &BTreeSet::from([held])),
                 runs,
                 "{guess:?}"
             );
@@ -1134,21 +1431,24 @@ mod tests {
             "Makefile a.js",
             "",
         ] {
-            let held = held_ranges(path, &truth).count();
+            let held = held_ranges(path, None, &truth).count();
             assert!(
-                named_runs(path, &truth) <= guess_path_runs(path) + held,
+                named_runs(path, None, &truth) <= guess_path_runs(path) + held,
                 "{path:?}"
             );
         }
-        assert_eq!(named_runs("**lib/sum.js** and (lib/sum.js)", &truth), 2);
+        assert_eq!(
+            named_runs("**lib/sum.js** and (lib/sum.js)", None, &truth),
+            2
+        );
         // Two held truth paths that overlap read as one path, and a held
         // truth path counts whether or not it holds a `/` or a `.`.
-        assert_eq!(named_runs("x a[b]c y", &truth), 1);
-        assert_eq!(named_runs("Makefile a.js", &truth), 2);
+        assert_eq!(named_runs("x a[b]c y", None, &truth), 1);
+        assert_eq!(named_runs("Makefile a.js", None, &truth), 2);
         assert_eq!(guess_path_runs("Makefile a.js"), 1);
-        assert_eq!(named_runs("lib/sum.jsx lib/sum.js", &truth), 2);
+        assert_eq!(named_runs("lib/sum.jsx lib/sum.js", None, &truth), 2);
         let route = "apps/web/pages/[user]/[type].tsx";
-        assert_eq!(named_runs(route, &BTreeSet::from([route])), 1);
+        assert_eq!(named_runs(route, None, &BTreeSet::from([route])), 1);
     }
 
     #[test]
