@@ -233,6 +233,7 @@ pub(crate) fn measured(
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
 
     use boneli_cli::wire::Seams;
     use boneli_git_cli::case_repository::working_tree_root;
@@ -328,7 +329,7 @@ mod tests {
         }
 
         type Change = fn(&Path);
-        let rows: [(&str, Change); 8] = [
+        let rows: [(&str, Change); 9] = [
             ("a round beside it", |dir| private(&dir.join(ROUND))),
             ("a stage's file beside it", |dir| {
                 fs::write(dir.join("paid.stdout"), b"").expect("write");
@@ -354,6 +355,11 @@ mod tests {
             ("a directory", |dir| {
                 fs::remove_file(dir.join("lock")).expect("remove");
                 private(&dir.join("lock"));
+            }),
+            // Empty like the lock, and no regular file.
+            ("a socket", |dir| {
+                fs::remove_file(dir.join("lock")).expect("remove");
+                UnixListener::bind(dir.join("lock")).expect("bind");
             }),
             ("a byte in it", |dir| {
                 fs::write(dir.join("lock"), b"1").expect("write");
