@@ -4760,16 +4760,16 @@
    "title": "fix(contamination): judge a written-prefixed truth path before a note as a hit",
    "epic": null,
    "order": 188,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "bd2caf9d",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 463,
    "note": "",
-   "updated_at": "2026-12-24T01:35:39+00:00",
+   "updated_at": "2026-12-24T07:55:28+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -4810,14 +4810,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T17:47:17+00:00",
-   "issue": 360,
-   "from": "pr-review",
-   "to": "done",
-   "by": "90a0b212",
-   "note": null
-  },
   {
    "at": "2026-12-23T17:47:21+00:00",
    "issue": 442,
@@ -5209,6 +5201,14 @@
    "to": "pr-review",
    "by": "d1d8b99a",
    "note": "PR 1 of 4 (measurement + ADR-125 proposed); PRs 2-4 follow, the issue stays open"
+  },
+  {
+   "at": "2026-12-24T07:55:28+00:00",
+   "issue": 459,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "bd2caf9d",
+   "note": null
   }
  ],
  "open": [
@@ -5243,7 +5243,7 @@
   460
  ],
  "xopen": [],
- "updated_at": "2026-12-24T07:06:08+00:00",
+ "updated_at": "2026-12-24T07:55:28+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
