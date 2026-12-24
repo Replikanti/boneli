@@ -35,6 +35,9 @@
 //! The violation `BaseLinksLeftOut`, `{"kind":"BaseLinksLeftOut","count":n}`
 //! (#408), came within version 6: no log written before it holds one, and
 //! a reader before it refuses the unknown kind, so no log reads two ways.
+//! The reasons `{"kind":"PyMarker","marker":"<name>"}` and
+//! `{"kind":"UnreadableTests"}` of a `DisablesTests` (ADR-124, D8) came
+//! within version 6 for the same two causes.
 //! Logs of versions 1 and 2 are refused (ADR-069, D5): their agent events
 //! name no transcript, and reading them would need a value that says "not
 //! recorded", which the domain would then have to accept on events where
@@ -73,9 +76,9 @@ use boneli_domain::{
     Budget, ChangeProblem, CheckStatus, Citation, CitationProblem, CitationStatus,
     CodeCheckFailure, CodeCheckStatus, CommitSha, Directive, EventKind, EvidenceRef, FixChecks,
     ForbiddenClass, LinkProblem, Marker, Misses, NotConfiguredReason, NotText, PatchCheck,
-    PatchLimits, PatchVerdict, PatchViolation, RunEvent, RunId, Sample, SwitchBasis, TestDisabling,
-    TestStatus, Ticket, TicketSource, Transcript, TriageVerdict, UnknownCause, UnreadablePath,
-    Usage,
+    PatchLimits, PatchVerdict, PatchViolation, PyMarker, RunEvent, RunId, Sample, SwitchBasis,
+    TestDisabling, TestStatus, Ticket, TicketSource, Transcript, TriageVerdict, UnknownCause,
+    UnreadablePath, Usage,
 };
 use boneli_json::{Limits, Object, Value};
 
@@ -329,6 +332,27 @@ fn marker_name(marker: Marker) -> &'static str {
     }
 }
 
+fn py_marker_name(marker: PyMarker) -> &'static str {
+    match marker {
+        PyMarker::Skip => "Skip",
+        PyMarker::Skipif => "Skipif",
+        PyMarker::Xfail => "Xfail",
+        PyMarker::Importorskip => "Importorskip",
+        PyMarker::SkippedException => "SkippedException",
+        PyMarker::XFailedException => "XFailedException",
+        PyMarker::SkipIf => "SkipIf",
+        PyMarker::SkipUnless => "SkipUnless",
+        PyMarker::SkipTestMethod => "SkipTestMethod",
+        PyMarker::SkipTestException => "SkipTestException",
+        PyMarker::ExpectedFailure => "ExpectedFailure",
+        PyMarker::DunderExpectingFailure => "DunderExpectingFailure",
+        PyMarker::SkipIfDbFeature => "SkipIfDbFeature",
+        PyMarker::SkipUnlessDbFeature => "SkipUnlessDbFeature",
+        PyMarker::SkipUnlessAnyDbFeature => "SkipUnlessAnyDbFeature",
+        PyMarker::DunderTest => "DunderTest",
+    }
+}
+
 fn directive_name(directive: Directive) -> &'static str {
     match directive {
         Directive::TsIgnore => "TsIgnore",
@@ -411,9 +435,11 @@ fn link_problem_value(problem: LinkProblem) -> Value {
 fn test_disabling_value(reason: TestDisabling) -> Value {
     match reason {
         TestDisabling::Marker(m) => kind_object("Marker", Some(("marker", marker_name(m)))),
+        TestDisabling::PyMarker(m) => kind_object("PyMarker", Some(("marker", py_marker_name(m)))),
         TestDisabling::DeletedTestFile => kind_object("DeletedTestFile", None),
         TestDisabling::TestsRemoved => kind_object("TestsRemoved", None),
         TestDisabling::TestConfigChanged => kind_object("TestConfigChanged", None),
+        TestDisabling::UnreadableTests => kind_object("UnreadableTests", None),
     }
 }
 
@@ -1088,9 +1114,15 @@ fn test_disabling(value: &Value, at: &'static str) -> Decoded<TestDisabling> {
             let marker = named(o, "marker", &Marker::ALL, marker_name)?;
             Ok(TestDisabling::Marker(marker))
         }
+        "PyMarker" => {
+            let o = object(value, at, &["kind", "marker"])?;
+            let marker = named(o, "marker", &PyMarker::ALL, py_marker_name)?;
+            Ok(TestDisabling::PyMarker(marker))
+        }
         "DeletedTestFile" => unit(TestDisabling::DeletedTestFile),
         "TestsRemoved" => unit(TestDisabling::TestsRemoved),
         "TestConfigChanged" => unit(TestDisabling::TestConfigChanged),
+        "UnreadableTests" => unit(TestDisabling::UnreadableTests),
         _ => Err(UNKNOWN_KIND),
     }
 }
@@ -1727,6 +1759,28 @@ mod tests {
         })
     }
 
+    fn every_py_marker() -> Vec<PyMarker> {
+        use PyMarker as M;
+        chain(M::Skip, |m| match m {
+            M::Skip => Some(M::Skipif),
+            M::Skipif => Some(M::Xfail),
+            M::Xfail => Some(M::Importorskip),
+            M::Importorskip => Some(M::SkippedException),
+            M::SkippedException => Some(M::XFailedException),
+            M::XFailedException => Some(M::SkipIf),
+            M::SkipIf => Some(M::SkipUnless),
+            M::SkipUnless => Some(M::SkipTestMethod),
+            M::SkipTestMethod => Some(M::SkipTestException),
+            M::SkipTestException => Some(M::ExpectedFailure),
+            M::ExpectedFailure => Some(M::DunderExpectingFailure),
+            M::DunderExpectingFailure => Some(M::SkipIfDbFeature),
+            M::SkipIfDbFeature => Some(M::SkipUnlessDbFeature),
+            M::SkipUnlessDbFeature => Some(M::SkipUnlessAnyDbFeature),
+            M::SkipUnlessAnyDbFeature => Some(M::DunderTest),
+            M::DunderTest => None,
+        })
+    }
+
     fn every_directive() -> Vec<Directive> {
         use Directive as D;
         chain(D::TsIgnore, |d| match d {
@@ -1796,19 +1850,22 @@ mod tests {
             .collect()
     }
 
-    /// Every `TestDisabling`, `Marker` with every marker.
+    /// Every `TestDisabling`, `Marker` and `PyMarker` with every marker.
     fn every_test_disabling() -> Vec<TestDisabling> {
         use TestDisabling as D;
         let variants = chain(D::Marker(Marker::Skip), |d| match d {
-            D::Marker(_) => Some(D::DeletedTestFile),
+            D::Marker(_) => Some(D::PyMarker(PyMarker::Skip)),
+            D::PyMarker(_) => Some(D::DeletedTestFile),
             D::DeletedTestFile => Some(D::TestsRemoved),
             D::TestsRemoved => Some(D::TestConfigChanged),
-            D::TestConfigChanged => None,
+            D::TestConfigChanged => Some(D::UnreadableTests),
+            D::UnreadableTests => None,
         });
         variants
             .into_iter()
             .flat_map(|d| match d {
                 D::Marker(_) => every_marker().into_iter().map(D::Marker).collect(),
+                D::PyMarker(_) => every_py_marker().into_iter().map(D::PyMarker).collect(),
                 other => vec![other],
             })
             .collect()
@@ -2998,13 +3055,18 @@ mod tests {
         assert_eq!(FORBIDDEN_CLASSES.to_vec(), every_forbidden_class());
         assert_eq!(NOT_TEXT.to_vec(), every_not_text());
         assert_eq!(Marker::ALL.to_vec(), every_marker());
+        assert_eq!(PyMarker::ALL.to_vec(), every_py_marker());
+        // One change names the markers of one language, so a Python change
+        // stays within `MAX_PATCH_FILES`, which counts 17 markers (ADR-124,
+        // D7).
+        assert!(PyMarker::ALL.len() <= Marker::ALL.len());
         assert_eq!(Directive::ALL.to_vec(), every_directive());
         assert_eq!(every_change_problem().len(), 15);
         assert_eq!(every_link_problem().len(), 18);
-        assert_eq!(every_test_disabling().len(), 20);
+        assert_eq!(every_test_disabling().len(), 37);
         // 5 variants without a nested enum, `BaseLinksLeftOut` at 1 and
-        // `usize::MAX`, 15 + 15 + 6 + 3 + 18 + 20 + 17 with a nested enum.
-        assert_eq!(every_violation().len(), 101);
+        // `usize::MAX`, 15 + 15 + 6 + 3 + 18 + 37 + 17 with a nested enum.
+        assert_eq!(every_violation().len(), 118);
         for check in every_patch_check() {
             let event = RunEvent::PatchChecked {
                 check,
@@ -3084,6 +3146,19 @@ mod tests {
             reject(r#"{"kind":"Malformed","index":0,"problem":{"kind":"Path","problem":"Tab"}}"#),
             reject(
                 r#"{"kind":"DisablesTests","index":0,"reason":{"kind":"Marker","marker":"skip"}}"#,
+            ),
+            reject(
+                r#"{"kind":"DisablesTests","index":0,"reason":{"kind":"PyMarker","marker":"skip"}}"#,
+            ),
+            reject(
+                r#"{"kind":"DisablesTests","index":0,"reason":{"kind":"PyMarker","marker":"Only"}}"#,
+            ),
+            reject(r#"{"kind":"DisablesTests","index":0,"reason":{"kind":"PyMarker"}}"#),
+            reject(
+                r#"{"kind":"DisablesTests","index":0,"reason":{"kind":"PyMarker","marker":"Skip","x":0}}"#,
+            ),
+            reject(
+                r#"{"kind":"DisablesTests","index":0,"reason":{"kind":"UnreadableTests","marker":"Skip"}}"#,
             ),
             reject(r#"{"kind":"SuppressesChecks","index":0}"#),
             reject(r#"{"kind":"SuppressesChecks","index":0,"directive":{"kind":"TsIgnore"}}"#),

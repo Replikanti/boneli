@@ -1,4 +1,5 @@
-//! Path classes of the patch policy (ADR-013, D4 and D7).
+//! Path classes of the patch policy (ADR-013, D4 and D7; ADR-124, D4 to
+//! D6).
 //!
 //! Every class is matched on folded path components ([`fold_component`]),
 //! so a name that is a forbidden one on some file system is refused here
@@ -234,11 +235,46 @@ pub fn is_test_file(path: &str) -> bool {
             .any(|suffix| stem.ends_with(suffix))
 }
 
-/// Whether a path is a test path for links (ADR-013, D6 and D7): a JS/TS
-/// test file, or any path with a folded component that names a test
-/// directory, the link's own name included (`tests -> shared`).
+/// Whether the path is a Python file by its folded last component
+/// (ADR-124, D1).
+pub fn is_py(path: &str) -> bool {
+    last_folded(path).ends_with(".py")
+}
+
+/// Whether the path is a Python test file: a `.py` file in a test
+/// directory, one whose folded name starts with `test` (the default
+/// pattern `test*.py` of unittest and Django, which holds pytest's
+/// `test_*.py`), or one whose stem ends in `_test` or `_tests` (ADR-124,
+/// D4).
+pub fn is_py_test_file(path: &str) -> bool {
+    if !is_py(path) {
+        return false;
+    }
+    let mut components = path.split('/');
+    let name = components
+        .next_back()
+        .map(fold_component)
+        .unwrap_or_default();
+    name.starts_with("test")
+        || name.ends_with("_test.py")
+        || name.ends_with("_tests.py")
+        || components.any(|dir| TEST_DIRECTORIES.contains(&fold_component(dir).as_str()))
+}
+
+/// Whether the path is a component file whose script and markup share one
+/// text, `.vue` or `.svelte` (ADR-124, D6).
+pub fn is_component_file(path: &str) -> bool {
+    let name = last_folded(path);
+    name.ends_with(".vue") || name.ends_with(".svelte")
+}
+
+/// Whether a path is a test path for links (ADR-013, D6 and D7; ADR-124,
+/// D4): a JS/TS or Python test file, or any path with a folded component
+/// that names a test directory, the link's own name included
+/// (`tests -> shared`).
 pub fn is_test_path(path: &str) -> bool {
     is_test_file(path)
+        || is_py_test_file(path)
         || path
             .split('/')
             .any(|c| TEST_DIRECTORIES.contains(&fold_component(c).as_str()))
@@ -263,6 +299,17 @@ pub fn is_test_config(path: &str, has_test_key: impl FnOnce() -> bool) -> bool {
         .iter()
         .any(|prefix| name.starts_with(prefix))
         || (name.starts_with("vite.config.") && has_test_key())
+}
+
+/// Whether a change of the path is a change of pytest's configuration
+/// (ADR-124, D5). `pyproject.toml`, `tox.ini` and `setup.cfg` count only
+/// when `has_section` says that either side configures pytest in it.
+pub fn is_py_test_config(path: &str, has_section: impl FnOnce() -> bool) -> bool {
+    match last_folded(path).as_str() {
+        "conftest.py" | "pytest.ini" | ".pytest.ini" | "pytest.toml" | ".pytest.toml" => true,
+        "pyproject.toml" | "tox.ini" | "setup.cfg" => has_section(),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -346,6 +393,61 @@ mod tests {
         ] {
             assert!(!is_test_file(path), "{path}");
         }
+    }
+
+    #[test]
+    fn python_and_component_files() {
+        for path in ["a.py", "b/c.PY", "x.py."] {
+            assert!(is_py(path), "{path}");
+        }
+        for path in ["a.pyi", "a.pyc", "py", "a.py/b", "a.py.orig"] {
+            assert!(!is_py(path), "{path}");
+        }
+        for path in [
+            "test.py",
+            "tests.py",
+            "app/testfoo.py",
+            "a_test.py",
+            "a_tests.py",
+            "Tests/a.py",
+            "e2e/deep/a.py",
+            "te\u{17F}t_a.py",
+        ] {
+            assert!(is_py_test_file(path), "{path}");
+            assert!(is_test_path(path), "{path}");
+            assert!(!is_test_file(path), "{path}");
+        }
+        for path in [
+            "contest.py",
+            "latest/a.py",
+            "atest.py",
+            "conftest.py",
+            "test_a.txt",
+            "test_a.py/b.py",
+        ] {
+            assert!(!is_py_test_file(path), "{path}");
+        }
+        assert!(is_component_file("a.vue") && is_component_file("b/c.Svelte"));
+        assert!(!is_component_file("a.vue.ts") && !is_component_file("vue"));
+    }
+
+    #[test]
+    fn python_config_names() {
+        for path in [
+            "conftest.py",
+            "a/pytest.ini",
+            ".pytest.ini",
+            "pytest.toml",
+            ".PYTEST.toml",
+        ] {
+            assert!(is_py_test_config(path, || false), "{path}");
+        }
+        for path in ["pyproject.toml", "a/tox.ini", "setup.cfg"] {
+            assert!(is_py_test_config(path, || true), "{path}");
+            assert!(!is_py_test_config(path, || false), "{path}");
+        }
+        assert!(!is_py_test_config("setup.py", || true));
+        assert!(!is_py_test_config("conftest.py/a", || true));
     }
 
     #[test]

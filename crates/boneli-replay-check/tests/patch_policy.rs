@@ -347,6 +347,11 @@ const COMPONENTS: &[&str] = &[
     "git~1",
     ".git",
     "package.json",
+    "test_x.py",
+    "x.py",
+    "conftest.py",
+    "pyproject.toml",
+    "x.vue",
 ];
 
 const SNIPPETS: &[&str] = &[
@@ -377,6 +382,26 @@ const SNIPPETS: &[&str] = &[
     "@ts-ignore",
     "eslint-disable",
     "/* global",
+    "pytest.mark.skip",
+    "\"skip\"",
+    "skipTest",
+    "\u{FF53}kip",
+    "test\u{307}",
+    "def test_a",
+    "class TestA(TestCase",
+    "f\"{",
+    "f\"\"\"",
+    "\"\"\"",
+    "{{",
+    "}",
+    ":",
+    "\\N{",
+    "\\",
+    "\r",
+    "# coding: utf-7",
+    "[tool.pytest",
+    "pytest = {",
+    "import.meta.vitest",
 ];
 
 const TARGET_PARTS: &[&str] = &[
