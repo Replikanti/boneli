@@ -775,6 +775,9 @@ impl Arguments {
             self.header = None;
         } else if self.pattern == Pattern::Starts {
             self.pattern = Pattern::after_case(token, word, next);
+        } else if word == "if" && depth == 0 && strings == 0 {
+            // The guard after a pattern is an expression.
+            self.pattern = Pattern::No;
         }
         self.separated = false;
         match token {

@@ -3788,6 +3788,18 @@ mod tests {
             assert!(passes(&edit(&was, &format!("{was}\n# note"))), "{pattern}");
             assert_eq!(edit("a = 1", &was), py(PyMarker::Skip), "{pattern}");
         }
+        // The guard after a pattern is an expression, so a call there pays
+        // for no marker and is none.
+        for pattern in ["A()", "(A())", "[a, *_]", "-1", "{'a': A()}"] {
+            let with = |guard: &str| format!("match a:\n    case {pattern} if {guard}: pass");
+            let without = format!("{}\n{skip}", with("f()"));
+            assert_eq!(
+                edit(&with("f(skip=1)"), &without),
+                py(PyMarker::Skip),
+                "{pattern}"
+            );
+            assert!(passes(&edit("a = 1", &with("f(skip=1)"))), "{pattern}");
+        }
         // It decides for neither.
         for pattern in [
             "case (A(skip=1)): pass",

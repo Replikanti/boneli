@@ -87,17 +87,20 @@ three cost 0 fixes.
   the other names are no everyday words.
 - **A line that starts with `case` may be no pattern.** `case` is also an
   ordinary name, and `case.check(skip=1)` is a call. The token after the
-  word decides where it can: CPython's grammar starts a pattern only with
-  a name, a number, a string, `-`, `(`, `[`, `{` or `*`, and no name stands
-  directly before a word other than an operator, a number, a string or `{`.
-  `(`, `[`, `-` and `*` fit both, so there `skip=` counts after the fix and
-  not in the base. The first version took every such line for a pattern on
-  both sides, and a dropped `case.check(skip=1)` paid for a new
-  `@pytest.mark.skip` (second run of the review of #451). Reading on to the
-  `:` that ends the line would decide more, but needs a look ahead over any
-  number of lines for a rare shape: of the 896 lines of the measured files
-  that start with `case`, 35 are undecided and none of those holds `skip`.
-  The price: any edit of a file that has one with a `skip=` is refused.
+  word decides where it can. CPython's grammar starts a pattern only with a
+  name, a number, a string, `-`, `(`, `[`, `{` or `*`. After a variable, the
+  first three and `{` are syntax errors, so they mean a pattern. `(`, `[`,
+  `-` and `*` fit both, so there `skip=` counts after the fix and not in the
+  base. The guard after a pattern (`case A() if f(skip=1):`) is an
+  expression, so its calls are calls. The first version took every such line
+  for a pattern on both sides, and a dropped `case.check(skip=1)` paid for a
+  new `@pytest.mark.skip` (second run of the review of #451); an argument in
+  a guard did too, which the generated programs of D9 showed. Reading on to
+  the `:` that ends the line would decide more, but needs a look ahead over
+  any number of lines for a rare shape: of the 896 lines of the measured
+  files that start with `case`, 35 are undecided and none of those holds
+  `skip`. The price: any edit of a file that has one with a `skip=` is
+  refused.
 - **Comments and other strings count on neither side.** ADR-013 D7 counts
   them on the after side, because JavaScript's regular expressions and
   templates leave a lexer in doubt about what is code. Python has no such
@@ -286,7 +289,7 @@ reached directory.
 
 *The lexer against CPython.* Every different `.py` content of the
 measurement, 3,863 with 160,430,302 characters: code, string and comment
-regions and all 19 counts, each reading against a CPython that reads
+regions and all 19 counts of either side, each reading against a CPython that reads
 f-strings that way. The expected number of `skip=` keywords comes from
 CPython's own parser. 3.14.10 and 3.12.3: 0 differences; 3.11.14: 0 in the
 3,831 contents it accepts.
@@ -294,11 +297,15 @@ CPython's own parser. 3.14.10 and 3.12.3: 0 differences; 3.11.14: 0 in the
 Real files do not hold the shapes an evasion uses: the first version
 misread a line end in a format spec on 3.12.3, and the review found it, not
 this comparison. So a second one runs over generated programs dense with
-nested f-strings, `skip=` and patterns, 40,000 that each of 3.11.14, 3.12.3,
-3.12.12 and 3.14.10 compiles: 0 differences. Its `tokenize` stops with an
-internal error on 47 of them in 3.12.3 and 156 in 3.12.12, which are not
-compared. With the fix for that line end taken out, 91 of the 3.12.3
-programs differ, so the run sees the error.
+nested f-strings, `skip=`, patterns, guards and variables named `case`,
+40,000 that each of 3.11.14, 3.12.3, 3.12.12 and 3.14.10 compiles. The base
+count is never above CPython's and the after count never below it, and
+the after count differs only through an undecided `case` line (about 8 % of
+these programs hold one that does). CPython's `tokenize` stops with an
+internal error on 40 of them in 3.12.3 and 147 in 3.12.12, which are not
+compared. The run sees errors: with the fix for that line end taken out, 91
+of the 3.12.3 programs of an earlier set differ, and before guards were read
+as expressions, 1,987 of the 3.11.14 programs did.
 
 *Untouched files.* Each of the 2,258 `.py` base sides, judged against
 itself with a comment line added: 5 refusals. 3 are files under `.github/`,
