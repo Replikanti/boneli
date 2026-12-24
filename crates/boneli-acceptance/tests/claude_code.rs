@@ -1,6 +1,6 @@
 //! The live run of the Claude Code adapter (ADR-053, part 3b; ADR-072,
-//! D11): three jobs, triage, the fix and then the environment job, of the
-//! real `boneli-agent-claude-code` on the
+//! D11; ADR-128): four jobs, triage, the root cause, the fix and then the
+//! environment job, of the real `boneli-agent-claude-code` on the
 //! pinned `claude` in `node:22` pods of the real sandbox adapter, through
 //! the static shim and the real `boneli-egress` with
 //! `api.anthropic.com:443` as its only allowed host, signed in with the
@@ -128,9 +128,11 @@ fn read_token_file(path: &Path) -> Result<(OauthToken, String), TokenFileError> 
 
 /// The live run. `#[ignore]`d: it needs the network, a prepared host
 /// (CLAUDE.md, "Host tests (boneli-sys)") and the four variables, and it
-/// costs at most 3 jobs × 1 USD. The environment job is where the real
-/// Messages API first sees `ENVIRONMENT_SCHEMA` (ADR-072, D11); a refusal
-/// of it is reported as `environment: the API refused ENVIRONMENT_SCHEMA`.
+/// costs at most 4 jobs × 1 USD. The environment job is where the real
+/// Messages API first sees `ENVIRONMENT_SCHEMA` (ADR-072, D11), and the
+/// root cause job where it first sees `ROOT_CAUSE_SCHEMA` with the run's
+/// test excluded (ADR-128); a refusal of either is reported as
+/// `<job>: the API refused <the schema's name>`.
 #[test]
 #[ignore = "network: calls the Anthropic API with the operator's subscription token and pulls node:22; host: user namespaces, cgroup v2 delegation; needs BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE, BONELI_CLAUDE_CODE_BINARY, BONELI_EGRESS_BINARY and BONELI_SHIM_BINARY"]
 fn live_jobs_edit_and_store_transcripts() {
@@ -200,6 +202,7 @@ fn live_jobs_edit_and_store_transcripts() {
     let agent = ClaudeCodeAgent::new(config, &git, &observed, &evidence)
         .unwrap_or_else(|e| panic!("agent: {e}"));
     let triage = live::triage(&agent, &observed, &evidence, &git);
+    let root_cause = live::root_cause(&agent, &observed, &evidence, &git);
     let fix = live::fix(&agent, &observed, &evidence, &git);
     drop(agent);
     let builder = ClaudeCodeBuilder::new(builder_config, &git, &observed, &evidence)
@@ -235,7 +238,12 @@ fn live_jobs_edit_and_store_transcripts() {
         ("egress.bytes_up".to_owned(), sum("up").to_string()),
         ("egress.bytes_down".to_owned(), sum("down").to_string()),
     ];
-    let mut report = live::report(&[triage, fix, environment], &texts, &token_text, extra);
+    let mut report = live::report(
+        &[triage, root_cause, fix, environment],
+        &texts,
+        &token_text,
+        extra,
+    );
     report.print("live");
     if hosts.iter().any(|h| h != API_HOST) || hosts.is_empty() {
         report

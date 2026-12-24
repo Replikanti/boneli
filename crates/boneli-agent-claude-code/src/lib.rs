@@ -28,7 +28,7 @@
 //! |---|---|---|---|
 //! | `triage` | base | `Bash,Read` | `structured_output` per [`TRIAGE_SCHEMA`] |
 //! | `write_reproduction` | base | `Bash,Read,Edit,Write` | `Git::diff(base, export)` |
-//! | `analyze_root_cause` | base + test | `Bash,Read` | `structured_output` per [`ROOT_CAUSE_SCHEMA`]; every citation's commit is the base |
+//! | `analyze_root_cause` | base + test | `Bash,Read` | `structured_output` per [`root_cause_schema`]; every citation's commit is the base |
 //! | `write_fix` | base + test | `Bash,Read,Edit,Write` | `Git::diff(base, export)`: the test unchanged plus the fix |
 //! | `propose_environment` | the request's commit | `Bash,Read` | `structured_output` per [`ENVIRONMENT_SCHEMA`]: a configuration with its suite plans, or a question |
 //! | `guess_paths` | empty | `Read` | `structured_output` per [`GUESS_SCHEMA`]: 1 to 5 entries of at most 4,095 bytes ([`guessed_paths`]), the cap on the paths they name judged in the domain (`boneli_domain::judge_guess`); `modelUsage` must hold the configured model and no other |
@@ -82,7 +82,8 @@
 //! `ready` has no questions, `needs_information` at least one; no question
 //! is blank.
 //!
-//! Root cause ([`ROOT_CAUSE_SCHEMA`]):
+//! Root cause ([`ROOT_CAUSE_SCHEMA`], with the test's path excluded by
+//! [`root_cause_schema`]):
 //!
 //! ```json
 //! {"analysis": "...", "citations": [{"path": "src/a.rs", "line": 12, "quote": "..."}]}
@@ -91,6 +92,14 @@
 //! A line is 1 to 4,294,967,295; the analysis, paths and quotes are not
 //! blank. No other member is allowed in either. Claude Code checks the
 //! schema in the pod; the adapter checks it again.
+//!
+//! A citation names a file as it is at the base commit, never the run's
+//! own reproduction test (`test_paths` in the request file), and there is
+//! at least one. The schema says so in its descriptions, and Claude Code
+//! hands an answer that cites the test, or nothing, back to the agent,
+//! which costs a turn; after 5 refused answers the job fails. One that
+//! still arrives is not refused by the adapter: the citation gate fails it
+//! (ADR-128).
 //!
 //! # Instruction sources
 //!
@@ -146,7 +155,8 @@ pub use layer::{
 pub use output::{
     ENVIRONMENT_SCHEMA, GUESS_SCHEMA, MAX_GUESSED_PATH_CHARS, MAX_PROPOSAL_CONFIG_BYTES,
     MAX_QUESTION_BYTES, MAX_QUESTION_CHARS, NOT_BLANK_PATTERN, OutputProblem, ROOT_CAUSE_SCHEMA,
-    TRIAGE_SCHEMA, environment_proposal, guessed_paths, root_cause, triage_verdict,
+    TRIAGE_SCHEMA, environment_proposal, guessed_paths, root_cause, root_cause_schema,
+    triage_verdict,
 };
 pub use pin::{
     DOWNLOAD_BASE, LINUX_ARM64, LINUX_ARM64_MUSL, LINUX_X64, LINUX_X64_MUSL, MANIFEST_SHA256, PINS,

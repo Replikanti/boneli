@@ -29,13 +29,19 @@
 //!   (#418, ADR-120) on a bind mount of one reflog, loose ref or
 //!   `info/refs` of this repository over a case's, which no hard link
 //!   count and no listing shows.
+//! - [`a_bind_mount_of_a_working_tree_is_refused`]: the rule's bind mounts of
+//!   this repository's working trees (#445, ADR-127), of a file, a folder, a
+//!   whole checkout and into one, each with the push it lets through.
+//! - `a_folder_shown_at_two_places_of_the_case_is_judged_from_both`: a
+//!   folder of the case bound over its own `logs/refs/heads`, whose relative
+//!   link leads elsewhere from there (#445, ADR-127).
 //! - [`vanishing_files_of_this_repository_refuse_no_case`]: files of this
 //!   repository created and removed while the rule reads them (ADR-120),
 //!   on tmpfs, where a strict read met one gone in 27 % of the walks.
 
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -46,7 +52,9 @@ use boneli_app::contract::cases::every_built;
 use boneli_app::{Cases, CasesError, RepoUrl};
 use boneli_cases_toml::TomlCases;
 use boneli_domain::CaseId;
-use boneli_git_cli::case_repository::{Outside, RepoRule, repository_rule};
+use boneli_git_cli::case_repository::{
+    Outside, RepoRule, WalkStep, repository_rule, repository_rule_watched,
+};
 
 use crate::support::{Scratch, fixture_git, host_git};
 
@@ -544,6 +552,288 @@ fn a_bind_mounted_single_file_is_refused() {
         "the push appended to this repository's reflog"
     );
     run("umount", &[&theirs]);
+}
+
+/// A bind mount through which a push to a case reaches a working tree of
+/// this repository is refused (#445, ADR-127 D2), told by the mount table:
+/// one file bound over the case's reflog, which has one link; a folder over
+/// its `logs/refs/heads`; a link of the case to a bound folder, and through
+/// a bind mount of the whole checkout; the case itself beneath a bound
+/// folder; and a mount inside the checkout whose source the case links to,
+/// or whose parent it links to. Each premise is measured by a push, but for
+/// the case beneath a bound folder, which itself lies there; and each mount
+/// taken off again, the case passes. Last, a file outside that is bound
+/// over a file of the checkout and has a hard link in the case: no listing
+/// of the checkout shows its inode number, so the mount point's own `stat`
+/// tells it.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_bind_mount_of_a_working_tree_is_refused() {
+    if !in_own_root("case::files::a_bind_mount_of_a_working_tree_is_refused") {
+        return;
+    }
+    let outside = two_repositories();
+    for dir in [
+        "/checkout/docs",
+        "/checkout/shared",
+        "/checkout/in",
+        "/view",
+    ] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    fs::write("/checkout/notes", b"notes\n").expect("write");
+    let heads = "/case.git/logs/refs/heads";
+    let reflog = "/case.git/logs/refs/heads/main";
+    let refused = Err(RepoRule::LeadsIntoWorkingTree);
+    let bind = |source: &str, at: &str| run("mount", &["--bind", source, at]);
+    let off = |at: &str| run("umount", &[at]);
+    let commit = || {
+        fixture_git(
+            Path::new("/src"),
+            &["commit", "-q", "--allow-empty", "-m", "case"],
+        );
+    };
+    // A push of a branch of the case's prefix creates its reflog.
+    let push_creates = |what: &str, new: &str| {
+        assert!(!Path::new(new).exists(), "{what}: {new} is there before");
+        fixture_git(
+            Path::new("/src"),
+            &["push", "-q", "/case.git", "HEAD:refs/heads/boneli/case"],
+        );
+        assert!(Path::new(new).is_file(), "{what}: the push created {new}");
+        fixture_git(
+            Path::new("/case.git"),
+            &["update-ref", "-d", "refs/heads/boneli/case"],
+        );
+    };
+    assert_eq!(case_rule(&outside), Ok(()), "the case alone");
+
+    assert_eq!(fs::metadata("/checkout/notes").expect("stat").nlink(), 1);
+    bind("/checkout/notes", reflog);
+    assert_eq!(case_rule(&outside), refused, "a file over the reflog");
+    commit();
+    push_main("/case.git");
+    let notes = fs::read("/checkout/notes").expect("read");
+    assert!(
+        notes.len() > 6 && notes.starts_with(b"notes\n"),
+        "the push appended to the file of the checkout"
+    );
+    off(reflog);
+    assert_eq!(case_rule(&outside), Ok(()), "the file taken off");
+
+    bind("/checkout/docs", heads);
+    assert_eq!(
+        case_rule(&outside),
+        refused,
+        "a folder over logs/refs/heads"
+    );
+    push_creates("a folder", "/checkout/docs/boneli/case");
+    off(heads);
+    assert_eq!(case_rule(&outside), Ok(()), "the folder taken off");
+
+    // From here on `logs/refs/heads` is a link.
+    fs::rename(heads, "/heads").expect("mv");
+    let link = |target: &str| {
+        let _ = fs::remove_file(heads);
+        symlink(target, heads).expect("link");
+    };
+    for (what, source, at, target, new) in [
+        (
+            "a link to a bound folder",
+            "/checkout/docs",
+            "/view",
+            "/view",
+            "/checkout/docs/boneli/case",
+        ),
+        (
+            "a link through a mount of the checkout",
+            "/checkout",
+            "/view",
+            "/view/docs",
+            "/checkout/docs/boneli/case",
+        ),
+        (
+            "a link to a folder shown in the checkout",
+            "/hold",
+            "/checkout/shared",
+            "/hold",
+            "/checkout/shared/boneli/case",
+        ),
+        (
+            "a link above a folder shown in the checkout",
+            "/hold/boneli",
+            "/checkout/shared",
+            "/hold",
+            "/checkout/shared/case",
+        ),
+    ] {
+        // Deleting the branch of the row before removes its empty folders.
+        for dir in ["/view/docs", "/hold/boneli"] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+        let _ = fs::remove_dir_all("/checkout/docs/boneli");
+        link(target);
+        assert_eq!(case_rule(&outside), Ok(()), "{what}: before");
+        bind(source, at);
+        assert_eq!(case_rule(&outside), refused, "{what}");
+        push_creates(what, new);
+        off(at);
+        assert_eq!(case_rule(&outside), Ok(()), "{what}: taken off");
+    }
+    fs::remove_file(heads).expect("rm");
+    fs::rename("/heads", heads).expect("mv back");
+
+    // The case beneath a bound folder: its path lies outside.
+    fixture_git(
+        Path::new("/"),
+        &["init", "-q", "--bare", "--template=", "/checkout/in/x.git"],
+    );
+    fixture_git(
+        Path::new("/"),
+        &["init", "-q", "--bare", "--template=", "/plain/x.git"],
+    );
+    let beneath = || {
+        repository_rule(
+            &host_git(),
+            &RepoUrl::new(String::from("file:///view/x.git")),
+            &outside,
+        )
+        .map(|_| ())
+    };
+    bind("/checkout/in", "/view");
+    assert_eq!(beneath(), refused, "the case beneath a bound folder");
+    off("/view");
+    bind("/plain", "/view");
+    assert_eq!(beneath(), Ok(()), "beneath a folder beside the checkout");
+    off("/view");
+
+    // A file outside with a hard link in the case, bound over a file of
+    // the checkout.
+    fs::write("/log", b"").expect("write");
+    let left = "/case.git/logs/refs/heads/left";
+    fs::hard_link("/log", left).expect("ln");
+    assert_eq!(case_rule(&outside), Ok(()), "a second name outside");
+    bind("/log", "/checkout/notes");
+    assert_eq!(
+        case_rule(&outside),
+        Err(RepoRule::SharesFile),
+        "shown inside"
+    );
+    commit();
+    fixture_git(
+        Path::new("/src"),
+        &["push", "-q", "/case.git", "HEAD:refs/heads/left"],
+    );
+    assert!(
+        !fs::read("/checkout/notes").expect("read").is_empty(),
+        "the push wrote what the checkout shows"
+    );
+    off("/checkout/notes");
+    assert_eq!(case_rule(&outside), Ok(()), "taken off");
+}
+
+/// A folder of the case that is also bind-mounted over its
+/// `logs/refs/heads` is judged from both places (ADR-127 D2). It holds a
+/// relative link that leads to a harmless folder of the case from its own
+/// place, and into the checkout, or into this repository's git directory,
+/// from the mount. The mount table shows the case itself there. Whichever
+/// place the walk lists first, the case is refused: each row is run with
+/// the folder made before and after `logs`, and the test requires that the
+/// two were listed in both orders. In one row `logs/refs/heads` is a link
+/// to the folder the mount is on: the mount of the target counts, not the
+/// link's. The premise is measured by a push, and without the mount the
+/// case passes. Last, a case mounted beneath itself, twice, ends the walk.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_folder_shown_at_two_places_of_the_case_is_judged_from_both() {
+    if !in_own_root("case::files::a_folder_shown_at_two_places_of_the_case_is_judged_from_both") {
+        return;
+    }
+    let outside = two_repositories();
+    fs::create_dir("/view").expect("mkdir");
+    let tree = ("checkout/docs", RepoRule::LeadsIntoWorkingTree);
+    let git = ("repo.git/held", RepoRule::ThisRepository);
+    for (name, linked, (into, expected)) in [
+        ("tree", false, tree),
+        ("git", false, git),
+        ("link", true, tree),
+    ] {
+        let led = Path::new("/").join(into);
+        fs::create_dir_all(&led).expect("mkdir");
+        let mut hold_first = Vec::new();
+        for made in [
+            ["a/b/c/hold", "logs/refs/heads"],
+            ["logs/refs/heads", "a/b/c/hold"],
+        ] {
+            let case = format!("/{name}-{}.git", hold_first.len());
+            let case = Path::new(&case);
+            fixture_git(
+                Path::new("/"),
+                &[
+                    "init",
+                    "-q",
+                    "--bare",
+                    "--template=",
+                    &case.display().to_string(),
+                ],
+            );
+            fixture_git(case, &["config", "core.logAllRefUpdates", "always"]);
+            for dir in made {
+                fs::create_dir_all(case.join(dir)).expect("mkdir");
+            }
+            // `<case>/<into>` from `hold`, `/<into>` from `heads`.
+            fs::create_dir_all(case.join(into)).expect("mkdir");
+            let (hold, heads) = (case.join("a/b/c/hold"), case.join("logs/refs/heads"));
+            symlink(Path::new("../../../..").join(into), hold.join("boneli")).expect("link");
+            let mut at = heads.display().to_string();
+            if linked {
+                at = String::from("/view");
+                fs::remove_dir(&heads).expect("rmdir");
+                symlink(&at, &heads).expect("link");
+            }
+            let mut listed = Vec::new();
+            let mut rule = || {
+                listed.clear();
+                repository_rule_watched(
+                    &host_git(),
+                    &RepoUrl::new(format!("file://{}", case.display())),
+                    &outside,
+                    &mut |step, path| {
+                        if step == WalkStep::List && (path == hold || path == heads) {
+                            listed.push(path.to_path_buf());
+                        }
+                    },
+                )
+                .map(|_| ())
+            };
+            assert_eq!(rule(), Ok(()), "{name}, {made:?}: no mount");
+            run("mount", &["--bind", &hold.display().to_string(), &at]);
+            let got = rule();
+            hold_first.push(listed.first() == Some(&hold));
+            assert_eq!(got, Err(expected), "{name}, {made:?}");
+            fixture_git(
+                Path::new("/src"),
+                &[
+                    "push",
+                    "-q",
+                    &case.display().to_string(),
+                    "HEAD:refs/heads/boneli/case",
+                ],
+            );
+            let new = led.join("case");
+            assert!(new.is_file(), "the push created {}", new.display());
+            fs::remove_file(new).expect("rm");
+            run("umount", &[&at]);
+        }
+        hold_first.sort_unstable();
+        assert_eq!(hold_first, [false, true], "{name}: both listing orders");
+    }
+
+    fs::create_dir_all("/case.git/x/y").expect("mkdir");
+    for at in ["/case.git/x", "/case.git/x/x/y"] {
+        run("mount", &["--rbind", "/case.git", at]);
+    }
+    assert_eq!(case_rule(&outside), Ok(()), "a case beneath itself");
 }
 
 /// Files of this repository that vanish while the rule reads them refuse

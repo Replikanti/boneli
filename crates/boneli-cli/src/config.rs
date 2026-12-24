@@ -33,10 +33,10 @@ use boneli_sandbox_linux::{
     DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides,
 };
 use boneli_store_fs::MAX_PATCH_FILES;
+use boneli_sys::places::{Mounts, Place};
 use boneli_toml::{Limits as TomlLimits, MAX_DEPTH, Table, Value};
 
 use crate::log::escaped;
-use crate::places::{Mounts, Place};
 use crate::trust::{ROOTS, RootName};
 
 mod agent_policy;

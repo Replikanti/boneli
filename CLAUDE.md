@@ -411,7 +411,8 @@ that a git program of the test's maps the replica's `https://` URL onto
 the real egress for the prepare, then one copy of the fake Messages API
 per job session, each with its job's script (triage `ready`, a
 reproduction test written through `Bash`, a root cause citing
-`util/greet.js` line 1, the fix), the real `ReplicaVerifier` on real
+`util/greet.js` line 1, after a first answer that also cites the test and
+is handed back (ADR-128), the fix), the real `ReplicaVerifier` on real
 pods and the memory forge. The first scripts the space back and needs
 `delivered` with every fix check passed (lint and typecheck not
 declared), the second a comment only and needs `gate_failed` on
@@ -712,7 +713,9 @@ context window ends without compaction, so no file is re-read outside a
 tool result; T7, T8 and T9 also run on a strict arm of the fake that
 refuses `system`-role messages), and T13 runs the environment job of
 `ClaudeCodeBuilder` (ADR-072 D11): a proposal, a question and two
-answers the adapter refuses;
+answers the adapter refuses; T15 runs the root cause job: an answer that
+cites the run's own test is handed back and corrected, and a wrong quote
+or an absent path is not (ADR-128);
 `--skip real_claude` leaves them out of a run without the binary. Its
 `agent::replica_pod::` tests run the adapter's jobs in replica pods of
 the fixture project below (ADR-098), opened by a test-local `JobPods`
@@ -1139,8 +1142,11 @@ systemd-run --user --scope -q -p Delegate=yes \
 ### Live test (boneli-agent-claude-code)
 
 `boneli-acceptance`'s `tests/claude_code.rs` (target
-`boneli_acceptance_claude_code`) runs three jobs of the Claude Code
-adapter, triage, the fix and the environment job (ADR-072 D11: read the
+`boneli_acceptance_claude_code`) runs four jobs of the Claude Code
+adapter, triage, the root cause job (ADR-128: read a file, cite its first
+line, so the real API sees the schema that excludes the test's path; a
+refusal fails as `root_cause: the API refused ROOT_CAUSE_SCHEMA`), the fix
+and the environment job (ADR-072 D11: read the
 request, then a fixed placeholder proposal, so the real API sees
 `ENVIRONMENT_SCHEMA`; a refusal fails as `environment: the API refused
 ENVIRONMENT_SCHEMA`), on the pinned binary in `node:22` pods, through
@@ -1148,11 +1154,12 @@ the static shim and the real `boneli-egress` with `api.anthropic.com:443`
 as its only allowed host, against the real API with the operator's
 subscription token (ADR-053, part 3b): model `haiku`, `--max-turns 10`,
 1 USD and 600 s per job, so at most 10 answered main-loop requests per
-job (30 per pass), at most 111 sent per job (333 per pass) with
-claude's retries of an overloaded API, and at most 3 USD per pass. The
-environment job adds at most 1 USD and 600 s by those caps; by the
-measured triage job, which also takes 3 turns (670 to 1,149 µUSD,
-ADR-053), it is expected near 1,000 µUSD, an estimate until it runs. It is `#[ignore = "network: ..."]`, in no
+job (40 per pass), at most 111 sent per job (444 per pass) with
+claude's retries of an overloaded API, and at most 4 USD per pass. The
+root cause and the environment job add at most 1 USD and 600 s each by
+those caps; by the measured triage job, which also takes 3 turns (670 to
+1,149 µUSD, ADR-053), each was expected near 1,000 µUSD; the pass of
+2026-12-24 measured 1,158 and 1,368 (ADR-128). It is `#[ignore = "network: ..."]`, in no
 workflow, and runs by hand before a change to
 `crates/boneli-agent-claude-code/**` or to the pin merges, on a prepared
 host as the host tests above. It fails, naming every missing one, when
@@ -1162,7 +1169,8 @@ from the file the first names (absolute; a regular file owned by the
 test's uid, mode 0600 or 0400), never from the environment, and nothing
 prints it; these file rules (`token_file::`) run in every `cargo test`.
 It prints one block of measurements between two marker lines (the
-environment job's are `environment.*`), then fails naming every
+root cause job's are `root_cause.*`, the environment job's
+`environment.*`), then fails naming every
 assertion that did not hold. The same jobs, texts, probes and
 assertions (`tests/support/live.rs`) run on the fake Messages API in the
 sandbox target's `agent::real` check T11, with the turn bound and the
@@ -1367,8 +1375,10 @@ adapter in a root of their own under `unshare -Urm` (a mount swapped
 over the root between its checks, mounts inside a set, a record written
 on a full tmpfs) and the case repository rule on a bind mount of the
 git directory, of its `refs` and `packed-refs` (ADR-113) and of single
-files of it, a reflog, a loose ref and `info/refs` (ADR-120), and beside
-files in it that come and go; `oci-acceptance` runs all of them. Flags,
+files of it, a reflog, a loose ref and `info/refs` (ADR-120), on one of a
+file or a folder of a working tree and on a folder of the case shown at two
+places (ADR-127), and beside files in it that
+come and go; `oci-acceptance` runs all of them. Flags,
 case repositories, repeat runs and exit codes: `docs/cases.md`, "Building
 a case set", and `docs/bench.md`, "Running a round".
 `bench::probe_cases` (the Claude Code target, `tests/bench/probe.rs`)

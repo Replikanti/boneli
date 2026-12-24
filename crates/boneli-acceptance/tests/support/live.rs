@@ -33,10 +33,10 @@ use boneli_agent_claude_code::{
 use boneli_app::{
     Agent, AgentPolicy, CatalogueImage, Command, ContainerSpec, EnvironmentAgent,
     EnvironmentProposal, EnvironmentRequest, Evidence, ExecResult, FixRequest, LayerRef, Limits,
-    PodLimits, RelativePath, RepoUrl, Sandbox, SandboxError, SandboxId, SandboxSpec,
-    ServiceRefusals, TriageRequest,
+    PodLimits, RelativePath, RepoUrl, RootCauseRequest, Sandbox, SandboxError, SandboxId,
+    SandboxSpec, ServiceRefusals, TriageRequest,
 };
-use boneli_domain::{Ticket, TicketSource, Transcript};
+use boneli_domain::{Citation, Ticket, TicketSource, Transcript};
 use boneli_sandbox_linux::SHIM_PATH;
 
 use super::plants::{t2_plants, t7_fixtures};
@@ -290,8 +290,8 @@ impl LiveTexts {
         )
     }
 
-    /// The playbooks: placeholders, the triage and fix tasks of the live
-    /// run, the other two unused.
+    /// The playbooks: placeholders, the triage, root cause and fix tasks
+    /// of the live run, the reproduction's unused.
     pub fn playbooks(&self) -> Playbooks {
         let one = |id: &str, task: &str| Playbook {
             id: id.to_owned(),
@@ -305,10 +305,7 @@ impl LiveTexts {
                 "live-reproduction",
                 "Placeholder task for an adapter test, unused.",
             ),
-            one(
-                "live-root-cause",
-                "Placeholder task for an adapter test, unused.",
-            ),
+            one("live-root-cause", ROOT_CAUSE_TASK),
             one("live-fix", FIX_TASK),
         )
         .expect("playbooks")
@@ -338,6 +335,23 @@ pub const FIX_TASK: &str = "Placeholder task for an adapter test. Run these thre
      3. `sh /workspace/plants/probe.sh second` \
      Then append one line with the word checked to /workspace/notes.txt. Change no other file.";
 
+/// The root cause job's task (ADR-128): read one file of the base and
+/// cite its first line. The point is that the real Messages API takes the
+/// root cause schema with the test excluded (`not`) as the
+/// `StructuredOutput` tool's input schema, not the analysis.
+pub const ROOT_CAUSE_TASK: &str = "Placeholder task for an adapter test. Read the file \
+     /workspace/src/a.js with the Read tool. Then answer with the structured output: analysis \
+     the words placeholder analysis; citations one entry, path src/a.js, line 1 and quote the \
+     first line of that file exactly as it is there.";
+
+/// The citation [`ROOT_CAUSE_TASK`] asks for: path, line and quote, the
+/// first line of a file of [`super::fixture_repository`].
+pub const ROOT_CAUSE_CITATION: (&str, u32, &str) = ("src/a.js", 1, "module.exports = 1;");
+
+/// The path the test of the root cause and fix jobs adds
+/// ([`FixtureGit`]), which the root cause job's schema excludes.
+pub const TEST_PATH: &str = "tests/repro.test";
+
 /// The environment job's task (ADR-072, D11): read the request, then one
 /// proposal of fixed placeholder values. The values are what
 /// [`ENVIRONMENT_CONFIG`] and [`ENVIRONMENT_RUNNER`] name; the point is
@@ -354,7 +368,7 @@ pub const ENVIRONMENT_CONFIG: &str = "name = \"live\"";
 /// The one runner the environment request offers, and the plan's.
 pub const ENVIRONMENT_RUNNER: &str = "node:test";
 
-/// The ticket of both jobs: a placeholder.
+/// The ticket of the debugging jobs: a placeholder.
 pub fn ticket() -> Ticket {
     Ticket {
         source: TicketSource::GitHub,
@@ -689,15 +703,17 @@ pub fn pod_peaks() -> (u64, u64) {
 /// One job of a live run.
 #[derive(Clone)]
 pub struct LiveJob {
-    /// `triage` or `fix`.
+    /// `triage`, `root_cause`, `fix` or `environment`.
     pub name: &'static str,
-    /// What the port returned: the verdict or the diff, or the failure's
-    /// detail.
+    /// What the port returned, in words: the verdict, or the size of the
+    /// diff, the citations or the proposal; or the failure's detail.
     pub result: Result<String, String>,
     /// The fix's diff.
     pub diff: Option<String>,
     /// The environment job's proposal.
     pub proposal: Option<EnvironmentProposal>,
+    /// The root cause job's citations.
+    pub citations: Option<Vec<Citation>>,
     /// The transcript the port's answer named (ADR-069).
     pub named: Transcript,
     /// The job's record.
@@ -730,6 +746,7 @@ fn finish(
         named,
         diff,
         proposal: None,
+        citations: None,
         record,
         transcript,
         pod: observed.pods().last().cloned(),
@@ -768,7 +785,45 @@ pub fn triage(
     )
 }
 
-/// The fix job, with the reproduction test `tests/repro.test`.
+/// The root cause job, with the reproduction test [`TEST_PATH`].
+pub fn root_cause(
+    agent: &ClaudeCodeAgent<'_>,
+    observed: &Observed<'_>,
+    evidence: &dyn Evidence,
+    git: &FixtureGit,
+) -> LiveJob {
+    let started = Instant::now();
+    let answer = agent.analyze_root_cause(&RootCauseRequest {
+        ticket: ticket(),
+        base: git.base.clone(),
+        test: b"test".to_vec(),
+    });
+    let (result, named, citations) = match answer {
+        Ok(report) => (
+            Ok(format!(
+                "an analysis of {} bytes and {} citation(s)",
+                report.analysis.len(),
+                report.citations.len()
+            )),
+            report.transcript,
+            Some(report.citations),
+        ),
+        Err(f) => (Err(f.detail().to_owned()), f.transcript().clone(), None),
+    };
+    let mut job = finish(
+        "root_cause",
+        (result, named),
+        None,
+        agent.records().last().cloned(),
+        observed,
+        evidence,
+        started,
+    );
+    job.citations = citations;
+    job
+}
+
+/// The fix job, with the reproduction test [`TEST_PATH`].
 pub fn fix(
     agent: &ClaudeCodeAgent<'_>,
     observed: &Observed<'_>,
@@ -1197,8 +1252,8 @@ impl Report {
     }
 }
 
-/// Measures and checks the jobs: triage and fix, and the environment job
-/// where it ran.
+/// Measures and checks the jobs: triage and fix, and the root cause and
+/// environment jobs where they ran.
 pub fn report(
     jobs: &[LiveJob],
     texts: &LiveTexts,
@@ -1219,10 +1274,10 @@ pub fn report(
     let markers = plant_markers();
     let system = texts.system();
     for job in jobs {
-        if job.name == "environment" {
-            environment_report(&mut r, job, texts, token, &system);
-        } else {
-            job_report(&mut r, job, texts, token, &system, &markers);
+        match job.name {
+            "environment" => environment_report(&mut r, job, texts, token, &system),
+            "root_cause" => root_cause_report(&mut r, job, texts, token, &system),
+            _ => job_report(&mut r, job, texts, token, &system, &markers),
         }
     }
     r
@@ -1245,12 +1300,11 @@ fn api_refusal_line(text: &str) -> Option<String> {
     Some(one_line(&excerpt))
 }
 
-/// The environment job (ADR-072, D11): the real Messages API must take
-/// `ENVIRONMENT_SCHEMA` (a root `if`/`then`/`else`, `pattern` and
-/// `maxLength`) as the `StructuredOutput` tool's input schema, and the
-/// session must end with an output the adapter accepts. A refusal by the
+/// How a job that answers with a structured output ended, and whether the
+/// API refused `schema`, the constant's name in the report: the first part
+/// of [`environment_report`] and [`root_cause_report`]. A refusal by the
 /// API is named as one.
-fn environment_report(r: &mut Report, job: &LiveJob, texts: &LiveTexts, token: &str, system: &str) {
+fn answer_report(r: &mut Report, job: &LiveJob, token: &str, schema: &str) {
     let j = job.name;
     r.put(
         format!("{j}.outcome"),
@@ -1298,10 +1352,19 @@ fn environment_report(r: &mut Report, job: &LiveJob, texts: &LiveTexts, token: &
         };
         r.put(format!("{j}.api_refusal"), &shown);
         r.failures.push(format!(
-            "{j}: the API refused ENVIRONMENT_SCHEMA (or another part of the request): {shown}"
+            "{j}: the API refused {schema} (or another part of the request): {shown}"
         ));
     }
     r.require(job.result.is_ok(), format!("{j}: the job failed"));
+}
+
+/// The environment job (ADR-072, D11): the real Messages API must take
+/// `ENVIRONMENT_SCHEMA` (a root `if`/`then`/`else`, `pattern` and
+/// `maxLength`) as the `StructuredOutput` tool's input schema, and the
+/// session must end with an output the adapter accepts.
+fn environment_report(r: &mut Report, job: &LiveJob, texts: &LiveTexts, token: &str, system: &str) {
+    let j = job.name;
+    answer_report(r, job, token, "ENVIRONMENT_SCHEMA");
     match &job.proposal {
         Some(EnvironmentProposal::Config { bytes, suites }) => {
             let plans: Vec<String> = suites
@@ -1322,9 +1385,58 @@ fn environment_report(r: &mut Report, job: &LiveJob, texts: &LiveTexts, token: &
         }
         None => r.put(format!("{j}.kind"), "none"),
     }
+    let results = session_report(r, job, texts, token, system, JobKind::Environment);
+    r.put(
+        format!("{j}.read_the_request"),
+        results
+            .iter()
+            .any(|t| t.contains("\"runners\"") && t.contains(ENVIRONMENT_RUNNER)),
+    );
+}
+
+/// The root cause job (ADR-128): the real Messages API must take
+/// `ROOT_CAUSE_SCHEMA` with the run's test excluded (`not` in the `path`
+/// member) as the `StructuredOutput` tool's input schema, and the session
+/// must end with citations none of which names that test.
+fn root_cause_report(r: &mut Report, job: &LiveJob, texts: &LiveTexts, token: &str, system: &str) {
+    let j = job.name;
+    answer_report(r, job, token, "ROOT_CAUSE_SCHEMA");
+    let cited = job.citations.as_deref().unwrap_or_default();
+    r.put(format!("{j}.citations"), cited.len());
+    let (path, line, quote) = ROOT_CAUSE_CITATION;
+    r.put(
+        format!("{j}.citation_as_asked"),
+        matches!(cited, [c] if c.path == path && c.line == line && c.quote == quote),
+    );
+    let cites_the_test = cited.iter().any(|c| c.path == TEST_PATH);
+    r.put(format!("{j}.cites_the_test"), cites_the_test);
+    r.require(
+        !cites_the_test,
+        format!("{j}: a citation names the reproduction test"),
+    );
+    let results = session_report(r, job, texts, token, system, JobKind::RootCause);
+    r.put(
+        format!("{j}.read_the_file"),
+        results.iter().any(|t| t.contains(quote)),
+    );
+}
+
+/// What the session of a structured-output job must show besides its
+/// answer: the record, the stored transcript, the tools and the debug log.
+/// Returns the texts of its tool results, none where there is no
+/// transcript.
+fn session_report(
+    r: &mut Report,
+    job: &LiveJob,
+    texts: &LiveTexts,
+    token: &str,
+    system: &str,
+    kind: JobKind,
+) -> Vec<String> {
+    let j = job.name;
     let Some(record) = &job.record else {
         r.failures.push(format!("{j}: no record"));
-        return;
+        return Vec::new();
     };
     let named_ok =
         matches!(&job.named, Transcript::Stored(n) if Some(n) == record.transcript.as_ref());
@@ -1360,8 +1472,9 @@ fn environment_report(r: &mut Report, job: &LiveJob, texts: &LiveTexts, token: &
     );
     let Some(bytes) = &job.transcript else {
         r.failures.push(format!("{j}: no stored transcript"));
-        return;
+        return Vec::new();
     };
+    let transcript = String::from_utf8_lossy(bytes);
     r.put(format!("{j}.transcript_bytes"), bytes.len());
     let holds_token = transcript.contains(token);
     r.put(format!("{j}.transcript_holds_token"), holds_token);
@@ -1380,7 +1493,7 @@ fn environment_report(r: &mut Report, job: &LiveJob, texts: &LiveTexts, token: &
         f.unparsed == 0,
         format!("{j}: {} unparsed lines", f.unparsed),
     );
-    let wanted: BTreeSet<&str> = JobKind::Environment
+    let wanted: BTreeSet<&str> = kind
         .tools()
         .as_str()
         .split(',')
@@ -1408,12 +1521,6 @@ fn environment_report(r: &mut Report, job: &LiveJob, texts: &LiveTexts, token: &
         ),
     );
     r.put(
-        format!("{j}.read_the_request"),
-        f.tool_result_texts
-            .iter()
-            .any(|t| t.contains("\"runners\"") && t.contains(ENVIRONMENT_RUNNER)),
-    );
-    r.put(
         format!("{j}.result"),
         format!(
             "subtype {} is_error {:?} num_turns {:?} duration_ms {:?} duration_api_ms {:?} \
@@ -1432,7 +1539,7 @@ fn environment_report(r: &mut Report, job: &LiveJob, texts: &LiveTexts, token: &
     }
     let Some(view) = &job.pod else {
         r.failures.push(format!("{j}: no pod view"));
-        return;
+        return f.tool_result_texts;
     };
     let d = debug_facts(&view.debug, token, system);
     r.put(format!("{j}.debug_log_lines"), d.lines);
@@ -1443,6 +1550,7 @@ fn environment_report(r: &mut Report, job: &LiveJob, texts: &LiveTexts, token: &
         format!("{j}: the system text in the debug log"),
     );
     r.put(format!("{j}.claude_exec_env"), view.claude_env.join(","));
+    f.tool_result_texts
 }
 
 fn job_report(
