@@ -71,3 +71,7 @@ boneli-cases-toml.workspace = true
 [dev-dependencies]
 # The empty workspace of the host tests' pod.
 boneli-workspace.workspace = true
+# The same crate with its test seam, `places::TABLE_OVERRIDE`, the mount
+# table the tests of the directory rule give (ADR-095, D5). Dev-only, so
+# normal builds never see the feature (resolver 3).
+boneli-sys = { workspace = true, features = ["test-seam"] }

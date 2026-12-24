@@ -59,7 +59,7 @@ pub const OUT: &str = "--out";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CaseRepoRule {
     /// A rule of `boneli_git_cli::case_repository` (ADR-100 D11, ADR-113,
-    /// ADR-120).
+    /// ADR-120, ADR-127).
     Rule(RepoRule),
     /// Inside the out directory.
     InsideOut,

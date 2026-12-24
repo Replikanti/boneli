@@ -60,7 +60,6 @@ pub mod ids;
 pub mod images;
 pub mod log;
 pub mod onboard;
-mod places;
 pub mod playbooks;
 pub mod pods;
 pub mod private_report;

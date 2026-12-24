@@ -1367,8 +1367,10 @@ adapter in a root of their own under `unshare -Urm` (a mount swapped
 over the root between its checks, mounts inside a set, a record written
 on a full tmpfs) and the case repository rule on a bind mount of the
 git directory, of its `refs` and `packed-refs` (ADR-113) and of single
-files of it, a reflog, a loose ref and `info/refs` (ADR-120), and beside
-files in it that come and go; `oci-acceptance` runs all of them. Flags,
+files of it, a reflog, a loose ref and `info/refs` (ADR-120), on one of a
+file or a folder of a working tree and on a folder of the case shown at two
+places (ADR-127), and beside files in it that
+come and go; `oci-acceptance` runs all of them. Flags,
 case repositories, repeat runs and exit codes: `docs/cases.md`, "Building
 a case set", and `docs/bench.md`, "Running a round".
 `bench::probe_cases` (the Claude Code target, `tests/bench/probe.rs`)
