@@ -4608,7 +4608,7 @@
    "title": "Patch policy: add a Python dependency-file class to the forbidden paths",
    "epic": null,
    "order": 182,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "4a0cb97d",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4617,7 +4617,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-24T06:25:02+00:00",
+   "updated_at": "2026-12-24T09:47:56+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -4810,14 +4810,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T17:47:21+00:00",
-   "issue": 442,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-23T17:47:29+00:00",
    "issue": 442,
@@ -5209,6 +5201,14 @@
    "to": "pr-review",
    "by": "bd2caf9d",
    "note": null
+  },
+  {
+   "at": "2026-12-24T09:47:56+00:00",
+   "issue": 449,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "4a0cb97d",
+   "note": null
   }
  ],
  "open": [
@@ -5243,7 +5243,7 @@
   460
  ],
  "xopen": [],
- "updated_at": "2026-12-24T09:34:05+00:00",
+ "updated_at": "2026-12-24T09:47:56+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
