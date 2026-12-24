@@ -4660,16 +4660,16 @@
    "title": "Paid benchmark round test: check calibration before paying, allow a retry in the same directory, run without git",
    "epic": null,
    "order": 184,
-   "state": "pr-review",
-   "owner": "4056111e",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 464,
    "note": "",
-   "updated_at": "2026-12-24T09:52:40+00:00",
+   "updated_at": "2026-12-24T20:09:57+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4836,14 +4836,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T23:05:26+00:00",
-   "issue": 359,
-   "from": "pr-review",
-   "to": "done",
-   "by": "43009c1c",
-   "note": null
-  },
   {
    "at": "2026-12-23T23:05:33+00:00",
    "issue": 456,
@@ -5235,6 +5227,14 @@
    "to": "pr-review",
    "by": "363dd18e",
    "note": null
+  },
+  {
+   "at": "2026-12-24T20:09:57+00:00",
+   "issue": 456,
+   "from": "pr-review",
+   "to": "done",
+   "by": "4056111e",
+   "note": null
   }
  ],
  "open": [
@@ -5260,7 +5260,6 @@
   447,
   449,
   453,
-  456,
   457,
   458,
   459,
@@ -5268,7 +5267,7 @@
   467
  ],
  "xopen": [],
- "updated_at": "2026-12-24T19:31:59+00:00",
+ "updated_at": "2026-12-24T20:10:02+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5290,5 +5289,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-24T15:31:14+00:00"
+ "synced_at": "2026-12-24T20:09:57+00:00"
 }
