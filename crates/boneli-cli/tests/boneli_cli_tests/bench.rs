@@ -35,7 +35,7 @@ use boneli_cli::config;
 use boneli_cli::egress::Sessions;
 use boneli_cli::ids::RandomIds;
 use boneli_cli::log::Log;
-use boneli_cli::wire::Seams;
+use boneli_cli::wire::{SandboxView, Seams};
 use boneli_cli::{EXIT_FAILED, EXIT_OK};
 use boneli_domain::{CaseId, CommitSha};
 use boneli_egress_process::{Finished, SessionEnd};
@@ -72,6 +72,9 @@ const FAKE: &str = "fake-api";
 /// The paid stage on the fake API with one fake for its four jobs: the
 /// second job's session panics in the middle of the round.
 const BROKEN: &str = "broken";
+/// The paid stage on the fake API when one case fewer is calibrated than
+/// the stage expects: no job may open a session.
+const SHORT: &str = "short";
 const PAID: &str = "paid";
 
 const REGISTRY: &str = "registry.npmjs.org:443";
@@ -109,10 +112,45 @@ fn round_text(model: &str, cutoff: &str, controls: &str, limit: u64) -> String {
 
 // ------------------------------------------------------- what a stage sees
 
+/// How many cases of the set a paid stage must have calibrated.
+fn expected_cases(stage: &str) -> usize {
+    match stage {
+        PAID => SET[..3].len(),
+        FAKE | BROKEN => 1,
+        SHORT => 2,
+        other => panic!("{other} is no paid stage"),
+    }
+}
+
+/// What every session but a prepare's waits for: that the command said in
+/// its output, the file `out`, that `cases` cases were calibrated. It says
+/// so before the measured round, the only one that pays.
+#[derive(Clone)]
+struct Gate {
+    out: PathBuf,
+    cases: usize,
+}
+
+impl Gate {
+    fn lets_through(&self, hosts: &[String]) -> bool {
+        if hosts == [String::from(REGISTRY)] {
+            return true;
+        }
+        let out = fs::read_to_string(&self.out).unwrap_or_default();
+        let lines: Vec<String> = out.lines().map(str::to_owned).collect();
+        kept::all_calibrated(self.cases, &lines)
+    }
+}
+
+/// What a stage says on standard error for a session its gate refused.
+const REFUSED: &str = "bench e2e: refused a paid session: not every expected case is calibrated";
+
 /// The egress sessions: every open's hosts kept, and each session for the
-/// model's API answered by the next job's fake where there are fakes.
+/// model's API answered by the next job's fake where there are fakes. A
+/// session `gate` refuses reaches neither the list, a fake nor `inner`.
 struct Hosts<'a> {
     inner: &'a dyn Sessions,
+    gate: Option<Gate>,
     opened: Arc<Mutex<Vec<String>>>,
     apis: Vec<Arc<FakeApi>>,
     jobs: Cell<usize>,
@@ -120,6 +158,12 @@ struct Hosts<'a> {
 
 impl Sessions for Hosts<'_> {
     fn open(&self, hosts: &[String]) -> Result<EgressSession, EgressError> {
+        if self.gate.as_ref().is_some_and(|g| !g.lets_through(hosts)) {
+            eprintln!("{REFUSED}");
+            return Err(EgressError::Failed {
+                detail: String::from(REFUSED),
+            });
+        }
         self.opened
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -164,20 +208,109 @@ impl Sessions for Hosts<'_> {
 }
 
 /// The production wiring with the hosts of every session kept in the
-/// returned list, and `apis` in place of the model's API.
-fn seams_on(apis: &[Arc<FakeApi>]) -> (Seams, Arc<Mutex<Vec<String>>>) {
+/// returned list, `apis` in place of the model's API and `gate` before
+/// every session.
+fn seams_on(apis: &[Arc<FakeApi>], gate: Option<Gate>) -> (Seams, Arc<Mutex<Vec<String>>>) {
     let opened = Arc::new(Mutex::new(Vec::new()));
     let mut seams = Seams::production().expect("the production wiring");
     let (list, apis) = (Arc::clone(&opened), apis.to_vec());
     seams.sessions_view = Some(Box::new(move |inner| {
         Box::new(Hosts {
             inner,
+            gate: gate.clone(),
             opened: Arc::clone(&list),
             apis: apis.clone(),
             jobs: Cell::new(0),
         })
     }));
     (seams, opened)
+}
+
+/// Sessions that open whatever they are asked for, counted.
+struct Opening(Cell<usize>);
+
+impl Sessions for Opening {
+    fn open(&self, _: &[String]) -> Result<EgressSession, EgressError> {
+        self.0.set(self.0.get() + 1);
+        Ok(EgressSession {
+            id: EgressSessionId::new(String::from("counted")),
+            broker: Broker {
+                name: BrokerName::parse("egress").expect("a name"),
+                socket: String::from("/nowhere"),
+            },
+        })
+    }
+
+    fn finish(&self, _: &EgressSession) -> Result<Finished, EgressError> {
+        Err(EgressError::UnknownSession)
+    }
+}
+
+#[test]
+fn a_model_session_waits_for_every_expected_case() {
+    let base = Scratch::new();
+    let out = base.path().join("paid.out");
+    let line = |n: usize| {
+        let text = format!(
+            "bench: 3 cases listed: at most 450000 of 450000 µUSD\n\
+             bench: worst case: {n} calibrated cases, 1 of 450000 µUSD, within the limit\n"
+        );
+        fs::write(&out, text).expect("write");
+    };
+    let inner = Opening(Cell::new(0));
+    let hosts_on = |gate: Option<Gate>| Hosts {
+        inner: &inner,
+        gate,
+        opened: Arc::default(),
+        apis: Vec::new(),
+        jobs: Cell::new(0),
+    };
+    let gated = hosts_on(Some(Gate {
+        out: out.clone(),
+        cases: expected_cases(PAID),
+    }));
+    let open = |hosts: &Hosts<'_>, names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|n| String::from(*n)).collect();
+        hosts.open(&names).is_ok()
+    };
+    let paid: [&[&str]; 5] = [
+        &[API],
+        &["other.example:443"],
+        &[REGISTRY, API],
+        &[REGISTRY, REGISTRY],
+        &[],
+    ];
+
+    // No output yet, an empty one, none calibrated, two of three.
+    let states: [&dyn Fn(); 4] = [
+        &|| assert!(!out.exists()),
+        &|| fs::write(&out, "").expect("write"),
+        &|| line(0),
+        &|| line(2),
+    ];
+    for (n, state) in states.iter().enumerate() {
+        state();
+        for hosts in paid {
+            assert!(!open(&gated, hosts), "state {n}: {hosts:?} was opened");
+        }
+        assert_eq!(inner.0.get(), n, "state {n}: a session was opened");
+        assert!(open(&gated, &[REGISTRY]), "state {n}: a prepare");
+        assert_eq!(inner.0.get(), n + 1);
+    }
+    let opened = |hosts: &Hosts<'_>| {
+        let opened = hosts.opened.lock().unwrap_or_else(PoisonError::into_inner);
+        opened.clone()
+    };
+    assert_eq!(opened(&gated), [REGISTRY; 4], "a refused session was kept");
+
+    line(3);
+    assert!(open(&gated, &[API]), "all three are calibrated");
+    assert_eq!(inner.0.get(), 5);
+    assert_eq!(opened(&gated).last().map(String::as_str), Some(API));
+
+    line(2);
+    assert!(open(&hosts_on(None), &[API]), "no gate");
+    assert_eq!(inner.0.get(), 6);
 }
 
 // ------------------------------------------------------------- the stages
@@ -192,25 +325,24 @@ fn runs_a_stage() {
     let stage = std::env::var(STAGE_VAR).expect("which stage");
     match stage.as_str() {
         DRY_RUN => {
-            let (seams, opened) = seams_on(&[]);
+            let (seams, opened) = seams_on(&[], None);
             command(&dir, &dir.join("rounds"), &dir, &stage, true, seams);
             keep_hosts(&dir, &stage, &opened);
         }
         PAID => {
-            let to = kept_dir();
-            let (mut seams, opened) = seams_on(&[]);
             let told = Told::default();
             let kept = Arc::clone(&told);
-            seams.sandbox_view = Some(Box::new(move |inner| {
+            let view: SandboxView = Box::new(move |inner| {
                 Box::new(Recorded {
                     inner,
                     told: Arc::clone(&kept),
                 })
-            }));
-            paid_command(&dir, &to, &stage, seams, &opened, &told);
+            });
+            paid_command(&dir, &kept_dir(), &stage, &[], view, &told);
         }
         MEASURED => measured_rounds(&dir),
-        FAKE => on_the_fake_api(&dir, &stage, &JOBS),
+        // SHORT has every fake too: without the gate its round runs through.
+        FAKE | SHORT => on_the_fake_api(&dir, &stage, &JOBS),
         BROKEN => on_the_fake_api(&dir, &stage, &JOBS[..1]),
         other => panic!("no stage {other}"),
     }
@@ -241,20 +373,28 @@ fn command(dir: &Path, rounds: &Path, to: &Path, stage: &str, dry_run: bool, sea
     file(to, &format!("{stage}.code"), code.to_string().as_bytes());
 }
 
-/// [`command`] for a paid round, everything in `to`. The hosts and the
-/// search of the commands are written after a panic too.
+/// [`command`] for a paid round, everything in `to`: every paid stage's one
+/// way to the model's API, real or `apis`, so always behind the [`Gate`] of
+/// the stage's expected cases. The hosts and the search of the commands are
+/// written after a panic too.
 fn paid_command(
     dir: &Path,
     to: &Path,
     stage: &str,
-    seams: Seams,
-    opened: &Mutex<Vec<String>>,
+    apis: &[Arc<FakeApi>],
+    sandbox_view: SandboxView,
     told: &Told,
 ) {
+    let gate = Gate {
+        out: to.join(format!("{stage}.out")),
+        cases: expected_cases(stage),
+    };
+    let (mut seams, opened) = seams_on(apis, Some(gate));
+    seams.sandbox_view = Some(sandbox_view);
     let ran = catch_unwind(AssertUnwindSafe(|| {
         command(dir, to, to, stage, false, seams);
     }));
-    keep_hosts(to, stage, opened);
+    keep_hosts(to, stage, &opened);
     keep_search(dir, to, stage, told);
     if let Err(panic) = ran {
         resume_unwind(panic);
@@ -455,7 +595,7 @@ fn measured_rounds(dir: &Path) {
     let repo = Repository::read(dir);
     let hidden = hidden_values(&specs(dir, &repo), &repo);
     let config = config::load(&dir.join("boneli.toml")).expect("the configuration");
-    let (seams, _) = seams_on(&[]);
+    let (seams, _) = seams_on(&[], None);
     let extra = seams.extra;
     let log = Log::to(std::io::stderr());
     let on = CaseAdapters::open(&config, WATCHED, seams, &log).expect("the adapters");
@@ -634,7 +774,8 @@ fn evidence_dir(dir: &Path, path: &Path) -> PathBuf {
 /// it, whose requests and commands name nothing of the case. What it left
 /// is kept outside the test's directory, as is what a second round leaves
 /// that panics in its second job and has the token in a file: that file
-/// alone is gone.
+/// alone is gone. No second stage starts in a directory that has one. A
+/// round with fewer calibrated cases than expected asks the API nothing.
 #[test]
 #[ignore = "host: needs a delegated cgroup, the static shim, the egress, the pinned claude and \
             the npm registry (CLAUDE.md, \"Host tests (boneli-cli)\")"]
@@ -643,9 +784,9 @@ fn measured_round_on_the_fake_api() {
     let base = Base::new();
     let dir = &base.0;
     let out = Scratch::new();
-    let [whole, broken] = ["whole", "broken"].map(|name| out.path().join(name));
+    let [whole, broken, short] = ["whole", "broken", "short"].map(|name| out.path().join(name));
     let (repo, forbidden) = lay_out(dir, &["case-0002"]);
-    for name in [&whole, &broken] {
+    for name in [&whole, &broken, &short] {
         private(name);
         assert_eq!(evidence_dir(dir, name), *name);
     }
@@ -683,6 +824,13 @@ fn measured_round_on_the_fake_api() {
     graded(&agents["oracle"], "case-0002", "delivered", ALL_HIT);
     graded(&agents["measured"], "case-0002", "delivered", ALL_HIT);
     assert_eq!(measurement(&whole, FAKE, &["case-0002"]), Ok(()));
+    let left = files_of(&whole);
+    let again = catch_unwind(AssertUnwindSafe(|| paid_stage(dir, &whole, FAKE, &token)));
+    assert!(again.is_err(), "a second stage ran in the same directory");
+    assert!(
+        files_of(&whole) == left,
+        "the second try changed the first one's files"
+    );
 
     file(&broken, "planted", &fs::read(&token).expect("the token"));
     let paid = paid_stage(dir, &broken, BROKEN, &token);
@@ -692,6 +840,18 @@ fn measured_round_on_the_fake_api() {
     assert!(search.contains("searched triage jobs: 1"), "{search}");
     assert!(search.contains("no write_reproduction job ran"), "{search}");
     assert!(measurement(&broken, BROKEN, &["case-0002"]).is_err());
+
+    // One case is calibrated and the stage expects two: both prepares ran,
+    // no job got a session (the stage's process asked the fakes).
+    let paid = paid_stage(dir, &short, SHORT, &token);
+    assert_eq!(paid.bad, [""; 0]);
+    paid.end.held(dir, SHORT);
+    let (code, lines, hosts) = printed(&short, SHORT);
+    the_line(&lines, "worst case: 1 calibrated case");
+    assert_eq!(hosts, [REGISTRY, REGISTRY]);
+    let log = fs::read_to_string(short.join(format!("{SHORT}.log"))).expect("the log");
+    assert!(log.lines().any(|l| l == REFUSED), "no refusal in the log");
+    assert_eq!(code, EXIT_FAILED, "a round without a paid session");
     assert!(
         state(dir, &repo) == before,
         "the round changed the case set"
@@ -752,7 +912,8 @@ fn scripts() -> [Vec<Turn>; 4] {
     ]
 }
 
-/// The stages on the fake API, with a fake for each of `jobs` alone.
+/// The stages on the fake API, with a fake for each of `jobs` alone. In
+/// [`SHORT`] no fake may be asked anything and no claude may start.
 fn on_the_fake_api(dir: &Path, stage: &str, jobs: &[&str]) {
     let to = kept_dir();
     let marker = fs::read_to_string(dir.join("marker")).expect("the marker");
@@ -764,12 +925,11 @@ fn on_the_fake_api(dir: &Path, stage: &str, jobs: &[&str]) {
             Arc::new(FakeApi::new(at, marker.clone(), script, false))
         })
         .collect();
-    let (mut seams, opened) = seams_on(&apis);
     let told = Told::default();
     let claude_execs = Arc::new(Mutex::new(0usize));
-    {
+    let view: SandboxView = {
         let (told, claude_execs) = (Arc::clone(&told), Arc::clone(&claude_execs));
-        seams.sandbox_view = Some(Box::new(move |inner| {
+        Box::new(move |inner| {
             Box::new(Recorded {
                 inner: Box::new(Pointed {
                     inner,
@@ -778,9 +938,19 @@ fn on_the_fake_api(dir: &Path, stage: &str, jobs: &[&str]) {
                 }) as Box<dyn Sandbox + '_>,
                 told: Arc::clone(&told),
             })
-        }));
+        })
+    };
+    paid_command(dir, &to, stage, &apis, view, &told);
+    if stage == SHORT {
+        let asked: Vec<usize> = apis.iter().map(|api| api.exchanges().len()).collect();
+        let execs = *claude_execs.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            (asked, execs),
+            (vec![0; jobs.len()], 0),
+            "requests per job and claude runs without every expected case"
+        );
+        return;
     }
-    paid_command(dir, &to, stage, seams, &opened, &told);
     let told = told.lock().unwrap_or_else(PoisonError::into_inner);
     for ran in told.iter().filter(|r| r.is_claude()) {
         for (name, value) in ONE_MODEL_ENVIRONMENT {
@@ -901,11 +1071,14 @@ fn keep_search(dir: &Path, to: &Path, stage: &str, told: &Told) {
 /// lines, the hosts, the search of the commands and the private scores of
 /// the synthetic cases, with each job's charge and models. The round's run
 /// store is kept and not printed. A file that holds the token of `token`
-/// is removed before anything is printed. Nothing is judged here.
+/// is removed before anything is printed. Nothing is judged here. It
+/// panics, and changes nothing, when `kept` is claimed ([`kept::claim`]).
 fn paid_stage(dir: &Path, kept: &Path, stage: &str, token: &Path) -> Paid {
     let secret = fs::read_to_string(token).expect("the token file");
     let secret = secret.trim();
     assert!(!secret.is_empty(), "an empty token file");
+    kept::claim(kept, stage)
+        .unwrap_or_else(|why| panic!("the directory for the round's evidence: {why}"));
     let started = Instant::now();
     let vars = [
         (DIR_VAR, dir),
@@ -980,8 +1153,15 @@ fn searchable(dir: &Path, repo: &Repository, books: &Path) {
 ///   -- --ignored --nocapture --exact bench::measured_live
 /// ```
 ///
+/// **What is paid.** Nothing unless all three cases were calibrated in this
+/// very round: until the command has said so, no session but a prepare's is
+/// opened ([`Gate`]), and the test fails.
+///
 /// **What stays.** `BONELI_LIVE_BENCH_OUT` is the round's `--out` and is
-/// checked before anything is paid ([`kept::open`]). It keeps the round's
+/// checked before anything is paid ([`kept::open`]): it is empty or holds
+/// only the lock of a try that was refused before its round started. A
+/// directory a round started in, also one that paid nothing, is refused
+/// ([`kept::claim`]): make a new one. It keeps the round's
 /// directory, with the run logs and the transcripts, and the stage's
 /// output, log, lines, code, hosts and search, also after a failure or a
 /// panic; after a kill what was written until then, not searched for the
