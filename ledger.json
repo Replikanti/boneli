@@ -4634,16 +4634,16 @@
    "title": "Case repository rule: refuse a case whose own working tree reaches into a working tree of this repository",
    "epic": null,
    "order": 183,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "363dd18e",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 470,
    "note": "",
-   "updated_at": "2026-12-24T11:43:52+00:00",
+   "updated_at": "2026-12-24T19:31:59+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -4836,14 +4836,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T21:58:55+00:00",
-   "issue": 359,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "43009c1c",
-   "note": "PR 3 #444: rebased over #435 and #433, CI and dry run green on 18de4edc; review run 3 of 3 running, then the one approved live round and merge"
-  },
   {
    "at": "2026-12-23T23:05:26+00:00",
    "issue": 359,
@@ -5235,6 +5227,14 @@
    "to": "implementing",
    "by": "d1d8b99a",
    "note": "PR 1 of 4 merged (#450); PRs 2 and 3 in work"
+  },
+  {
+   "at": "2026-12-24T19:31:59+00:00",
+   "issue": 453,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "363dd18e",
+   "note": null
   }
  ],
  "open": [
@@ -5268,7 +5268,7 @@
   467
  ],
  "xopen": [],
- "updated_at": "2026-12-24T18:50:54+00:00",
+ "updated_at": "2026-12-24T19:31:59+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5278,7 +5278,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1798118613,
+  "at": 1798140719,
   "private": false
  },
  "schema": 2,
