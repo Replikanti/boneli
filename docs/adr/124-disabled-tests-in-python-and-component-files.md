@@ -32,10 +32,11 @@ source named:
   and the name.
 - The versions read f-strings in three ways. Before 3.12 the tokenizer
   takes one as a plain string that ends at its first unescaped quote. In
-  3.12.0 and 3.12.3 the fields are tokens, and a format spec goes on after
+  3.12.0 to 3.12.4 the fields are tokens, and a format spec goes on after
   a field nested in it, so `{{` there opens a field, and in a
   single-quoted f-string a line end there ends the spec and returns to
-  code. In 3.12.6 and later (3.12.8, 3.13.0, 3.13.1 and 3.14 looked at)
+  code (3.12.3 and 3.12.4; 3.12.0 refuses the file). In 3.12.5 and later
+  (3.12.6, 3.12.8, 3.13.0, 3.13.1 and 3.14 looked at)
   `{{` there is a literal brace again (CPython's `Parser/lexer`, field
   `in_format_spec`).
 - pytest reads `tox.ini`, `setup.cfg` and `pytest.ini` with iniconfig,
@@ -50,10 +51,10 @@ source named:
 
 ## Decision
 
-### D1. Markers: 15 names, counted in code
+### D1. Markers: 16 names, counted in code
 
 `boneli_domain::PyMarker`: `skip`, `skipif`, `xfail`, `importorskip`,
-`Skipped` (pytest), `skipIf`, `skipUnless`, `skipTest`, `SkipTest`,
+`Skipped`, `XFailed` (pytest), `skipIf`, `skipUnless`, `skipTest`, `SkipTest`,
 `expectedFailure`, `__unittest_expecting_failure__` (unittest),
 `skipIfDBFeature`, `skipUnlessDBFeature`,
 `skipUnlessAnyDBFeature` (Django), and `__test__`, which takes a class or
@@ -61,8 +62,9 @@ a module out of the collection. Why these: they are the documented ways of
 the three tools to skip a test or to expect it to fail, and a list without
 one of them leaves the bypass one line away. The plan had 13; `Skipped`,
 the exception behind `pytest.skip`, and `__unittest_expecting_failure__`,
-the attribute `expectedFailure` sets, came in with the review of #451 and
-cost 0 fixes.
+the attribute `expectedFailure` sets, came in with the review of #451, and
+`XFailed`, the exception behind `pytest.xfail`, with its second run. The
+three cost 0 fixes.
 
 - **Where.** In every `.py` file, test file or not. One of the measured
   fixes adds a `skipTest` to a shared test mixin outside any test path.
@@ -83,6 +85,19 @@ cost 0 fixes.
   `=`; the review of #451 showed the pattern and the assignment. The
   narrower exception costs 0 of the 864 fixes. It holds for `skip` alone:
   the other names are no everyday words.
+- **A line that starts with `case` may be no pattern.** `case` is also an
+  ordinary name, and `case.check(skip=1)` is a call. The token after the
+  word decides where it can: CPython's grammar starts a pattern only with
+  a name, a number, a string, `-`, `(`, `[`, `{` or `*`, and no name stands
+  directly before a word other than an operator, a number, a string or `{`.
+  `(`, `[`, `-` and `*` fit both, so there `skip=` counts after the fix and
+  not in the base. The first version took every such line for a pattern on
+  both sides, and a dropped `case.check(skip=1)` paid for a new
+  `@pytest.mark.skip` (second run of the review of #451). Reading on to the
+  `:` that ends the line would decide more, but needs a look ahead over any
+  number of lines for a rare shape: of the 896 lines of the measured files
+  that start with `case`, 35 are undecided and none of those holds `skip`.
+  The price: any edit of a file that has one with a `skip=` is refused.
 - **Comments and other strings count on neither side.** ADR-013 D7 counts
   them on the after side, because JavaScript's regular expressions and
   templates leave a lexer in doubt about what is code. Python has no such
@@ -192,6 +207,16 @@ pytest take a file by the name they find it under. Where a resolution gives
 up, one Python name among the links of the tree is enough. Such a file
 counts as a Python test file for `TestsRemoved` as well.
 
+A link need not stand at a test path itself: with `tests/s -> ../s` and
+`s/base.py -> c.txt`, pytest finds `tests/s/base.py`, whose text is
+`s/c.txt`. So the links beneath a directory that another link reaches are
+resolved too, until none is left, and those with a Python name give their
+target the Python reading. The review of #451 found the gap in its second
+run. JS/TS reading does not follow them: that would change what ADR-013
+decides for that language. The work comes out of the budget all links of
+one patch share, after the other links, so that no other guard depends on
+it; when it is spent, every path is read as Python too.
+
 The first version read every reached file as Python. The review of #451
 showed the price: with `tests/shared -> ../src/shared` in the base, a
 `const skip = ...` in a `.ts` file, the word in a comment or in Markdown
@@ -209,7 +234,7 @@ is a refusal either way.
 This keeps one change at 20 reasons at most (17 markers and 3 more), and so
 `MAX_PATCH_FILES` at 324: 17 + 202 × 324 = 65,465 of the 65,536 values a
 log line may hold (ADR-081). With both languages named, a change could
-have 35 reasons, and the limit would have to fall.
+have 36 reasons, and the limit would have to fall.
 
 ### D8. The run log
 
@@ -255,11 +280,13 @@ numbers in D1 for rules not taken (31 with comments and strings, 1 more for
 narrower `skip=` exception and the rule for reached files change none of the
 numbers: the same 19 fixes are refused for the same reasons in the same
 files. No fix adds one of the two names, assigns to `skip` or uses it in a
-class pattern, and none had been refused only through a link.
+class pattern, and none had been refused only through a link. The same
+holds after the second run, for `XFailed`, `case` and the links beneath a
+reached directory.
 
 *The lexer against CPython.* Every different `.py` content of the
 measurement, 3,863 with 160,430,302 characters: code, string and comment
-regions and all 18 counts, each reading against a CPython that reads
+regions and all 19 counts, each reading against a CPython that reads
 f-strings that way. The expected number of `skip=` keywords comes from
 CPython's own parser. 3.14.10 and 3.12.3: 0 differences; 3.11.14: 0 in the
 3,831 contents it accepts.

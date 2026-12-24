@@ -720,14 +720,16 @@ enum Pattern {
 
 impl Pattern {
     /// What the token after `case` says; `word` is its text if it is a
-    /// word.
-    fn after_case(token: Token, word: &str) -> Pattern {
+    /// word, `next` the byte after it if it is a single character.
+    fn after_case(token: Token, word: &str, next: Option<u8>) -> Pattern {
         const OPERATORS: [&str; 6] = ["and", "if", "in", "is", "not", "or"];
         match token {
             Token::Mark { byte, .. } => match byte {
                 b'(' | b'[' | b'-' | b'*' => Pattern::Maybe,
                 // No name stands before a `{`.
                 b'{' => Pattern::Yes,
+                // The number `.5`, not the attribute of a name.
+                b'.' if next.is_some_and(|b| b.is_ascii_digit()) => Pattern::Yes,
                 _ => Pattern::No,
             },
             Token::Word { .. } if OPERATORS.contains(&word) => Pattern::No,
@@ -756,10 +758,10 @@ struct Arguments {
 }
 
 impl Arguments {
-    /// Follows a token of code. `word` is its text if it is a word,
-    /// `strings` the number of f-strings open around it, and `first`
+    /// Follows a token of code. `word` is its text if it is a word, `next`
+    /// the byte after it if it is a single character, `strings` the number of f-strings open around it, and `first`
     /// whether a line end stands before it.
-    fn follow(&mut self, token: Token, word: &str, strings: usize, first: bool) {
+    fn follow(&mut self, token: Token, word: &str, next: Option<u8>, strings: usize, first: bool) {
         while self.open.last().is_some_and(|(level, _)| *level > strings) {
             self.open.pop();
         }
@@ -772,7 +774,7 @@ impl Arguments {
             };
             self.header = None;
         } else if self.pattern == Pattern::Starts {
-            self.pattern = Pattern::after_case(token, word);
+            self.pattern = Pattern::after_case(token, word, next);
         }
         self.separated = false;
         match token {
@@ -898,8 +900,12 @@ fn scan(text: &str, reading: Reading, sure: bool) -> (Vec<(usize, Item)>, usize)
             Token::Word { start, end } => text.get(start..end).unwrap_or(""),
             _ => "",
         };
+        let next = match token {
+            Token::Mark { at, .. } => lexer.byte(at + 1),
+            _ => None,
+        };
         let named = arguments.named();
-        arguments.follow(token, word, lexer.open.len(), first);
+        arguments.follow(token, word, next, lexer.open.len(), first);
         if let Some(at) = skip.take() {
             let equals = matches!(token, Token::Mark { at, byte: b'=' }
                 if lexer.byte(at + 1) != Some(b'='));

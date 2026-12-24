@@ -3780,6 +3780,7 @@ mod tests {
         for pattern in [
             "case A(skip=1): pass",
             "case 1 | A(skip=1): pass",
+            "case .5 | A(skip=1): pass",
             "case 'a' | A(skip=1): pass",
             "case {'a': A(skip=1)}: pass",
         ] {
