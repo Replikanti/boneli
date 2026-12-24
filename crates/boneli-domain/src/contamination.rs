@@ -1419,6 +1419,27 @@ mod tests {
         );
     }
 
+    /// #459: what ADR-129 states beside the rule: folders that end like a
+    /// diff side are a hit, which only excludes the case, and two forms
+    /// that are a hit alone stay a miss before a note.
+    #[test]
+    fn the_stated_exceptions_of_a_prefix_before_a_note() {
+        for guess in ["src/$a/lib/sum.js", "app/[x]b/lib/sum.js"] {
+            assert_eq!(judge_in(guess, "owner/repo"), Ok(true), "{guess:?}");
+        }
+        for (guess, truth) in [
+            (
+                "\"raw.githubusercontent.com/owner/repo/v%2F1/lib/sum.js\"",
+                "lib/sum.js",
+            ),
+            ("a/a/a", "a/a"),
+        ] {
+            let noted = alloc::format!("{guess} (sum)");
+            assert_eq!(judge(&[guess], &[truth]), Ok(true), "{guess:?}");
+            assert_eq!(judge(&[&noted], &[truth]), Ok(false), "{noted:?}");
+        }
+    }
+
     /// #459: a truth path without `/` and `.` that only a letter of another
     /// script stands beside is held and adds nothing to the count, so no
     /// answer that was a hit without it becomes the cap's refusal.

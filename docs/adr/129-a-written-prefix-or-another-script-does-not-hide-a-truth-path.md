@@ -64,8 +64,9 @@ and only excludes the case.
 judged by the function that reads a written form (`without_prefix`), so
 the prefixes are forms 4 to 7 of ADR-115 D2 and nothing else, with a note
 and without one. A path with no blank in it that is a hit alone, in a
-written form, is a hit with ` (sum)` behind it too, unless more than 5
-paths stand in it, and a form added later is read in both. Anything else in
+written form, is a hit with ` (sum)` behind it too, and a form added later
+is read in both. The exceptions are a path with more than 5 paths in it and
+the two forms under the known limits. Anything else in
 front is a longer path, another file: `src/lib/sum.js (sum)` and
 `packages/core/lib/sum.js (sum)` are misses. `owner/name` is read for the
 case's upstream only, never for any two folders.
@@ -138,6 +139,8 @@ what was wrong.
     or `docs/概要説明` for the truth `docs/概要`;
   - a longer path whose folder in another script ends like a prefix:
     `日本a/lib/sum.js`, `docs/日本a/lib/sum.js`;
+  - a longer path whose folder ends in punctuation and then `a` or `b`,
+    read as a diff side: `src/$a/lib/sum.js`, `app/[x]b/lib/sum.js`;
   - a list glued by letters of another script
     (`a.jsとb.jsとc.jsとd.jsとe.jsとlib/sum.js`) is one counted run, so the
     bound of ADR-126 D1, one place per entry, does not hold for it. To split
@@ -150,6 +153,16 @@ what was wrong.
     holds `/` (ADR-115 D2, limit 1);
   - a root `/` glued to text of another script (`原因は/lib/sum.jsです`),
     which reads as a folder of that name.
+- Two forms are a hit alone and, as before, a miss with a note behind them:
+  a raw URL without a scheme, in quotes and with such a ref
+  (`"raw.githubusercontent.com/owner/repo/v%2F1/lib/sum.js"`), and a truth
+  path that repeats its own prefix (`a/a/a` for the truth `a/a`).
+- Judging an entry takes time that grows with the square of its length, since
+  each place that holds a truth path reads the text in front of it again.
+  Five entries of 4,095 bytes made for it took up to about 5 seconds. No
+  answer is longer: the probe adapter refuses an entry over 4,095 bytes, and
+  no record the program writes holds one. Only a record edited by hand can
+  take longer to read, up to its bound of 65,536 bytes.
 
 Every guess named in this ADR is a test in
 `crates/boneli-domain/src/contamination.rs`.

@@ -237,7 +237,8 @@ with no ASCII path character next to it, one such prefix in front aside
 whatever follows it (ADR-126), and otherwise only when the paths name at
 most 5 in all, each entry counted by its runs of path characters that
 hold a `/` or a `.` (a word or a line number beside a path is none) and
-the truth path as one. More than 5 such runs in all, with the truth path
+the truth path as one (one without either, like `Makefile`, not when only
+a character of another script makes it held). More than 5 such runs in all, with the truth path
 named by no entry and first in none, are refused like a list of 6 paths.
 A hit keeps the paths a record can hold, a refused one as the truth path
 it names (ADR-115 D2).
