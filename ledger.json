@@ -4556,16 +4556,16 @@
    "title": "Case repository rule: refuse links from a case's git directories into this repository's working trees",
    "epic": null,
    "order": 180,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "4bb96855",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-23T20:23:28+00:00",
+   "pr": 461,
+   "note": "PR #461 open",
+   "updated_at": "2026-12-24T00:49:05+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4810,14 +4810,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T13:10:33+00:00",
-   "issue": 441,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #448 open"
-  },
   {
    "at": "2026-12-23T13:11:01+00:00",
    "issue": 292,
@@ -5209,6 +5201,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-24T00:49:05+00:00",
+   "issue": 445,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #461 open"
   }
  ],
  "open": [
@@ -5245,7 +5245,7 @@
   460
  ],
  "xopen": [],
- "updated_at": "2026-12-24T00:38:50+00:00",
+ "updated_at": "2026-12-24T00:49:05+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5267,5 +5267,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-24T00:38:42+00:00"
+ "synced_at": "2026-12-24T00:49:01+00:00"
 }
