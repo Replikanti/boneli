@@ -4760,7 +4760,7 @@
    "title": "fix(contamination): judge a written-prefixed truth path before a note as a hit",
    "epic": null,
    "order": 188,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "bd2caf9d",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4769,7 +4769,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-24T01:03:02+00:00",
+   "updated_at": "2026-12-24T01:35:39+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -4810,14 +4810,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T13:51:16+00:00",
-   "issue": 449,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-23T14:13:31+00:00",
    "issue": 292,
@@ -5209,6 +5201,14 @@
    "to": "plan-review",
    "by": "bd2caf9d",
    "note": null
+  },
+  {
+   "at": "2026-12-24T01:35:39+00:00",
+   "issue": 459,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "bd2caf9d",
+   "note": null
   }
  ],
  "open": [
@@ -5244,7 +5244,7 @@
   460
  ],
  "xopen": [],
- "updated_at": "2026-12-24T01:03:02+00:00",
+ "updated_at": "2026-12-24T01:35:39+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
