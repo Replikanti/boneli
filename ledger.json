@@ -4532,16 +4532,16 @@
    "title": "Contamination probe: path-count gaps left by the #435 review",
    "epic": null,
    "order": 179,
-   "state": "pr-review",
-   "owner": "0fe93f55",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 454,
    "note": "PR #454 open",
-   "updated_at": "2026-12-23T21:15:07+00:00",
+   "updated_at": "2026-12-24T00:49:46+00:00",
    "priority": "P?",
    "size": "small",
    "deps": [
@@ -4760,7 +4760,7 @@
    "title": "fix(contamination): judge a written-prefixed truth path before a note as a hit",
    "epic": null,
    "order": 188,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -4769,7 +4769,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-24T00:07:38+00:00",
+   "updated_at": "2026-12-24T00:49:51+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -4810,22 +4810,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T13:11:01+00:00",
-   "issue": 292,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "d1d8b99a",
-   "note": null
-  },
-  {
-   "at": "2026-12-23T13:24:13+00:00",
-   "issue": 359,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "43009c1c",
-   "note": "PR 3 #444: fix round 1 running (review 1 of 3: 2 medium, 5 low; QA: 1 blocker), then dry run and one approved live round"
-  },
   {
    "at": "2026-12-23T13:45:25+00:00",
    "issue": 69,
@@ -5209,6 +5193,22 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #461 open"
+  },
+  {
+   "at": "2026-12-24T00:49:46+00:00",
+   "issue": 442,
+   "from": "pr-review",
+   "to": "done",
+   "by": "0fe93f55",
+   "note": null
+  },
+  {
+   "at": "2026-12-24T00:49:51+00:00",
+   "issue": 459,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -5232,7 +5232,6 @@
   427,
   436,
   438,
-  442,
   445,
   447,
   449,
@@ -5245,7 +5244,7 @@
   460
  ],
  "xopen": [],
- "updated_at": "2026-12-24T00:49:05+00:00",
+ "updated_at": "2026-12-24T00:49:51+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5267,5 +5266,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-24T00:49:01+00:00"
+ "synced_at": "2026-12-24T00:49:46+00:00"
 }
