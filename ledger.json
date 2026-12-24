@@ -4608,16 +4608,16 @@
    "title": "Patch policy: add a Python dependency-file class to the forbidden paths",
    "epic": null,
    "order": 182,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "4a0cb97d",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-24T06:10:47+00:00",
+   "note": "",
+   "updated_at": "2026-12-24T06:10:56+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -4810,14 +4810,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T16:01:46+00:00",
-   "issue": 359,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "43009c1c",
-   "note": "PR 3 #444: fix round 1 done (2 h 37 min), review run 2 of 3 and QA recheck running; then dry run and one approved live round"
-  },
   {
    "at": "2026-12-23T16:18:10+00:00",
    "issue": 359,
@@ -5209,6 +5201,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-24T06:10:56+00:00",
+   "issue": 449,
+   "from": "ready",
+   "to": "claimed",
+   "by": "4a0cb97d",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -5243,7 +5243,7 @@
   460
  ],
  "xopen": [],
- "updated_at": "2026-12-24T06:10:47+00:00",
+ "updated_at": "2026-12-24T06:10:56+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5265,5 +5265,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-24T06:10:42+00:00"
+ "synced_at": "2026-12-24T06:10:51+00:00"
 }
