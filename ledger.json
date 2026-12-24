@@ -4781,25 +4781,35 @@
     "bench"
    ],
    "manual": false
+  },
+  {
+   "issue": 460,
+   "title": "fix(sandbox): an OOM kill under a limit above the pod is judged Host, not Workload",
+   "epic": null,
+   "order": 189,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-24T00:38:50+00:00",
+   "priority": "P3",
+   "size": "medium",
+   "deps": [
+    457
+   ],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T12:52:46+00:00",
-   "issue": 325,
-   "from": "pr-review",
-   "to": "done",
-   "by": "sync",
-   "note": "closed on GitHub"
-  },
-  {
-   "at": "2026-12-23T13:05:51+00:00",
-   "issue": 359,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "43009c1c",
-   "note": "PR 1, 2 of 3 merged (#431, #432); PR 3 #444 in review, then one approved live round"
-  },
   {
    "at": "2026-12-23T13:10:33+00:00",
    "issue": 441,
@@ -5183,6 +5193,22 @@
    "to": "implementing",
    "by": "4d2fc0fa",
    "note": null
+  },
+  {
+   "at": "2026-12-24T00:38:50+00:00",
+   "issue": 460,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-24T00:38:50+00:00",
+   "issue": 460,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -5215,10 +5241,11 @@
   456,
   457,
   458,
-  459
+  459,
+  460
  ],
  "xopen": [],
- "updated_at": "2026-12-24T00:31:51+00:00",
+ "updated_at": "2026-12-24T00:38:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5240,5 +5267,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-24T00:07:30+00:00"
+ "synced_at": "2026-12-24T00:38:42+00:00"
 }
