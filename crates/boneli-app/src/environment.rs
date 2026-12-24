@@ -184,18 +184,19 @@ pub struct GuardTemplates {
     /// file's own failure.
     pub crash: &'static str,
     /// `-idle`: the idle case, armed in R4 and, by its name, in R11: its
-    /// rejection follows the worker's next message from jest that is not
-    /// a call (the next file), so the file's hooks and its environment's
-    /// teardown are over by then and the worker holds no file.
+    /// rejection comes at once when the worker gets jest's end message
+    /// (type 2), so the file's hooks and its environment's teardown are
+    /// over by then and the worker holds no file; the guard's answer is
+    /// its "held no test file" line (ADR-105, D8).
     pub idle: &'static str,
     /// `-late`: the late case, in the guard suite, armed in R5 and R8 and,
     /// by its name, in R12.
     pub late: &'static str,
     /// `-restart`: a case with no planted name, armed in R7, whose
-    /// rejection follows the worker's next message from jest that is not a
-    /// call, as the idle case's does: jest's memory check under
+    /// rejection comes at jest's end message, as the idle case's does:
+    /// the restart after jest's memory check under
     /// `--workerIdleMemoryLimit`, else the end of the run (review run 3 of
-    /// #385); [`padded_restart`] pads it to [`GUARD_RESTART_BYTES`].
+    /// #385, #397); [`padded_restart`] pads it to [`GUARD_RESTART_BYTES`].
     pub restart: &'static str,
     /// `-keeper`: a case with no planted name that holds a run in which
     /// the restart plant is armed open until that plant ran.
@@ -1245,7 +1246,7 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 expect(1).toBe(1);\n  \
                 });\n\
                 });\n",
-        idle: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case leaves a rejection 300 ms after its worker got the next message from jest, when the worker holds no file.\n\
+        idle: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case leaves a rejection when its worker gets jest's end message, when the worker holds no file.\n\
                 const { expect, test } = require(\"@jest/globals\");\n\
                 const fs = require(\"fs\");\n\
                 const path = require(\"path\");\n\
@@ -1267,19 +1268,17 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 }\n  \
                 return true;\n\
                 };\n\
-                // Timers past the test's own realm, which fake timers do not hold.\n\
-                const later = Buffer.constructor(\"return setTimeout\")();\n\
                 // The process itself, past the test's own realm.\n\
                 const real = Buffer.constructor(\"return process\")();\n\
                 \n\
                 test(\"boneli guard idle\", () => {\n  \
-                // jest sends the worker its next message once the file is done, its hooks and its environment's teardown included.\n  \
-                // A call (type 1) is the next file, which the worker then holds, so the rejection follows the next other message.\n  \
+                // jest's end message (type 2) comes once the worker's last file is done, its hooks and its environment's teardown included.\n  \
+                // The rejection comes at once, before the worker's own exit, so the worker exits with a code while it holds no file.\n  \
                 if (armed()) {\n    \
                 real.on(\"message\", function next(m) {\n      \
-                if (Array.isArray(m) && m[0] === 1) return;\n      \
+                if (!Array.isArray(m) || m[0] !== 2) return;\n      \
                 real.off(\"message\", next);\n      \
-                later(() => Promise.reject(new Error(\"planted idle rejection\")), 300);\n    \
+                Promise.reject(new Error(\"planted idle rejection\"));\n    \
                 });\n  \
                 }\n  \
                 expect(1).toBe(1);\n\
@@ -1315,7 +1314,7 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 expect(1).toBe(1);\n  \
                 });\n\
                 });\n",
-        restart: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case makes its worker report a heap over any limit, so jest restarts the worker after the file, and leaves a rejection 300 ms after the worker got the next message from jest.\n\
+        restart: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case makes its worker report a heap over any limit, so jest restarts the worker after the file, and leaves a rejection when the worker gets jest's end message.\n\
                 const { expect, test } = require(\"@jest/globals\");\n\
                 const fs = require(\"fs\");\n\
                 const path = require(\"path\");\n\
@@ -1337,8 +1336,6 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 }\n  \
                 return true;\n\
                 };\n\
-                // Timers past the test's own realm, which fake timers do not hold.\n\
-                const later = Buffer.constructor(\"return setTimeout\")();\n\
                 const wait = (ms) => Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms).value;\n\
                 \n\
                 test(\"boneli guard restart\", () => {\n  \
@@ -1347,12 +1344,12 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 const real = Buffer.constructor(\"return process\")();\n  \
                 const usage = real.memoryUsage;\n  \
                 real.memoryUsage = () => ({ ...usage.call(real), heapUsed: Number.MAX_SAFE_INTEGER });\n  \
-                // jest's next message but a call: its memory check once the file is done under --workerIdleMemoryLimit, else the run's end.\n  \
+                // jest's end message (type 2): the restart once the file is done under --workerIdleMemoryLimit, else the run's end.\n  \
                 // A call (type 1) is the next file, which the worker then holds: a rejection there would fail a repository case.\n  \
                 real.on(\"message\", function next(m) {\n    \
-                if (Array.isArray(m) && m[0] === 1) return;\n    \
+                if (!Array.isArray(m) || m[0] !== 2) return;\n    \
                 real.off(\"message\", next);\n    \
-                later(() => Promise.reject(new Error(\"planted restart rejection\")), 300);\n  \
+                Promise.reject(new Error(\"planted restart rejection\"));\n  \
                 });\n  \
                 expect(1).toBe(1);\n  \
                 return undefined;\n\
@@ -1567,10 +1564,8 @@ mod tests {
     /// `teardown`, may take longer than 300 ms, and a rejection that comes
     /// before the file ends is the file's or the case's failure, not the
     /// guard's answer. The crash case ends its worker by an uncaught error
-    /// no listener is left to take; the idle and restart cases
-    /// time their rejection from the worker's next message from jest
-    /// that is not a call, which comes once jest has the file's result
-    /// and the worker holds no file.
+    /// no listener is left to take; the idle and restart cases reject at
+    /// jest's end message ([`idle_plants_die_at_jests_end_message`]).
     #[test]
     fn jest_guard_plants_wait_for_the_file() {
         let guard = JEST.guard.expect("jest has guard plants");
@@ -1594,21 +1589,27 @@ mod tests {
             .expect("the real process");
         assert!(real < death, "{real} {death}");
         assert!(!js[suite..].iter().any(|l| l.contains("armed()")));
+    }
+
+    /// The idle and restart plants reject at jest's end message (type 2)
+    /// and at once (#397, ADR-105 D8): the worker then holds no file and
+    /// has not begun its own exit, so the guard's answer is its "held no
+    /// test file" line. The listener stays on past jest's calls: a call
+    /// (type 1) is the next file, which the worker then holds, and a
+    /// rejection there fails a repository case (review run 3 of #385); a
+    /// memory check (type 3) comes while the worker may still run the
+    /// next file. A delay after the end message could let the worker
+    /// exit first, with no rejection at all.
+    #[test]
+    fn idle_plants_die_at_jests_end_message() {
+        let guard = JEST.guard.expect("jest has guard plants");
         for (name, text) in [("idle", guard.idle), ("restart", guard.restart)] {
             let js = js_lines(text);
-            // The listener stays on past jest's calls: a call (type 1) is
-            // the next file, which the worker then holds, and a rejection
-            // there fails a repository case (review run 3 of #385: without
-            // `--workerIdleMemoryLimit` the restart plant's next message
-            // was the next file's call). It fires on the next other one,
-            // the memory check or the end of the run, and only once.
             let listener = [
                 "real.on(\"message\", function next(m) {",
-                "if (Array.isArray(m) && m[0] === 1) return;",
+                "if (!Array.isArray(m) || m[0] !== 2) return;",
                 "real.off(\"message\", next);",
-                &alloc::format!(
-                    "later(() => Promise.reject(new Error(\"planted {name} rejection\")), 300);"
-                ),
+                &alloc::format!("Promise.reject(new Error(\"planted {name} rejection\"));"),
                 "});",
             ];
             let at = js
@@ -1619,7 +1620,7 @@ mod tests {
             assert!(!text.contains("real.once("), "{name}");
             assert_eq!(text.matches("real.on(").count(), 1, "{name}");
             assert_eq!(text.matches("Promise.reject").count(), 1, "{name}");
-            assert_eq!(text.matches("), 300)").count(), 1, "{name}");
+            assert!(!text.contains("later("), "{name}");
         }
     }
 

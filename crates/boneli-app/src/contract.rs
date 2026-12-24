@@ -9060,7 +9060,7 @@ pub mod replica {
         let (_, pod) = opened(r, clause, &r.config)?;
         let got = r.adapter.test(&pod, &run_id("empty"), &r.empty);
         ensure(
-            matches!(&got, Err(ReplicaError::Selection { detail }) if !is_blank(detail)),
+            matches!(&got, Err(ReplicaError::Selection { detail, .. }) if !is_blank(detail)),
             PORT,
             clause,
             || format!("a single test whose report holds no case gave {got:?}, expected Selection"),
@@ -9408,7 +9408,7 @@ pub mod replica {
         let (_, pod) = opened(r, clause, &r.config)?;
         let got = r.adapter.test(&pod, &run_id("empty-file"), &r.empty_file);
         ensure(
-            matches!(&got, Err(ReplicaError::Selection { detail }) if !is_blank(detail)),
+            matches!(&got, Err(ReplicaError::Selection { detail, .. }) if !is_blank(detail)),
             PORT,
             clause,
             || format!("a file whose report holds no case gave {got:?}, expected Selection"),
@@ -9494,7 +9494,7 @@ pub mod replica {
             .adapter
             .test(&pod, &run_id("foreign-file"), &r.foreign_file);
         match &got {
-            Err(ReplicaError::Selection { detail }) if !is_blank(detail) => Ok(()),
+            Err(ReplicaError::Selection { detail, .. }) if !is_blank(detail) => Ok(()),
             Ok(report) => {
                 let other = report
                     .runs
@@ -9530,7 +9530,7 @@ pub mod replica {
         let (_, pod) = opened(r, clause, &r.failing)?;
         let got = r.adapter.test(&pod, &run_id("file-named"), &r.file_named);
         ensure(
-            matches!(&got, Err(ReplicaError::Selection { detail }) if !is_blank(detail)),
+            matches!(&got, Err(ReplicaError::Selection { detail, .. }) if !is_blank(detail)),
             PORT,
             clause,
             || {
@@ -9821,7 +9821,7 @@ pub mod replica {
                 },
             );
             ensure(
-                matches!(&got, Err(ReplicaError::Selection { detail }) if !is_blank(detail)),
+                matches!(&got, Err(ReplicaError::Selection { detail, .. }) if !is_blank(detail)),
                 PORT,
                 clause,
                 || format!("the suite {other:?} gave {got:?}, expected Selection"),
@@ -11305,6 +11305,11 @@ pub mod build_store {
                         (PlantCase::Pass, PlantedOutcome::Skipped),
                     ],
                     unplanted_failures: u64::MAX,
+                    exits: vec![
+                        (PlantCase::Crash, u8::MAX),
+                        (PlantCase::Idle, 0),
+                        (PlantCase::Late, 1),
+                    ],
                 },
             },
             PlantObservation {
@@ -11316,6 +11321,7 @@ pub mod build_store {
                     suites: vec![],
                     cases: vec![],
                     unplanted_failures: 0,
+                    exits: vec![],
                 },
             },
             PlantObservation {
@@ -11382,9 +11388,48 @@ pub mod build_store {
                         (PlantCase::Late, PlantedOutcome::Skipped),
                     ],
                     unplanted_failures: arm as u64,
+                    exits: vec![(PlantCase::Crash, arm as u8)],
                 },
             }),
         );
+        // The guard's words (ADR-105, D8): both lines, and the file's own
+        // failure alone with codes and without.
+        observations.extend([
+            PlantObservation {
+                suite: text(5),
+                pod: PlantPod::Guard(GuardArm::Idle),
+                selection: PlantSelection::File,
+                run: PlantRun::GuardStopped {
+                    line: boneli_domain::GuardLine::HeldNoFile,
+                },
+            },
+            PlantObservation {
+                suite: text(5),
+                pod: PlantPod::Guard(GuardArm::Late),
+                selection: PlantSelection::Suite,
+                run: PlantRun::GuardStopped {
+                    line: boneli_domain::GuardLine::ForcedExit,
+                },
+            },
+            PlantObservation {
+                suite: text(5),
+                pod: PlantPod::Guard(GuardArm::Crash),
+                selection: PlantSelection::Single(PlantCase::Crash),
+                run: PlantRun::FileFailedAlone {
+                    detail: all.clone(),
+                    exits: vec![(PlantCase::Crash, 1), (PlantCase::Crash, 2)],
+                },
+            },
+            PlantObservation {
+                suite: text(4),
+                pod: PlantPod::Unhandled,
+                selection: PlantSelection::Single(PlantCase::Unhandled),
+                run: PlantRun::FileFailedAlone {
+                    detail: text(4),
+                    exits: vec![],
+                },
+            },
+        ]);
         events.extend([
             BuildEvent::PlantsFinished {
                 observations,

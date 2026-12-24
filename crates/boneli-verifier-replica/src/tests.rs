@@ -2855,9 +2855,11 @@ fn reproduction_replica_errors_are_job_failures() {
             ReplicaError::NoReport {
                 detail: String::from("disagree"),
                 origin: boneli_app::FaultOrigin::Host,
+                output: String::new(),
             },
             ReplicaError::Selection {
                 detail: String::from("no suite takes the file"),
+                failures: Vec::new(),
             },
             ReplicaError::UnknownPrepared,
             ReplicaError::UnknownPod,
@@ -8018,6 +8020,7 @@ fn reproduction_pod_closed_on_every_path() {
         TreeReplica::new(&[]).serving(Err(ReplicaError::NoReport {
             detail: String::from("disagree"),
             origin: boneli_app::FaultOrigin::Host,
+            output: String::new(),
         })),
     );
     let failure = v
@@ -9287,6 +9290,7 @@ fn later_run_errors_fail_the_job() {
             Err(ReplicaError::NoReport {
                 detail: String::from("an unhandled rejection"),
                 origin: boneli_app::FaultOrigin::Host,
+                output: String::new(),
             }),
         ],
     );
@@ -9306,6 +9310,7 @@ fn later_run_errors_fail_the_job() {
             Ok(fixed()),
             Err(ReplicaError::Selection {
                 detail: String::from("a case is named after the file"),
+                failures: Vec::new(),
             }),
         ],
     );
@@ -10035,6 +10040,7 @@ fn excluded_no_report_is_job_failure() {
         Err(ReplicaError::NoReport {
             detail: String::from("an unhandled rejection"),
             origin: boneli_app::FaultOrigin::Host,
+            output: String::new(),
         })
     };
     let gate = Gate::excluding();
@@ -19663,6 +19669,7 @@ fn a_workload_failure_running_d_is_unknown() {
         Err(ReplicaError::NoReport {
             detail: String::from("no test report could be read whole"),
             origin,
+            output: String::new(),
         })
     };
     let failed = || {
@@ -20201,6 +20208,7 @@ fn base_check_red_baseline() {
         vec![Err(ReplicaError::NoReport {
             detail: String::from("an unhandled rejection"),
             origin: FaultOrigin::Workload,
+            output: String::new(),
         })],
     );
     let (got, v) = base_check(&gate, replica);

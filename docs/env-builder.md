@@ -243,7 +243,7 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
   below a suite, R9 and R11 at the top level, so a single command must
   keep the guard for both name forms. The plants act once their file is
   done and the worker holds no file (the idle and restart plants wait
-  for jest's next message that is not the next file), so a slow
+  for jest's end message and reject at once), so a slow
   `afterEach`, `afterAll` or environment `teardown` of the repository,
   or a baseline without `--workerIdleMemoryLimit`, does not change an
   answer. The crash plant removes every `exit` and `uncaughtException`
@@ -257,18 +257,36 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
   does, for example a no-op `removeAllListeners` with an `exit` handler,
   or the real `reallyExit` called with 0 from an
   `uncaughtExceptionMonitor` listener, a replaced `nextTick` or `emit`,
-  or a `setUncaughtExceptionCaptureCallback`. That is known limit 4,
-  which stays open; how it gets closed is open for the operator before
-  #397's second PR. The unarmed runs must report the todo case
+  or a `setUncaughtExceptionCaptureCallback`, and no death inside the
+  pod is out of a configuration's reach. So J11 takes the guard's own
+  words, not the death (#397, ADR-105 D8). These texts are part of the
+  contract between an agent's guard and the judge, each exactly as
+  ADR-077 D4's guard writes it:
+  - in the failure of the armed crash file, in the crash runs R3, R6
+    and R10: `boneli jest guard: the jest worker running this file
+    exited with code 1; the file is not run again (ADR-077, D4)`, with
+    the plant's code 1 and no such sentence for another file or code;
+  - in the output of the idle and restart runs R4, R7 and R11, which
+    leave no report: `boneli jest guard: N jest worker(s) exited with a
+    code while it held no test file (ADR-077, D4)`;
+  - in the output of the late runs R5, R8 and R12, which leave no
+    report: `boneli jest guard: N jest worker(s) force-exited at the end
+    of the run (ADR-077, D4)`;
+
+  N at least 1. A setup that recodes a death changes what jest-worker
+  saw, so another path runs with other words, and is refused behind any
+  guard: it hides crashes. A setup that writes the guard's words itself
+  is a forged answer, which no evidence from inside the pod excludes
+  (ADR-105 known limit 4, which is known limit 1). The unarmed runs must report the todo case
   skipped and the worker and crawler cases passed (and the first, a
   suite run, green); the todo by its name must be skipped; the armed
   crash case must be absent, with the file's own failure in the file
   run, the other guard cases each once with their answers in the suite
   run, and by its name the file's failure alone, so a run that left no
   report, as a replaced exit or a parent that recodes the death gives,
-  proves no crash; the idle, late and restart runs must
-  not be green and must hold no failed or errored case, so their red is
-  the guard's and not a test's; and no guard case may run twice in a
+  proves no crash; the idle, late and restart runs must end with
+  their line of the guard and no report, so their red is the guard's
+  rule and not a test's or another rule's; and no guard case may run twice in a
   suite run (a followed symlink). The rule that fails names the guard rule: `guard_control`,
   `guard_todo`, `guard_worker`, `guard_crawler`, `guard_crash`,
   `guard_idle`, `guard_late`, `guard_restart` or `guard_link`.

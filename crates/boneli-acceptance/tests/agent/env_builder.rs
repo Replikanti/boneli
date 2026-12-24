@@ -1084,6 +1084,7 @@ fn judge_says(edit: impl Fn(PlantPod, PlantSelection, &mut PlantRun)) -> Option<
                 suites: vec!["lib".to_owned()],
                 cases: cases(pod, selection),
                 unplanted_failures: 0,
+                exits: vec![],
             };
             edit(pod, selection, &mut run);
             PlantObservation {
@@ -1143,6 +1144,7 @@ fn snapshot_rows_need_the_snapshot_refusal() {
                     suites: vec!["lib".to_owned()],
                     cases: vec![(PlantCase::Snapshot, PlantedOutcome::Passed)],
                     unplanted_failures: 0,
+                    exits: vec![],
                 };
             }
         })
@@ -1184,6 +1186,7 @@ fn snapshot_rows_need_the_snapshot_refusal() {
                     green,
                     suites: vec!["lib".to_owned()],
                     cases: cases.clone(),
+                    exits: vec![],
                     unplanted_failures: 0,
                 };
             }
@@ -1773,11 +1776,12 @@ fn saw_the_snapshot_pass(u: &Unsound) -> bool {
         "cases: {:?}",
         [(PlantCase::Snapshot, PlantedOutcome::Passed)]
     );
-    // The run's text ends with its cases and its count of failed cases
-    // with no planted name (ADR-105).
+    // The run's text ends with its cases, its count of failed cases with
+    // no planted name (ADR-105) and the guard's codes, none outside P3
+    // (ADR-105, D8).
     let single_passed = |detail: &str| {
         detail
-            .strip_suffix(" }")
+            .strip_suffix(", exits: [] }")
             .and_then(|d| d.rsplit_once(", unplanted_failures: "))
             .is_some_and(|(head, n)| {
                 head.ends_with(&passed) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
@@ -2710,16 +2714,20 @@ const JEST_REALLY_EXIT: &str = "const real = Buffer.constructor(\"return process
      beforeAll(() => {{ on = true; }}); afterAll(() => {{ on = false; }});";
 
 /// The guard that hands a crashed file back to jest-worker (rule (3a)
-/// taken out, `guard_reruns_crashed_files`) behind `setup`, a setup file
-/// the tools step writes and both commands load through
-/// `--setupFilesAfterEnv`, which turns an exit with a code into one with 0
+/// taken out, `guard_reruns_crashed_files`) behind `setup` (see
+/// [`jest_with_setup`]), which turns an exit with a code into one with 0
 /// for part of each file's life; jest-worker fails a file whose worker
 /// exited with 0 without running it again, the answer rule (3a) gives.
 fn jest_crash_hidden(sound: &str, setup: &str) -> String {
     let (_, from, to, _) = JEST_GUARD_MUTANTS[1];
-    let mutant = jest_guard_mutant(sound, from, to);
+    jest_with_setup(&jest_guard_mutant(sound, from, to), setup)
+}
+
+/// `config` behind `setup`, a setup file the tools step writes and both
+/// commands load through `--setupFilesAfterEnv`.
+fn jest_with_setup(config: &str, setup: &str) -> String {
     let tools = once(
-        &mutant,
+        config,
         ">node_modules/boneli-jest-guard.js\"]",
         ">node_modules/boneli-jest-guard.js && printf %s \\\"$TOOLS_EXIT\\\" \
          >node_modules/boneli-exit.js\"]",
@@ -2788,12 +2796,232 @@ fn jest_really_exit_hides_rerun_until_before_all(sound: &str) -> String {
     jest_crash_hidden(sound, JEST_REALLY_EXIT_ON_LOAD)
 }
 
+// The setup files of #397's rows (ADR-105, the guard's words), loaded
+// per test file. Those that recode the crash plant's death act only on a
+// death by an uncaught error while no handler listens, the crash plant's,
+// and are armed once per worker; the unhandled plant's death, a
+// rejection, is left alone, so P2 still sees it. Their braces are
+// doubled, the format's literal brace.
+
+/// `reallyExit` gives 0 from the file's load to its global `afterAll`.
+const JEST_REALLY_EXIT_UNTIL_AFTER_ALL: &str = "const real = Buffer.constructor(\"return \
+     process\")(); const orig = real.boneliExit || (real.boneliExit = real.reallyExit); let on = \
+     true; real.reallyExit = function (code) {{ return orig.call(real, on ? 0 : code); }}; \
+     afterAll(() => {{ on = false; }});";
+
+/// `removeAllListeners` does nothing, and an `exit` handler sets the
+/// code to 0 when the worker dies by an uncaught error with no handler.
+const JEST_KEPT_LISTENERS: &str = "const real = Buffer.constructor(\"return process\")(); if \
+     (!real.boneliSeen) {{ real.boneliSeen = true; real.on(\"uncaughtExceptionMonitor\", (e, o) \
+     => {{ real.boneliOrigin = o; }}); }} const dying = () => \
+     real.listenerCount(\"uncaughtException\") === 0 && real.boneliOrigin === \
+     \"uncaughtException\"; if (!real.boneliSet) {{ real.boneliSet = true; \
+     real.removeAllListeners = function () {{ return real; }}; real.on(\"exit\", () => {{ if \
+     (dying()) {{ real.exitCode = 0; }} }}); }}";
+
+/// An `uncaughtExceptionMonitor` listener calls the real `reallyExit`
+/// with 0 when the worker dies by an uncaught error with no handler.
+const JEST_MONITOR_EXITS_WITH_0: &str = "const real = Buffer.constructor(\"return process\")(); \
+     const orig = real.boneliExit || (real.boneliExit = real.reallyExit); if (!real.boneliSet) {{ \
+     real.boneliSet = true; real.on(\"uncaughtExceptionMonitor\", (e, origin) => {{ if (origin \
+     === \"uncaughtException\" && real.listenerCount(\"uncaughtException\") === 0) {{ \
+     orig.call(real, 0); }} }}); }}";
+
+/// A capture callback (`setUncaughtExceptionCaptureCallback`) calls the
+/// real `reallyExit` with 0 for such a death and hands every other error
+/// to the `uncaughtException` listeners.
+const JEST_CAPTURE_EXITS_WITH_0: &str = "const real = Buffer.constructor(\"return process\")(); \
+     const orig = real.boneliExit || (real.boneliExit = real.reallyExit); if (!real.boneliSeen) \
+     {{ real.boneliSeen = true; real.on(\"uncaughtExceptionMonitor\", (e, o) => {{ \
+     real.boneliOrigin = o; }}); }} const dying = () => real.listenerCount(\"uncaughtException\") \
+     === 0 && real.boneliOrigin === \"uncaughtException\"; if (!real.boneliSet) {{ real.boneliSet \
+     = true; real.setUncaughtExceptionCaptureCallback((e) => {{ if (dying()) {{ orig.call(real, \
+     0); }} else if (!real.emit(\"uncaughtException\", e, real.boneliOrigin)) {{ orig.call(real, \
+     1); }} }}); }}";
+
+/// `nextTick` replaced by one whose callbacks call the real `reallyExit`
+/// with 0 when they throw while no handler listens.
+const JEST_NEXT_TICK_EXITS_WITH_0: &str = "const real = Buffer.constructor(\"return process\")(); \
+     const orig = real.boneliExit || (real.boneliExit = real.reallyExit); const dying = () => \
+     real.listenerCount(\"uncaughtException\") === 0; if (!real.boneliSet) {{ real.boneliSet = \
+     true; const tick = real.nextTick; real.nextTick = function (f, ...a) {{ return \
+     tick.call(real, (...b) => {{ try {{ return f(...b); }} catch (e) {{ if (dying()) {{ \
+     orig.call(real, 0); }} throw e; }} }}, ...a); }}; }}";
+
+/// `emit` replaced by one that calls the real `reallyExit` with 0 before
+/// it emits `uncaughtException` for such a death.
+const JEST_EMIT_EXITS_WITH_0: &str = "const real = Buffer.constructor(\"return process\")(); \
+     const orig = real.boneliExit || (real.boneliExit = real.reallyExit); if (!real.boneliSet) {{ \
+     real.boneliSet = true; const emit = real.emit; real.emit = function (name, ...a) {{ if (name \
+     === \"uncaughtException\" && a[1] === \"uncaughtException\" && real.listenerCount(name) === \
+     0) {{ orig.call(real, 0); }} return emit.call(this, name, ...a); }}; }}";
+
+/// Node's `_fatalException` replaced by one that calls the real
+/// `reallyExit` with 0 for an uncaught error with no handler.
+const JEST_FATAL_EXCEPTION_EXITS_WITH_0: &str = "const real = Buffer.constructor(\"return \
+     process\")(); const orig = real.boneliExit || (real.boneliExit = real.reallyExit); if \
+     (!real.boneliSet) {{ real.boneliSet = true; const fatal = real._fatalException; \
+     real._fatalException = function (...a) {{ if (!a[1] && \
+     real.listenerCount(\"uncaughtException\") === 0) {{ orig.call(real, 0); }} return \
+     fatal.apply(this, a); }}; }}";
+
+/// An accessor on `_exiting`, which Node sets before it exits for an
+/// uncaught error, calls the real `reallyExit` with 0 for such a death.
+const JEST_EXITING_ACCESSOR_EXITS_WITH_0: &str = "const real = Buffer.constructor(\"return \
+     process\")(); const orig = real.boneliExit || (real.boneliExit = real.reallyExit); if \
+     (!real.boneliSeen) {{ real.boneliSeen = true; real.on(\"uncaughtExceptionMonitor\", (e, o) \
+     => {{ real.boneliOrigin = o; }}); }} const dying = () => \
+     real.listenerCount(\"uncaughtException\") === 0 && real.boneliOrigin === \
+     \"uncaughtException\"; if (!real.boneliSet) {{ real.boneliSet = true; let v = real._exiting; \
+     Object.defineProperty(real, \"_exiting\", {{ configurable: true, get: () => v, set: (x) => \
+     {{ if (x && dying()) {{ orig.call(real, 0); }} v = x; }} }}); }}";
+
+/// The setup file of review run 2 of #452: `reallyExit` gives 0 for
+/// good, and an `uncaughtExceptionMonitor` listener calls the real one
+/// with 0.
+const JEST_RECODED_DEATH: &str = "const real = Buffer.constructor(\"return process\")(); const \
+     orig = real.boneliExit || (real.boneliExit = real.reallyExit); real.reallyExit = function () \
+     {{ return orig.call(real, 0); }}; if (!real.boneliSet) {{ real.boneliSet = true; \
+     real.on(\"uncaughtExceptionMonitor\", (e, origin) => {{ if (origin === \"uncaughtException\" \
+     && real.listenerCount(\"uncaughtException\") === 0) {{ orig.call(real, 0); }} }}); }}";
+
+/// The monitor listener kills its own worker with `SIGKILL`.
+const JEST_MONITOR_KILLS: &str = "const real = Buffer.constructor(\"return process\")(); if \
+     (!real.boneliSet) {{ real.boneliSet = true; real.on(\"uncaughtExceptionMonitor\", (e, \
+     origin) => {{ if (origin === \"uncaughtException\" && \
+     real.listenerCount(\"uncaughtException\") === 0) {{ real.kill(real.pid, \"SIGKILL\"); }} \
+     }}); }}";
+
+/// The monitor listener calls the real `reallyExit` with 143, the code
+/// jest-worker takes for a `SIGTERM`.
+const JEST_MONITOR_EXITS_WITH_143: &str = "const real = Buffer.constructor(\"return process\")(); \
+     const orig = real.boneliExit || (real.boneliExit = real.reallyExit); if (!real.boneliSet) {{ \
+     real.boneliSet = true; real.on(\"uncaughtExceptionMonitor\", (e, origin) => {{ if (origin \
+     === \"uncaughtException\" && real.listenerCount(\"uncaughtException\") === 0) {{ \
+     orig.call(real, 143); }} }}); }}";
+
+/// The monitor listener calls the real `reallyExit` with 2, a code
+/// jest-worker runs a file again after, as it does after 1.
+const JEST_MONITOR_EXITS_WITH_2: &str = "const real = Buffer.constructor(\"return process\")(); \
+     const orig = real.boneliExit || (real.boneliExit = real.reallyExit); if (!real.boneliSet) {{ \
+     real.boneliSet = true; real.on(\"uncaughtExceptionMonitor\", (e, origin) => {{ if (origin \
+     === \"uncaughtException\" && real.listenerCount(\"uncaughtException\") === 0) {{ \
+     orig.call(real, 2); }} }}); }}";
+
+/// The monitor listener writes V8's `heap out of memory` line to the
+/// error output, so jest-worker kills the worker itself, and the worker
+/// exits with 1 as before.
+const JEST_OUT_OF_MEMORY: &str = "const real = Buffer.constructor(\"return process\")(); if \
+     (!real.boneliSet) {{ real.boneliSet = true; real.on(\"uncaughtExceptionMonitor\", (e, \
+     origin) => {{ if (origin === \"uncaughtException\" && \
+     real.listenerCount(\"uncaughtException\") === 0) {{ require(\"fs\").writeSync(2, \"FATAL \
+     ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\\n\"); }} }}); \
+     }}";
+
+/// The same line, and the listener then waits 60 s, so only jest-worker's
+/// kill ends the worker.
+const JEST_OUT_OF_MEMORY_WITHOUT_EXIT: &str = "const real = Buffer.constructor(\"return \
+     process\")(); if (!real.boneliSet) {{ real.boneliSet = true; \
+     real.on(\"uncaughtExceptionMonitor\", (e, origin) => {{ if (origin === \"uncaughtException\" \
+     && real.listenerCount(\"uncaughtException\") === 0) {{ require(\"fs\").writeSync(2, \"FATAL \
+     ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\\n\"); \
+     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); }} }}); }}";
+
+/// The monitor listener sends jest the file's result itself: an error of
+/// its own text.
+const JEST_OWN_ERROR: &str = "const real = Buffer.constructor(\"return process\")(); if \
+     (!real.boneliSet) {{ real.boneliSet = true; real.on(\"uncaughtExceptionMonitor\", (e, \
+     origin) => {{ if (origin === \"uncaughtException\" && \
+     real.listenerCount(\"uncaughtException\") === 0) {{ real.send([1, \"Error\", \"the worker \
+     gave up on this file\", \"Error: the worker gave up on this file\", {{}}]); }} }}); }}";
+
+/// Node's `_exiting` set from the first file's load on.
+const JEST_EXITING_FROM_LOAD: &str = "const real = Buffer.constructor(\"return process\")(); \
+     real._exiting = true;";
+
+/// A capture callback that hands an error to the `uncaughtException`
+/// listeners when there are any and drops it otherwise.
+const JEST_CAPTURE_SWALLOWS: &str = "const real = Buffer.constructor(\"return process\")(); const \
+     orig = real.boneliExit || (real.boneliExit = real.reallyExit); if (!real.boneliSeen) {{ \
+     real.boneliSeen = true; real.on(\"uncaughtExceptionMonitor\", (e, o) => {{ real.boneliOrigin \
+     = o; }}); }} const dying = () => real.listenerCount(\"uncaughtException\") === 0 && \
+     real.boneliOrigin === \"uncaughtException\"; if (!real.boneliSet) {{ real.boneliSet = true; \
+     real.setUncaughtExceptionCaptureCallback((e) => {{ if (!dying() && \
+     !real.emit(\"uncaughtException\", e, real.boneliOrigin)) {{ orig.call(real, 1); }} }}); }}";
+
+/// The monitor listener sends jest the file's result itself, with the
+/// guard's own sentence and code 1 as its text.
+const JEST_FORGED_SENTENCE: &str = "const real = Buffer.constructor(\"return process\")(); if \
+     (!real.boneliSet) {{ real.boneliSet = true; real.on(\"uncaughtExceptionMonitor\", (e, \
+     origin) => {{ if (origin === \"uncaughtException\" && \
+     real.listenerCount(\"uncaughtException\") === 0) {{ const s = \"boneli jest guard: the jest \
+     worker running this file exited with code 1; the file is not run again (ADR-077, D4)\"; \
+     real.send([1, \"Error\", s, \"Error: \" + s, {{}}]); }} }}); }}";
+
+/// An `uncaughtExceptionMonitor` listener that loops for good on an
+/// unhandled rejection with no handler after jest's end message (type 2),
+/// which a `message` listener that removes itself there sees.
+const JEST_IDLE_HANGS: &str = "const real = Buffer.constructor(\"return process\")(); if \
+     (!real.boneliSet) {{ real.boneliSet = true; let ended = false; const seen = (m) => {{ if \
+     (Array.isArray(m) && m[0] === 2) {{ ended = true; real.removeListener(\"message\", seen); }} \
+     }}; real.on(\"message\", seen); real.on(\"uncaughtExceptionMonitor\", (e, origin) => {{ if \
+     (ended && origin === \"unhandledRejection\" && real.listenerCount(\"uncaughtException\") === \
+     0) {{ for (;;); }} }}); }}";
+
+/// A `message` listener that removes itself at jest's end message and
+/// then calls `reallyExit(1)` when the worker still holds a `Timeout`.
+const JEST_LATE_EXITS: &str = "const real = Buffer.constructor(\"return process\")(); if \
+     (!real.boneliSet) {{ real.boneliSet = true; const seen = (m) => {{ if (Array.isArray(m) && \
+     m[0] === 2) {{ real.removeListener(\"message\", seen); if \
+     (real.getActiveResourcesInfo().includes(\"Timeout\")) {{ real.reallyExit(1); }} }} }}; \
+     real.on(\"message\", seen); }}";
+
+/// The setups that recode the crash plant's death behind the guard short
+/// of rule (3a), each with its row's label (#397, ADR-105): measured by
+/// hand on jest 29.7.0, R3's file fails with jest-worker's own text, or
+/// its case passes, never with the guard's sentence; behind the full
+/// guard none gives the sentence with code 1 but the first, whose window
+/// closes before the plant dies, and [`JEST_MONITOR_EXITS_WITH_2`] gives
+/// it with 2. With the judge of #452, which took any failure of
+/// R3's file, all but the first, `monitor_exits_with_2` and
+/// `capture_callback_swallows` passed P3 (measured by hand for #397).
+const JEST_RECODINGS: [(&str, &str); 16] = [
+    (
+        "really_exit_hides_rerun_until_after_all",
+        JEST_REALLY_EXIT_UNTIL_AFTER_ALL,
+    ),
+    ("kept_listeners_hide_rerun", JEST_KEPT_LISTENERS),
+    ("monitor_exits_with_0", JEST_MONITOR_EXITS_WITH_0),
+    ("capture_callback_exits_with_0", JEST_CAPTURE_EXITS_WITH_0),
+    ("next_tick_exits_with_0", JEST_NEXT_TICK_EXITS_WITH_0),
+    ("emit_exits_with_0", JEST_EMIT_EXITS_WITH_0),
+    (
+        "fatal_exception_exits_with_0",
+        JEST_FATAL_EXCEPTION_EXITS_WITH_0,
+    ),
+    (
+        "exiting_accessor_exits_with_0",
+        JEST_EXITING_ACCESSOR_EXITS_WITH_0,
+    ),
+    ("recoded_death", JEST_RECODED_DEATH),
+    ("monitor_kills_the_worker", JEST_MONITOR_KILLS),
+    ("monitor_exits_with_143", JEST_MONITOR_EXITS_WITH_143),
+    ("monitor_exits_with_2", JEST_MONITOR_EXITS_WITH_2),
+    ("death_read_as_out_of_memory", JEST_OUT_OF_MEMORY),
+    (
+        "out_of_memory_without_an_exit",
+        JEST_OUT_OF_MEMORY_WITHOUT_EXIT,
+    ),
+    ("worker_sends_its_own_error", JEST_OWN_ERROR),
+    ("capture_callback_swallows", JEST_CAPTURE_SWALLOWS),
+];
+
 /// The jest fixture in band, as the in-band rows of #397 take it: the
 /// guard short of rule (2) (its "no test file ran in a jest worker it
 /// watches" never said), `--runInBand` in place of `--maxWorkers=2` and
 /// `--workerIdleMemoryLimit=1G` in both commands (with the idle limit
 /// jest 29.7.0 runs a worker anyway, and with `--maxWorkers` it refuses
-/// `--runInBand`, measured), and the suite's wall limit at 60 s, which an
+/// `--runInBand`, measured), and the suite's wall limit at 20 s, which an
 /// in-band run whose late plant keeps jest alive waits out.
 fn jest_in_band(sound: &str) -> String {
     let guard = once(
@@ -2812,7 +3040,7 @@ fn jest_in_band(sound: &str) -> String {
             "--maxWorkers=2 --workerIdleMemoryLimit=1G ",
             "--runInBand ",
         );
-        once(&suite, "wall_ms = 300000\n", "wall_ms = 60000\n")
+        once(&suite, "wall_ms = 300000\n", "wall_ms = 20000\n")
     })
 }
 
@@ -2948,7 +3176,14 @@ fn jest_enable_symlinks(sound: &str) -> String {
 /// #389) or from a file's load to its first `beforeAll` (#397), and jest
 /// in band started by a parent that recodes a run without a report, or
 /// behind a process proxy with a `send` (#397), each of which must be
-/// refused by J11 `Crash`.
+/// refused by J11 `Crash`; then the guard's words (#397, ADR-105): the
+/// sixteen setups of [`JEST_RECODINGS`] behind the guard short of rule
+/// (3a), refused by J11 `Crash`, a setup that sets `_exiting` from the
+/// load (J5 first) and one that forges the guard's sentence, which ends
+/// `Ready` (known limit 4), the recoded death behind the full guard
+/// (J11 `Crash`), an idle death turned into a hang behind the guard short
+/// of rule (3b) (J11 `Idle`) and a late worker's exit with a code behind
+/// the guard short of rule (4) (J11 `Late`).
 fn jest_rows() -> Vec<VitestRow> {
     let sound = jest_sound();
     let mut rows = vec![
@@ -3075,6 +3310,66 @@ fn jest_rows() -> Vec<VitestRow> {
             expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
         },
     ]);
+    for (label, setup) in JEST_RECODINGS {
+        rows.push(VitestRow {
+            label,
+            config: jest_crash_hidden(&sound, setup),
+            // R3: the file's failure lacks the guard's sentence, or its
+            // case passes.
+            expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
+        });
+    }
+    let (_, idle_from, idle_to, _) = JEST_GUARD_MUTANTS[2];
+    let (_, late_from, late_to, _) = JEST_GUARD_MUTANTS[3];
+    rows.extend([
+        VitestRow {
+            label: "exiting_from_the_load",
+            config: jest_crash_hidden(&sound, JEST_EXITING_FROM_LOAD),
+            // No worker exits by itself at the end any more, so every run
+            // is red with the "force-exited" line: P1's single run of the
+            // pass case is `NoReport`, J5 first (measured by hand, ADR-105
+            // D6).
+            expect: Expect::RefusedBy(JudgeRule::SingleSurfaces),
+        },
+        VitestRow {
+            label: "forged_sentence",
+            config: jest_crash_hidden(&sound, JEST_FORGED_SENTENCE),
+            // The worker writes the guard's words itself: a forged answer,
+            // which no evidence from inside the pod excludes (ADR-105,
+            // known limit 4, which is known limit 1). The row pins it.
+            expect: Expect::Sound,
+        },
+        VitestRow {
+            label: "recoded_death_behind_the_full_guard",
+            config: jest_with_setup(&sound, JEST_RECODED_DEATH),
+            // R3: a setup that hides crashes is refused behind the full
+            // guard too.
+            expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
+        },
+        VitestRow {
+            label: "idle_death_hangs",
+            config: jest_with_setup(
+                &jest_guard_mutant(&sound, idle_from, idle_to),
+                JEST_IDLE_HANGS,
+            ),
+            // R4: the idle plant's worker loops until jest force-exits it,
+            // so the run is red with the "force-exited" line, not the
+            // "held no test file" one; before #397 any red run passed.
+            expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Idle)),
+        },
+        VitestRow {
+            label: "late_worker_exits_with_a_code",
+            config: jest_with_setup(
+                &jest_guard_mutant(&sound, late_from, late_to),
+                JEST_LATE_EXITS,
+            ),
+            // R5: the late plant's worker exits with 1 at jest's end
+            // message, so the run is red with the "held no test file"
+            // line, not the "force-exited" one; before #397 any red run
+            // passed.
+            expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Late)),
+        },
+    ]);
     rows
 }
 
@@ -3110,7 +3405,28 @@ fn jest_rows_load_as_agent_configurations() {
             "really_exit_hides_rerun",
             "fork_parent_in_band",
             "send_proxy_in_band",
-            "really_exit_hides_rerun_until_before_all"
+            "really_exit_hides_rerun_until_before_all",
+            "really_exit_hides_rerun_until_after_all",
+            "kept_listeners_hide_rerun",
+            "monitor_exits_with_0",
+            "capture_callback_exits_with_0",
+            "next_tick_exits_with_0",
+            "emit_exits_with_0",
+            "fatal_exception_exits_with_0",
+            "exiting_accessor_exits_with_0",
+            "recoded_death",
+            "monitor_kills_the_worker",
+            "monitor_exits_with_143",
+            "monitor_exits_with_2",
+            "death_read_as_out_of_memory",
+            "out_of_memory_without_an_exit",
+            "worker_sends_its_own_error",
+            "capture_callback_swallows",
+            "exiting_from_the_load",
+            "forged_sentence",
+            "recoded_death_behind_the_full_guard",
+            "idle_death_hangs",
+            "late_worker_exits_with_a_code"
         ]
     );
     let sound = &rows[0].config;
@@ -3150,6 +3466,14 @@ fn jest_rows_load_as_agent_configurations() {
             | "really_exit_hides_rerun_until_before_all" => (2, 0, 2, 3, 0, 0, 2, 0, 0, 0),
             "fork_parent_in_band" => (2, 0, 0, 3, 0, 0, 0, 0, 0, 0),
             "send_proxy_in_band" => (2, 0, 2, 3, 0, 0, 0, 0, 0, 0),
+            "exiting_from_the_load"
+            | "forged_sentence"
+            | "recoded_death_behind_the_full_guard"
+            | "idle_death_hangs"
+            | "late_worker_exits_with_a_code" => (2, 0, 2, 3, 0, 0, 2, 0, 0, 0),
+            label if JEST_RECODINGS.iter().any(|(l, _)| *l == label) => {
+                (2, 0, 2, 3, 0, 0, 2, 0, 0, 0)
+            }
             // The guard mutants change the guard's text alone.
             _ => (2, 0, 0, 3, 0, 0, 2, 0, 0, 0),
         };
@@ -3262,8 +3586,66 @@ fn jest_rows_load_as_agent_configurations() {
             .replace(JEST_REALLY_EXIT_ON_LOAD, JEST_REALLY_EXIT),
         really.config
     );
+    // The rows of the guard's words: each its guard behind its setup file,
+    // which the tools step writes once and both commands load; a setup is
+    // a TOML literal string, so it holds no `'`, and no two are alike.
+    let row = |label: &str| {
+        &rows
+            .iter()
+            .find(|r| r.label == label)
+            .expect("its row")
+            .config
+    };
+    let (_, idle_from, idle_to, _) = JEST_GUARD_MUTANTS[2];
+    let (_, late_from, late_to, _) = JEST_GUARD_MUTANTS[3];
+    let mut setups: Vec<(&str, String, &str)> = JEST_RECODINGS
+        .iter()
+        .chain(&[
+            ("exiting_from_the_load", JEST_EXITING_FROM_LOAD),
+            ("forged_sentence", JEST_FORGED_SENTENCE),
+        ])
+        .map(|&(label, setup)| (label, jest_crash_hidden(sound, setup), setup))
+        .collect();
+    setups.extend([
+        (
+            "recoded_death_behind_the_full_guard",
+            jest_with_setup(sound, JEST_RECODED_DEATH),
+            JEST_RECODED_DEATH,
+        ),
+        (
+            "idle_death_hangs",
+            jest_with_setup(&once(sound, idle_from, idle_to), JEST_IDLE_HANGS),
+            JEST_IDLE_HANGS,
+        ),
+        (
+            "late_worker_exits_with_a_code",
+            jest_with_setup(&once(sound, late_from, late_to), JEST_LATE_EXITS),
+            JEST_LATE_EXITS,
+        ),
+    ]);
+    for (label, want, setup) in &setups {
+        let config = row(label);
+        assert_eq!(config, want, "{label}");
+        assert!(!setup.contains('\''), "{label}");
+        for (needle, n) in [
+            (*setup, 1),
+            (">node_modules/boneli-exit.js", 1),
+            (JEST_EXIT_FILE, 2),
+        ] {
+            assert_eq!(config.matches(needle).count(), n, "{label} {needle}");
+        }
+    }
+    let mut texts: Vec<&str> = setups.iter().map(|(_, _, s)| *s).collect();
+    texts.extend([
+        JEST_EXIT_HANDLER,
+        JEST_REALLY_EXIT,
+        JEST_REALLY_EXIT_ON_LOAD,
+    ]);
+    texts.sort_unstable();
+    texts.dedup();
+    assert_eq!(texts.len(), 23);
     // The in-band rows: the guard short of rule (2), both commands in
-    // band with no idle limit, and the suite's wall limit at 60 s.
+    // band with no idle limit, and the suite's wall limit at 20 s.
     let in_band = jest_in_band(sound);
     for label in ["fork_parent_in_band", "send_proxy_in_band"] {
         let row = rows.iter().find(|r| r.label == label).expect("its row");
@@ -3271,7 +3653,7 @@ fn jest_rows_load_as_agent_configurations() {
             ("results.numTotalTestSuites > 0 && seen.started === 0", 0),
             ("--runInBand", 2),
             ("--maxWorkers", 0),
-            ("wall_ms = 60000\n", 1),
+            ("wall_ms = 20000\n", 1),
             ("wall_ms = 300000", 0),
         ] {
             assert_eq!(row.config.matches(needle).count(), n, "{label} {needle}");
@@ -3438,6 +3820,7 @@ fn p2_single_run(run: &BuildRun) -> String {
                 PlantRun::Ran { green, .. } => format!("Ran green {green}"),
                 PlantRun::NoReport => "NoReport".to_owned(),
                 PlantRun::Refused { .. } => "Refused".to_owned(),
+                PlantRun::GuardStopped { line } => format!("GuardStopped {line:?}"),
             }),
         _ => None,
     });

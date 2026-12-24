@@ -11,9 +11,10 @@ use core::fmt;
 use core::fmt::Write as _;
 
 use boneli_domain::build_judge::{
-    GuardArm, PLANT_CRASH, PLANT_CRAWLER, PLANT_FAIL, PLANT_FLAKY, PLANT_GUARD_SUITE, PLANT_IDLE,
-    PLANT_LATE, PLANT_PASS, PLANT_SNAPSHOT, PLANT_TODO, PLANT_UNHANDLED, PLANT_WORKER,
-    REQUIRED_GUARD,
+    GUARD_FORCED_EXIT, GUARD_HELD_NO_FILE, GUARD_LINE_HEAD, GUARD_SENTENCE_HEAD,
+    GUARD_SENTENCE_TAIL, GuardArm, GuardLine, PLANT_CRASH, PLANT_CRAWLER, PLANT_FAIL, PLANT_FLAKY,
+    PLANT_GUARD_SUITE, PLANT_IDLE, PLANT_LATE, PLANT_PASS, PLANT_SNAPSHOT, PLANT_TODO,
+    PLANT_UNHANDLED, PLANT_WORKER, REQUIRED_GUARD,
 };
 use boneli_domain::values::is_blank;
 use boneli_domain::{
@@ -47,7 +48,7 @@ use crate::image::ImageOrigin;
 use crate::job::{cap_detail, cap_text};
 use crate::path::{RelativePath, TreePath};
 use crate::replica::{
-    Adoption, CaseOutcome, CheckCommand, PreparedId, ProbeFile, ProbedChecks, Replica,
+    Adoption, CaseFailure, CaseOutcome, CheckCommand, PreparedId, ProbeFile, ProbedChecks, Replica,
     ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteInfo, TestCase, TestReport,
     plant_problem,
 };
@@ -1037,17 +1038,44 @@ const P2_RUNS: [PlantSelection; 3] = [
 /// report order. A single-test run (`chosen`) the port refused because
 /// its report held only the runner's own failure of the file is
 /// [`PlantRun::FileFailedAlone`] ([`file_failed_alone`], ADR-096 D8).
+///
+/// `guard` maps P3's armed files to their planted cases (ADR-105, D8):
+/// the code the guard's sentence gives in a failed or errored case of one
+/// of them ([`guard_codes`]) is recorded for its case in `exits`, and a
+/// run without a report whose output holds one of the guard's lines
+/// ([`guard_line`]) is [`PlantRun::GuardStopped`]. Empty for P1 and P2.
 fn plant_run(
     result: Result<TestReport, ReplicaError>,
     names: ReportNames,
     chosen: &Selection,
+    guard: &[(&RelativePath, PlantCase)],
 ) -> PlantRun {
     let report = match result {
         Ok(report) => report,
-        Err(ReplicaError::NoReport { .. }) => return PlantRun::NoReport,
-        Err(ReplicaError::Selection { detail }) if file_failed_alone(chosen, &detail) => {
+        Err(ReplicaError::NoReport { output, .. }) => {
+            return match guard_line(&output) {
+                Some(line) if !guard.is_empty() => PlantRun::GuardStopped { line },
+                _ => PlantRun::NoReport,
+            };
+        }
+        Err(ReplicaError::Selection { detail, failures }) if file_failed_alone(chosen, &detail) => {
+            let mut exits = Vec::new();
+            if let Selection::Single { file, .. } = chosen
+                && let Some((_, case)) = guard.iter().find(|(path, _)| *path == file)
+            {
+                for code in guard_codes(&failures) {
+                    push_exit(&mut exits, *case, code);
+                }
+            }
             return PlantRun::FileFailedAlone {
-                detail: plant_detail(ReplicaError::Selection { detail }.to_string()),
+                detail: plant_detail(
+                    ReplicaError::Selection {
+                        detail,
+                        failures: Vec::new(),
+                    }
+                    .to_string(),
+                ),
+                exits,
             };
         }
         Err(error) => {
@@ -1058,8 +1086,17 @@ fn plant_run(
     };
     let mut cases = Vec::new();
     let mut unplanted_failures = 0u64;
+    let mut exits = Vec::new();
     for run in &report.runs {
         for case in &run.cases {
+            if matches!(case.outcome, CaseOutcome::Failed | CaseOutcome::Errored)
+                && let Some((_, planted)) =
+                    guard.iter().find(|(path, _)| path.as_str() == case.file)
+            {
+                for code in guard_codes(&case.failures) {
+                    push_exit(&mut exits, *planted, code);
+                }
+            }
             let Some(planted) = PlantCase::ALL
                 .into_iter()
                 .find(|c| names.of(c.suites(), c.name()) == case.name)
@@ -1085,7 +1122,72 @@ fn plant_run(
         suites: report.runs.iter().map(|r| r.suite.clone()).collect(),
         cases,
         unplanted_failures,
+        exits,
     }
+}
+
+/// Adds the guard's code for `case` to `exits` unless it is there
+/// already: jest-junit writes the failure of a dead file twice, with one
+/// sentence each (ADR-105, D8).
+fn push_exit(exits: &mut Vec<(PlantCase, u8)>, case: PlantCase, code: u8) {
+    if !exits.contains(&(case, code)) {
+        exits.push((case, code));
+    }
+}
+
+/// The codes the guard's sentence gives in `failures`' messages and texts,
+/// in report order (ADR-105, D8): each place where the whole sentence
+/// stands byte for byte, [`GUARD_SENTENCE_HEAD`], a code of 1 to 3 ASCII
+/// digits without a leading zero up to 255, then [`GUARD_SENTENCE_TAIL`].
+/// A sentence cut short, with a longer or larger code or with other
+/// letters gives none.
+fn guard_codes(failures: &[CaseFailure]) -> Vec<u8> {
+    let mut codes = Vec::new();
+    for failure in failures {
+        for text in failure.message.iter().chain([&failure.text]) {
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find(GUARD_SENTENCE_HEAD) {
+                rest = &rest[at + GUARD_SENTENCE_HEAD.len()..];
+                let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                let code = &rest[..digits];
+                if (1..=3).contains(&digits)
+                    && (digits == 1 || !code.starts_with('0'))
+                    && rest[digits..].starts_with(GUARD_SENTENCE_TAIL)
+                    && let Ok(code) = code.parse::<u8>()
+                {
+                    codes.push(code);
+                }
+            }
+        }
+    }
+    codes
+}
+
+/// The guard's line a run's output holds (ADR-105, D8): a whole line that
+/// is [`GUARD_LINE_HEAD`], a count of 1 or more in ASCII digits without a
+/// leading zero, then [`GUARD_HELD_NO_FILE`] or [`GUARD_FORCED_EXIT`].
+/// An output that holds both lines, or neither, gives none.
+fn guard_line(output: &str) -> Option<GuardLine> {
+    let mut found = None;
+    for text in output.split('\n') {
+        let Some(rest) = text.strip_prefix(GUARD_LINE_HEAD) else {
+            continue;
+        };
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || rest.starts_with('0') {
+            continue;
+        }
+        let line = match &rest[digits..] {
+            words if words == GUARD_HELD_NO_FILE => GuardLine::HeldNoFile,
+            words if words == GUARD_FORCED_EXIT => GuardLine::ForcedExit,
+            _ => continue,
+        };
+        match found {
+            Some(seen) if seen != line => return None,
+            _ => found = Some(line),
+        }
+    }
+    found
 }
 
 /// Whether `detail` is, byte for byte, the refusal the `Replica` port's
@@ -2677,6 +2779,7 @@ impl BuildEnvironment<'_> {
                                 self.replica.test(&pod, &run, &chosen),
                                 spot.runner.names,
                                 &chosen,
+                                &[],
                             );
                             if let Some((_, mark)) =
                                 token.as_ref().filter(|_| reports_flaky_failed(&observed))
@@ -2837,6 +2940,13 @@ impl BuildEnvironment<'_> {
             );
         } else {
             let run = RunId::new(format!("{}-a{attempt}-{tag}", session.build));
+            // The files whose failure carries the guard's sentence for a
+            // plant (ADR-105, D8), in [`GUARD_FILES`] order.
+            let armed_files = [
+                (&files[1], PlantCase::Crash),
+                (&files[2], PlantCase::Idle),
+                (&files[3], PlantCase::Late),
+            ];
             for (k, (pod_kind, selection)) in REQUIRED_GUARD.into_iter().enumerate() {
                 let PlantPod::Guard(arm) = pod_kind else {
                     continue;
@@ -2870,6 +2980,7 @@ impl BuildEnvironment<'_> {
                     self.replica.test(&pod, &run, &chosen),
                     spot.runner.names,
                     &chosen,
+                    &armed_files,
                 );
                 observations.push(PlantObservation {
                     suite: spot.suite.clone(),
@@ -3567,7 +3678,10 @@ fn reports_flaky_failed(run: &PlantRun) -> bool {
             *case == PlantCase::Flaky
                 && matches!(outcome, PlantedOutcome::Failed | PlantedOutcome::Errored)
         }),
-        PlantRun::NoReport | PlantRun::Refused { .. } | PlantRun::FileFailedAlone { .. } => false,
+        PlantRun::NoReport
+        | PlantRun::GuardStopped { .. }
+        | PlantRun::Refused { .. }
+        | PlantRun::FileFailedAlone { .. } => false,
     }
 }
 
@@ -3781,8 +3895,10 @@ fn guard_places(
 fn void(observations: &mut [PlantObservation], detail: &str) {
     for o in observations {
         let was = match &o.run {
-            PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail } => detail.clone(),
-            PlantRun::NoReport => String::from("no report"),
+            PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail, .. } => {
+                detail.clone()
+            }
+            PlantRun::NoReport | PlantRun::GuardStopped { .. } => String::from("no report"),
             PlantRun::Ran { green, .. } => format!("a report, green {green}"),
         };
         o.run = PlantRun::Refused {
@@ -4654,7 +4770,7 @@ mod tests {
             ],
             green: false,
         };
-        match plant_run(Ok(report), ReportNames::Spaced, &Selection::Baseline) {
+        match plant_run(Ok(report), ReportNames::Spaced, &Selection::Baseline, &[]) {
             PlantRun::Ran {
                 cases,
                 unplanted_failures,
@@ -4677,7 +4793,7 @@ mod tests {
             green: false,
         };
         assert!(matches!(
-            plant_run(Ok(clean), ReportNames::Spaced, &Selection::Baseline),
+            plant_run(Ok(clean), ReportNames::Spaced, &Selection::Baseline, &[]),
             PlantRun::Ran {
                 unplanted_failures: 0,
                 ..
@@ -4718,7 +4834,7 @@ mod tests {
                 ReportNames::Joined,
             ),
         ] {
-            match plant_run(Ok(report(names)), form, &Selection::Baseline) {
+            match plant_run(Ok(report(names)), form, &Selection::Baseline, &[]) {
                 PlantRun::Ran {
                     cases,
                     unplanted_failures,
@@ -4777,7 +4893,7 @@ mod tests {
             (spaced, ReportNames::Joined, Vec::new()),
             (joined, ReportNames::Spaced, Vec::new()),
         ] {
-            match plant_run(Ok(report(names)), form, &Selection::Baseline) {
+            match plant_run(Ok(report(names)), form, &Selection::Baseline, &[]) {
                 PlantRun::Ran { cases, .. } => assert_eq!(cases, expect, "{form:?} {names:?}"),
                 other => panic!("{other:?}"),
             }
@@ -4818,7 +4934,12 @@ mod tests {
             file: file.clone(),
             name: String::from(name),
         };
-        let refused = |detail: String| Err(ReplicaError::Selection { detail });
+        let refused = |detail: String| {
+            Err(ReplicaError::Selection {
+                detail,
+                failures: Vec::new(),
+            })
+        };
         for name in [" boneli plant unhandled", "boneli plant unhandled"] {
             let exact = single_refusal_of_file_failure(file.as_str(), name);
             assert_eq!(
@@ -4828,9 +4949,15 @@ mod tests {
                      it, only skipped ones and the runner's own failure of the file"
                 )
             );
-            match plant_run(refused(exact.clone()), ReportNames::Spaced, &single(name)) {
-                PlantRun::FileFailedAlone { detail } => {
+            match plant_run(
+                refused(exact.clone()),
+                ReportNames::Spaced,
+                &single(name),
+                &[],
+            ) {
+                PlantRun::FileFailedAlone { detail, exits } => {
                     assert_eq!(detail, format!("the test selection is refused: {exact}"));
+                    assert_eq!(exits, []);
                 }
                 other => panic!("{name:?}: {other:?}"),
             }
@@ -4872,7 +4999,7 @@ mod tests {
             ] {
                 assert!(
                     matches!(
-                        plant_run(refused(detail.clone()), ReportNames::Spaced, &chosen),
+                        plant_run(refused(detail.clone()), ReportNames::Spaced, &chosen, &[]),
                         PlantRun::Refused { .. }
                     ),
                     "{chosen:?} {detail:?}"
@@ -4894,7 +5021,7 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                plant_run(Err(error), ReportNames::Spaced, &chosen),
+                plant_run(Err(error), ReportNames::Spaced, &chosen, &[]),
                 PlantRun::Refused { .. }
             ));
         }
@@ -4914,6 +5041,286 @@ mod tests {
             "the report of \"x\\\\ny\" in \"a.test.js\" holds no case of it, only skipped ones \
              and the runner's own failure of the file"
         );
+    }
+
+    /// The guard's sentence for a file whose worker exited with `code`
+    /// (ADR-077 D4, rule 3a), as the guard writes it.
+    fn sentence(code: &str) -> String {
+        format!("{GUARD_SENTENCE_HEAD}{code}{GUARD_SENTENCE_TAIL}")
+    }
+
+    /// The failed case jest-junit writes for a dead `file`, with `text` as
+    /// its message.
+    fn dead_file(file: &str, text: &str) -> TestCase {
+        TestCase {
+            file: String::from(file),
+            name: String::from(file),
+            outcome: CaseOutcome::Failed,
+            failures: vec![CaseFailure {
+                kind: crate::replica::FailureKind::Failure,
+                type_name: None,
+                message: Some(String::from(text)),
+                text: String::new(),
+            }],
+        }
+    }
+
+    /// ADR-105 D8, #397: the code the guard's sentence gives is recorded
+    /// for the planted case of the armed file whose failure holds it, and
+    /// for no other file. Only the whole sentence counts, with a code of 1
+    /// to 3 digits up to 255 and no leading zero: a sentence cut short, in
+    /// look-alike letters, escaped, with the code's placeholder left in or
+    /// with a larger code gives none, and so do jest-worker's own texts. A
+    /// file's sentence written twice with one code is one entry; with two
+    /// codes both are kept, which J11 refuses. The run by name whose report
+    /// held only the file's failure keeps the codes the port passes on.
+    #[test]
+    fn guard_sentence_gives_the_code_of_its_file() {
+        let crash = rel("test/boneli-plant-guard-crash.test.js");
+        let idle = rel("test/boneli-plant-guard-idle.test.js");
+        let late = rel("test/boneli-plant-guard-late.test.js");
+        let guard = [
+            (&crash, PlantCase::Crash),
+            (&idle, PlantCase::Idle),
+            (&late, PlantCase::Late),
+        ];
+        let exits = |cases: Vec<TestCase>| {
+            let report = TestReport {
+                runs: vec![SuiteRun {
+                    suite: String::from("unit"),
+                    status: ExitStatus::Code(1),
+                    cases,
+                    refusals: Refusals::none(),
+                }],
+                green: false,
+            };
+            let chosen = Selection::File {
+                file: crash.clone(),
+            };
+            match plant_run(Ok(report), ReportNames::Spaced, &chosen, &guard) {
+                PlantRun::Ran { exits, .. } => exits,
+                other => panic!("{other:?}"),
+            }
+        };
+        let one = |text: &str| exits(vec![dead_file(crash.as_str(), text)]);
+        for (file, case) in guard {
+            assert_eq!(
+                exits(vec![dead_file(file.as_str(), &sentence("1"))]),
+                [(case, 1)],
+                "{file:?}"
+            );
+        }
+        for (code, want) in [
+            ("0", vec![(PlantCase::Crash, 0)]),
+            ("1", vec![(PlantCase::Crash, 1)]),
+            ("10", vec![(PlantCase::Crash, 10)]),
+            ("42", vec![(PlantCase::Crash, 42)]),
+            ("255", vec![(PlantCase::Crash, 255)]),
+            ("256", Vec::new()),
+            ("1000", Vec::new()),
+            ("01", Vec::new()),
+            ("00", Vec::new()),
+            ("", Vec::new()),
+            ("-1", Vec::new()),
+            ("+1", Vec::new()),
+            (" 1", Vec::new()),
+            ("1 ", Vec::new()),
+            ("1.0", Vec::new()),
+            ("{}", Vec::new()),
+            ("${code}", Vec::new()),
+            ("\u{ff11}", Vec::new()),
+        ] {
+            assert_eq!(one(&sentence(code)), want, "{code:?}");
+        }
+        let whole = sentence("1");
+        // The sentence in another file's failure, or in one without a file.
+        assert_eq!(exits(vec![dead_file("test/other.test.js", &whole)]), []);
+        assert_eq!(exits(vec![dead_file("", &whole)]), []);
+        assert_eq!(
+            exits(vec![dead_file(
+                "test/boneli-plant-guard-crash.test.jsx",
+                &whole
+            )]),
+            []
+        );
+        // Cut short, look-alike letters, escaped.
+        for text in [
+            &whole[..whole.len() - 1],
+            &whole[1..],
+            &whole[..GUARD_SENTENCE_HEAD.len() + 1],
+            GUARD_SENTENCE_HEAD,
+            GUARD_SENTENCE_TAIL,
+            &whole.replace("jest", "j\u{0435}st"),
+            &whole.replace("ADR-077", "ADR\u{2011}077"),
+            &whole.replace(' ', "\u{a0}"),
+            &whole.replace(' ', "\\u0020"),
+            &whole.replace("; ", ";\n"),
+            &whole.to_uppercase(),
+        ] {
+            assert_eq!(one(text), [], "{text:?}");
+        }
+        // jest-worker's own texts for a dead worker name no rule.
+        for text in [
+            "A jest worker process (pid=42) was terminated by another process: signal=SIGKILL, \
+             exitCode=null. Operating system logs may contain more information on why this \
+             occurred.",
+            "Jest worker encountered 4 child process exceptions, exceeding retry limit",
+        ] {
+            assert_eq!(one(text), [], "{text:?}");
+        }
+        // Inside a longer text, in the failure's text, in an errored case.
+        assert_eq!(
+            one(&format!("Error: {whole}\n    at Object.<anonymous>")),
+            [(PlantCase::Crash, 1)]
+        );
+        let mut in_text = dead_file(crash.as_str(), "");
+        in_text.failures[0].message = None;
+        in_text.failures[0].text = whole.clone();
+        in_text.outcome = CaseOutcome::Errored;
+        assert_eq!(exits(vec![in_text]), [(PlantCase::Crash, 1)]);
+        // A passed case's text is no failure of the file.
+        let mut passed = dead_file(crash.as_str(), &whole);
+        passed.outcome = CaseOutcome::Passed;
+        assert_eq!(exits(vec![passed]), []);
+        // Twice with one code is one entry; two codes are both kept.
+        assert_eq!(
+            exits(vec![
+                dead_file(crash.as_str(), &format!("{whole} {whole}")),
+                dead_file(crash.as_str(), &whole),
+            ]),
+            [(PlantCase::Crash, 1)]
+        );
+        assert_eq!(
+            one(&format!("{whole}\n{}", sentence("2"))),
+            [(PlantCase::Crash, 1), (PlantCase::Crash, 2)]
+        );
+        // The run by name keeps the failures' codes for its own file only.
+        for (file, want) in [
+            (&crash, vec![(PlantCase::Crash, 1)]),
+            (&idle, vec![(PlantCase::Idle, 1)]),
+            (&rel("test/other.test.js"), Vec::new()),
+        ] {
+            let name = " boneli guard crash";
+            let chosen = Selection::Single {
+                file: file.clone(),
+                name: String::from(name),
+            };
+            let refused = Err(ReplicaError::Selection {
+                detail: single_refusal_of_file_failure(file.as_str(), name),
+                failures: dead_file(file.as_str(), &whole).failures,
+            });
+            match plant_run(refused, ReportNames::Spaced, &chosen, &guard) {
+                PlantRun::FileFailedAlone { exits, .. } => assert_eq!(exits, want, "{file:?}"),
+                other => panic!("{file:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// ADR-105 D8, #397: a run without a report is the guard's stop only
+    /// when its output holds one of the guard's two lines whole, with a
+    /// count of 1 or more and no leading zero, on a line of its own. A
+    /// count of 0, a line inside a longer one, both lines at once, a line
+    /// in the error's detail only, a line the port's tail cut off, and a
+    /// line in a run with no armed file give a run without a report. A
+    /// line followed by more output is read.
+    #[test]
+    fn guard_line_is_read_whole() {
+        let held = |count: &str| format!("{GUARD_LINE_HEAD}{count}{GUARD_HELD_NO_FILE}");
+        let forced = |count: &str| format!("{GUARD_LINE_HEAD}{count}{GUARD_FORCED_EXIT}");
+        let idle = rel("test/boneli-plant-guard-idle.test.js");
+        let guard = [(&idle, PlantCase::Idle)];
+        let chosen = Selection::File { file: idle.clone() };
+        let no_report = |detail: &str, output: String| {
+            Err(ReplicaError::NoReport {
+                detail: String::from(detail),
+                origin: crate::sandbox::FaultOrigin::Workload,
+                output,
+            })
+        };
+        let stop = |output: String| {
+            plant_run(
+                no_report("unit", output),
+                ReportNames::Spaced,
+                &chosen,
+                &guard,
+            )
+        };
+        let stopped = |line| PlantRun::GuardStopped { line };
+        let filler = "Tests:       1 failed, 7 passed, 8 total\n".repeat(80);
+        for (output, want) in [
+            (held("1"), stopped(GuardLine::HeldNoFile)),
+            (held("12"), stopped(GuardLine::HeldNoFile)),
+            (forced("1"), stopped(GuardLine::ForcedExit)),
+            (forced("12"), stopped(GuardLine::ForcedExit)),
+            (format!("{}\n", held("1")), stopped(GuardLine::HeldNoFile)),
+            (
+                format!("{}\n{}\n", held("1"), held("2")),
+                stopped(GuardLine::HeldNoFile),
+            ),
+            (
+                format!("PASS test/a.test.js\n{}\n{filler}", forced("2")),
+                stopped(GuardLine::ForcedExit),
+            ),
+            (held("0"), PlantRun::NoReport),
+            (held("01"), PlantRun::NoReport),
+            (held(""), PlantRun::NoReport),
+            (held("-1"), PlantRun::NoReport),
+            (held("1 "), PlantRun::NoReport),
+            (format!("x{}", held("1")), PlantRun::NoReport),
+            (format!(" {}", held("1")), PlantRun::NoReport),
+            (format!("{} ", held("1")), PlantRun::NoReport),
+            (format!("{}\r", held("1")), PlantRun::NoReport),
+            (format!("{}.", forced("1")), PlantRun::NoReport),
+            (
+                format!("{}\n{}", held("1"), forced("1")),
+                PlantRun::NoReport,
+            ),
+            (
+                held("1")[GUARD_LINE_HEAD.len() / 2..].to_string(),
+                PlantRun::NoReport,
+            ),
+            (sentence("1"), PlantRun::NoReport),
+            (String::new(), PlantRun::NoReport),
+        ] {
+            assert_eq!(stop(output.clone()), want, "{output:?}");
+        }
+        // The port keeps the last TAIL_BYTES: a line ahead of them is gone.
+        let long = format!("{}\n{}", held("1"), "x".repeat(crate::TAIL_BYTES));
+        let tail = &long[long.len() - crate::TAIL_BYTES..];
+        assert_eq!(stop(String::from(tail)), PlantRun::NoReport);
+        // In the detail only.
+        assert_eq!(
+            plant_run(
+                no_report(&held("1"), String::new()),
+                ReportNames::Spaced,
+                &chosen,
+                &guard
+            ),
+            PlantRun::NoReport
+        );
+        // A run with no armed file (P1, P2) is never the guard's stop.
+        assert_eq!(
+            plant_run(
+                no_report("unit", held("1")),
+                ReportNames::Spaced,
+                &chosen,
+                &[]
+            ),
+            PlantRun::NoReport
+        );
+        // The line in another refusal's detail is a refused run.
+        assert!(matches!(
+            plant_run(
+                Err(ReplicaError::Selection {
+                    detail: held("1"),
+                    failures: Vec::new(),
+                }),
+                ReportNames::Spaced,
+                &chosen,
+                &guard
+            ),
+            PlantRun::Refused { .. }
+        ));
     }
 
     #[test]

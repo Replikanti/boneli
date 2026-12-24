@@ -1013,6 +1013,7 @@ mod tests {
             suites: vec![s(suite)],
             cases: cases.to_vec(),
             unplanted_failures: 0,
+            exits: Vec::new(),
         };
         let obs = |pod, selection, run| PlantObservation {
             suite: s(suite),
@@ -1522,6 +1523,7 @@ mod tests {
                 (PlantCase::Fail, PlantedOutcome::Passed),
             ],
             unplanted_failures: 0,
+            exits: Vec::new(),
         };
         events.extend([probed(), planted(observations, JOB)]);
         let (b, commands) = feed(build(2), events);

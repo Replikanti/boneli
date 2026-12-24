@@ -162,8 +162,12 @@ pub fn every_replica_error() -> Vec<ReplicaError> {
             ReplicaError::Data { .. } => Some(ReplicaError::NoReport {
                 detail: detail(),
                 origin: boneli_app::FaultOrigin::Host,
+                output: String::new(),
             }),
-            ReplicaError::NoReport { .. } => Some(ReplicaError::Selection { detail: detail() }),
+            ReplicaError::NoReport { .. } => Some(ReplicaError::Selection {
+                detail: detail(),
+                failures: Vec::new(),
+            }),
             ReplicaError::Selection { .. } => Some(ReplicaError::UnknownPrepared),
             ReplicaError::UnknownPrepared => Some(ReplicaError::UnknownPod),
             ReplicaError::UnknownPod => Some(ReplicaError::Failed {

@@ -837,9 +837,11 @@ pub fn render_app_errors() -> String {
         ReplicaError::NoReport {
             detail: unavailable(),
             origin: boneli_app::FaultOrigin::Host,
+            output: String::new(),
         },
         ReplicaError::Selection {
             detail: unavailable(),
+            failures: Vec::new(),
         },
         ReplicaError::UnknownPrepared,
         ReplicaError::UnknownPod,

@@ -1045,8 +1045,8 @@ fn jest_shape_builds_ready() {
         PlantSelection::Single(PlantCase::Unhandled),
     );
     assert!(
-        matches!(&single, PlantRun::FileFailedAlone { detail }
-            if detail.ends_with("only skipped ones and the runner's own failure of the file")),
+        matches!(&single, PlantRun::FileFailedAlone { detail, exits }
+            if exits.is_empty() && detail.ends_with("only skipped ones and the runner's own failure of the file")),
         "{single:?}"
     );
     for selection in [PlantSelection::Suite, PlantSelection::File] {
@@ -3229,14 +3229,14 @@ fn plant_runs_within_bounds(h: &Harness, report: &BuildReport) -> Vec<PlantRun> 
                         .all(|n| n.len() <= boneli_app::MAX_CUT_NAME_BYTES)
                 );
             }
-            PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail } => {
+            PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail, .. } => {
                 assert!(
                     detail.len() <= boneli_app::MAX_PLANT_DETAIL_BYTES,
                     "{}",
                     detail.len()
                 );
             }
-            PlantRun::NoReport => {}
+            PlantRun::NoReport | PlantRun::GuardStopped { .. } => {}
         }
     }
     runs
@@ -4936,12 +4936,21 @@ fn unguarded_runner_opens_no_guard_pod() {
 #[test]
 fn each_guard_gap_is_refused_by_its_rule() {
     type Gap = fn(&mut GuardGaps);
-    let gaps: [(&str, Gap, GuardRule); 11] = [
+    let gaps: [(&str, Gap, GuardRule); 13] = [
         ("todo", |g| g.todo = true, GuardRule::Todo),
         ("in band", |g| g.in_band = true, GuardRule::Worker),
         ("watchman", |g| g.watchman = true, GuardRule::Crawler),
         ("reruns", |g| g.reruns_crashed = true, GuardRule::Crash),
         ("silent death", |g| g.silent_death = true, GuardRule::Crash),
+        // #397: the crash file fails without the guard's sentence, and an
+        // armed idle, late or restart run ends with the other line; R4,
+        // the idle run, is the first that shows it.
+        (
+            "recoded death",
+            |g| g.recoded_death = true,
+            GuardRule::Crash,
+        ),
+        ("wrong line", |g| g.wrong_line = true, GuardRule::Idle),
         ("idle", |g| g.idle = true, GuardRule::Idle),
         ("late", |g| g.late = true, GuardRule::Late),
         ("restart", |g| g.restart = true, GuardRule::Restart),

@@ -2,7 +2,7 @@
 
 use boneli_app::{
     CaseOutcome, CatalogueImage, ExitStatus, ImageOrigin, Limits, PodLimits, Refusals,
-    RelativePath, ReplicaConfig, ReplicaError, TestCase,
+    RelativePath, ReplicaConfig, ReplicaError, TAIL_BYTES, TestCase,
 };
 
 use crate::config::{
@@ -899,7 +899,7 @@ fn test_file_option_and_path_forms_refused() {
     for leading in ["-x.test.ts", "--reporter=x.test.ts", "-"] {
         let got = single_test(&tests, &file(leading), "a");
         assert!(
-            matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("option")),
+            matches!(&got, Err(ReplicaError::Selection { detail, .. }) if detail.contains("option")),
             "{leading}: {got:?}"
         );
     }
@@ -1118,6 +1118,7 @@ fn output(suite: &str, status: ExitStatus, cases: Option<&[TestCase]>) -> SuiteO
         status,
         report: cases.map(|c| write_vitest_shape(c).into_bytes()),
         refusals: Refusals::none(),
+        output: String::new(),
     }
 }
 
@@ -1147,7 +1148,7 @@ fn single_test_refuses_foreign_cases() {
     ] {
         let got = single_of(&[asked.clone(), foreign.clone()], ExitStatus::Code(0));
         assert!(
-            matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("not selected")),
+            matches!(&got, Err(ReplicaError::Selection { detail, .. }) if detail.contains("not selected")),
             "{foreign:?}: {got:?}"
         );
     }
@@ -1186,7 +1187,7 @@ fn single_test_takes_skipped_neighbours() {
     // Skipped neighbours alone: no case of the selection.
     let got = single_of(&neighbours, ExitStatus::Code(0));
     assert!(
-        matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("only skipped")),
+        matches!(&got, Err(ReplicaError::Selection { detail, .. }) if detail.contains("only skipped")),
         "{got:?}"
     );
     // A neighbour that ran, whatever its outcome, is refused.
@@ -1199,7 +1200,7 @@ fn single_test_takes_skipped_neighbours() {
         cases[0] = tc(&cases[0].file, &cases[0].name, outcome);
         let got = single_of(&cases, ExitStatus::Code(0));
         assert!(
-            matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("not skipped")),
+            matches!(&got, Err(ReplicaError::Selection { detail, .. }) if detail.contains("not skipped")),
             "{outcome:?}: {got:?}"
         );
     }
@@ -1210,7 +1211,7 @@ fn empty_selection_is_never_green() {
     for status in [ExitStatus::Code(0), ExitStatus::Code(1)] {
         let got = single_of(&[], status);
         assert!(
-            matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("no case")),
+            matches!(&got, Err(ReplicaError::Selection { detail, .. }) if detail.contains("no case")),
             "{status:?}: {got:?}"
         );
     }
@@ -1318,6 +1319,7 @@ fn node_single(
             status: ExitStatus::Code(exit),
             report: Some(node_report(cases)),
             refusals: Refusals::none(),
+            output: String::new(),
         },
     )
 }
@@ -1334,7 +1336,7 @@ fn reported_not_green(got: &Result<boneli_app::TestReport, ReplicaError>, cases:
 }
 
 fn is_selection(got: &Result<boneli_app::TestReport, ReplicaError>, why: &str) -> bool {
-    matches!(got, Err(ReplicaError::Selection { detail }) if detail.contains(why))
+    matches!(got, Err(ReplicaError::Selection { detail, .. }) if detail.contains(why))
 }
 
 /// Node 22's report of an unhandled error of the selected file under its
@@ -1450,7 +1452,7 @@ fn file_failed_alone_is_the_verdicts_text() {
             let got = node_single(PLANT_FILE, name, &cases, 1);
             let want = boneli_app::single_refusal_of_file_failure(PLANT_FILE, name);
             assert!(
-                matches!(&got, Err(ReplicaError::Selection { detail }) if *detail == want),
+                matches!(&got, Err(ReplicaError::Selection { detail, .. }) if *detail == want),
                 "{name:?} {cases:?}: {got:?}"
             );
         }
@@ -1458,7 +1460,7 @@ fn file_failed_alone_is_the_verdicts_text() {
             let got = node_single(PLANT_FILE, name, &cases, 1);
             let want = boneli_app::single_refusal_of_file_failure(PLANT_FILE, name);
             assert!(
-                matches!(&got, Err(ReplicaError::Selection { detail }) if *detail != want),
+                matches!(&got, Err(ReplicaError::Selection { detail, .. }) if *detail != want),
                 "{name:?} {cases:?}: {got:?}"
             );
         }
@@ -1562,7 +1564,12 @@ fn old_single(
     let tests = accepted(VALID).tests;
     let status = ExitStatus::Code(exit);
     let cases = crate::junit::read(&node_report(cases), tests.report_bytes).expect("parses");
-    let selection = |detail: String| Err(ReplicaError::Selection { detail });
+    let selection = |detail: String| {
+        Err(ReplicaError::Selection {
+            detail,
+            failures: Vec::new(),
+        })
+    };
     if cases.is_empty() {
         return selection(format!(
             "the report of {:?} in {:?} holds no case",
@@ -1604,6 +1611,7 @@ fn old_single(
                 "unit", tests.failure_exit
             ),
             origin: boneli_app::FaultOrigin::Workload,
+            output: String::new(),
         });
     }
     let green = status == ExitStatus::Code(0)
@@ -1832,6 +1840,7 @@ fn measured_hidden_failures_are_never_green() {
                 status: ExitStatus::Code(1),
                 report: Some(report.into_bytes()),
                 refusals: Refusals::none(),
+                output: String::new(),
             }],
         )
     };
@@ -1881,6 +1890,7 @@ fn suite_counts_above_the_cases_are_refused() {
             status: ExitStatus::Code(1),
             report: Some(honest.clone().into_bytes()),
             refusals: Refusals::none(),
+            output: String::new(),
         }],
     )
     .expect("judged");
@@ -1896,6 +1906,7 @@ fn suite_counts_above_the_cases_are_refused() {
                 status,
                 report: Some(more.clone().into_bytes()),
                 refusals: Refusals::none(),
+                output: String::new(),
             }],
         );
         assert!(
@@ -1911,6 +1922,7 @@ fn suite_counts_above_the_cases_are_refused() {
             status: ExitStatus::Signal(9),
             report: Some(more.into_bytes()),
             refusals: Refusals::none(),
+            output: String::new(),
         }],
     )
     .expect("judged");
@@ -5769,4 +5781,109 @@ fn scratch_folders_beside_the_agent_files_are_refused() {
         ["/dev/shm/boneli", "/tmp/boneli2"]
     );
     assert_eq!(crate::config::AGENT_FILES_DIR, "/tmp/boneli");
+}
+
+/// ADR-105 D8, #397: the single-test verdict's refusal of a report that
+/// holds only the runner's own failure of the selected file carries that
+/// failure as the report wrote it, so the guard's sentence in it reaches
+/// the env builder; every other refusal of a single test carries none,
+/// and the detail is the same text as before.
+#[test]
+fn single_refusal_carries_the_files_failures() {
+    use CaseOutcome::{Errored, Failed, Passed, Skipped};
+    let messages = |got: &Result<boneli_app::TestReport, ReplicaError>| match got {
+        Err(ReplicaError::Selection { failures, .. }) => failures
+            .iter()
+            .map(|f| (f.message.clone(), f.text.clone()))
+            .collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    let failed = (
+        Some(String::from("test failed")),
+        String::from("test failed"),
+    );
+    let errored = (Some(String::from("boom")), String::from("boom"));
+    for (cases, want) in [
+        (vec![("", PLANT_FILE, Failed)], vec![failed.clone()]),
+        (vec![("", PLANT_FILE, Errored)], vec![errored.clone()]),
+        (
+            vec![("", "other", Skipped), ("", PLANT_FILE, Failed)],
+            vec![failed.clone()],
+        ),
+        (
+            vec![("", PLANT_FILE, Failed), ("", PLANT_FILE, Errored)],
+            vec![failed.clone(), errored.clone()],
+        ),
+        (vec![("", "other", Skipped)], Vec::new()),
+        (vec![], Vec::new()),
+    ] {
+        let got = node_single(PLANT_FILE, UNHANDLED, &cases, 1);
+        assert_eq!(messages(&got), want, "{cases:?}");
+    }
+    // Another file's failure is another refusal, with no failures.
+    let got = node_single(
+        PLANT_FILE,
+        UNHANDLED,
+        &[("", UNHANDLED, Passed), ("test/other.test.js", "x", Failed)],
+        1,
+    );
+    assert_eq!(messages(&got), [], "{got:?}");
+}
+
+/// ADR-105 D8, #397: a run whose status and report disagree is
+/// `NoReport` with the end of what the command wrote, which `tail` takes
+/// from standard error, or from standard output when there is no error
+/// output (`2>&1`): 4,096 bytes whole, of 4,097 the whole lines in the
+/// last 4,096, none when no line starts in them. Bytes that are no UTF-8
+/// become U+FFFD. Other `NoReport`s carry no output.
+#[test]
+fn disagreement_carries_the_output() {
+    use crate::verdict::tail;
+    let line = "boneli jest guard: 1 jest worker(s) exited with a code while it held no test file \
+                (ADR-077, D4)";
+    let cases = [tc(
+        "src/boneli-plant.test.ts",
+        UNHANDLED,
+        CaseOutcome::Passed,
+    )];
+    let tests = accepted(VALID).tests;
+    let file = RelativePath::parse("src/boneli-plant.test.ts").expect("valid");
+    let mut out = output("unit", ExitStatus::Code(1), Some(&cases));
+    out.output = tail(format!("{line}\n").as_bytes(), b"PASS");
+    let got = single(&tests, &file, UNHANDLED, out);
+    assert!(
+        matches!(&got, Err(ReplicaError::NoReport { detail, output, .. })
+            if detail.contains("disagree") && *output == format!("{line}\n")),
+        "{got:?}"
+    );
+    let mut out = output("unit", ExitStatus::Code(1), None);
+    out.output = String::from(line);
+    assert!(
+        matches!(
+            single(&tests, &file, UNHANDLED, out),
+            Err(ReplicaError::NoReport { ref output, .. }) if output.is_empty()
+        ),
+        "a run without a report carries no output"
+    );
+    // Standard error first, standard output without it.
+    assert_eq!(tail(b"err\n", b"out\n"), "err\n");
+    assert_eq!(tail(b"", b"out\n"), "out\n");
+    assert_eq!(tail(b"", b""), "");
+    // 4,096 bytes are kept whole.
+    let full = format!("{line}\n{}", "x".repeat(TAIL_BYTES - line.len() - 1));
+    assert_eq!(full.len(), TAIL_BYTES);
+    assert_eq!(tail(full.as_bytes(), b""), full);
+    // Of 4,097 the line cut at its first byte is gone.
+    let over = format!("y{full}");
+    assert_eq!(
+        tail(over.as_bytes(), b""),
+        "x".repeat(TAIL_BYTES - line.len() - 1)
+    );
+    // A cut at a line start keeps that line.
+    let at_start = format!("y\n{}", &full[..TAIL_BYTES]);
+    assert_eq!(tail(at_start.as_bytes(), b""), full);
+    // No line starts in the kept bytes.
+    assert_eq!(tail("z".repeat(TAIL_BYTES + 1).as_bytes(), b""), "");
+    // Bytes that are no UTF-8.
+    assert_eq!(tail(b"a\xffb\n", b""), "a\u{fffd}b\n");
 }

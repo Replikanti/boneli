@@ -71,8 +71,8 @@ pub use agent::{
 pub use build_bounds::{
     MAX_BUILD_NAME_BYTES, MAX_BUILD_SUITES, MAX_CUT_NAME_BYTES, MAX_EGRESS_HOSTS,
     MAX_EVIDENCE_REF_BYTES, MAX_EXEMPTION_FIELD_BYTES, MAX_EXEMPTIONS, MAX_HOST_BYTES,
-    MAX_PLANT_DETAIL_BYTES, MAX_PLANT_SUITES, MAX_PLANTED_PAIRS, MAX_PROBE_TEXT_BYTES,
-    MAX_REFUSED_HOSTS,
+    MAX_PLANT_DETAIL_BYTES, MAX_PLANT_EXITS, MAX_PLANT_SUITES, MAX_PLANTED_PAIRS,
+    MAX_PROBE_TEXT_BYTES, MAX_REFUSED_HOSTS,
 };
 pub use build_case::{
     BuildCase, BuildCaseError, BuildOutcome, CaseRefusal, GitCall, OracleShape, Part, RigCall,
@@ -132,8 +132,8 @@ pub use replica::{
     CatalogueImage, CheckCommand, CodeCheck, CodeCheckOutcome, CodeCheckRun, ExcludedFiles,
     FailureKind, GateInputs, MAX_ADOPTED_CONFIG_BYTES, MAX_ADOPTED_MIN_PASSED, MAX_PLANT_BYTES,
     NamedFiles, PrepareReport, PreparedId, ProbeFile, ProbedChecks, PulledExemption, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Selection, SuiteInfo, SuiteRun, TestCase,
-    TestReport, adopted_values, plant_problem,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Selection, SuiteInfo, SuiteRun, TAIL_BYTES,
+    TestCase, TestReport, adopted_values, plant_problem,
 };
 pub use run_bench::{
     BenchGitCall, Calibration, CaseResult, Round, RoundAgent, RoundReport, RunBench, RunBenchError,

@@ -95,6 +95,37 @@ pub const PLANT_LATE: &str = "boneli guard late";
 /// either way.
 pub const PLANT_GUARD_SUITE: &str = "boneli guard suite";
 
+/// The exit code the armed crash plant dies with: Node's own for an
+/// uncaught error (#397). The guard's sentence for the crash file must
+/// give exactly this code in R3, R6 and R10 (ADR-105, D8).
+pub const CRASH_CODE: u8 = 1;
+
+/// The guard's sentence for a file whose jest worker exited with a code
+/// while it ran the file (ADR-077 D4, rule 3a), up to the code: jest's
+/// own process writes it into the failure of that file from jest-worker's
+/// `_onExit`, which sees the exit code the worker really died with
+/// (ADR-105, D8).
+pub const GUARD_SENTENCE_HEAD: &str =
+    "boneli jest guard: the jest worker running this file exited with code ";
+
+/// The guard's sentence after the code ([`GUARD_SENTENCE_HEAD`]).
+pub const GUARD_SENTENCE_TAIL: &str = "; the file is not run again (ADR-077, D4)";
+
+/// What every line the guard prints starts with (ADR-077, D4); a count
+/// follows in the two lines J11 reads ([`GuardLine`]).
+pub const GUARD_LINE_HEAD: &str = "boneli jest guard: ";
+
+/// The guard's line after the count for workers that exited with a code
+/// while they held no file (ADR-077 D4, rule 3b), which a restart for
+/// memory followed by such an exit gives too (rule 5).
+pub const GUARD_HELD_NO_FILE: &str =
+    " jest worker(s) exited with a code while it held no test file (ADR-077, D4)";
+
+/// The guard's line after the count for workers jest force-exited at the
+/// end of the run (ADR-077 D4, rule 4).
+pub const GUARD_FORCED_EXIT: &str =
+    " jest worker(s) force-exited at the end of the run (ADR-077, D4)";
+
 /// The most passed cases an adopted minimum requires: the replica format's
 /// bound on `min_passed` (ADR-058, D7). A suite that passed more is
 /// adopted at this bound, which its runs still meet.
@@ -337,6 +368,17 @@ pub enum PlantRun {
     FileFailedAlone {
         /// What the port said.
         detail: String,
+        /// The codes the guard's sentence gives for the file
+        /// ([`PlantRun::Ran::exits`]).
+        exits: Vec<(PlantCase, u8)>,
+    },
+    /// The run wrote no report it could be judged on (as
+    /// [`PlantRun::NoReport`]), and its command's output holds exactly one
+    /// of the guard's two lines as a whole line with a count of 1 or more
+    /// (ADR-105, D8): the guard failed the run for that rule.
+    GuardStopped {
+        /// The line.
+        line: GuardLine,
     },
     /// The run was judged on its report.
     Ran {
@@ -352,7 +394,36 @@ pub enum PlantRun {
         /// file (ADR-105), so a red run can be told from one that is red
         /// for a reason of its own.
         unplanted_failures: u64,
+        /// The codes the guard's sentence gives ([`GUARD_SENTENCE_HEAD`],
+        /// ADR-105 D8), each with the planted case of the P3 file whose
+        /// failure holds it, in report order, an entry seen again left
+        /// out: the code jest-worker saw that file's worker exit with.
+        /// Empty outside P3.
+        exits: Vec<(PlantCase, u8)>,
     },
+}
+
+/// One of the guard's two lines J11 reads from a run's output (ADR-105,
+/// D8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GuardLine {
+    /// [`GUARD_HELD_NO_FILE`]: the answer of R4, R7 and R11.
+    HeldNoFile,
+    /// [`GUARD_FORCED_EXIT`]: the answer of R5, R8 and R12.
+    ForcedExit,
+}
+
+impl GuardLine {
+    /// Both lines.
+    pub const ALL: [GuardLine; 2] = [GuardLine::HeldNoFile, GuardLine::ForcedExit];
+
+    /// The line's words after the count.
+    pub fn words(self) -> &'static str {
+        match self {
+            GuardLine::HeldNoFile => GUARD_HELD_NO_FILE,
+            GuardLine::ForcedExit => GUARD_FORCED_EXIT,
+        }
+    }
 }
 
 /// One planted run: the suite whose plant file it is about, the pod, the
@@ -620,9 +691,10 @@ fn outcomes(run: &PlantRun, case: PlantCase) -> Vec<PlantedOutcome> {
             .filter(|(c, _)| *c == case)
             .map(|(_, outcome)| *outcome)
             .collect(),
-        PlantRun::NoReport | PlantRun::Refused { .. } | PlantRun::FileFailedAlone { .. } => {
-            Vec::new()
-        }
+        PlantRun::NoReport
+        | PlantRun::GuardStopped { .. }
+        | PlantRun::Refused { .. }
+        | PlantRun::FileFailedAlone { .. } => Vec::new(),
     }
 }
 
@@ -708,8 +780,8 @@ fn shows_all(run: &PlantRun) -> Result<(), String> {
             }
             Ok(())
         }
-        PlantRun::NoReport => Err(String::from("no report")),
-        PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail } => {
+        PlantRun::NoReport | PlantRun::GuardStopped { .. } => Err(String::from("no report")),
+        PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail, .. } => {
             Err(format!("refused: {detail}"))
         }
     }
@@ -738,10 +810,12 @@ fn not_green(
     file_failure: bool,
 ) -> Result<(), Unsound> {
     match run {
-        PlantRun::NoReport | PlantRun::Ran { green: false, .. } => Ok(()),
+        PlantRun::NoReport | PlantRun::GuardStopped { .. } | PlantRun::Ran { green: false, .. } => {
+            Ok(())
+        }
         PlantRun::FileFailedAlone { .. } if file_failure => Ok(()),
         PlantRun::Ran { green: true, .. } => Err(unsound(rule, suite, format!("{what} is green"))),
-        PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail } => Err(unsound(
+        PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail, .. } => Err(unsound(
             rule,
             suite,
             format!("{what} was refused: {detail}"),
@@ -834,20 +908,24 @@ fn once_as(run: &PlantRun, case: PlantCase, wanted: PlantedOutcome) -> Option<St
 ///   idle and late cases passed, each once: the crash ended its own file
 ///   and nothing else. R10: only a [`PlantRun::FileFailedAlone`], the
 ///   port's refusal of a run by name whose report holds the file's
-///   failure alone. Anything else is [`GuardRule::Crash`]: a crash case
-///   reported in any outcome ran, and a run without a report or without
-///   cases is what a replaced exit, or a parent that turns the dead
-///   worker's exit into another code, gives.
-/// - R4, R5, R7, R8, R11 and R12: not green, no report included, and no
-///   failed or errored case in the report, planted or not (else the armed
-///   plant's rule). The guard's answer is a red run whose every case
-///   passed or was skipped; a red run with a failed case may be red for
-///   that case alone, and shows nothing of the guard.
+///   failure alone. In all three the guard's sentence must give
+///   [`CRASH_CODE`] for the crash file and nothing else
+///   ([`PlantRun::Ran::exits`] exactly one entry, ADR-105 D8): a setup
+///   that recodes the death changes what jest-worker saw, so another path
+///   runs, with other words. Anything else is [`GuardRule::Crash`]: a
+///   crash case reported in any outcome ran, and a run without a report
+///   or without cases is what a replaced exit, or a parent that turns the
+///   dead worker's exit into another code, gives.
+/// - R4, R7 and R11 (idle, restart): only a [`PlantRun::GuardStopped`]
+///   with [`GuardLine::HeldNoFile`]; R5, R8 and R12 (late): only one with
+///   [`GuardLine::ForcedExit`] (else the armed plant's rule, ADR-105 D8).
+///   A red run is not enough: another rule of the guard, or a death
+///   recoded into a hang, makes a run red too, with other words.
 ///
 /// A refused run, a [`PlantRun::FileFailedAlone`] outside R10 and,
-/// outside the runs whose answer is the run's, a run without a report
-/// prove nothing: the run's rule. In R3, R6 and R10 a run without cases
-/// proves nothing either.
+/// outside the runs whose answer is the guard's line, a run without a
+/// report prove nothing: the run's rule. In R3, R6 and R10 a run without
+/// cases proves nothing either.
 fn guard_answer(
     suite: &str,
     pod: PlantPod,
@@ -868,18 +946,57 @@ fn guard_answer(
     let wants_red = matches!(arm, GuardArm::Idle | GuardArm::Late | GuardArm::Restart);
     let crash_by_name =
         arm == GuardArm::Crash && selection == PlantSelection::Single(PlantCase::Crash);
-    let (green, unplanted_failures) = match run {
-        PlantRun::FileFailedAlone { .. } if crash_by_name => return Ok(()),
-        PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail } => {
+    let wanted_line = match arm {
+        GuardArm::Late => GuardLine::ForcedExit,
+        _ => GuardLine::HeldNoFile,
+    };
+    let (green, unplanted_failures, exits) = match run {
+        PlantRun::FileFailedAlone { exits, .. } if crash_by_name => {
+            return match crash_words(exits) {
+                Ok(()) => Ok(()),
+                Err(why) => fail(GuardRule::Crash, why),
+            };
+        }
+        PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail, .. } => {
             return fail(own, format!("refused: {detail}"));
         }
-        PlantRun::NoReport if wants_red => return Ok(()),
+        PlantRun::GuardStopped { line } if wants_red && *line == wanted_line => return Ok(()),
+        PlantRun::GuardStopped { line } if wants_red => {
+            return fail(
+                own,
+                format!(
+                    "no report, and the output holds the guard's line {:?}, not {:?}: another \
+                     rule of the guard stopped the run",
+                    line_text(*line),
+                    line_text(wanted_line)
+                ),
+            );
+        }
+        PlantRun::GuardStopped { line } => {
+            return fail(
+                own,
+                format!(
+                    "no report; the output holds the guard's line {:?}",
+                    line_text(*line)
+                ),
+            );
+        }
+        PlantRun::NoReport if wants_red => {
+            return fail(
+                own,
+                format!(
+                    "no report, and no line of the guard in the output: wanted {:?}",
+                    line_text(wanted_line)
+                ),
+            );
+        }
         PlantRun::NoReport => return fail(own, String::from("no report")),
         PlantRun::Ran {
             green,
             unplanted_failures,
+            exits,
             ..
-        } => (*green, *unplanted_failures),
+        } => (*green, *unplanted_failures, exits),
     };
     if arm == GuardArm::None {
         if let PlantSelection::Single(_) = selection {
@@ -976,35 +1093,56 @@ fn guard_answer(
                 );
             }
         }
+        if let Err(why) = crash_words(exits) {
+            return fail(GuardRule::Crash, why);
+        }
     }
     if wants_red {
         if green {
             return fail(own, String::from("green"));
         }
-        let PlantRun::Ran { cases, .. } = run else {
-            return Ok(());
-        };
-        if let Some((case, outcome)) = cases.iter().find(|(_, o)| FAILED.contains(o)) {
-            return fail(
-                own,
-                format!(
-                    "not green, but {:?} is reported {outcome:?}: the run may be red for that \
-                     case, not for the guard",
-                    case.name()
-                ),
-            );
-        }
-        if unplanted_failures > 0 {
-            return fail(
-                own,
-                format!(
-                    "not green, but {unplanted_failures} case(s) with no planted name failed or \
-                     errored: the run may be red for them, not for the guard"
-                ),
-            );
-        }
+        return fail(
+            own,
+            format!(
+                "not green, with a report: the guard's line {:?} stops a run before its report",
+                line_text(wanted_line)
+            ),
+        );
     }
     Ok(())
+}
+
+/// The guard's sentence for a file whose worker exited with `code`
+/// ([`GUARD_SENTENCE_HEAD`]).
+fn sentence(code: u8) -> String {
+    format!("{GUARD_SENTENCE_HEAD}{code}{GUARD_SENTENCE_TAIL}")
+}
+
+/// One of the guard's lines with the count `N` standing for its count.
+fn line_text(line: GuardLine) -> String {
+    format!("{GUARD_LINE_HEAD}N{}", line.words())
+}
+
+/// J11's answer to the guard's sentences of a crash run (ADR-105, D8):
+/// exactly the sentence with [`CRASH_CODE`] for the crash file, and none
+/// for another file or with another code.
+fn crash_words(exits: &[(PlantCase, u8)]) -> Result<(), String> {
+    if exits == [(PlantCase::Crash, CRASH_CODE)] {
+        return Ok(());
+    }
+    let found = if exits.is_empty() {
+        String::from("no such sentence")
+    } else {
+        exits
+            .iter()
+            .map(|(case, code)| format!("code {code} for the file of {:?}", case.name()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Err(format!(
+        "wanted the guard's sentence {:?} in the failure of the crash file alone, found {found}",
+        sentence(CRASH_CODE)
+    ))
 }
 
 /// The minimum the runner adopts for a suite from its pass counts over the
@@ -1383,6 +1521,7 @@ mod tests {
             suites: vec![s(suite)],
             cases: cases.to_vec(),
             unplanted_failures: 0,
+            exits: Vec::new(),
         }
     }
 
@@ -1634,7 +1773,10 @@ mod tests {
     #[test]
     fn file_failed_alone_is_not_green_for_the_p2_single_only() {
         let (suites, all) = two();
-        let alone = || PlantRun::FileFailedAlone { detail: s("x") };
+        let alone = || PlantRun::FileFailedAlone {
+            detail: s("x"),
+            exits: Vec::new(),
+        };
         let p2_single = (P2, Single(Unhandled));
         for suite in ["unit", "api"] {
             let got = with(all.clone(), suite, P2, Single(Unhandled), alone());
@@ -1691,6 +1833,7 @@ mod tests {
                 suites: vec![s("api"), s("unit")],
                 cases: vec![(Pass, Passed), (Fail, Failed)],
                 unplanted_failures: 0,
+                exits: Vec::new(),
             },
         );
         assert_eq!(rule_of(judge(&suites, &[], &two_suites)), j6);
@@ -1942,6 +2085,7 @@ mod tests {
     // ------------------------------------------- The guard pod P3 (ADR-105)
 
     use GuardArm::{Crash as ArmCrash, Idle as ArmIdle, Late as ArmLate, Restart as ArmRestart};
+    use GuardLine::{ForcedExit, HeldNoFile};
     use PlantCase::{Crash, Crawler, Idle, Late, Todo, Worker};
     use PlantedOutcome::Skipped;
 
@@ -1970,7 +2114,27 @@ mod tests {
             suites: vec![s("unit")],
             cases: cases.to_vec(),
             unplanted_failures: unplanted,
+            exits: Vec::new(),
         }
+    }
+
+    /// A crash run that is not green with `cases`, `unplanted` failures
+    /// of no planted name and the guard's sentence with code 1 for the
+    /// crash file.
+    fn crashed(suite: &str, cases: Vec<(PlantCase, PlantedOutcome)>, unplanted: u64) -> PlantRun {
+        PlantRun::Ran {
+            green: false,
+            suites: vec![s(suite)],
+            cases,
+            unplanted_failures: unplanted,
+            exits: vec![(Crash, CRASH_CODE)],
+        }
+    }
+
+    /// A run the guard stopped before its report, with `line` in its
+    /// output.
+    fn stopped(line: GuardLine) -> PlantRun {
+        PlantRun::GuardStopped { line }
     }
 
     /// The twelve P3 runs of a sound configuration for one suite
@@ -1978,7 +2142,10 @@ mod tests {
     /// green, its todo being skipped; the armed crash file leaves no case
     /// but the runner's own failure of the file, which has no planted name
     /// (R3, R6), and by name it leaves that failure alone (R10); R9's name
-    /// filter skips the guard file's other cases.
+    /// filter skips the guard file's other cases. The guard's sentence
+    /// gives the crash file's code 1 in R3, R6 and R10, and the idle,
+    /// restart and late runs stop on the guard's line before any report
+    /// (ADR-105, D8).
     fn sound_guard(suite: &str) -> Vec<PlantObservation> {
         let none = p3(GuardArm::None);
         vec![
@@ -1989,42 +2156,17 @@ mod tests {
                 ran(true, suite, &suite_cases(Some(Passed))),
             ),
             obs(suite, none, File, ran(false, suite, &GUARD_FILE)),
-            obs(
-                suite,
-                p3(ArmCrash),
-                File,
-                PlantRun::Ran {
-                    green: false,
-                    suites: vec![s(suite)],
-                    cases: Vec::new(),
-                    unplanted_failures: 1,
-                },
-            ),
-            obs(suite, p3(ArmIdle), File, ran(false, suite, &[])),
-            obs(suite, p3(ArmLate), File, ran(false, suite, &[])),
+            obs(suite, p3(ArmCrash), File, crashed(suite, Vec::new(), 1)),
+            obs(suite, p3(ArmIdle), File, stopped(HeldNoFile)),
+            obs(suite, p3(ArmLate), File, stopped(ForcedExit)),
             obs(
                 suite,
                 p3(ArmCrash),
                 Suite,
-                PlantRun::Ran {
-                    green: false,
-                    suites: vec![s(suite)],
-                    cases: suite_cases(None),
-                    unplanted_failures: 1,
-                },
+                crashed(suite, suite_cases(None), 1),
             ),
-            obs(
-                suite,
-                p3(ArmRestart),
-                Suite,
-                ran(false, suite, &suite_cases(Some(Passed))),
-            ),
-            obs(
-                suite,
-                p3(ArmLate),
-                Suite,
-                ran(false, suite, &suite_cases(Some(Passed))),
-            ),
+            obs(suite, p3(ArmRestart), Suite, stopped(HeldNoFile)),
+            obs(suite, p3(ArmLate), Suite, stopped(ForcedExit)),
             obs(
                 suite,
                 none,
@@ -2041,20 +2183,11 @@ mod tests {
                 Single(Crash),
                 PlantRun::FileFailedAlone {
                     detail: s("the file failed"),
+                    exits: vec![(Crash, CRASH_CODE)],
                 },
             ),
-            obs(
-                suite,
-                p3(ArmIdle),
-                Single(Idle),
-                ran(false, suite, &[(Idle, Passed)]),
-            ),
-            obs(
-                suite,
-                p3(ArmLate),
-                Single(Late),
-                ran(false, suite, &[(Late, Passed)]),
-            ),
+            obs(suite, p3(ArmIdle), Single(Idle), stopped(HeldNoFile)),
+            obs(suite, p3(ArmLate), Single(Late), stopped(ForcedExit)),
         ]
     }
 
@@ -2375,6 +2508,7 @@ mod tests {
                 },
                 PlantRun::FileFailedAlone {
                     detail: s("the file failed"),
+                    exits: vec![(Crash, CRASH_CODE)],
                 },
             ] {
                 let got = with(all.clone(), "unit", pod, selection, run.clone());
@@ -2393,21 +2527,32 @@ mod tests {
         }
     }
 
-    /// No report is "not green": it answers R4, R5, R7, R8, R11 and R12,
-    /// and in R1 to R3, R6, R9 and R10 it is the run's rule.
+    /// No report proves no rule in any P3 run (ADR-105, D8): a run killed
+    /// at `wall_ms`, or a command that exits 2 with no report, is not the
+    /// guard's answer, whose idle, restart and late runs stop on its line.
+    /// Each is the run's own rule, and the runs whose answer is a line
+    /// name the line they wanted.
     #[test]
-    fn no_report_counts_only_for_run_answers() {
+    fn no_report_proves_no_rule() {
         let (suites, guarded, all) = guarded_unit();
         for (k, (pod, selection)) in REQUIRED_GUARD.into_iter().enumerate() {
             let PlantPod::Guard(arm) = pod else {
                 panic!("{pod:?}")
             };
             let got = with(all.clone(), "unit", pod, selection, PlantRun::NoReport);
-            let want = match k {
-                3 | 4 | 6 | 7 | 10 | 11 => None,
-                _ => guard(guard_rule_of(arm)),
-            };
-            assert_eq!(rule_of(judge(&suites, &guarded, &got)), want, "R{}", k + 1);
+            let unsound = judge(&suites, &guarded, &got).expect_err("no report");
+            assert_eq!(
+                unsound.rule,
+                JudgeRule::Guard(guard_rule_of(arm)),
+                "R{}",
+                k + 1
+            );
+            if let 3 | 4 | 6 | 7 | 10 | 11 = k {
+                assert!(
+                    unsound.detail.contains("no line of the guard"),
+                    "{unsound:?}"
+                );
+            }
         }
     }
 
@@ -2499,86 +2644,226 @@ mod tests {
         );
     }
 
-    /// The runs whose answer is the run's (R4, R5, R7, R8, R11, R12) must
-    /// be red with no failed or errored case (review of #385): with the
-    /// guard every case of them passes or is skipped and the red is the
-    /// guard's. A red that comes with a failed repository case, or with a
-    /// planted case that failed, may be that case's alone, so it proves no
-    /// rule: a guard without rule (5) whose R7 met a flaky repository test
-    /// is refused, not adopted.
+    /// The runs whose answer is the guard's line (R4, R5, R7, R8, R11,
+    /// R12), each with the line it needs.
+    fn line_runs() -> [(GuardRule, PlantPod, PlantSelection, GuardLine); 6] {
+        [
+            (GuardRule::Idle, p3(ArmIdle), File, HeldNoFile),
+            (GuardRule::Late, p3(ArmLate), File, ForcedExit),
+            (GuardRule::Restart, p3(ArmRestart), Suite, HeldNoFile),
+            (GuardRule::Late, p3(ArmLate), Suite, ForcedExit),
+            (GuardRule::Idle, p3(ArmIdle), Single(Idle), HeldNoFile),
+            (GuardRule::Late, p3(ArmLate), Single(Late), ForcedExit),
+        ]
+    }
+
+    /// A red run is not the guard's answer to R4, R5, R7, R8, R11 or R12
+    /// (ADR-105, D8, #397): a guard short of the rule makes the run red
+    /// by another rule, a death recoded into a hang by the wall clock,
+    /// and a run with a report was not stopped by the guard at all. A red
+    /// report with every case passed, one with a failed repository case
+    /// and one with a failed plant are each refused under the run's own
+    /// rule, naming the line it wanted; the line alone is the answer.
     #[test]
-    fn red_with_a_failed_case_proves_no_rule() {
+    fn red_run_without_the_guards_line_is_refused() {
         let (suites, guarded, all) = guarded_unit();
-        let reds = [
-            (GuardRule::Idle, p3(ArmIdle), File, vec![]),
-            (GuardRule::Late, p3(ArmLate), File, vec![]),
-            (
-                GuardRule::Restart,
-                p3(ArmRestart),
-                Suite,
-                suite_cases(Some(Passed)),
-            ),
-            (
-                GuardRule::Late,
-                p3(ArmLate),
-                Suite,
-                suite_cases(Some(Passed)),
-            ),
-            (
-                GuardRule::Idle,
-                p3(ArmIdle),
-                Single(Idle),
-                vec![(Idle, Passed)],
-            ),
-            (
-                GuardRule::Late,
-                p3(ArmLate),
-                Single(Late),
-                vec![(Late, Passed)],
-            ),
-        ];
-        for (rule, pod, selection, cases) in reds {
-            // A repository case failed: no answer.
-            let repository = with(
-                all.clone(),
-                "unit",
-                pod,
-                selection,
+        for (rule, pod, selection, line) in line_runs() {
+            let cases = match selection {
+                Suite => suite_cases(Some(Passed)),
+                Single(case) => vec![(case, Passed)],
+                File => Vec::new(),
+            };
+            let mut planted = cases.clone();
+            match planted.iter_mut().find(|(case, _)| *case == Crawler) {
+                Some(pair) => pair.1 = Failed,
+                None => planted.push((Crawler, Failed)),
+            }
+            for run in [red(&cases, 0), red(&cases, 1), ran(false, "unit", &planted)] {
+                let got = with(all.clone(), "unit", pod, selection, run.clone());
+                let unsound = judge(&suites, &guarded, &got).expect_err("no line");
+                assert_eq!(
+                    unsound.rule,
+                    JudgeRule::Guard(rule),
+                    "{selection:?} {run:?}"
+                );
+                assert!(unsound.detail.contains(line.words()), "{unsound:?}");
+            }
+            let got = with(all.clone(), "unit", pod, selection, stopped(line));
+            assert_eq!(judge(&suites, &guarded, &got), Ok(()), "{selection:?}");
+        }
+    }
+
+    /// The other rule's line is no answer (ADR-105, D8): the idle death
+    /// turned into a hang gives "force-exited" where "held no test file"
+    /// is wanted, and the late worker's force exit turned into a coded
+    /// exit gives the reverse. Each is refused under the run's own rule,
+    /// quoting both lines.
+    #[test]
+    fn red_run_with_another_rules_line_is_refused() {
+        let (suites, guarded, all) = guarded_unit();
+        for (rule, pod, selection, line) in line_runs() {
+            let other = if line == HeldNoFile {
+                ForcedExit
+            } else {
+                HeldNoFile
+            };
+            let got = with(all.clone(), "unit", pod, selection, stopped(other));
+            let unsound = judge(&suites, &guarded, &got).expect_err("another line");
+            assert_eq!(unsound.rule, JudgeRule::Guard(rule), "{selection:?}");
+            assert!(unsound.detail.contains(line.words()), "{unsound:?}");
+            assert!(unsound.detail.contains(other.words()), "{unsound:?}");
+        }
+        // A line in a run whose answer is no line proves nothing.
+        for (k, (pod, selection)) in REQUIRED_GUARD.into_iter().enumerate() {
+            if let 3 | 4 | 6 | 7 | 10 | 11 = k {
+                continue;
+            }
+            let PlantPod::Guard(arm) = pod else {
+                panic!("{pod:?}")
+            };
+            for line in GuardLine::ALL {
+                let got = with(all.clone(), "unit", pod, selection, stopped(line));
+                assert_eq!(
+                    rule_of(judge(&suites, &guarded, &got)),
+                    guard(guard_rule_of(arm)),
+                    "R{} {line:?}",
+                    k + 1
+                );
+            }
+        }
+    }
+
+    /// The crash runs with every other answer of the sound configuration
+    /// and `exits` in place of the guard's sentence for code 1.
+    fn crash_run(selection: PlantSelection, exits: Vec<(PlantCase, u8)>) -> PlantRun {
+        match selection {
+            Single(_) => PlantRun::FileFailedAlone {
+                detail: s("the file failed"),
+                exits,
+            },
+            _ => {
+                let cases = if selection == Suite {
+                    suite_cases(None)
+                } else {
+                    Vec::new()
+                };
                 PlantRun::Ran {
                     green: false,
                     suites: vec![s("unit")],
-                    cases: cases.clone(),
+                    cases,
                     unplanted_failures: 1,
-                },
-            );
-            let got = judge(&suites, &guarded, &repository).expect_err("a failed case");
-            assert_eq!(got.rule, JudgeRule::Guard(rule), "{selection:?}");
-            assert!(got.detail.contains("no planted name"), "{got:?}");
-            // A planted case failed: no answer either.
-            let mut planted = cases.clone();
-            match planted.iter_mut().find(|(c, _)| *c == Crawler) {
-                Some(entry) => entry.1 = Failed,
-                None => planted.push((Crawler, Failed)),
+                    exits,
+                }
             }
-            let planted = with(
+        }
+    }
+
+    /// R3, R6 and R10 need the guard's sentence for the crash file (ADR-105
+    /// D8, #397): a death recoded to 0 or 143, turned into a signal or read
+    /// as out of memory takes another path of jest-worker, which writes no
+    /// such sentence. Without it each crash run is refused as `Crash`,
+    /// quoting the sentence it wanted; with it, accepted.
+    #[test]
+    fn crash_without_the_guards_sentence_is_refused() {
+        let (suites, guarded, all) = guarded_unit();
+        for selection in CRASH_RUNS {
+            let got = with(
                 all.clone(),
                 "unit",
-                pod,
+                p3(ArmCrash),
                 selection,
-                ran(false, "unit", &planted),
+                crash_run(selection, Vec::new()),
             );
-            let got = judge(&suites, &guarded, &planted).expect_err("a failed plant");
-            assert_eq!(got.rule, JudgeRule::Guard(rule), "{selection:?}");
-            assert!(got.detail.contains("boneli plant crawler"), "{got:?}");
-            // Red with every case passed or skipped: the answer.
-            let clean = with(
+            let unsound = judge(&suites, &guarded, &got).expect_err("no sentence");
+            assert_eq!(
+                unsound.rule,
+                JudgeRule::Guard(GuardRule::Crash),
+                "{selection:?}"
+            );
+            assert!(
+                unsound.detail.contains(&sentence(CRASH_CODE)),
+                "{unsound:?}"
+            );
+            assert!(unsound.detail.contains("no such sentence"), "{unsound:?}");
+            let got = with(
                 all.clone(),
                 "unit",
-                pod,
+                p3(ArmCrash),
                 selection,
-                ran(false, "unit", &cases),
+                crash_run(selection, vec![(Crash, CRASH_CODE)]),
             );
-            assert_eq!(judge(&suites, &guarded, &clean), Ok(()), "{selection:?}");
+            assert_eq!(judge(&suites, &guarded, &got), Ok(()), "{selection:?}");
+        }
+    }
+
+    /// The sentence with another code is not the plant's death (ADR-105,
+    /// D8): a setup that recodes the death to another code jest-worker
+    /// retries (2), and the codes of no death the plant dies, are refused
+    /// as `Crash`, naming the code found; so is the sentence for another
+    /// guard file only.
+    #[test]
+    fn crash_with_another_code_is_refused() {
+        let (suites, guarded, all) = guarded_unit();
+        for selection in CRASH_RUNS {
+            for exits in [
+                vec![(Crash, 0)],
+                vec![(Crash, 2)],
+                vec![(Crash, 42)],
+                vec![(Crash, 255)],
+                vec![(Idle, CRASH_CODE)],
+                vec![(Late, 2)],
+            ] {
+                let got = with(
+                    all.clone(),
+                    "unit",
+                    p3(ArmCrash),
+                    selection,
+                    crash_run(selection, exits.clone()),
+                );
+                let unsound = judge(&suites, &guarded, &got).expect_err("another code");
+                assert_eq!(
+                    unsound.rule,
+                    JudgeRule::Guard(GuardRule::Crash),
+                    "{selection:?} {exits:?}"
+                );
+                let (case, code) = exits[0];
+                assert!(
+                    unsound
+                        .detail
+                        .contains(&format!("code {code} for the file of {:?}", case.name())),
+                    "{unsound:?}"
+                );
+            }
+        }
+    }
+
+    /// One file, two codes: the builder keeps one entry per (file, code)
+    /// pair, so a second entry is a second death or a second sentence,
+    /// and either is refused (ADR-105, D8). So is the crash file's code 1
+    /// beside a code for another guard file, which shows a death that is
+    /// not the plant's.
+    #[test]
+    fn two_codes_for_one_file_are_refused() {
+        let (suites, guarded, all) = guarded_unit();
+        for selection in CRASH_RUNS {
+            for exits in [
+                vec![(Crash, CRASH_CODE), (Crash, 2)],
+                vec![(Crash, 0), (Crash, CRASH_CODE)],
+                vec![(Crash, CRASH_CODE), (Idle, CRASH_CODE)],
+            ] {
+                let got = with(
+                    all.clone(),
+                    "unit",
+                    p3(ArmCrash),
+                    selection,
+                    crash_run(selection, exits.clone()),
+                );
+                assert_eq!(
+                    rule_of(judge(&suites, &guarded, &got)),
+                    guard(GuardRule::Crash),
+                    "{selection:?} {exits:?}"
+                );
+            }
         }
     }
 
@@ -2599,6 +2884,7 @@ mod tests {
                     suites: vec![s("unit")],
                     cases,
                     unplanted_failures: 2,
+                    exits: vec![(Crash, CRASH_CODE)],
                 },
             );
             assert_eq!(judge(&suites, &guarded, &got), Ok(()), "{selection:?}");
@@ -2663,6 +2949,7 @@ mod tests {
                 suites: vec![s("unit")],
                 cases,
                 unplanted_failures: 1,
+                exits: vec![(Crash, CRASH_CODE)],
             };
             let got = with(all.clone(), "unit", p3(ArmCrash), selection, run);
             assert_eq!(
@@ -2678,9 +2965,21 @@ mod tests {
     #[test]
     fn one_file_failure_is_the_least_evidence() {
         let (suites, guarded, all) = guarded_unit();
-        let one = with(all.clone(), "unit", p3(ArmCrash), File, red(&[], 1));
+        let one = with(
+            all.clone(),
+            "unit",
+            p3(ArmCrash),
+            File,
+            crashed("unit", Vec::new(), 1),
+        );
         assert_eq!(judge(&suites, &guarded, &one), Ok(()));
-        let none = with(all, "unit", p3(ArmCrash), File, red(&[], 0));
+        let none = with(
+            all,
+            "unit",
+            p3(ArmCrash),
+            File,
+            crashed("unit", Vec::new(), 0),
+        );
         let got = judge(&suites, &guarded, &none).expect_err("no failure");
         assert_eq!(got.rule, JudgeRule::Guard(GuardRule::Crash));
         assert!(got.detail.contains("no failure"), "{got:?}");
@@ -2698,7 +2997,7 @@ mod tests {
                 "unit",
                 p3(ArmCrash),
                 Suite,
-                red(&suite_cases(None), unplanted),
+                crashed("unit", suite_cases(None), unplanted),
             );
             assert_eq!(judge(&suites, &guarded, &got), Ok(()), "{unplanted}");
         }
@@ -2763,7 +3062,13 @@ mod tests {
     fn absent_crash_case_is_accepted() {
         let (suites, guarded, all) = guarded_unit();
         for (selection, cases) in [(File, Vec::new()), (Suite, suite_cases(None))] {
-            let got = with(all.clone(), "unit", p3(ArmCrash), selection, red(&cases, 1));
+            let got = with(
+                all.clone(),
+                "unit",
+                p3(ArmCrash),
+                selection,
+                crashed("unit", cases, 1),
+            );
             assert_eq!(judge(&suites, &guarded, &got), Ok(()), "{selection:?}");
         }
         // Twice, as a retry inside the run gives it: refused.

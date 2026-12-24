@@ -44,15 +44,22 @@ pub const MAX_CUT_NAME_BYTES: usize = MAX_BUILD_NAME_BYTES + 3;
 /// name, which J6 refuses as it refuses the whole list.
 pub const MAX_PLANTED_PAIRS: usize = PlantCase::ALL.len() + 1;
 
+/// The most `(case, code)` entries of the guard's sentence a planted run
+/// keeps (ADR-105, D8): a P3 run arms at most two files, and one more
+/// entry keeps a doubled or third one, which J11 refuses as it refuses
+/// the whole list.
+pub const MAX_PLANT_EXITS: usize = 3;
+
 /// The most suite names a planted run keeps: J6 refuses a run that names
 /// more than its own suite, and two names show it.
 pub const MAX_PLANT_SUITES: usize = 2;
 
 /// The longest detail of a refused planted run, in bytes: 3,584, the
 /// largest multiple of 512 that fits (ADR-105). 336 observations of a
-/// detail this long and a 63-byte suite name, and 16 guarded suite names
-/// of 63 bytes, each byte escaped to 6, make a `PlantsFinished` line of
-/// 7,404,618 bytes; 4,096 would make one of 8,436,810, over the 8 MiB line
+/// detail this long, a 63-byte suite name and three codes of the guard's
+/// sentence, and 16 guarded suite names of 63 bytes, each byte escaped to
+/// 6, make a `PlantsFinished` line of 7,442,922 bytes (7,404,618 before
+/// the codes, ADR-105 D7); 4,096 would make one of 8,475,114 (derived), over the 8 MiB line
 /// bound (version 3's 9 KiB held for 144 observations, 4 KiB for the 272
 /// of the first draft of ADR-105, whose P3 had eight runs, not twelve).
 pub const MAX_PLANT_DETAIL_BYTES: usize = 3_584;
@@ -195,28 +202,37 @@ pub fn voided_detail(detail: &str, was: &str) -> String {
 
 /// A planted run as a build logs it: a report's first
 /// [`MAX_PLANT_SUITES`] suite names through [`cut_name`] and its first
-/// [`MAX_PLANTED_PAIRS`] pairs; a refusal's detail through
+/// [`MAX_PLANTED_PAIRS`] pairs and [`MAX_PLANT_EXITS`] codes of the guard's
+/// sentence; a refusal's detail through
 /// [`plant_detail`]. The judge's verdict is the one on the whole run: a
 /// run with more than one suite or more pairs than planted names is one
 /// J6 refuses either way, and a cut name never equals the suite's.
 pub fn logged_plant_run(run: PlantRun) -> PlantRun {
     match run {
         PlantRun::NoReport => PlantRun::NoReport,
+        PlantRun::GuardStopped { line } => PlantRun::GuardStopped { line },
         PlantRun::Refused { detail } => PlantRun::Refused {
             detail: plant_detail(detail),
         },
-        PlantRun::FileFailedAlone { detail } => PlantRun::FileFailedAlone {
-            detail: plant_detail(detail),
-        },
+        PlantRun::FileFailedAlone { detail, mut exits } => {
+            exits.truncate(MAX_PLANT_EXITS);
+            PlantRun::FileFailedAlone {
+                detail: plant_detail(detail),
+                exits,
+            }
+        }
         PlantRun::Ran {
             green,
             suites,
             mut cases,
             unplanted_failures,
+            mut exits,
         } => {
             cases.truncate(MAX_PLANTED_PAIRS);
+            exits.truncate(MAX_PLANT_EXITS);
             PlantRun::Ran {
                 unplanted_failures,
+                exits,
                 green,
                 suites: suites
                     .into_iter()
@@ -246,7 +262,7 @@ pub fn logged_refused(refused: Vec<String>) -> (Vec<String>, u64) {
 mod tests {
     use super::*;
     use alloc::vec;
-    use boneli_domain::PlantedOutcome;
+    use boneli_domain::{GuardLine, PlantedOutcome};
 
     fn s(text: &str) -> String {
         String::from(text)
@@ -302,17 +318,20 @@ mod tests {
             suites,
             cases,
             unplanted_failures: 7,
+            exits: vec![(PlantCase::Crash, 1); 10],
         });
         let PlantRun::Ran {
             suites,
             cases,
             unplanted_failures,
+            exits,
             ..
         } = logged
         else {
             panic!("ran");
         };
         assert_eq!(cases.len(), MAX_PLANTED_PAIRS);
+        assert_eq!(exits.len(), MAX_PLANT_EXITS);
         // The count is kept whole: J11 reads it (ADR-105).
         assert_eq!(unplanted_failures, 7);
         assert_eq!(suites, vec![format!("{}…", "x".repeat(63)), s("unit")]);
@@ -324,6 +343,11 @@ mod tests {
                 (PlantCase::Fail, PlantedOutcome::Failed),
             ],
             unplanted_failures: u64::MAX,
+            exits: vec![
+                (PlantCase::Crash, 1),
+                (PlantCase::Crash, 2),
+                (PlantCase::Idle, 255),
+            ],
         };
         assert_eq!(logged_plant_run(whole.clone()), whole);
         let PlantRun::Refused { detail } = logged_plant_run(PlantRun::Refused {
@@ -337,6 +361,17 @@ mod tests {
             "{detail}"
         );
         assert_eq!(logged_plant_run(PlantRun::NoReport), PlantRun::NoReport);
+        let stopped = PlantRun::GuardStopped {
+            line: GuardLine::ForcedExit,
+        };
+        assert_eq!(logged_plant_run(stopped.clone()), stopped);
+        let PlantRun::FileFailedAlone { exits, .. } = logged_plant_run(PlantRun::FileFailedAlone {
+            detail: s("alone"),
+            exits: vec![(PlantCase::Crash, 1); 4],
+        }) else {
+            panic!("alone");
+        };
+        assert_eq!(exits.len(), MAX_PLANT_EXITS);
     }
 
     /// Review run 2 of #274, finding 2: a pod adapter error whose output

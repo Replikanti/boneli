@@ -1017,7 +1017,7 @@ fn file_contract_fixtures_are_not_vacuous() {
     ] {
         let got = rig.pods.test(&pod, &run("r1"), selection);
         assert!(
-            matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains(why)),
+            matches!(&got, Err(ReplicaError::Selection { detail, .. }) if detail.contains(why)),
             "{selection:?}: {got:?}"
         );
     }
@@ -2019,6 +2019,7 @@ fn file_less_cases_need_a_file_without_glob_characters() {
         status: ExitStatus::Code(0),
         report: Some(node(name).into_bytes()),
         refusals: boneli_app::Refusals::none(),
+        output: String::new(),
     };
     let file = |f: &str| RelativePath::parse(f).expect("path");
     let got = judge(tests, &file("t/a.test.js"), "ok", output("ok")).expect("judged");
@@ -2695,13 +2696,13 @@ fn file_selection_needs_cases_of_the_file_only() {
     let (rig, pod) = file_rig("");
     let got = rig.pods.test(&pod, &run("r1"), &file("t/a.test.js"));
     assert!(
-        matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("no case")),
+        matches!(&got, Err(ReplicaError::Selection { detail, .. }) if detail.contains("no case")),
         "{got:?}"
     );
     let (rig, pod) = file_rig(r#", "--cases=p", "--also=t/xa.test.js""#);
     let got = rig.pods.test(&pod, &run("r1"), &file("t/a.test.js"));
     assert!(
-        matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("xa.test.js")),
+        matches!(&got, Err(ReplicaError::Selection { detail, .. }) if detail.contains("xa.test.js")),
         "{got:?}"
     );
 }
@@ -2732,6 +2733,7 @@ fn file_selection_refuses_other_files_and_globbed_file_less_cases() {
             .into_bytes(),
         ),
         refusals: boneli_app::Refusals::none(),
+        output: String::new(),
     };
     let mine = ("t/a.test.js", "x", CaseOutcome::Passed);
     for (other, exit) in [
@@ -2756,6 +2758,7 @@ fn file_selection_refuses_other_files_and_globbed_file_less_cases() {
                 .to_vec(),
         ),
         refusals: boneli_app::Refusals::none(),
+        output: String::new(),
     };
     let got = judge(tests, &path("t/a.test.js"), node.clone()).expect("judged");
     assert!(got.green, "{got:?}");
@@ -2786,6 +2789,7 @@ fn file_level_case_is_no_pass() {
         status: ExitStatus::Code(exit),
         report: Some(format!("<testsuites>{cases}</testsuites>").into_bytes()),
         refusals: boneli_app::Refusals::none(),
+        output: String::new(),
     };
     // Node 22's report of `process.exit(0)` inside the second of three
     // tests, as written (the first passed case is not reported).
@@ -2800,10 +2804,11 @@ fn file_level_case_is_no_pass() {
             status: ExitStatus::Code(0),
             report: Some(exit0.as_bytes().to_vec()),
             refusals: boneli_app::Refusals::none(),
+            output: String::new(),
         },
     );
     assert!(
-        matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("named after the file")),
+        matches!(&got, Err(ReplicaError::Selection { detail, .. }) if detail.contains("named after the file")),
         "{got:?}"
     );
     let own = r#"<testcase name="t/a.test.js" time="0.1" classname="test"/>"#;
@@ -2871,6 +2876,7 @@ fn async_exit_is_green_alone_and_found_against_the_base() {
         status: ExitStatus::Code(exit),
         report: Some(xml.as_bytes().to_vec()),
         refusals: boneli_app::Refusals::none(),
+        output: String::new(),
     };
     let a = path("t/a.test.js");
     for (base, fix) in [
@@ -2912,6 +2918,7 @@ fn a_vanished_duplicate_name_is_found_by_count() {
         status: ExitStatus::Code(exit),
         report: Some(xml.as_bytes().to_vec()),
         refusals: boneli_app::Refusals::none(),
+        output: String::new(),
     };
     let a = path("t/a.test.js");
     let base = judge(&config.tests, &a, out(BASE, 1)).expect("base judged");
@@ -3693,7 +3700,7 @@ fn suite_selection_exact_name() {
     for name in ["Unit", "unit ", " unit", "unit\u{200B}", "", "UNIT"] {
         let got = rig.pods.test(&pod, &run("r1"), &suite_selection(name));
         assert!(
-            matches!(&got, Err(ReplicaError::Selection { detail }) if detail.contains("byte for byte")),
+            matches!(&got, Err(ReplicaError::Selection { detail, .. }) if detail.contains("byte for byte")),
             "{name:?}: {got:?}"
         );
     }

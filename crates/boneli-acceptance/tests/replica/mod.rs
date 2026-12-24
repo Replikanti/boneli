@@ -1624,7 +1624,7 @@ fn node_fixture_end_to_end() {
         // own case: no test of it, so `Selection` (ADR-065, D1).
         if matches!(path, "scratch/none.test.js" | "scratch/exit.test.js") {
             assert!(
-                matches!(&got, Err(ReplicaError::Selection { detail })
+                matches!(&got, Err(ReplicaError::Selection { detail, .. })
                     if detail.contains("named after the file")),
                 "{path}: {got:?}"
             );

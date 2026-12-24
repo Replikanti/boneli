@@ -6375,6 +6375,7 @@ impl Replica for ReplicaMutant {
             {
                 Err(ReplicaError::Selection {
                     detail: String::from("a case beside the selection was not skipped"),
+                    failures: Vec::new(),
                 })
             }
             (ReplicaBug::FileFailureIgnored, Ok(report))
@@ -6614,6 +6615,7 @@ impl ReplicaMutant {
         let baseline = self.inner.test(pod, run, &Selection::Baseline)?;
         let Some(first) = baseline.runs.iter().find(|r| r.cases.iter().any(&keep)) else {
             return Err(ReplicaError::Selection {
+                failures: Vec::new(),
                 detail: String::from("no case of the file"),
             });
         };

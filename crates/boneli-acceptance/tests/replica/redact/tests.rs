@@ -29,6 +29,7 @@ fn screen_withholds_every_path_form() {
     let out = out_with_mark();
     let selection = ReplicaError::Selection {
         detail: format!("{MARKED}: the case \"x\" is not in the report"),
+        failures: Vec::new(),
     };
     for text in [
         MARKED.to_owned(),
@@ -144,6 +145,7 @@ fn verify_pod_errors_print_their_kind() {
     let refused = ReplicaError::NoReport {
         detail: "suite unit: the report ends early at byte 9".to_owned(),
         origin: FaultOrigin::Workload,
+        output: String::new(),
     };
     assert_eq!(out.error(&refused), refused.to_string());
     assert_eq!(
