@@ -213,6 +213,58 @@ wherever an error type of a lower layer becomes a port error:
   service that ended is `Workload`. When several checks hit together,
   any `Host` hit makes the whole failure `Host` (`origin_of`), because
   what the workload did beside a host fault may be its consequence.
+
+  *The order of the reads (#457).* The checks look at the anchors first
+  and read the counts after that. The other order explained an anchor's
+  end by a count read before that end: the kernel raises `oom_kill`, then
+  sends the victim SIGKILL, then raises `oom_group_kill`, and only then
+  kills the rest of the group. A check that read the counts at the start
+  of this and found an anchor ended at its end said `(0 group kills)` and
+  `Host` for the workload's own overrun (CI run 51395507434), or, with
+  the count read before the first step, `Host` without a word of an OOM
+  kill. Read after the look, the count covers every anchor that ended as
+  a later member of the group. This turns the order of the list in
+  ADR-042 D8 round; that file stays as it is, as in D1.
+
+  One case is left: the anchor itself is the kernel's first victim, and
+  so ends before the group is counted. So where an anchor has ended, a
+  kill is counted, no group kill is, and the keeper is within its bound,
+  the checks read the counts again until the group kill shows or 5 s
+  have passed (`look_then_count`, `GROUP_COUNT_BOUND`). The last read
+  decides, for the origin and for the numbers in the detail. If the
+  count never comes, the anchor's end stays `Host`: nothing then says
+  that the kernel killed the group.
+  - *The bound* follows ADR-042 D8's hang rule, `max(5 s, 10 × the
+    slowest measured)`. The table has the time between the two counts, 50
+    group kills per cell, as median / slowest in ms. Each is an upper
+    bound: it runs from the last read without a kill to the first read
+    with the group kill, so it also holds the time the reader itself
+    waited for a CPU.
+
+    | Host | idle | `cpu_millis` 10 | 8 spinners per CPU |
+    |---|---|---|---|
+    | CI x86_64, kernel 7.0 | 0.8 / 7.2 | 1.9 / 3.5 | 23.0 / 61.0 |
+    | CI arm64, kernel 7.0 | 0.6 / 11.6 | 0.6 / 13.2 | 25.0 / 54.0 |
+    | Floor guest, kernel 6.1 | 2.1 / 2.5 | 2.2 / 4.4 | 38.1 / 128.1 |
+    | Dev host, kernel 7.3 | 6.7 / 109.1 | 0.8 / 102.9 | 19.6 / 115.2 |
+
+    The dev host ran other builds in all three columns, so its "idle" is
+    not idle. Ten times the slowest is 1.3 s, under 5 s, so the minimum
+    applies. A lower bound risks calling a workload's overrun the host's,
+    a void row but never a false pass. A higher one holds the one
+    operation of a pod whose count never comes that much longer; the pod
+    has failed for good by then, so it happens once.
+  - *The pause* between two reads is 1 ms, about the median on an idle CI
+    host, so the wait adds about that much and makes at most 5,000 reads.
+    10 ms would only add latency, and no pause would spin.
+  - The wait holds the pod's lock. A `destroy`, which waits for that lock,
+    ends it, and `service_refusals` does not need the lock and answers
+    during it.
+
+  Tests: `a_group_kill_is_the_workloads_at_every_point_of_the_checks` and
+  the four unit tests beside it,
+  `a_group_kill_counted_after_the_anchors_end_is_the_workloads`,
+  `an_anchor_ended_beside_a_single_kill_is_the_hosts` (host tests).
 - **The pod's admission** (`admit`, `Builder::build`). Limits that do not
   fit and two containers of one name (`SpecProblem::origin`), limits that
   leave no room, a dependency conflict and inodes are `Workload`: each
@@ -541,6 +593,18 @@ the configuration pinned that does not exist) no longer is.
 - **Negative:** every adapter of these ports, current and future, has to
   decide the origin at each construction site. That is the intended
   cost.
+- **Negative:** a verified group kill beside an ended anchor does not
+  prove that the kill ended the anchor (D2). An anchor the host ended, in
+  a pod that then ran out of memory before the counts were read, is
+  `Workload`. Reading the counts after the look adds the time between the
+  two, and up to 5 s where a kill is already counted. The anchor's exit
+  status would not tell the two apart, as both ends are SIGKILL.
+- **Negative:** an OOM kill does not prove that the pod's own limit was
+  hit. The kernel counts a kill caused by a limit above the pod on the
+  pod as well (a probe with only the parent limited read `oom` 0,
+  `oom_kill` 3, `oom_group_kill` 1 on the pod), and the checks call it
+  the pod's memory limit and `Workload`. That holds for every OOM verdict
+  and is older than #457, whose change does not address it.
 
 ## Alternatives considered
 
@@ -553,6 +617,15 @@ the configuration pinned that does not exist) no longer is.
 - **An `Unknown` origin.** It would leave the decision to every reader,
   which is the text tables' problem again. Where an error type cannot
   know, the adapter decides and says why (`image_origin`, D2).
+- **Call an anchor's end the workload's beside any counted kill (#457).**
+  A kill of a single process says nothing of the anchor, so this would
+  report a guess as certain.
+- **Repeat the read only in the test (#457), as #348 did.** There the
+  adapter's verdict was right and the test read too early. Here the
+  verdict is wrong, and a benchmark row would be void for it.
+- **Record `Host` as the right origin of that window (#457).** The kernel
+  did count a group kill on the pod in the failing run, after the check
+  had read 0.
 
 ## Accept when
 
