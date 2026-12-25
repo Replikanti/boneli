@@ -292,6 +292,44 @@ fn render_round_trips_declared_server() {
     }
 }
 
+/// The canonical form keeps the declared part, in its order and with
+/// every character its paths hold, and writes no key for a suite without
+/// one (ADR-125, D1). `suites` gives the same files.
+#[test]
+fn baseline_files_round_trip() {
+    let policy = LoadPolicy::default();
+    let whole = super::tests::agent_valid();
+    let config = load(&operator(&whole), &policy).unwrap_or_else(|e| panic!("{e}"));
+    let text = round_trips(&config, &policy, "without a part");
+    assert!(!text.contains("baseline_files"), "{text}");
+    assert!(suite_infos(&config)[0].baseline_files.is_empty());
+
+    let files = [
+        "src/\"q\".test.ts",
+        "src/a.test.ts",
+        "src/{junit}.test.ts",
+        "src/{{x}}.test.ts",
+        "src/\u{e9}.test.ts",
+        "src/\u{200b}.test.ts",
+    ];
+    let list: Vec<String> = files.iter().map(|f| f.replace('"', "\\\"")).collect();
+    let key = format!(
+        "baseline_files = [\"{}\"]\nwall_ms = 2400000\n",
+        list.join("\", \"")
+    );
+    let part = whole.replacen("wall_ms = 2400000\n", &key, 1);
+    assert_ne!(part, whole);
+    let config = load(&operator(&part), &policy).unwrap_or_else(|e| panic!("{e}"));
+    let text = round_trips(&config, &policy, "with a part");
+    assert_eq!(text.matches("\nbaseline_files = [").count(), 1, "{text}");
+    let given: Vec<String> = suite_infos(&config)[0]
+        .baseline_files
+        .iter()
+        .map(|p| String::from(p.as_str()))
+        .collect();
+    assert_eq!(given, files);
+}
+
 /// The node fixture as an agent's configuration under the acceptance
 /// policy: the canonical form keeps the origin and loads under the agent
 /// rules again.

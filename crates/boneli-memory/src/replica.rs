@@ -308,6 +308,16 @@ pub struct ReplicaScript {
     /// `exclude_arm64`), so it is refused as a configuration an agent
     /// wrote (ADR-072, D2).
     pub exclusions: bool,
+    /// The declared part of each suite (ADR-125, D1), in the order of
+    /// [`ReplicaScript::suites`]; a missing or empty entry is none. A suite
+    /// with one hands its files to its command, which takes each as a
+    /// substring of a path, as test runners do: a baseline and a suite run
+    /// keep the scripted and planted cases of the files that hold one, and
+    /// are green only with no case of a file the part does not list and a
+    /// passed case of each it lists. A single test or a file runs as without
+    /// a part. A script with any is refused as a configuration an agent
+    /// wrote, as with [`ReplicaScript::exclusions`].
+    pub baseline_files: Vec<Vec<RelativePath>>,
     /// The images it names. As a configuration an agent wrote, each must
     /// be in the adapter's [`AgentPolicy::images`] (ADR-072, D2).
     pub images: Vec<CatalogueImage>,
@@ -1404,7 +1414,8 @@ impl MemoryReplica {
 }
 
 /// The policy's rules for a configuration an agent wrote (ADR-072, D2):
-/// its images in the catalogue, no exclusion, its egress hosts in the
+/// its images in the catalogue, no exclusion and no declared part of a
+/// suite (ADR-125, D1), its egress hosts in the
 /// policy's list, and no limit above the maxima, a code check's own
 /// included (ADR-080, D7); a limit at its maximum passes.
 fn agent_rules(script: &ReplicaScript, policy: &AgentPolicy) -> Result<(), ReplicaError> {
@@ -1425,6 +1436,9 @@ fn agent_rules(script: &ReplicaScript, policy: &AgentPolicy) -> Result<(), Repli
         return Err(refuse(String::from(
             "an exclude_amd64 or exclude_arm64 key is not allowed",
         )));
+    }
+    if script.baseline_files.iter().any(|part| !part.is_empty()) {
+        return Err(refuse(String::from("a baseline_files key is not allowed")));
     }
     if let Some(host) = script.egress.iter().find(|h| !policy.egress.contains(h)) {
         return Err(refuse(format!(
@@ -1502,8 +1516,15 @@ fn suites_of(script: &ReplicaScript) -> Vec<SuiteInfo> {
             suffixes: script.suffixes.get(i).cloned().unwrap_or_default(),
             // A suite without a minimum is never green.
             min_passed: script.min_passed.get(i).copied().unwrap_or(u64::MAX),
+            baseline_files: part_of(script, i).to_vec(),
         })
         .collect()
+}
+
+/// The declared part of the suite at `index`, empty without one
+/// ([`ReplicaScript::baseline_files`]).
+fn part_of(script: &ReplicaScript, index: usize) -> &[RelativePath] {
+    script.baseline_files.get(index).map_or(&[], Vec::as_slice)
 }
 
 fn is_failure(case: &TestCase) -> bool {
@@ -2227,9 +2248,16 @@ fn suite_run(
         .iter()
         .find(|(suite, _)| *suite == scripted.suite)
         .map_or(script.pipeline, |(_, pipeline)| *pipeline);
-    let planted = run_planted(&pipeline, &routing, pod, Some(index), &|_| true, &|_, _| {
-        true
-    });
+    let part = part_of(script, index);
+    let runs = |file: &str| part.is_empty() || part.iter().any(|f| file.contains(f.as_str()));
+    let planted = run_planted(
+        &pipeline,
+        &routing,
+        pod,
+        Some(index),
+        &|file| runs(file),
+        &|file, _| runs(file),
+    );
     if planted.unhandled {
         return Err(unhandled(&scripted.suite));
     }
@@ -2237,6 +2265,7 @@ fn suite_run(
         return Ok((died(scripted.suite.clone()), false));
     }
     let mut run = scripted.clone();
+    run.cases.retain(|c| runs(&c.file));
     // A planted failure the runner shows fails the run; the scripted
     // status stays as scripted otherwise.
     let planted_failure = planted.cases.iter().any(is_failure);
@@ -2283,8 +2312,21 @@ fn suite_run(
     let min = script.min_passed.get(index).copied().unwrap_or(u64::MAX);
     let green = run.status == ExitStatus::Code(0)
         && !run.cases.iter().any(is_failure)
-        && u64::try_from(passed).unwrap_or(u64::MAX) >= min;
+        && u64::try_from(passed).unwrap_or(u64::MAX) >= min
+        && ran_the_part(part, &run.cases);
     Ok((run, green))
+}
+
+/// Whether the cases are of the files of `part` only, with a passed one of
+/// each (ADR-125, D1); true without a part.
+fn ran_the_part(part: &[RelativePath], cases: &[TestCase]) -> bool {
+    let listed = |c: &TestCase| part.iter().any(|f| f.as_str() == c.file);
+    let passed = |f: &RelativePath| {
+        cases
+            .iter()
+            .any(|c| c.file == f.as_str() && c.outcome == CaseOutcome::Passed)
+    };
+    part.is_empty() || (cases.iter().all(listed) && part.iter().all(passed))
 }
 
 /// What a run of one file gives.

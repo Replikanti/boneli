@@ -2539,6 +2539,7 @@ mod tests {
             name: String::from("unit"),
             suffixes: vec![String::from(".test.ts")],
             min_passed: 1,
+            baseline_files: Vec::new(),
         }]
     }
 

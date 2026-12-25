@@ -6,6 +6,8 @@
 //! with `cat`; it hands each suite's exit status and report bytes here and
 //! returns what these functions return.
 
+use std::collections::BTreeSet;
+
 use boneli_app::{
     CaseOutcome, ExitStatus, FaultOrigin, Refusals, RelativePath, ReplicaError, SuiteRun, TestCase,
     TestReport,
@@ -186,7 +188,9 @@ fn agree(tests: &Tests, out: &SuiteOutput, cases: &[TestCase]) -> Result<(), Rep
 /// The baseline's report. Green only when every suite's report was read
 /// whole and every suite exited 0 with no failed or errored case and at
 /// least its own `min_passed` passed cases (at least 1, so a suite whose
-/// report holds no case or only skipped ones is never green). No failure
+/// report holds no case or only skipped ones is never green). A suite with
+/// a declared part is green only if it also ran exactly that part
+/// ([`ran_the_part`]). No failure
 /// is ever tolerated: `failure_exit` only tells "tests failed" from "the
 /// test runner broke", and a suite that exited with it is never green. A
 /// suite that exited otherwise (another code, a signal, the wall limit) is
@@ -217,6 +221,31 @@ pub fn baseline(tests: &Tests, outputs: Vec<SuiteOutput>) -> Result<TestReport, 
     Ok(TestReport { runs, green })
 }
 
+/// Whether the cases are of the suite's declared part and of all of it
+/// (ADR-125, D1): every case, a skipped one too, names a listed file, byte
+/// for byte, and every listed file has at least one passed case. True for a
+/// suite without a part. A runner reads its file arguments as substrings or
+/// patterns, so it can run a file the part does not name or pass over one it
+/// names, and exit 0 both times. A case whose report names no file
+/// ([`junit::NO_FILE`]) is of no listed file, so a runner whose reporter
+/// writes none is never green with a part.
+fn ran_the_part(suite: &Suite, cases: &[TestCase]) -> bool {
+    if suite.baseline_files.is_empty() {
+        return true;
+    }
+    let listed: BTreeSet<&str> = suite
+        .baseline_files
+        .iter()
+        .map(RelativePath::as_str)
+        .collect();
+    let passed: BTreeSet<&str> = cases
+        .iter()
+        .filter(|c| c.outcome == CaseOutcome::Passed)
+        .map(|c| c.file.as_str())
+        .collect();
+    cases.iter().all(|c| listed.contains(c.file.as_str())) && listed.is_subset(&passed)
+}
+
 /// One suite's run under the baseline's rule, and whether it is green.
 fn judged(
     tests: &Tests,
@@ -236,7 +265,8 @@ fn judged(
         .count();
     let green = out.status == ExitStatus::Code(0)
         && !cases.iter().any(is_failure)
-        && u64::try_from(passed).unwrap_or(u64::MAX) >= suite.min_passed.max(1);
+        && u64::try_from(passed).unwrap_or(u64::MAX) >= suite.min_passed.max(1)
+        && ran_the_part(suite, &cases);
     let run = SuiteRun {
         suite: out.suite,
         status: out.status,
@@ -260,8 +290,9 @@ pub fn named_suite<'a>(tests: &'a Tests, name: &str) -> Result<&'a Suite, Replic
 
 /// One suite's report (`Selection::Suite`, ADR-072 D4), judged as a
 /// baseline of that suite alone: green only when its report was read
-/// whole and it exited 0 with no failed or errored case and at least its
-/// own `min_passed` passed cases. `output` must be that suite's.
+/// whole and it exited 0 with no failed or errored case, at least its own
+/// `min_passed` passed cases and, with a declared part, exactly that part.
+/// `output` must be that suite's.
 pub fn suite(tests: &Tests, name: &str, output: SuiteOutput) -> Result<TestReport, ReplicaError> {
     let suite = named_suite(tests, name)?;
     if output.suite != suite.name {

@@ -207,6 +207,28 @@ fn excluding() -> ReplicaConfig {
     ))
 }
 
+/// The files the suite of [`with_part`] can run: the two its part lists
+/// and one more.
+const PART_SUITE: &str = "part/a.test.js,part/b.test.js,part/c.test.js";
+
+/// [`HEAD`] with one suite whose runner knows the files `all` and whose
+/// declared part is `part/a.test.js` and `part/b.test.js` (ADR-125, D1).
+fn with_part(all: &str, min: u64) -> ReplicaConfig {
+    let text = suite(
+        "unit",
+        ".test.js",
+        &format!(r#", "--all={all}""#),
+        r#", "--cases=p""#,
+        min,
+        true,
+    );
+    with_suites(&text.replacen(
+        "wall_ms = 60000\n",
+        "baseline_files = [\"part/a.test.js\", \"part/b.test.js\"]\nwall_ms = 60000\n",
+        1,
+    ))
+}
+
 /// [`green`] with an exclusion argument of its own on each architecture
 /// in the unit suite, the file each keeps out, and the live copies that
 /// takes (ADR-065, D7 and D8).
@@ -530,6 +552,12 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         over_pod: edited("processes = 64", "processes = 65"),
         over_command: edited("wall_ms = 60000", "wall_ms = 60001"),
         with_exclusion: excluding(),
+        with_part: with_part(PART_SUITE, 2),
+        part_files: vec![path("part/a.test.js"), path("part/b.test.js")],
+        part_outside: file("part/c.test.js"),
+        part_foreign: with_part(&format!("{PART_SUITE},x/part/a.test.js"), 2),
+        part_missing: with_part("part/a.test.js,part/c.test.js", 1),
+        part_skipped: with_part(&format!(r#"{PART_SUITE}", "--skips=part/b.test.js"#), 1),
         silent: with_suites(
             &(unit(r#", "--pass=2""#, "", 2)
                 + &suite("quiet", ".quiet.js", r#", "--pass=1""#, "", 1, false)),
@@ -1021,6 +1049,37 @@ fn file_contract_fixtures_are_not_vacuous() {
             "{selection:?}: {got:?}"
         );
     }
+}
+
+/// Only the operator declares a part (ADR-125, D1): `check` and `prepare`
+/// refuse the same configuration from an agent, before any image is
+/// pulled, and take it from the operator.
+#[test]
+fn an_agent_config_declares_no_part() {
+    let part = edited(
+        "min_passed = 2\n",
+        "min_passed = 2\nbaseline_files = [\"a.test.js\"]\n",
+    );
+    let by_agent = ReplicaConfig {
+        origin: ImageOrigin::Agent,
+        ..part.clone()
+    };
+    let rig = Rig::with(knobs(), FakeImages::default(), "linux/amd64");
+    let pods = &rig.pods;
+    assert_eq!(pods.check(&agent_green()), Ok(()));
+    assert_eq!(pods.check(&part), Ok(()));
+    let checked = pods.check(&by_agent).expect_err("refused by check");
+    let prepared = pods
+        .prepare(&by_agent, &workspace(), Some(broker(EGRESS_BROKER)))
+        .result
+        .expect_err("refused by prepare");
+    assert_eq!(checked, prepared);
+    assert!(
+        matches!(&checked, ReplicaError::Config { detail }
+            if detail.starts_with("tests.suite[0].baseline_files: ") && detail.contains("agent")),
+        "{checked:?}"
+    );
+    assert!(rig.sandbox.calls().is_empty(), "nothing ran");
 }
 
 // ---------------------------------------------------------- the commands
@@ -1953,6 +2012,54 @@ fn baseline_takes_this_architectures_exclusions() {
         assert_eq!(runners[0].args.last().map(String::as_str), Some(mine));
         assert!(!runners[0].args.iter().any(|a| a == other));
         assert!(!runners[2].args.iter().any(|a| a == mine || a == other));
+    }
+}
+
+/// The baseline and the suite alone hand the runner exactly the listed
+/// files, last and on either architecture; a file or a test alone runs the
+/// single command, with no listed file beside it (ADR-125, D1).
+#[test]
+fn a_part_is_handed_to_the_runner() {
+    for platform in ["linux/amd64", "linux/arm64"] {
+        let rig = Rig::with(knobs(), FakeImages::default(), platform);
+        let pod = rig.open(&with_part(PART_SUITE, 2)).expect("open");
+        let selections = [
+            Selection::Baseline,
+            Selection::Suite {
+                suite: String::from("unit"),
+            },
+            file("part/c.test.js"),
+            single("part/c.test.js", "x"),
+        ];
+        for selection in &selections {
+            let report = rig.pods.test(&pod, &run("r1"), selection).expect("a run");
+            assert!(report.green, "{selection:?}: {report:?}");
+        }
+        let args: Vec<Vec<String>> = rig
+            .sandbox
+            .execs()
+            .into_iter()
+            .filter(|c| c.program == "/fake/runner")
+            .map(|c| c.args)
+            .collect();
+        assert_eq!(args.len(), selections.len());
+        let all = format!("--all={PART_SUITE}");
+        let whole = [
+            all.as_str(),
+            "--report=/tmp/junit.xml",
+            "part/a.test.js",
+            "part/b.test.js",
+        ];
+        assert_eq!(args[0], whole);
+        assert_eq!(args[1], whole);
+        for alone in &args[2..] {
+            assert!(
+                !alone
+                    .iter()
+                    .any(|a| a == "part/a.test.js" || a == "part/b.test.js"),
+                "{alone:?}"
+            );
+        }
     }
 }
 

@@ -15,6 +15,7 @@ use boneli_domain::values::is_blank;
 use boneli_domain::{Citation, CommitSha, EvidenceRef, FixChecks, Overrun, RunId, Ticket, Usage};
 
 use crate::job::JobFailure;
+use crate::replica::BaselineScope;
 
 /// The forge's reference to a comment or a pull request. Never blank: the
 /// domain rejects a blank reference as a caller error and leaves the run
@@ -69,6 +70,10 @@ pub struct PullRequest {
     pub citations: Vec<Citation>,
     /// The fix gate's observations, for the before and after results.
     pub checks: FixChecks,
+    /// The suites whose baseline ran a declared part only (ADR-125, D1);
+    /// the body must state it, since a test outside the part was not
+    /// compared. Empty when every baseline ran its whole suite.
+    pub baseline_scope: Vec<BaselineScope>,
     /// The run's total consumption.
     pub spent: Usage,
     /// Set when the verify job crossed a limit; the body must state it

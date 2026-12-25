@@ -143,6 +143,7 @@ fn sound() -> ReplicaScript {
         excluded: Vec::new(),
         artifacts: false,
         exclusions: false,
+        baseline_files: Vec::new(),
         images: vec![node()],
         pod: policy().max_pod,
         command: policy().max_command,

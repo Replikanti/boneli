@@ -86,6 +86,7 @@ fn script(min_passed: u64) -> ReplicaScript {
         excluded: Vec::new(),
         artifacts: false,
         exclusions: false,
+        baseline_files: Vec::new(),
         images: Vec::new(),
         pod: policy().max_pod,
         command: policy().max_command,
@@ -680,7 +681,61 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
         ),
         (b"replica-open-scratch".to_vec(), open_scratch_script()),
         (b"replica-stuck-scratch".to_vec(), stuck_scratch_script()),
+        (b"replica-part".to_vec(), part_script(&PART_CASES)),
+        (
+            b"replica-part-foreign".to_vec(),
+            part_script(&[
+                PART_CASES[0],
+                PART_CASES[1],
+                ("x/part/a.test.ts", "adds", CaseOutcome::Passed),
+            ]),
+        ),
+        (
+            b"replica-part-missing".to_vec(),
+            part_script(&[
+                PART_CASES[0],
+                ("part/a.test.ts", "subtracts", CaseOutcome::Passed),
+            ]),
+        ),
+        (
+            b"replica-part-skipped".to_vec(),
+            part_script(&[
+                PART_CASES[0],
+                ("part/a.test.ts", "subtracts", CaseOutcome::Passed),
+                ("part/b.test.ts", "adds", CaseOutcome::Skipped),
+            ]),
+        ),
     ]
+}
+
+/// The files [`part_script`] declares.
+fn part_files() -> Vec<RelativePath> {
+    vec![path("part/a.test.ts"), path("part/b.test.ts")]
+}
+
+/// One passed case of each listed file and of one file outside the part.
+const PART_CASES: [(&str, &str, CaseOutcome); 3] = [
+    ("part/a.test.ts", "adds", CaseOutcome::Passed),
+    ("part/b.test.ts", "adds", CaseOutcome::Passed),
+    ("part/c.test.ts", "adds", CaseOutcome::Passed),
+];
+
+/// One suite with a declared part and a minimum of 2 (ADR-125, D1), whose
+/// files hold `cases`; within the policy otherwise.
+fn part_script(cases: &[(&str, &str, CaseOutcome)]) -> ReplicaScript {
+    ReplicaScript {
+        baseline_files: vec![part_files()],
+        images: vec![node()],
+        suites: vec![suite(
+            "unit",
+            ExitStatus::Code(0),
+            cases
+                .iter()
+                .map(|(file, name, outcome)| case(file, name, *outcome))
+                .collect(),
+        )],
+        ..script(2)
+    }
 }
 
 fn replicas() -> contract::replica::Replicas<MemoryReplica> {
@@ -700,6 +755,14 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         over_pod: config(b"replica-over-pod"),
         over_command: config(b"replica-over-command"),
         with_exclusion: config(b"replica-exclusion"),
+        with_part: config(b"replica-part"),
+        part_files: part_files(),
+        part_outside: Selection::File {
+            file: path("part/c.test.ts"),
+        },
+        part_foreign: config(b"replica-part-foreign"),
+        part_missing: config(b"replica-part-missing"),
+        part_skipped: config(b"replica-part-skipped"),
         silent: config(b"replica-silent"),
         silent_single: Selection::Single {
             file: RelativePath::parse("src/s.test.ts").expect("a valid path"),
@@ -1154,6 +1217,40 @@ fn new_clause_fixtures_are_not_vacuous() {
         contract::replica::run(ran, &Pods),
         "skipped-single-is-never-green",
     );
+}
+
+/// Fixtures that would make `declared-part-is-the-baseline` vacuous
+/// (ADR-125, D1): a part of one file, an outside selection that is no file
+/// or that the part lists, and each configuration whose report must not be
+/// the part given as one with another defect, or none.
+#[test]
+fn part_fixtures_are_not_vacuous() {
+    type Change = fn(&mut contract::replica::Replicas<MemoryReplica>);
+    for change in [
+        (|r| r.part_files.truncate(1)) as Change,
+        |r| r.part_outside = Selection::Baseline,
+        |r| {
+            r.part_outside = Selection::File {
+                file: path("part/a.test.ts"),
+            };
+        },
+        |r| r.part_foreign = r.with_part.clone(),
+        |r| r.part_foreign = r.part_missing.clone(),
+        |r| r.part_missing = r.with_part.clone(),
+        |r| r.part_missing = r.part_skipped.clone(),
+        |r| r.part_skipped = r.with_part.clone(),
+        |r| r.part_skipped = r.part_missing.clone(),
+    ] {
+        let fixture = || {
+            let mut r = replicas();
+            change(&mut r);
+            r
+        };
+        assert_fixture(
+            contract::replica::run(fixture, &Pods),
+            "declared-part-is-the-baseline",
+        );
+    }
 }
 
 /// Listings that would make `export-with-skipped-lists-nodes` vacuous
@@ -1703,6 +1800,41 @@ fn memory_agent_exclusion_refused() {
     assert!(got.exemptions.is_empty());
     assert_eq!(a.pods_created(), 0);
     assert!(a.check(&config(b"replica-exclusion")).is_ok());
+}
+
+/// A declared part is the operator's alone in memory too (ADR-125, D1),
+/// and a file planted beside it runs only when its path holds a listed one.
+#[test]
+fn memory_part_is_the_operators() {
+    let r = replicas();
+    let a = &r.adapter;
+    let got = a.check(&agent(b"replica-part"));
+    assert!(
+        matches!(&got, Err(ReplicaError::Config { detail }) if detail.contains("baseline_files")),
+        "{got:?}"
+    );
+    let prepared = a.prepare(&agent(b"replica-part"), &r.workspace, r.egress.clone());
+    assert_eq!(prepared.result.map(|_| ()), got);
+    assert_eq!(a.pods_created(), 0);
+
+    // A plant needs its folder.
+    let base = workspace_with(&[("part/keep", b""), ("y/part/keep", b"")]);
+    for (file, runs) in [("part/d.test.ts", false), ("y/part/b.test.ts", true)] {
+        let prepared = a
+            .prepare(&r.with_part, &base, r.egress.clone())
+            .result
+            .expect("prepared");
+        let pod = a
+            .open(&prepared, Phase::Verify, &base, Vec::new())
+            .expect("opened");
+        a.plant(&pod, &[(path(file), b"pass planted\n".to_vec())])
+            .expect("planted");
+        let run = RunId::new(String::from("part"));
+        let report = a.test(&pod, &run, &Selection::Baseline).expect("a report");
+        assert_eq!(report.green, !runs, "{file}: {report:?}");
+        let reported = report.runs[0].cases.iter().any(|c| c.file == file);
+        assert_eq!(reported, runs, "{file}: {report:?}");
+    }
 }
 
 /// The in-memory maxima (ADR-072, D2): a pod limit or a command limit one

@@ -49,9 +49,10 @@ use crate::agent::{
 use crate::clock::Clock;
 use crate::evidence::Evidence;
 use crate::forge::{Attached, Forge, PullRequest};
-use crate::git::{Git, GitError, RepoUrl};
+use crate::git::{CheckoutId, Git, GitError, RepoUrl};
 use crate::ids::Ids;
 use crate::job::{JobFailure, cap_detail};
+use crate::replica::{BaselineScope, SuiteInfo, baseline_scope};
 use crate::store::{EventStore, RunStart, StoreError, replay};
 use crate::verifier::Verifier;
 
@@ -94,6 +95,10 @@ pub struct DebugRequest {
     /// D5). Not logged: the `PatchChecked` event records the limits the
     /// policy judged against.
     pub patch_limits: PatchLimits,
+    /// The suites whose baseline runs a declared part only (ADR-125, D1),
+    /// from [`base_scope`]; run input like the patch limits. Not logged: it
+    /// decides nothing, and goes into the pull request's text as it is.
+    pub baseline_scope: Vec<BaselineScope>,
     /// The run that asked the questions this request answers, if any
     /// (ADR-004, D6).
     pub previous: Option<RunId>,
@@ -270,6 +275,22 @@ impl Job {
 struct Input {
     repo: RepoUrl,
     patch_limits: PatchLimits,
+    baseline_scope: Vec<BaselineScope>,
+}
+
+/// The [`DebugRequest::baseline_scope`] of a run on `base`, a checkout of
+/// `git`, with the replica's `suites` ([`crate::Replica::suites`]). The
+/// tree is listed only when a suite declares a part, so a configuration
+/// without one costs no call.
+pub fn base_scope(
+    git: &dyn Git,
+    base: &CheckoutId,
+    suites: &[SuiteInfo],
+) -> Result<Vec<BaselineScope>, GitError> {
+    if suites.iter().all(|s| s.baseline_files.is_empty()) {
+        return Ok(Vec::new());
+    }
+    Ok(baseline_scope(suites, &git.files(base)?.files))
 }
 
 /// A forge failure carries no usage (ADR-002, D3) and no transcript. Its
@@ -353,9 +374,14 @@ impl DebugTicket<'_> {
             repo,
             budget,
             patch_limits,
+            baseline_scope,
             previous,
         } = request;
-        let input = Input { repo, patch_limits };
+        let input = Input {
+            repo,
+            patch_limits,
+            baseline_scope,
+        };
         let context = match &previous {
             Some(id) => Some(self.previous_triage(id, &ticket)?),
             None => None,
@@ -563,6 +589,7 @@ impl DebugTicket<'_> {
                     analysis,
                     citations,
                     checks,
+                    baseline_scope: input.baseline_scope.clone(),
                     spent,
                     overrun,
                 };

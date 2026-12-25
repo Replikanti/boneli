@@ -71,6 +71,14 @@ pub const MIN_LIVE_COPIES: u64 = 3;
 /// gate's last pod holds [`MIN_LIVE_COPIES`] copies plus one per file,
 /// and [`MAX_LIVE_COPIES`] is 8.
 pub const MAX_EXCLUDED_FILES: usize = 5;
+/// The most test files one suite's declared part may name, inclusive
+/// (ADR-125, D1): about 2.7 times the 188 its first consumer declares.
+pub const MAX_BASELINE_FILES: usize = 512;
+/// The most bytes the paths of one declared part may hold together,
+/// inclusive: 64 KiB, 128 bytes a path at [`MAX_BASELINE_FILES`]. They are
+/// arguments of one command, far below the 2 MiB Linux gives an `execve`
+/// on its default 8 MiB stack.
+pub const MAX_BASELINE_FILES_BYTES: usize = 65_536;
 /// The longest wall time of one command or one health wait, inclusive:
 /// 4 hours.
 pub const MAX_WALL_MS: u64 = 14_400_000;
@@ -620,7 +628,7 @@ pub struct Suite {
     pub suffixes: Vec<String>,
     /// The command of the baseline; it or the suite's environment carries
     /// `{junit}`. [`Suite::baseline_on`] adds the architecture's
-    /// exclusion arguments.
+    /// exclusion arguments or the declared part.
     pub baseline: Argv,
     /// Arguments appended to the baseline on amd64 and on arm64, in
     /// [`Arch::ALL`] order: the test runner's own flags that keep tests
@@ -640,6 +648,15 @@ pub struct Suite {
     /// alone, so a file the baseline leaves out is never taken as covered
     /// by it.
     pub excluded_files: [Vec<RelativePath>; 2],
+    /// The declared part (ADR-125, D1): the only test files the baseline
+    /// runs, ascending by bytes, each routed to this suite; empty when the
+    /// key is absent and the baseline runs the whole suite. The same files
+    /// run on the base and with the fix, in every gate. The operator picks
+    /// them for what they cover, and the verdict holds the runner to them:
+    /// a case of another file, or a listed file with no passed case, is
+    /// never green ([`crate::verdict::baseline`]). [`Suite::single`] still
+    /// runs any file of the suite.
+    pub baseline_files: Vec<RelativePath>,
     /// The command of one test, with `{test_file}` and
     /// `{test_name_pattern}` as whole arguments, each once; it or the
     /// suite's environment carries `{junit}`.
@@ -654,11 +671,15 @@ pub struct Suite {
 
 impl Suite {
     /// The baseline command for a run on `arch`: [`Suite::baseline`] with
-    /// that architecture's exclusion arguments appended. An excluded test
-    /// is not run, so nothing about it is judged.
+    /// that architecture's exclusion arguments appended, or with the files
+    /// of the declared part, each a whole argument as it is written; a
+    /// suite has at most one of the two. A test that does not run is not
+    /// judged.
     pub fn baseline_on(&self, arch: Arch) -> Argv {
         let mut argv = self.baseline.clone();
         argv.args.extend(self.exclude[arch.index()].iter().cloned());
+        let part = self.baseline_files.iter();
+        argv.args.extend(part.map(|f| Template::text(f.as_str())));
         argv
     }
 }
@@ -690,7 +711,9 @@ impl Tests {
     /// the rest is a canonical relative path; each path once, at its first
     /// place. `/workspace` alone, an option that holds a path
     /// (`--x=/workspace/a`), an argument with a placeholder and a path that
-    /// is not canonical are not taken: the operator lists such files.
+    /// is not canonical are not taken: the operator lists such files. The
+    /// files of a declared part are tests, which a fix may change, and are
+    /// not taken either (ADR-125, D1).
     pub fn runner_paths(&self) -> Vec<RelativePath> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
@@ -2073,6 +2096,7 @@ fn suite(at: &str, value: &Value) -> Res<Suite> {
             "exclude_arm64",
             "excluded_files_amd64",
             "excluded_files_arm64",
+            "baseline_files",
         ],
     )?;
     let name = plain_name(&k.path("name"), k.string("name")?)?;
@@ -2129,6 +2153,7 @@ fn suite(at: &str, value: &Value) -> Res<Suite> {
         }
     }
     let excluded_files = excluded_files(&k, &exclude)?;
+    let baseline_files = baseline_files(&k, &exclude)?;
     for slot in [Placeholder::TestFile, Placeholder::TestNamePattern] {
         let n = single
             .args
@@ -2174,6 +2199,7 @@ fn suite(at: &str, value: &Value) -> Res<Suite> {
         baseline,
         exclude,
         excluded_files,
+        baseline_files,
         single,
         environment,
         limits: limits(&k)?,
@@ -2222,27 +2248,7 @@ fn excluded_files(k: &Keys<'_>, exclude: &[Vec<Template>; 2]) -> Res<[Vec<Relati
         for (n, item) in items.iter().enumerate() {
             let at = format!("{at}[{n}]");
             let text = as_string(&at, item)?;
-            let path = RelativePath::parse(text).map_err(|why| {
-                refuse(
-                    &at,
-                    format!(
-                        "{:?} is not a canonical relative path ({why:?}): no leading /, no \
-                         empty, . or .. component, no backslash, NUL or blank path",
-                        escape_for_detail(text)
-                    ),
-                )
-            })?;
-            // The file is a whole argument of the suite's single command;
-            // one that starts with `-` would be read as an option.
-            if text.starts_with('-') {
-                return Err(refuse(
-                    &at,
-                    format!(
-                        "{:?} starts with -, which a test runner reads as an option",
-                        escape_for_detail(text)
-                    ),
-                ));
-            }
+            let path = file_argument(&at, text)?;
             if slot.iter().any(|p| p.as_str() == text) {
                 return Err(refuse(
                     &at,
@@ -2253,6 +2259,131 @@ fn excluded_files(k: &Keys<'_>, exclude: &[Vec<Template>; 2]) -> Res<[Vec<Relati
         }
     }
     Ok(out)
+}
+
+/// `baseline_files` of one suite (ADR-125, D1): 1 to
+/// [`MAX_BASELINE_FILES`] entries of together at most
+/// [`MAX_BASELINE_FILES_BYTES`], strictly ascending by bytes, each a
+/// canonical relative path by the `RelativePath` rule that does not start
+/// with `-`, since each is a whole argument of the baseline. Not beside an
+/// exclusion of the same suite on any architecture: what a part leaves out
+/// is what it does not name, so one key says what a baseline compares. That
+/// a file routes to this suite is checked in [`tests`], once every suite is
+/// read.
+fn baseline_files(k: &Keys<'_>, exclude: &[Vec<Template>; 2]) -> Res<Vec<RelativePath>> {
+    let Some(value) = k.optional("baseline_files") else {
+        return Ok(Vec::new());
+    };
+    let at = k.path("baseline_files");
+    if let Some(arch) = Arch::ALL
+        .into_iter()
+        .find(|a| !exclude[a.index()].is_empty())
+    {
+        return Err(refuse(
+            &at,
+            format!(
+                "set beside {}: a suite with a declared part excludes nothing, since a file \
+                 the part does not name is not run",
+                arch.exclude_key()
+            ),
+        ));
+    }
+    let items = as_array(&at, value)?;
+    count(&at, items.len(), 1, MAX_BASELINE_FILES)?;
+    let mut out: Vec<RelativePath> = Vec::with_capacity(items.len());
+    let mut bytes = 0;
+    for (n, item) in items.iter().enumerate() {
+        let at = format!("{at}[{n}]");
+        let text = as_string(&at, item)?;
+        let path = file_argument(&at, text)?;
+        if let Some(before) = out.last().map(RelativePath::as_str)
+            && before >= text
+        {
+            let why = if before == text {
+                "is listed twice"
+            } else {
+                "is not sorted by bytes: it comes before the entry above it"
+            };
+            return Err(refuse(&at, format!("{:?} {why}", escape_for_detail(text))));
+        }
+        bytes += text.len();
+        out.push(path);
+    }
+    if bytes > MAX_BASELINE_FILES_BYTES {
+        return Err(refuse(
+            &at,
+            format!(
+                "the paths hold {bytes} bytes together, the format allows \
+                 {MAX_BASELINE_FILES_BYTES}"
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+/// A test file that becomes a whole argument of a suite's command: a
+/// canonical relative path by the `RelativePath` rule that does not start
+/// with `-`, which a runner would read as an option.
+fn file_argument(at: &str, text: &str) -> Res<RelativePath> {
+    let path = RelativePath::parse(text).map_err(|why| {
+        refuse(
+            at,
+            format!(
+                "{:?} is not a canonical relative path ({why:?}): no leading /, no \
+                 empty, . or .. component, no backslash, NUL or blank path",
+                escape_for_detail(text)
+            ),
+        )
+    })?;
+    if text.starts_with('-') {
+        return Err(refuse(
+            at,
+            format!(
+                "{:?} starts with -, which a test runner reads as an option",
+                escape_for_detail(text)
+            ),
+        ));
+    }
+    Ok(path)
+}
+
+/// That `file`, listed at `at` by the suite `name`, routes to it: the first
+/// suite in file order with a suffix the file ends with is that suite.
+fn routes_to(suites: &[Suite], name: &str, file: &RelativePath, at: &str) -> Res<()> {
+    let shown = escape_for_detail(file.as_str());
+    let route = suites.iter().find(|s| {
+        s.suffixes
+            .iter()
+            .any(|x| file.as_str().ends_with(x.as_str()))
+    });
+    match route {
+        Some(s) if s.name == name => Ok(()),
+        Some(s) => Err(refuse(
+            at,
+            format!(
+                "{shown:?} routes to the suite {:?}, not to {name:?}: a file run \
+                 alone goes to the first suite with a suffix it ends with",
+                s.name
+            ),
+        )),
+        None => Err(refuse(
+            at,
+            format!("{shown:?} routes to no suite: no suite has a suffix it ends with"),
+        )),
+    }
+}
+
+/// Every file of a declared part routes to the suite that lists it
+/// (ADR-125, D1), so a file run alone meets the command the part ran it
+/// with, and no two suites list one file.
+fn baseline_files_across(suites: &[Suite]) -> Res<()> {
+    for (j, suite) in suites.iter().enumerate() {
+        for (n, file) in suite.baseline_files.iter().enumerate() {
+            let at = format!("tests.suite[{j}].baseline_files[{n}]");
+            routes_to(suites, &suite.name, file, &at)?;
+        }
+    }
+    Ok(())
 }
 
 /// The rules on excluded files that span suites (#17, ADR-065 D7): on
@@ -2278,32 +2409,7 @@ fn excluded_files_across(suites: &[Suite]) -> Res<()> {
                         format!("{shown:?} is listed by the suite {other:?} too"),
                     ));
                 }
-                let route = suites.iter().find(|s| {
-                    s.suffixes
-                        .iter()
-                        .any(|x| file.as_str().ends_with(x.as_str()))
-                });
-                match route {
-                    Some(s) if s.name == suite.name => {}
-                    Some(s) => {
-                        return Err(refuse(
-                            &at,
-                            format!(
-                                "{shown:?} routes to the suite {:?}, not to {:?}: a file run \
-                                 alone goes to the first suite with a suffix it ends with",
-                                s.name, suite.name
-                            ),
-                        ));
-                    }
-                    None => {
-                        return Err(refuse(
-                            &at,
-                            format!(
-                                "{shown:?} routes to no suite: no suite has a suffix it ends with"
-                            ),
-                        ));
-                    }
-                }
+                routes_to(suites, &suite.name, file, &at)?;
                 seen.push((file.as_str(), suite.name.as_str()));
             }
             if seen.len() > MAX_EXCLUDED_FILES {
@@ -2419,6 +2525,7 @@ fn tests(value: &Value) -> Res<Tests> {
         }
     }
     excluded_files_across(&suites)?;
+    baseline_files_across(&suites)?;
     Ok(Tests {
         junit: String::from(junit),
         report_bytes,
@@ -2772,14 +2879,14 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
 /// The rules an `Agent`-origin configuration meets beyond the format's
 /// (ADR-072, D2), each `Config` at the key that breaks it: every
 /// container's image and digest in the operator's catalogue, byte for
-/// byte; no exclusion arguments; no pod limit above `max_pod`'s; no
-/// command's wall time or health wait above `max_command.wall_ms`, a
-/// code check's included (ADR-080, D7: `[checks]` loads, and the build's
-/// probe decides which checks the adoption keeps); no output or report
-/// bound above `max_command.output_bytes`; no `[repository]` other than
-/// the policy's, when it has one (ADR-112, D4). The prepare
-/// egress and the artifacts are checked where they are read (ADR-058 D3,
-/// ADR-070 D2).
+/// byte; no exclusion arguments and no declared part (ADR-125, D1); no pod
+/// limit above `max_pod`'s; no command's wall time or health wait above
+/// `max_command.wall_ms`, a code check's included (ADR-080, D7: `[checks]`
+/// loads, and the build's probe decides which checks the adoption keeps); no
+/// output or report bound above `max_command.output_bytes`; no
+/// `[repository]` other than the policy's, when it has one (ADR-112, D4).
+/// The prepare egress and the artifacts are checked where they are read
+/// (ADR-058 D3, ADR-070 D2).
 fn agent_rules(config: &Config, policy: &LoadPolicy) -> Res<()> {
     let why = "for configurations an agent wrote (ADR-072, D2)";
     same_repository(config, policy)?;
@@ -2809,6 +2916,15 @@ fn agent_rules(config: &Config, policy: &LoadPolicy) -> Res<()> {
                 &format!("tests.suite[{n}].{}", arch.exclude_key()),
                 format!(
                     "a configuration an agent wrote excludes no test; only the operator does {why}"
+                ),
+            ));
+        }
+        if !suite.baseline_files.is_empty() {
+            return Err(refuse(
+                &format!("tests.suite[{n}].baseline_files"),
+                format!(
+                    "a configuration an agent wrote declares no part of a suite as its \
+                     baseline; only the operator does {why}"
                 ),
             ));
         }

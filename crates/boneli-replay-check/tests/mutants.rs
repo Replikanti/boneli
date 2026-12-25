@@ -34,6 +34,32 @@ fn every_clause_is_killed() {
     }
 }
 
+/// The four mutants of a declared part (ADR-125, D1) share one clause and
+/// each breaks its own check of it: running the whole suite, and counting
+/// as green a case of a foreign file, a missing file and a skipped one.
+#[test]
+fn each_part_mutant_fails_its_own_check() {
+    let details: Vec<String> = mutants()
+        .into_iter()
+        .chain(regression_mutants())
+        .filter(|m| m.clause == "declared-part-is-the-baseline")
+        .map(|m| match (m.run)() {
+            Ok(()) => panic!("a part mutant passed its suite"),
+            Err(violation) => violation.detail,
+        })
+        .collect();
+    let checks = [
+        "Baseline of the suite with the part ",
+        "Baseline of a suite with a part and a case of a file it does not list is green",
+        "Baseline of a suite with a part and no case of a listed file is green",
+        "Baseline of a suite with a part and only skipped cases of a listed file is green",
+    ];
+    assert_eq!(details.len(), checks.len(), "{details:?}");
+    for (detail, check) in details.iter().zip(checks) {
+        assert!(detail.starts_with(check), "{check}: {detail}");
+    }
+}
+
 /// Every clause has a mutant, and a clause with sub-checks has one per
 /// sub-check: `silent-failure-detail` per operation of its port,
 /// `transcript-stored` per operation and job end (ADR-069),

@@ -8,7 +8,8 @@
 //! first failure with its stage and origin, the cleanup, the
 //! repository, the base and the replica's own commit, the budget and what
 //! was spent, the patch limits, the base check, the gates as the stored
-//! run log has them, the declared code checks and who declared them, the
+//! run log has them, how much of a suite the gates' baseline ran when the
+//! configuration declares a part of it, the declared code checks and who declared them, the
 //! egress logs (the prepare's, then one per job), the adapter's records
 //! of the jobs, the run's transcripts, the prepare's exemptions and the
 //! layers' disk before and after the release.
@@ -23,7 +24,7 @@ use std::fmt::Debug;
 use std::path::Path;
 
 use boneli_agent_claude_code::JobRecord;
-use boneli_app::{CheckCommand, CodeCheck, ForgeRef, ImageOrigin, PulledExemption};
+use boneli_app::{BaselineScope, CheckCommand, CodeCheck, ForgeRef, ImageOrigin, PulledExemption};
 use boneli_domain::{
     Budget, CitationStatus, CodeCheckStatus, EvidenceRef, FixChecks, JobTranscript, Outcome,
     Overrun, PatchCheck, PatchLimits, RunEvent, TestStatus, Transcript, Usage,
@@ -123,6 +124,9 @@ pub struct DebugSummary {
     pub check_commands: Vec<CheckCommand>,
     /// The gates.
     pub gates: Gates,
+    /// The suites whose baseline ran a declared part only (ADR-125, D1);
+    /// empty when none does, and then the summary has no such key.
+    pub baseline_scope: Vec<BaselineScope>,
     /// The egress logs.
     pub egress_logs: EgressLogs,
     /// The adapter's records of the jobs.
@@ -168,6 +172,7 @@ impl DebugSummary {
             declared_by: plan.replica.origin,
             check_commands: Vec::new(),
             gates: Gates::default(),
+            baseline_scope: Vec::new(),
             egress_logs: EgressLogs::default(),
             jobs: Vec::new(),
             transcripts: Vec::new(),
@@ -279,6 +284,12 @@ impl DebugSummary {
             ),
         );
         out.insert("gates", self.gates_json());
+        if !self.baseline_scope.is_empty() {
+            out.insert(
+                "baseline_scope",
+                Value::Array(self.baseline_scope.iter().map(scope).collect()),
+            );
+        }
         let mut logs = Object::new();
         logs.insert("prepare", reference(self.egress_logs.prepare.as_ref()));
         logs.insert(
@@ -532,6 +543,24 @@ fn base_check(check: &BaseCheck) -> Value {
     o.insert(
         "problems",
         Value::Array(check.problems.iter().map(enum_value).collect()),
+    );
+    Value::Object(o)
+}
+
+/// One declared part: its counts and what they mean for the gates' answer
+/// (ADR-125, D1).
+fn scope(s: &BaselineScope) -> Value {
+    let mut o = Object::new();
+    o.insert("suite", s.suite.as_str());
+    o.insert("files", s.files);
+    o.insert("of", s.of);
+    o.insert(
+        "note",
+        format!(
+            "the suite ran {} of its {} test files before and after the fix; a test outside \
+             them was not compared",
+            s.files, s.of
+        ),
     );
     Value::Object(o)
 }

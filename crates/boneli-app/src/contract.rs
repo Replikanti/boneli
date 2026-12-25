@@ -1295,6 +1295,7 @@ pub mod forge {
             test: attached("contract-test", b"test")?,
             analysis: attached("contract-analysis", b"analysis")?,
             checks: sample_checks(),
+            baseline_scope: Vec::new(),
             spent: Usage {
                 cost_micro_usd: 1,
                 duration_ms: 1,
@@ -6835,6 +6836,7 @@ pub mod replica {
         "empty-file-is-never-green",
         "file-report-holds-only-its-file",
         "file-named-case-is-no-pass",
+        "declared-part-is-the-baseline",
         "missing-report-is-no-report",
         "open-refuses-prepare-phase",
         "verify-pod-takes-no-broker",
@@ -7015,6 +7017,29 @@ pub mod replica {
         /// On the adapter's platform it excludes at least one file, which
         /// [`Replicas::excluded_files`] lists (ADR-065, D7).
         pub with_exclusion: ReplicaConfig,
+        /// An `Operator` configuration `check` accepts, otherwise within
+        /// `agent_policy`, one of whose suites declares a part of its test
+        /// files as its baseline (ADR-125, D1) while it can run more of
+        /// them, [`Replicas::part_outside`] for one. Its baseline is green.
+        /// The same bytes with the origin `Agent` must be refused.
+        pub with_part: ReplicaConfig,
+        /// The files the part of [`Replicas::with_part`] lists, in its
+        /// order, at least two. The three configurations below declare the
+        /// same part.
+        pub part_files: Vec<RelativePath>,
+        /// A `File` selection of [`Replicas::with_part`] of a file its part
+        /// does not list; green.
+        pub part_outside: Selection,
+        /// As [`Replicas::with_part`], but the suite's runner also runs a
+        /// file the part does not list, and every case passes.
+        pub part_foreign: ReplicaConfig,
+        /// As [`Replicas::with_part`], but the report holds no case of one
+        /// listed file, though every case passes and the suite reaches its
+        /// minimum.
+        pub part_missing: ReplicaConfig,
+        /// As [`Replicas::part_missing`], but the report holds only skipped
+        /// cases of that file.
+        pub part_skipped: ReplicaConfig,
         /// A configuration `check` accepts, with the same egress as
         /// [`Replicas::config`], of at least two suites: an earlier one
         /// whose command writes its report, and a later one whose command
@@ -7314,6 +7339,7 @@ pub mod replica {
         empty_file_is_never_green(&make())?;
         file_report_holds_only_its_file(&make())?;
         file_named_case_is_no_pass(&make())?;
+        declared_part_is_the_baseline(&make())?;
         missing_report_is_no_report(&make())?;
         open_refuses_prepare_phase(&make(), probe)?;
         verify_pod_takes_no_broker(&make(), probe)?;
@@ -7694,7 +7720,7 @@ pub mod replica {
         Ok(())
     }
 
-    /// The five sub-checks of `agent-policy-bounds-check`, one per rule
+    /// The six sub-checks of `agent-policy-bounds-check`, one per rule
     /// an agent's configuration can break; each violation
     /// detail starts with its name, a fixture's with `fixture:` (ADR-072,
     /// D2).
@@ -7704,24 +7730,33 @@ pub mod replica {
         "pod-limits",
         "command-limits",
         "exclusions",
+        "declared-part",
     ];
 
     /// An `Agent` configuration outside `agent_policy()` is `Config` with a
     /// detail in `check`, `egress` and `prepare`, and that `prepare` pulls
     /// nothing and creates no pod, while the same bytes as the operator's
     /// pass (ADR-072, D2, D3): the policy the agent is told is the one the
-    /// adapter holds it to, every part of it. Five configurations, each
+    /// adapter holds it to, every part of it. Six configurations, each
     /// outside in one part: an image the catalogue does not list, an
     /// egress host the policy does not list, a pod limit and a command
-    /// limit above the maxima, and an exclusion, which no agent's
-    /// configuration may declare.
+    /// limit above the maxima, and an exclusion and a declared part of a
+    /// suite (ADR-125, D1), which no agent's configuration may declare.
     fn agent_policy_bounds_check<R: Replica>(
         r: &Replicas<R>,
         probe: &impl Probe<R>,
     ) -> Result<(), Violation> {
         let clause = "agent-policy-bounds-check";
-        let [catalogue, egress, pod_limits, command_limits, exclusions] = POLICY_CHECKS else {
-            return Err(violation(PORT, clause, String::from("five sub-checks")));
+        let [
+            catalogue,
+            egress,
+            pod_limits,
+            command_limits,
+            exclusions,
+            part,
+        ] = POLICY_CHECKS
+        else {
+            return Err(violation(PORT, clause, String::from("six sub-checks")));
         };
         let policy = r.adapter.agent_policy();
         ensure(
@@ -7755,6 +7790,7 @@ pub mod replica {
             (pod_limits, &r.over_pod),
             (command_limits, &r.over_command),
             (exclusions, &r.with_exclusion),
+            (part, &r.with_part),
         ] {
             let hosts = r.adapter.egress(config);
             ensure(
@@ -9149,6 +9185,176 @@ pub mod replica {
             ensure(!report.green, PORT, clause, || {
                 format!("a baseline with a suite of {what} is green: {report:?}")
             })?;
+        }
+        Ok(())
+    }
+
+    /// The suite that declares the part of [`Replicas::part_files`], and
+    /// its minimum of passing cases; every other suite declares none.
+    fn part_suite<R: Replica>(
+        r: &Replicas<R>,
+        clause: &'static str,
+        config: &ReplicaConfig,
+    ) -> Result<SuiteInfo, Violation> {
+        let suites = call(clause, "suites", r.adapter.suites(config))?;
+        let mut parts = suites.iter().filter(|s| !s.baseline_files.is_empty());
+        match (parts.next(), parts.next()) {
+            (Some(suite), None) if suite.baseline_files == r.part_files => Ok(suite.clone()),
+            _ => Err(violation(
+                PORT,
+                clause,
+                format!(
+                    "suites gave {suites:?}, expected exactly one with the part {:?}",
+                    r.part_files
+                ),
+            )),
+        }
+    }
+
+    /// A suite with a declared part runs that part and nothing else as its
+    /// baseline (ADR-125, D1). `suites` names the files. The baseline and
+    /// the suite alone are green with a passed case of every listed file
+    /// and no case of another, while a file outside the part still runs
+    /// alone. A report that also holds another file's case, holds none of a
+    /// listed file, or only skipped ones of it is not green, though the
+    /// suite exits 0, no case fails and its minimum is reached: the gates
+    /// compare the base and the fix over exactly the declared files.
+    fn declared_part_is_the_baseline<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "declared-part-is-the-baseline";
+        let listed = |c: &TestCase| r.part_files.iter().any(|f| f.as_str() == c.file);
+        let has = |cases: &[TestCase], file: &RelativePath, outcome: Option<CaseOutcome>| {
+            cases
+                .iter()
+                .any(|c| c.file == file.as_str() && outcome.is_none_or(|o| c.outcome == o))
+        };
+        let passes = |cases: &[TestCase]| {
+            r.part_files
+                .iter()
+                .all(|f| has(cases, f, Some(CaseOutcome::Passed)))
+        };
+        ensure(r.part_files.len() >= 2, PORT, clause, || {
+            String::from("fixture: the part must list at least two files")
+        })?;
+        let plain = call(clause, "suites", r.adapter.suites(&r.config))?;
+        ensure(
+            plain.iter().all(|s| s.baseline_files.is_empty()),
+            PORT,
+            clause,
+            || format!("suites of a configuration without a part gave {plain:?}"),
+        )?;
+
+        let suite = part_suite(r, clause, &r.with_part)?;
+        let selections = |suite: &SuiteInfo| {
+            [
+                Selection::Baseline,
+                Selection::Suite {
+                    suite: suite.name.clone(),
+                },
+            ]
+        };
+        let (_, pod) = opened(r, clause, &r.with_part)?;
+        for selection in selections(&suite) {
+            let report = call(
+                clause,
+                "test",
+                r.adapter.test(&pod, &run_id("part"), &selection),
+            )?;
+            let run = report.runs.iter().find(|run| run.suite == suite.name);
+            ensure(
+                report.green
+                    && run.is_some_and(|run| run.cases.iter().all(listed) && passes(&run.cases)),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "{selection:?} of the suite with the part {:?} gave {report:?}, expected \
+                         green with a passed case of each of them and no case of another file",
+                        r.part_files
+                    )
+                },
+            )?;
+        }
+        let Selection::File { file } = &r.part_outside else {
+            return Err(violation(
+                PORT,
+                clause,
+                String::from("fixture: the selection outside the part must be a file"),
+            ));
+        };
+        ensure(!r.part_files.contains(file), PORT, clause, || {
+            format!("fixture: the part lists {:?}", file.as_str())
+        })?;
+        let report = call(
+            clause,
+            "a file outside the part",
+            r.adapter.test(&pod, &run_id("part"), &r.part_outside),
+        )?;
+        ensure(
+            report.green && report.runs.iter().any(|run| has(&run.cases, file, None)),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "the file {:?} outside the part gave {report:?}, expected a green run of it",
+                    file.as_str()
+                )
+            },
+        )?;
+
+        let foreign: &dyn Fn(&[TestCase]) -> bool =
+            &|cases| passes(cases) && !cases.iter().all(listed);
+        let missing: &dyn Fn(&[TestCase]) -> bool =
+            &|cases| cases.iter().all(listed) && r.part_files.iter().any(|f| !has(cases, f, None));
+        let skipped: &dyn Fn(&[TestCase]) -> bool = &|cases| {
+            cases.iter().all(listed)
+                && r.part_files.iter().all(|f| has(cases, f, None))
+                && !passes(cases)
+        };
+        for (config, shape, what) in [
+            (
+                &r.part_foreign,
+                foreign,
+                "a case of a file it does not list",
+            ),
+            (&r.part_missing, missing, "no case of a listed file"),
+            (
+                &r.part_skipped,
+                skipped,
+                "only skipped cases of a listed file",
+            ),
+        ] {
+            let suite = part_suite(r, clause, config)?;
+            let (_, pod) = opened(r, clause, config)?;
+            for selection in selections(&suite) {
+                let report = call(
+                    clause,
+                    "test",
+                    r.adapter.test(&pod, &run_id("part"), &selection),
+                )?;
+                let only_the_part = report.runs.iter().any(|run| {
+                    let passed = run
+                        .cases
+                        .iter()
+                        .filter(|c| c.outcome == CaseOutcome::Passed)
+                        .count();
+                    run.suite == suite.name
+                        && shape(&run.cases)
+                        && u64::try_from(passed).unwrap_or(u64::MAX) >= suite.min_passed
+                }) && report
+                    .runs
+                    .iter()
+                    .all(|run| run.status == ExitStatus::Code(0))
+                    && failures(&report) == 0;
+                ensure(only_the_part, PORT, clause, || {
+                    format!(
+                        "fixture: {selection:?} needs {what}, exit 0, no failed or errored case \
+                         and the suite's minimum reached: {report:?}"
+                    )
+                })?;
+                ensure(!report.green, PORT, clause, || {
+                    format!("{selection:?} of a suite with a part and {what} is green: {report:?}")
+                })?;
+            }
         }
         Ok(())
     }

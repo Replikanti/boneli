@@ -24,7 +24,7 @@ use crate::cases::Case;
 use crate::forge::Forge;
 use crate::git::{CheckoutId, Git, RepoUrl};
 use crate::job::JobFailure;
-use crate::replica::ReplicaConfig;
+use crate::replica::{ReplicaConfig, SuiteInfo};
 use crate::sandbox::FaultOrigin;
 use crate::verifier::Verifier;
 
@@ -196,6 +196,10 @@ pub trait CaseRig {
 
     /// The forge; the bench rig's reaches nothing outside the runner.
     fn forge(&self) -> &dyn Forge;
+
+    /// The suites of the rig's prepared replica (`Replica::suites`), for
+    /// the scope of its baseline (ADR-125, D1).
+    fn suites(&self) -> &[SuiteInfo];
 
     /// The model ids the rig's agent reported in its usage for the jobs it
     /// ran since the rig opened, each once (the `modelUsage` keys of a

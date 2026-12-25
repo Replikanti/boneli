@@ -545,7 +545,7 @@ fn stages(
 
     // 2. The base, from the replica's own repository and commit.
     stage(ports.log, "fetch");
-    let base = stages::fetch(ports.git, &plan.repo, &plan.commit)?;
+    let (_, base) = stages::fetch(ports.git, &plan.repo, &plan.commit)?;
 
     // 3. The prepare, through an egress of the replica's own list.
     stage(ports.log, "prepare");

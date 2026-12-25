@@ -99,7 +99,8 @@ pub use clock::Clock;
 pub use contamination::{ContaminationAgent, GuessReport, GuessRequest};
 pub use data::{DataError, DataSnapshot, DatabaseCopy, SnapshotId, SnapshotSource};
 pub use debug_ticket::{
-    DebugReport, DebugRequest, DebugTicket, DebugTicketError, PreviousRunError, previous_run,
+    DebugReport, DebugRequest, DebugTicket, DebugTicketError, PreviousRunError, base_scope,
+    previous_run,
 };
 pub use egress::{Egress, EgressError, EgressRecord, EgressSession, EgressSessionId};
 pub use environment::{
@@ -128,12 +129,12 @@ pub use probe_cases::{
     ProbeSkip, guess_request,
 };
 pub use replica::{
-    Adopted, Adoption, AgentPolicy, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome,
+    Adopted, Adoption, AgentPolicy, BaselineScope, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome,
     CatalogueImage, CheckCommand, CodeCheck, CodeCheckOutcome, CodeCheckRun, ExcludedFiles,
     FailureKind, GateInputs, MAX_ADOPTED_CONFIG_BYTES, MAX_ADOPTED_MIN_PASSED, MAX_PLANT_BYTES,
     NamedFiles, PrepareReport, PreparedId, ProbeFile, ProbedChecks, PulledExemption, Replica,
     ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Selection, SuiteInfo, SuiteRun, TestCase,
-    TestReport, adopted_values, plant_problem,
+    TestReport, adopted_values, baseline_scope, plant_problem,
 };
 pub use run_bench::{
     BenchGitCall, Calibration, CaseResult, Round, RoundAgent, RoundReport, RunBench, RunBenchError,

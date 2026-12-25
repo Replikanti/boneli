@@ -102,8 +102,9 @@ requests, and a pin without a catalogue pair is refused by the loader.
 agent (ADR-112, D2 and D3).
 
 An agent's configuration declares no exclusion (`exclude_amd64`,
-`exclude_arm64`) and no artifact (ADR-070, D2); a repository that needs
-one ends as a question that names it.
+`exclude_arm64`), no part of a suite (`baseline_files`) and no artifact
+(ADR-070, D2); a repository that needs one ends as a question that names
+it.
 
 The live acceptance's policy is the first stack's: `node:22` and
 `postgres:17` at the digests the fixture and Cal.diy pin,

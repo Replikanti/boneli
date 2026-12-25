@@ -29,6 +29,11 @@
 //!   <p>` and exits 1 for each of those paths that is a scratch file of
 //!   the pod (beneath `/tmp/` or `/dev/shm/`), and with `--needs-dir=<d>`
 //!   a failed case `needs <d>` when that folder is missing (#299).
+//!   With `--all=<a>,<b>,...` a baseline runs files, as a runner that
+//!   takes them as arguments does: of those listed, every one whose path
+//!   holds an argument that is no option, or all of them without such an
+//!   argument. Each gets one passed case `runs`, or a skipped one for the
+//!   file `--skips=<f>` (ADR-125, D1).
 //!   `--outcome=unhandled` writes the case passed and exits 1. With
 //!   `--node` it writes its reports in Node 22's layout (no file on any
 //!   case) and reports an unhandled error as Node does: a failed case
@@ -855,6 +860,19 @@ impl FakeSandbox {
                 }
             }
         } else {
+            let given: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+            for ran in flag(args, "--all=")
+                .into_iter()
+                .flat_map(|v| v.split(','))
+                .filter(|f| given.is_empty() || given.iter().any(|a| f.contains(a.as_str())))
+            {
+                let outcome = if flag(args, "--skips=") == Some(ran) {
+                    CaseOutcome::Skipped
+                } else {
+                    CaseOutcome::Passed
+                };
+                cases.push(case(ran, "runs", outcome));
+            }
             for k in 0..number(args, "--pass=") {
                 cases.push(case(file, &format!("passes {k}"), CaseOutcome::Passed));
             }

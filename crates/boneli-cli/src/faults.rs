@@ -202,6 +202,7 @@ pub(crate) fn replica_script() -> ReplicaScript {
         excluded: Vec::new(),
         artifacts: false,
         exclusions: false,
+        baseline_files: Vec::new(),
         images: Vec::new(),
         pod: PodLimits {
             memory_bytes: 1 << 30,

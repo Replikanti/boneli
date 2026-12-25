@@ -20,6 +20,7 @@ use core::fmt;
 
 use boneli_domain::RunId;
 
+use crate::build_environment::route;
 use crate::image::{ImageExemption, ImageOrigin};
 use crate::path::RelativePath;
 use crate::sandbox::{
@@ -148,7 +149,8 @@ pub struct RunData {
 pub enum Selection {
     /// Every suite of the configuration, each judged against its own
     /// minimum of passing cases, which is at least 1: a suite whose report
-    /// holds no case, or only skipped ones, is never green.
+    /// holds no case, or only skipped ones, is never green. A suite with a
+    /// declared part runs that part ([`SuiteInfo::baseline_files`]).
     Baseline,
     /// One test: the case `name` in the file `file`. The report must hold
     /// at least one case of exactly this file and name; any other case
@@ -186,8 +188,9 @@ pub enum Selection {
 }
 
 /// One suite of a configuration as [`Replica::suites`] gives it (ADR-072,
-/// D4): its name, the file-name suffixes that route a test file to it, and
-/// its minimum of passed cases.
+/// D4): its name, the file-name suffixes that route a test file to it, its
+/// minimum of passed cases and the part of its files its baseline runs, if
+/// the configuration declares one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuiteInfo {
     /// The suite's name.
@@ -197,6 +200,49 @@ pub struct SuiteInfo {
     pub suffixes: Vec<String>,
     /// The fewest passed cases its baseline report must hold.
     pub min_passed: u64,
+    /// The declared part (ADR-125, D1): the only test files its baseline
+    /// runs, ascending by bytes; empty when the baseline runs the whole
+    /// suite. A baseline and a suite selection run exactly these files and
+    /// are green only when every case is of one of them and each has a
+    /// passed case; a single test or a file selection still runs any file
+    /// of the suite.
+    pub baseline_files: Vec<RelativePath>,
+}
+
+/// How much of a suite its baseline runs when the configuration declares a
+/// part of it (ADR-125, D1): what a green gate compared, for the pull
+/// request's text and the operator's report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaselineScope {
+    /// The suite's name.
+    pub suite: String,
+    /// The files its baseline runs, before and after the fix.
+    pub files: u64,
+    /// The base tree's files that route to the suite.
+    pub of: u64,
+}
+
+/// The scope of every suite of `suites` that declares a part, in their
+/// order; empty when none does. `paths` are the base tree's files
+/// ([`crate::TreeFiles::files`]): each counts for the first suite with a
+/// suffix it ends with, as the format routes a test file (ADR-058, D7).
+pub fn baseline_scope(suites: &[SuiteInfo], paths: &[RelativePath]) -> Vec<BaselineScope> {
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    suites
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.baseline_files.is_empty())
+        .map(|(k, s)| BaselineScope {
+            suite: s.name.clone(),
+            files: count(s.baseline_files.len()),
+            of: count(
+                paths
+                    .iter()
+                    .filter(|p| route(p.as_str(), suites).is_some_and(|(n, _)| n == k))
+                    .count(),
+            ),
+        })
+        .collect()
 }
 
 /// The test files one suite's exclusion keeps out of its baseline on one
@@ -461,7 +507,9 @@ pub struct TestReport {
     /// any case is never green, and neither is one with a failed or
     /// errored case, whatever the configuration says: no failure is ever
     /// tolerated, and a test a configuration keeps out of the baseline is
-    /// not run at all.
+    /// not run at all. A suite with a declared part is green only for that
+    /// part: no case of another file, and a passed case of each listed
+    /// file (ADR-125, D1).
     pub green: bool,
 }
 
@@ -1041,6 +1089,55 @@ mod tests {
     use alloc::format;
     use alloc::vec;
 
+    /// `n` is what the configuration lists; `m` is what of the base tree
+    /// routes to the suite, by the first suite with a matching suffix.
+    #[test]
+    fn a_scope_counts_the_files_that_route_to_the_suite() {
+        let paths = |list: &[&str]| -> Vec<RelativePath> {
+            list.iter()
+                .map(|p| RelativePath::parse(p).expect("a path"))
+                .collect()
+        };
+        let suite = |name: &str, suffix: &str, part: &[&str]| SuiteInfo {
+            name: String::from(name),
+            suffixes: vec![String::from(suffix)],
+            min_passed: 1,
+            baseline_files: paths(part),
+        };
+        let scope = |suite: &str, files, of| BaselineScope {
+            suite: String::from(suite),
+            files,
+            of,
+        };
+        let tree = paths(&[
+            "a.api.spec.ts",
+            "b.api.spec.ts",
+            "c.spec.ts",
+            "d.spec.ts",
+            "src/index.ts",
+        ]);
+        let api = suite("api", ".api.spec.ts", &["b.api.spec.ts"]);
+        let unit = suite("unit", ".spec.ts", &["c.spec.ts", "d.spec.ts"]);
+        // `a.api.spec.ts` ends with both suffixes and counts once, for the
+        // first suite.
+        assert_eq!(
+            baseline_scope(&[api.clone(), unit.clone()], &tree),
+            vec![scope("api", 1, 2), scope("unit", 2, 2)]
+        );
+        assert_eq!(
+            baseline_scope(&[unit.clone(), api.clone()], &tree),
+            vec![scope("unit", 2, 4), scope("api", 1, 0)]
+        );
+        // Only a suite with a part has a scope.
+        let whole = suite("unit", ".spec.ts", &[]);
+        assert_eq!(
+            baseline_scope(&[api, whole.clone()], &tree),
+            vec![scope("api", 1, 2)]
+        );
+        assert_eq!(baseline_scope(&[whole], &tree), vec![]);
+        assert_eq!(baseline_scope(&[], &tree), vec![]);
+    }
+
     /// The review pair of #17's part 1, as the JUnit reader gives Node
     /// 22's reports: on base the reproduction test fails after a passing
     /// test; on base plus fix it calls `process.exit(0)` after an `await`,
@@ -1192,6 +1289,7 @@ mod tests {
             name: String::from(name),
             suffixes: vec![format!(".{name}.ts")],
             min_passed,
+            baseline_files: Vec::new(),
         }
     }
 

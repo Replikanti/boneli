@@ -1212,6 +1212,7 @@ fn request() -> DebugRequest {
         repo: RepoUrl::new(String::from(REPO)),
         budget: BUDGET,
         patch_limits: PatchLimits::DEFAULT,
+        baseline_scope: Vec::new(),
         previous: None,
     }
 }

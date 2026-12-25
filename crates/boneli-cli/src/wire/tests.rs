@@ -174,6 +174,7 @@ fn empty_script() -> ReplicaScript {
         excluded: Vec::new(),
         artifacts: false,
         exclusions: false,
+        baseline_files: Vec::new(),
         images: Vec::new(),
         pod: boneli_app::PodLimits {
             memory_bytes: 1,
