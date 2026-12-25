@@ -4813,16 +4813,16 @@
    "title": "Git adapter: a push into a local case repository runs its hooks and can read an updateInstead the case rule missed",
    "epic": null,
    "order": 190,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "80a68d90",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 474,
    "note": "",
-   "updated_at": "2026-12-25T10:18:23+00:00",
+   "updated_at": "2026-12-25T18:39:30+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -4836,14 +4836,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-24T00:31:51+00:00",
-   "issue": 457,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "4d2fc0fa",
-   "note": null
-  },
   {
    "at": "2026-12-24T00:38:50+00:00",
    "issue": 460,
@@ -5235,6 +5227,14 @@
    "to": "implementing",
    "by": "80a68d90",
    "note": null
+  },
+  {
+   "at": "2026-12-25T18:39:30+00:00",
+   "issue": 467,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "80a68d90",
+   "note": null
   }
  ],
  "open": [
@@ -5263,7 +5263,7 @@
   467
  ],
  "xopen": [],
- "updated_at": "2026-12-25T16:43:14+00:00",
+ "updated_at": "2026-12-25T18:39:30+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
