@@ -4787,16 +4787,16 @@
    "title": "fix(sandbox): an OOM kill under a limit above the pod is judged Host, not Workload",
    "epic": null,
    "order": 189,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "a179cf7a",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-25T04:57:42+00:00",
+   "note": "",
+   "updated_at": "2026-12-25T04:57:53+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4836,14 +4836,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T23:11:03+00:00",
-   "issue": 456,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "4056111e",
-   "note": null
-  },
   {
    "at": "2026-12-23T23:17:45+00:00",
    "issue": 455,
@@ -5235,6 +5227,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-25T04:57:53+00:00",
+   "issue": 460,
+   "from": "ready",
+   "to": "claimed",
+   "by": "a179cf7a",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -5264,7 +5264,7 @@
   467
  ],
  "xopen": [],
- "updated_at": "2026-12-25T04:57:42+00:00",
+ "updated_at": "2026-12-25T04:57:53+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5286,5 +5286,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-25T04:57:37+00:00"
+ "synced_at": "2026-12-25T04:57:49+00:00"
 }
