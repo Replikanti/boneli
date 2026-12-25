@@ -1263,8 +1263,11 @@ the both-deaths setup behind the full guard (J11 `Crash`), a setup that
 loops on an idle worker's death (J11 `Idle`) and one that exits a late
 worker with 1 (J11 `Late`), each behind the guard short of that rule, a
 setup that sets `_exiting` as it loads (J7 first) and one that sends
-the guard's sentence itself, which must end `Ready` (ADR-105 known
-limit 4), and an in-band
+the guard's sentence itself with the code it read from the crash
+plant's token, which must end `Ready` (ADR-105 known limit 4), the
+guard that keeps rule (3a) for code 1 alone, against the crash plant's
+code the runner draws per attempt from 14 to 125 (J11 `Crash`, review
+run 1 of #466), and an in-band
 single command and a preload that disarms the guard (J5 first), while
 the sound configuration on a repository with slow global hooks and a
 slow environment teardown must end `Ready`; every row prints P3's time; next to the

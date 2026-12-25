@@ -1673,6 +1673,7 @@ fn no_line_holds_an_output_an_error_or_a_foreign_path() {
         |out| {
             let error = ReplicaError::Selection {
                 detail: FAILURE.to_owned(),
+                failures: Vec::new(),
             };
             port_line(out, "one case", 1.0, &Err(error));
         },

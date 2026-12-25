@@ -1906,9 +1906,15 @@ pub fn judged(run: &BuildRun) -> Result<String, String> {
     match (&trial, plants) {
         (_, None) => missing.push("plant runs".to_owned()),
         // The verdict the build's own judge gave (`Build::handle` calls
-        // it on the same observations and the trial's suites).
+        // it on the same observations and the trial's suites, with the
+        // crash code it drew for the build's id and this attempt, the
+        // number of proposals the agent was asked for, ADR-105 D1).
         (Some(suites), Some(observations)) => {
-            if let Err(u) = build_judge::judge(suites, guarded, observations) {
+            let code = match &run.onboarded {
+                Ok(o) => build_judge::crash_code(o.build.as_str(), run.proposals),
+                Err(_) => 0,
+            };
+            if let Err(u) = build_judge::judge(suites, guarded, observations, code) {
                 missing.push(format!(
                     "the judge refuses: {} suite {}: {}",
                     rule_name(u.rule),

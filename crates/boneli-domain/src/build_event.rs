@@ -250,6 +250,11 @@ pub enum BuildCommand {
         config: EvidenceRef,
         /// One plan per suite, as the proposal gave them.
         plans: Vec<SuitePlan>,
+        /// The code P3's armed crash plant dies with, the attempt's
+        /// [`crate::build_judge::crash_code`] (ADR-105, D8): the runner
+        /// writes it into the plant's token, and J11 wants it in the
+        /// guard's sentence.
+        crash_code: u8,
     },
     /// Write the configuration the runner keeps (ADR-072, D5). Only an
     /// `Agent` source gets it.

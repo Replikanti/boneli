@@ -1600,8 +1600,12 @@ impl BuildEnvironment<'_> {
                 attempt,
                 config,
                 plans,
+                crash_code,
             } => self.measured(session, |this, session| {
-                (0, this.plants(session, attempt, &config, &plans))
+                (
+                    0,
+                    this.plants(session, attempt, &config, &plans, crash_code),
+                )
             }),
             BuildCommand::Adopt {
                 config,
@@ -2608,6 +2612,7 @@ impl BuildEnvironment<'_> {
         attempt: u32,
         reference: &EvidenceRef,
         plans: &[SuitePlan],
+        crash_code: u8,
     ) -> Result<Produced, String> {
         let config = self.config(session, reference)?;
         let layer = Self::layer(session, attempt)?;
@@ -2840,6 +2845,7 @@ impl BuildEnvironment<'_> {
                 self.guard_pod(
                     session,
                     attempt,
+                    crash_code,
                     &layer,
                     &workspace,
                     &suites,
@@ -2870,7 +2876,8 @@ impl BuildEnvironment<'_> {
     /// P3 for one spot (ADR-105): a `Verify` pod without a broker, the six
     /// guard files planted once beside the spot's plant file under its
     /// suffix, then the twelve runs of [`REQUIRED_GUARD`] in order, each
-    /// armed run after the token of its armed file. Every run's
+    /// armed run after the token of its armed file, which holds
+    /// `crash_code`, the code the crash plant dies with. Every run's
     /// observation is recorded; a place the files cannot take, a pod that
     /// does not open, files or a token that cannot be planted refuse the
     /// runs they keep from running, and a pod that does not close voids
@@ -2880,6 +2887,7 @@ impl BuildEnvironment<'_> {
         &self,
         session: &Session,
         attempt: u32,
+        crash_code: u8,
         layer: &PreparedId,
         workspace: &[u8],
         suites: &Result<Vec<SuiteInfo>, ReplicaError>,
@@ -2955,7 +2963,9 @@ impl BuildEnvironment<'_> {
                 if let Some(at) = armed {
                     let n = u32::try_from(k).unwrap_or(u32::MAX).saturating_add(1);
                     let unique = hex(self.ids.run_id().as_str().as_bytes());
-                    if let Err(detail) = self.guard_token(&pod, &files[at], n, &unique, suites) {
+                    if let Err(detail) =
+                        self.guard_token(&pod, &files[at], n, &unique, suites, crash_code)
+                    {
                         refuse_from(observations, k, &detail);
                         break;
                     }
@@ -3000,7 +3010,9 @@ impl BuildEnvironment<'_> {
     }
 
     /// Plants the token of run `n` beside the guard file `file`
-    /// ([`guard_token_path`]), empty.
+    /// ([`guard_token_path`]), holding the attempt's crash code in ASCII
+    /// digits: the crash plant dies with that code (ADR-105, D8), and the
+    /// other plants do not read it.
     fn guard_token(
         &self,
         pod: &ReplicaPodId,
@@ -3008,10 +3020,12 @@ impl BuildEnvironment<'_> {
         n: u32,
         unique: &str,
         suites: &Result<Vec<SuiteInfo>, ReplicaError>,
+        crash_code: u8,
     ) -> Result<(), String> {
         let path = guard_token_path(file, n, unique, suites.as_deref().unwrap_or_default())?;
+        let code = format!("{crash_code}").into_bytes();
         self.replica
-            .plant(pod, &[(path.clone(), Vec::new())])
+            .plant(pod, &[(path.clone(), code)])
             .map_err(|e| format!("planting the guard token {:?} failed: {e}", path.as_str()))
     }
 

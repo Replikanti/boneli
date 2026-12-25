@@ -191,8 +191,12 @@ fn every_error(detail: &str) -> Vec<ReplicaError> {
         ReplicaError::NoReport {
             detail: detail(),
             origin,
+            output: String::new(),
         },
-        ReplicaError::Selection { detail: detail() },
+        ReplicaError::Selection {
+            detail: detail(),
+            failures: Vec::new(),
+        },
         ReplicaError::Failed {
             detail: detail(),
             origin,

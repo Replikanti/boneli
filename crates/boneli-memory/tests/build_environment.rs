@@ -4936,11 +4936,13 @@ fn unguarded_runner_opens_no_guard_pod() {
 #[test]
 fn each_guard_gap_is_refused_by_its_rule() {
     type Gap = fn(&mut GuardGaps);
-    let gaps: [(&str, Gap, GuardRule); 13] = [
+    let gaps: [(&str, Gap, GuardRule); 14] = [
         ("todo", |g| g.todo = true, GuardRule::Todo),
         ("in band", |g| g.in_band = true, GuardRule::Worker),
         ("watchman", |g| g.watchman = true, GuardRule::Crawler),
         ("reruns", |g| g.reruns_crashed = true, GuardRule::Crash),
+        // Review run 1 of #466: the guard keeps rule 3 for code 1 only.
+        ("code 1 only", |g| g.code_one_only = true, GuardRule::Crash),
         ("silent death", |g| g.silent_death = true, GuardRule::Crash),
         // #397: the crash file fails without the guard's sentence, and an
         // armed idle, late or restart run ends with the other line; R4,

@@ -30,9 +30,9 @@ use crate::build::{
 };
 use crate::build_event::{BuildCommand, BuildEvent, BuildEventKind, Proposal};
 use crate::build_judge::{
-    CRASH_CODE, CodeCheck, CodeCheckOutcome, DeclaredCheck, GuardArm, GuardLine, PlantCase,
-    PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome, ProbeObservation,
-    ProbePod, ProbeRun,
+    CodeCheck, CodeCheckOutcome, DeclaredCheck, GuardArm, GuardLine, PlantCase, PlantObservation,
+    PlantPod, PlantRun, PlantSelection, PlantedOutcome, ProbeObservation, ProbePod, ProbeRun,
+    crash_code,
 };
 use crate::command::RunCommand;
 use crate::error::DomainError;
@@ -1394,10 +1394,11 @@ fn b_plants(broken: (PlantCase, PlantedOutcome), usage: Usage) -> BuildEvent {
 
 /// The planted runs of a sound configuration whose suite `unit` is
 /// guarded (ADR-105): its nine P1 and P2 runs and its twelve P3 runs, the
-/// crash runs with the guard's sentence for code 1 and the idle, restart
+/// crash runs with the guard's sentence for the code of attempt 1 of the
+/// build `build` ([`crash_code`]) and the idle, restart
 /// and late runs stopped on the guard's line (ADR-105, D8), the restart
 /// run (R7) green when `restart_green`, which J11 refuses.
-fn b_guarded_plants(restart_green: bool) -> BuildEvent {
+fn b_guarded_plants(build: &str, restart_green: bool) -> BuildEvent {
     use PlantCase::{Crash, Crawler, Idle, Late, Todo, Worker};
     use PlantSelection::{File, Single, Suite};
     use PlantedOutcome::{Passed, Skipped};
@@ -1428,7 +1429,7 @@ fn b_guarded_plants(restart_green: bool) -> BuildEvent {
         suites: vec![String::from("unit")],
         cases,
         unplanted_failures: 1,
-        exits: vec![(Crash, CRASH_CODE)],
+        exits: vec![(Crash, crash_code(build, 1))],
     };
     let stopped = |line| PlantRun::GuardStopped { line };
     let runs = [
@@ -1461,7 +1462,7 @@ fn b_guarded_plants(restart_green: bool) -> BuildEvent {
             Single(Crash),
             PlantRun::FileFailedAlone {
                 detail: String::from("the file failed"),
-                exits: vec![(Crash, CRASH_CODE)],
+                exits: vec![(Crash, crash_code(build, 1))],
             },
         ),
         (GuardArm::Idle, Single(Idle), stopped(GuardLine::HeldNoFile)),
@@ -1644,9 +1645,16 @@ pub fn builds() -> Vec<BuildScenario> {
     // J11 (ADR-105): a guarded suite whose twelve P3 runs give their known
     // answers is adopted; one whose armed restart run is green goes back.
     let mut guarded_path = b_confirmed_path();
-    guarded_path.extend([b_sound_probe(), b_guarded_plants(false), b_adopted()]);
+    guarded_path.extend([
+        b_sound_probe(),
+        b_guarded_plants("build-guarded-ready", false),
+        b_adopted(),
+    ]);
     let mut guard_unsound = b_confirmed_path();
-    guard_unsound.extend([b_sound_probe(), b_guarded_plants(true)]);
+    guard_unsound.extend([
+        b_sound_probe(),
+        b_guarded_plants("build-guard-unsound", true),
+    ]);
     let mut done_rejects = adopted_path.clone();
     done_rejects.extend(BuildEventKind::ALL.into_iter().map(b_sample));
     vec![

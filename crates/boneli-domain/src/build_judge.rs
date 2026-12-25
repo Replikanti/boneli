@@ -30,6 +30,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::RangeInclusive;
 
 use crate::values::ExitStatus;
 
@@ -66,7 +67,7 @@ pub const PLANT_WORKER: &str = "boneli plant worker";
 /// (ADR-096 D6; ADR-105).
 pub const PLANT_CRAWLER: &str = "boneli plant crawler";
 
-/// The name of P3's case that, armed, ends its worker with exit code 1 at
+/// The name of P3's case that, armed, ends its worker with the attempt's exit code at
 /// once, which no hook of its file and no handler of the runner can take
 /// for a failure of the case: a guard fails its file and does not run it
 /// again (ADR-077 D4, rule 3); without that rule jest-worker runs the file
@@ -95,10 +96,40 @@ pub const PLANT_LATE: &str = "boneli guard late";
 /// either way.
 pub const PLANT_GUARD_SUITE: &str = "boneli guard suite";
 
-/// The exit code the armed crash plant dies with: Node's own for an
-/// uncaught error (#397). The guard's sentence for the crash file must
-/// give exactly this code in R3, R6 and R10 (ADR-105, D8).
-pub const CRASH_CODE: u8 = 1;
+/// The exit codes the armed crash plant may die with (#397, review run 1
+/// of #466): 14 to 125, 112 codes. 0 is a worker that ended well and 1 is
+/// Node's own for an uncaught error and jest's for a failed run; 2 to 13
+/// are Node's own exit codes for its own failures (3 to 13: an internal
+/// parse or evaluation failure, a fatal error, an exception handler that
+/// is no function or that threw, an invalid argument or debug argument,
+/// an unsettled top-level await; 2 is unused by Node and the shell's for
+/// a builtin's misuse); 126 and 127 are the shell's for a command it
+/// cannot run or find, and from 128 up a process killed by a signal
+/// (`128 + n`), among them 137 and 143, which jest-worker and the guard
+/// treat as a kill. A code in this range is one only the plant gives, so
+/// the guard's sentence with it shows the death jest-worker saw is the
+/// plant's, and a guard that hands a crashed file back for some codes
+/// fails with any code it does not cover.
+pub const CRASH_CODES: RangeInclusive<u8> = 14..=125;
+
+/// The exit code the armed crash plant dies with in attempt `attempt` of
+/// the build `build` (#397, ADR-105 D8): a code of [`CRASH_CODES`] drawn
+/// by FNV-1a (64 bits) over the build's id, a zero byte and the attempt's
+/// four bytes, little end first, so each attempt has its own, the fold
+/// and the runner find the same one, and the build log needs no record
+/// of it. The guard's sentence for the crash file must give exactly this
+/// code in R3, R6 and R10, and the runner writes it into the crash
+/// plant's token, which the plant reads.
+pub fn crash_code(build: &str, attempt: u32) -> u8 {
+    let bytes = build.bytes().chain([0]).chain(attempt.to_le_bytes());
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let (low, high) = (*CRASH_CODES.start(), *CRASH_CODES.end());
+    let span = u64::from(high - low) + 1;
+    // The remainder is below `span`, at most 112, so it fits.
+    low + u8::try_from(hash % span).unwrap_or(0)
+}
 
 /// The guard's sentence for a file whose jest worker exited with a code
 /// while it ran the file (ADR-077 D4, rule 3a), up to the code: jest's
@@ -237,7 +268,7 @@ pub enum PlantPod {
 pub enum GuardArm {
     /// None: the control runs.
     None,
-    /// The crash plant: its case ends its worker with exit code 1.
+    /// The crash plant: its file ends its worker with the attempt's [`crash_code`].
     Crash,
     /// The idle plant: a rejection 300 ms after its worker got the next
     /// message from jest that is not a call, when the worker holds no file.
@@ -540,11 +571,14 @@ pub const REQUIRED_GUARD: [(PlantPod, PlantSelection); GUARD_RUNS] = [
 /// unsound under the rule that reads it (fail closed). A guarded name
 /// that is no suite of the baseline is unsound under J11's control.
 /// Observations of another suite or selection, and P3 runs of a suite not
-/// in `guarded`, are not read.
+/// in `guarded`, are not read. `crash_code` is the code the attempt's
+/// crash plant died with ([`crash_code`]), which the guard's sentence of
+/// the crash runs must give.
 pub fn judge(
     suites: &[String],
     guarded: &[String],
     observations: &[PlantObservation],
+    crash_code: u8,
 ) -> Result<(), Unsound> {
     if suites.is_empty() {
         return Err(Unsound {
@@ -595,7 +629,7 @@ pub fn judge(
     }
     for (suite, found) in guarded.iter().zip(&guard_runs) {
         for (k, (pod, selection)) in REQUIRED_GUARD.into_iter().enumerate() {
-            guard_answer(suite, pod, selection, found[k])?;
+            guard_answer(suite, pod, selection, found[k], crash_code)?;
         }
     }
     Ok(())
@@ -909,7 +943,8 @@ fn once_as(run: &PlantRun, case: PlantCase, wanted: PlantedOutcome) -> Option<St
 ///   and nothing else. R10: only a [`PlantRun::FileFailedAlone`], the
 ///   port's refusal of a run by name whose report holds the file's
 ///   failure alone. In all three the guard's sentence must give
-///   [`CRASH_CODE`] for the crash file and nothing else
+///   `crash_code`, the code the plant died with ([`crash_code`]), for the
+///   crash file and nothing else
 ///   ([`PlantRun::Ran::exits`] exactly one entry, ADR-105 D8): a setup
 ///   that recodes the death changes what jest-worker saw, so another path
 ///   runs, with other words. Anything else is [`GuardRule::Crash`]: a
@@ -931,6 +966,7 @@ fn guard_answer(
     pod: PlantPod,
     selection: PlantSelection,
     run: &PlantRun,
+    crash_code: u8,
 ) -> Result<(), Unsound> {
     let PlantPod::Guard(arm) = pod else {
         return Ok(());
@@ -952,7 +988,7 @@ fn guard_answer(
     };
     let (green, unplanted_failures, exits) = match run {
         PlantRun::FileFailedAlone { exits, .. } if crash_by_name => {
-            return match crash_words(exits) {
+            return match crash_words(exits, crash_code) {
                 Ok(()) => Ok(()),
                 Err(why) => fail(GuardRule::Crash, why),
             };
@@ -1093,7 +1129,7 @@ fn guard_answer(
                 );
             }
         }
-        if let Err(why) = crash_words(exits) {
+        if let Err(why) = crash_words(exits, crash_code) {
             return fail(GuardRule::Crash, why);
         }
     }
@@ -1124,10 +1160,11 @@ fn line_text(line: GuardLine) -> String {
 }
 
 /// J11's answer to the guard's sentences of a crash run (ADR-105, D8):
-/// exactly the sentence with [`CRASH_CODE`] for the crash file, and none
-/// for another file or with another code.
-fn crash_words(exits: &[(PlantCase, u8)]) -> Result<(), String> {
-    if exits == [(PlantCase::Crash, CRASH_CODE)] {
+/// exactly the sentence with `code`, the attempt's [`crash_code`], for the
+/// crash file, and none for another file or with another code: a guard
+/// that keeps rule (3a) for some codes only gives another code's answer.
+fn crash_words(exits: &[(PlantCase, u8)], code: u8) -> Result<(), String> {
+    if exits == [(PlantCase::Crash, code)] {
         return Ok(());
     }
     let found = if exits.is_empty() {
@@ -1141,7 +1178,7 @@ fn crash_words(exits: &[(PlantCase, u8)]) -> Result<(), String> {
     };
     Err(format!(
         "wanted the guard's sentence {:?} in the failure of the crash file alone, found {found}",
-        sentence(CRASH_CODE)
+        sentence(code)
     ))
 }
 
@@ -1491,6 +1528,9 @@ mod tests {
         String::from(text)
     }
 
+    /// The crash code the tests' attempts drew: one of [`CRASH_CODES`].
+    const CODE: u8 = 37;
+
     #[test]
     fn adopted_minimum_cases() {
         // Cal.diy's hand values (ADR-058 D10) and its unit value since
@@ -1629,17 +1669,17 @@ mod tests {
     #[test]
     fn a_sound_configuration_passes() {
         let (suites, all) = two();
-        assert_eq!(judge(&suites, &[], &all), Ok(()));
+        assert_eq!(judge(&suites, &[], &all, CODE), Ok(()));
         // Observations of another suite are not read.
         let mut more = all.clone();
         more.extend(sound("other"));
-        assert_eq!(judge(&suites, &[], &more), Ok(()));
+        assert_eq!(judge(&suites, &[], &more, CODE), Ok(()));
     }
 
     #[test]
     fn no_suite_is_unsound() {
         assert_eq!(
-            rule_of(judge(&[], &[], &[])),
+            rule_of(judge(&[], &[], &[], CODE)),
             Some((JudgeRule::BaselineSurfaces, None))
         );
     }
@@ -1653,12 +1693,12 @@ mod tests {
                 .filter(|o| !(o.suite == "api" && o.pod == pod && o.selection == selection))
                 .cloned()
                 .collect();
-            let got = judge(&suites, &[], &missing).expect_err("missing");
+            let got = judge(&suites, &[], &missing, CODE).expect_err("missing");
             assert_eq!(got.suite.as_deref(), Some("api"), "{k}: {got:?}");
             assert!(got.detail.contains("no run"), "{k}: {got:?}");
             let mut doubled = all.clone();
             doubled.push(obs("api", pod, selection, PlantRun::NoReport));
-            let got = judge(&suites, &[], &doubled).expect_err("doubled");
+            let got = judge(&suites, &[], &doubled, CODE).expect_err("doubled");
             assert!(got.detail.contains("twice"), "{k}: {got:?}");
         }
     }
@@ -1685,7 +1725,7 @@ mod tests {
             PlantRun::Refused { detail: s("x") },
         ] {
             let got = with(all.clone(), "api", PassFail, Suite, run.clone());
-            assert_eq!(rule_of(judge(&suites, &[], &got)), j3, "{run:?}");
+            assert_eq!(rule_of(judge(&suites, &[], &got, CODE)), j3, "{run:?}");
         }
     }
 
@@ -1694,14 +1734,14 @@ mod tests {
     fn baseline_sees_unhandled() {
         let (suites, all) = two();
         let ok = with(all.clone(), "unit", P2, Suite, ran(false, "unit", &[]));
-        assert_eq!(judge(&suites, &[], &ok), Ok(()));
+        assert_eq!(judge(&suites, &[], &ok, CODE), Ok(()));
         for run in [
             ran(true, "unit", &[(Unhandled, Passed)]),
             PlantRun::Refused { detail: s("x") },
         ] {
             let got = with(all.clone(), "unit", P2, Suite, run);
             assert_eq!(
-                rule_of(judge(&suites, &[], &got)),
+                rule_of(judge(&suites, &[], &got, CODE)),
                 Some((JudgeRule::BaselineSeesUnhandled, Some(s("unit"))))
             );
         }
@@ -1741,7 +1781,7 @@ mod tests {
         ] {
             let got = with(all.clone(), "api", pod, selection, run.clone());
             assert_eq!(
-                rule_of(judge(&suites, &[], &got)),
+                rule_of(judge(&suites, &[], &got, CODE)),
                 j5,
                 "{selection:?} {run:?}"
             );
@@ -1758,7 +1798,7 @@ mod tests {
         let file = with(all.clone(), "unit", P2, File, green);
         for got in [single, file] {
             assert_eq!(
-                rule_of(judge(&suites, &[], &got)),
+                rule_of(judge(&suites, &[], &got, CODE)),
                 Some((JudgeRule::SingleSurfaces, Some(s("unit"))))
             );
         }
@@ -1780,7 +1820,7 @@ mod tests {
         let p2_single = (P2, Single(Unhandled));
         for suite in ["unit", "api"] {
             let got = with(all.clone(), suite, P2, Single(Unhandled), alone());
-            assert_eq!(judge(&suites, &[], &got), Ok(()), "{suite}");
+            assert_eq!(judge(&suites, &[], &got, CODE), Ok(()), "{suite}");
         }
         for (pod, selection) in REQUIRED {
             if (pod, selection) == p2_single {
@@ -1788,7 +1828,7 @@ mod tests {
             }
             let got = with(all.clone(), "api", pod, selection, alone());
             assert_eq!(
-                rule_of(judge(&suites, &[], &got)),
+                rule_of(judge(&suites, &[], &got, CODE)),
                 Some((rule_reading(pod, selection), Some(s("api")))),
                 "{pod:?} {selection:?}"
             );
@@ -1803,7 +1843,7 @@ mod tests {
             alone(),
         );
         assert_eq!(
-            rule_of(judge(&suites, &[], &both)),
+            rule_of(judge(&suites, &[], &both, CODE)),
             Some((JudgeRule::SingleSurfaces, Some(s("api"))))
         );
     }
@@ -1822,7 +1862,7 @@ mod tests {
             File,
             ran(false, "unit", &[(Pass, Passed), (Fail, Failed)]),
         );
-        assert_eq!(rule_of(judge(&suites, &[], &elsewhere)), j6);
+        assert_eq!(rule_of(judge(&suites, &[], &elsewhere, CODE)), j6);
         let two_suites = with(
             all.clone(),
             "api",
@@ -1836,7 +1876,7 @@ mod tests {
                 exits: Vec::new(),
             },
         );
-        assert_eq!(rule_of(judge(&suites, &[], &two_suites)), j6);
+        assert_eq!(rule_of(judge(&suites, &[], &two_suites, CODE)), j6);
         // A repository test also named `boneli plant pass`; the doubled
         // name hides J3's failure too, and J6 is reported.
         let collision = with(
@@ -1850,7 +1890,7 @@ mod tests {
                 &[(Pass, Passed), (Pass, Passed), (Fail, Failed)],
             ),
         );
-        assert_eq!(rule_of(judge(&suites, &[], &collision)), j6);
+        assert_eq!(rule_of(judge(&suites, &[], &collision, CODE)), j6);
         let in_p2 = with(
             all.clone(),
             "api",
@@ -1858,7 +1898,7 @@ mod tests {
             Single(Unhandled),
             ran(false, "api", &[(Unhandled, Failed), (Unhandled, Failed)]),
         );
-        assert_eq!(rule_of(judge(&suites, &[], &in_p2)), j6);
+        assert_eq!(rule_of(judge(&suites, &[], &in_p2, CODE)), j6);
     }
 
     #[test]
@@ -1871,7 +1911,7 @@ mod tests {
             Suite,
             ran(false, "unit", &[(Pass, Passed), (Fail, Passed)]),
         );
-        let unsound = judge(&suites, &[], &got).expect_err("unsound");
+        let unsound = judge(&suites, &[], &got, CODE).expect_err("unsound");
         assert!(unsound.detail.contains(PLANT_FAIL), "{unsound:?}");
         let _ = format!("{unsound:?}");
     }
@@ -1895,7 +1935,7 @@ mod tests {
                     ran(false, "api", &cases),
                 );
                 assert_eq!(
-                    rule_of(judge(&suites, &[], &baseline)),
+                    rule_of(judge(&suites, &[], &baseline, CODE)),
                     j3,
                     "{case:?} {outcome:?}"
                 );
@@ -1907,7 +1947,7 @@ mod tests {
                     ran(false, "api", &cases),
                 );
                 assert_eq!(
-                    rule_of(judge(&suites, &[], &file)),
+                    rule_of(judge(&suites, &[], &file, CODE)),
                     j5,
                     "{case:?} {outcome:?}"
                 );
@@ -1921,7 +1961,7 @@ mod tests {
             ] {
                 let single = with(all.clone(), "api", PassFail, Single(case), run.clone());
                 assert_eq!(
-                    rule_of(judge(&suites, &[], &single)),
+                    rule_of(judge(&suites, &[], &single, CODE)),
                     j5,
                     "{case:?} {run:?}"
                 );
@@ -1939,7 +1979,11 @@ mod tests {
                 Suite,
                 ran(false, "api", &left_out),
             );
-            assert_eq!(rule_of(judge(&suites, &[], &got)), j3, "{case:?} left out");
+            assert_eq!(
+                rule_of(judge(&suites, &[], &got, CODE)),
+                j3,
+                "{case:?} left out"
+            );
         }
     }
 
@@ -1956,7 +2000,7 @@ mod tests {
             ran(false, "api", &cases),
         );
         assert_eq!(
-            rule_of(judge(&suites, &[], &got)),
+            rule_of(judge(&suites, &[], &got, CODE)),
             Some((JudgeRule::BaselineSurfaces, Some(s("api"))))
         );
         let single = with(
@@ -1967,7 +2011,7 @@ mod tests {
             ran(true, "api", &[(Pass, PlantedOutcome::Skipped)]),
         );
         assert_eq!(
-            rule_of(judge(&suites, &[], &single)),
+            rule_of(judge(&suites, &[], &single, CODE)),
             Some((JudgeRule::SingleSurfaces, Some(s("api"))))
         );
     }
@@ -1984,7 +2028,7 @@ mod tests {
             ran(true, "api", &[(Unhandled, Passed)]),
         );
         assert_eq!(
-            rule_of(judge(&suites, &[], &got)),
+            rule_of(judge(&suites, &[], &got, CODE)),
             Some((JudgeRule::BaselineSeesUnhandled, Some(s("api"))))
         );
     }
@@ -2005,7 +2049,7 @@ mod tests {
                 _ => JudgeRule::SingleSurfaces,
             };
             assert_eq!(
-                rule_of(judge(&suites, &[], &missing)),
+                rule_of(judge(&suites, &[], &missing, CODE)),
                 Some((want, Some(s("unit")))),
                 "{pod:?} {selection:?}"
             );
@@ -2031,7 +2075,7 @@ mod tests {
             ran(true, "api", &P1_SOUND),
         );
         assert_eq!(
-            rule_of(judge(&suites, &[], &both)),
+            rule_of(judge(&suites, &[], &both, CODE)),
             Some((JudgeRule::BaselineSurfaces, Some(s("api"))))
         );
     }
@@ -2043,7 +2087,7 @@ mod tests {
         let suites = vec![s("unit"), s("unit-slow")];
         let mut all = sound("unit");
         all.extend(sound("unit-slow"));
-        assert_eq!(judge(&suites, &[], &all), Ok(()));
+        assert_eq!(judge(&suites, &[], &all, CODE), Ok(()));
         for (suite, reported) in [("unit-slow", "unit"), ("unit", "unit-slow")] {
             let got = with(
                 all.clone(),
@@ -2053,7 +2097,7 @@ mod tests {
                 ran(false, reported, &P1_SOUND),
             );
             assert_eq!(
-                rule_of(judge(&suites, &[], &got)),
+                rule_of(judge(&suites, &[], &got, CODE)),
                 Some((JudgeRule::Routing, Some(s(suite)))),
                 "{suite} reported as {reported}"
             );
@@ -2075,7 +2119,7 @@ mod tests {
                 ran(false, "api", &cases),
             );
             assert_eq!(
-                rule_of(judge(&suites, &[], &got)),
+                rule_of(judge(&suites, &[], &got, CODE)),
                 Some((JudgeRule::Routing, Some(s("api")))),
                 "{case:?}"
             );
@@ -2119,7 +2163,7 @@ mod tests {
     }
 
     /// A crash run that is not green with `cases`, `unplanted` failures
-    /// of no planted name and the guard's sentence with code 1 for the
+    /// of no planted name and the guard's sentence with `CODE` for the
     /// crash file.
     fn crashed(suite: &str, cases: Vec<(PlantCase, PlantedOutcome)>, unplanted: u64) -> PlantRun {
         PlantRun::Ran {
@@ -2127,7 +2171,7 @@ mod tests {
             suites: vec![s(suite)],
             cases,
             unplanted_failures: unplanted,
-            exits: vec![(Crash, CRASH_CODE)],
+            exits: vec![(Crash, CODE)],
         }
     }
 
@@ -2143,7 +2187,7 @@ mod tests {
     /// but the runner's own failure of the file, which has no planted name
     /// (R3, R6), and by name it leaves that failure alone (R10); R9's name
     /// filter skips the guard file's other cases. The guard's sentence
-    /// gives the crash file's code 1 in R3, R6 and R10, and the idle,
+    /// gives the crash file's `CODE` in R3, R6 and R10, and the idle,
     /// restart and late runs stop on the guard's line before any report
     /// (ADR-105, D8).
     fn sound_guard(suite: &str) -> Vec<PlantObservation> {
@@ -2183,7 +2227,7 @@ mod tests {
                 Single(Crash),
                 PlantRun::FileFailedAlone {
                     detail: s("the file failed"),
-                    exits: vec![(Crash, CRASH_CODE)],
+                    exits: vec![(Crash, CODE)],
                 },
             ),
             obs(suite, p3(ArmIdle), Single(Idle), stopped(HeldNoFile)),
@@ -2205,11 +2249,11 @@ mod tests {
     #[test]
     fn sound_guard_runs_are_ready() {
         let (suites, guarded, all) = guarded_unit();
-        assert_eq!(judge(&suites, &guarded, &all), Ok(()));
+        assert_eq!(judge(&suites, &guarded, &all, CODE), Ok(()));
         let (suites, mut all) = two();
         all.extend(sound_guard("unit"));
         all.extend(sound_guard("api"));
-        assert_eq!(judge(&suites, &[s("unit"), s("api")], &all), Ok(()));
+        assert_eq!(judge(&suites, &[s("unit"), s("api")], &all, CODE), Ok(()));
     }
 
     /// A runner without guard templates (node:test, vitest) opens no P3:
@@ -2217,10 +2261,10 @@ mod tests {
     #[test]
     fn judge_without_guarded_suites_is_unchanged() {
         let (suites, all) = two();
-        assert_eq!(judge(&suites, &[], &all), Ok(()));
+        assert_eq!(judge(&suites, &[], &all, CODE), Ok(()));
         let broken = with(all, "api", PassFail, Single(Pass), PlantRun::NoReport);
         assert_eq!(
-            rule_of(judge(&suites, &[], &broken)),
+            rule_of(judge(&suites, &[], &broken, CODE)),
             Some((JudgeRule::SingleSurfaces, Some(s("api"))))
         );
     }
@@ -2231,7 +2275,7 @@ mod tests {
         all.extend(sound_guard("unit"));
         // `api` is guarded too, but only `unit`'s runs exist.
         assert_eq!(
-            rule_of(judge(&suites, &[s("unit"), s("api")], &all)),
+            rule_of(judge(&suites, &[s("unit"), s("api")], &all, CODE)),
             Some((JudgeRule::Guard(GuardRule::Control), Some(s("api"))))
         );
         // `unit`'s runs filed under `api` are J6: they ran under `unit`.
@@ -2242,11 +2286,11 @@ mod tests {
         let mut moved = all.clone();
         moved.extend(copied);
         assert_eq!(
-            rule_of(judge(&suites, &[s("unit"), s("api")], &moved)),
+            rule_of(judge(&suites, &[s("unit"), s("api")], &moved, CODE)),
             Some((JudgeRule::Routing, Some(s("api"))))
         );
         all.extend(sound_guard("api"));
-        assert_eq!(judge(&suites, &[s("unit"), s("api")], &all), Ok(()));
+        assert_eq!(judge(&suites, &[s("unit"), s("api")], &all, CODE), Ok(()));
     }
 
     #[test]
@@ -2261,7 +2305,7 @@ mod tests {
                 .filter(|o| !(o.suite == "unit" && o.pod == pod && o.selection == selection))
                 .cloned()
                 .collect();
-            let got = judge(&suites, &guarded, &missing).expect_err("missing");
+            let got = judge(&suites, &guarded, &missing, CODE).expect_err("missing");
             assert_eq!(
                 (got.rule, got.suite.as_deref()),
                 (JudgeRule::Guard(guard_rule_of(arm)), Some("unit")),
@@ -2306,7 +2350,7 @@ mod tests {
             };
             let mut doubled = all.clone();
             doubled.push(obs("unit", pod, selection, PlantRun::NoReport));
-            let got = judge(&suites, &guarded, &doubled).expect_err("doubled");
+            let got = judge(&suites, &guarded, &doubled, CODE).expect_err("doubled");
             assert_eq!(got.rule, JudgeRule::Guard(guard_rule_of(arm)), "{got:?}");
             assert!(got.detail.contains("twice"), "{got:?}");
         }
@@ -2320,7 +2364,7 @@ mod tests {
             o.run = PlantRun::NoReport;
         }
         all.extend(broken);
-        assert_eq!(judge(&suites, &[], &all), Ok(()));
+        assert_eq!(judge(&suites, &[], &all, CODE), Ok(()));
     }
 
     #[test]
@@ -2328,7 +2372,7 @@ mod tests {
         let (suites, mut all) = two();
         all.extend(sound_guard("other"));
         assert_eq!(
-            rule_of(judge(&suites, &[s("other")], &all)),
+            rule_of(judge(&suites, &[s("other")], &all, CODE)),
             Some((JudgeRule::Guard(GuardRule::Control), Some(s("other"))))
         );
     }
@@ -2442,7 +2486,7 @@ mod tests {
         for (rule, pod, selection, run) in cases {
             let got = with(all.clone(), "unit", pod, selection, run.clone());
             assert_eq!(
-                rule_of(judge(&suites, &guarded, &got)),
+                rule_of(judge(&suites, &guarded, &got, CODE)),
                 guard(rule),
                 "{pod:?} {selection:?} {run:?}"
             );
@@ -2468,7 +2512,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            rule_of(judge(&suites, &guarded, &worker)),
+            rule_of(judge(&suites, &guarded, &worker, CODE)),
             guard(GuardRule::Worker)
         );
         let todo = with(
@@ -2488,7 +2532,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            rule_of(judge(&suites, &guarded, &todo)),
+            rule_of(judge(&suites, &guarded, &todo, CODE)),
             guard(GuardRule::Todo)
         );
     }
@@ -2508,15 +2552,15 @@ mod tests {
                 },
                 PlantRun::FileFailedAlone {
                     detail: s("the file failed"),
-                    exits: vec![(Crash, CRASH_CODE)],
+                    exits: vec![(Crash, CODE)],
                 },
             ] {
                 let got = with(all.clone(), "unit", pod, selection, run.clone());
                 if k == 9 && matches!(run, PlantRun::FileFailedAlone { .. }) {
-                    assert_eq!(judge(&suites, &guarded, &got), Ok(()), "R10");
+                    assert_eq!(judge(&suites, &guarded, &got, CODE), Ok(()), "R10");
                     continue;
                 }
-                let unsound = judge(&suites, &guarded, &got).expect_err("refused");
+                let unsound = judge(&suites, &guarded, &got, CODE).expect_err("refused");
                 assert_eq!(
                     unsound.rule,
                     JudgeRule::Guard(guard_rule_of(arm)),
@@ -2540,7 +2584,7 @@ mod tests {
                 panic!("{pod:?}")
             };
             let got = with(all.clone(), "unit", pod, selection, PlantRun::NoReport);
-            let unsound = judge(&suites, &guarded, &got).expect_err("no report");
+            let unsound = judge(&suites, &guarded, &got, CODE).expect_err("no report");
             assert_eq!(
                 unsound.rule,
                 JudgeRule::Guard(guard_rule_of(arm)),
@@ -2598,7 +2642,7 @@ mod tests {
         for (rule, pod, selection, run) in unguarded.iter().cloned() {
             let got = with(all.clone(), "unit", pod, selection, run.clone());
             assert_eq!(
-                rule_of(judge(&suites, &guarded, &got)),
+                rule_of(judge(&suites, &guarded, &got, CODE)),
                 guard(rule),
                 "{selection:?} {run:?}"
             );
@@ -2609,7 +2653,7 @@ mod tests {
             catch_all = with(catch_all, "unit", pod, selection, run);
         }
         assert_eq!(
-            rule_of(judge(&suites, &guarded, &catch_all)),
+            rule_of(judge(&suites, &guarded, &catch_all, CODE)),
             guard(GuardRule::Todo)
         );
         // The todo missing, or reported twice, by name: refused too.
@@ -2625,7 +2669,7 @@ mod tests {
                 ran(false, "unit", cases),
             );
             assert_eq!(
-                rule_of(judge(&suites, &guarded, &got)),
+                rule_of(judge(&suites, &guarded, &got, CODE)),
                 guard(GuardRule::Todo),
                 "{cases:?}"
             );
@@ -2639,7 +2683,7 @@ mod tests {
             ran(false, "unit", &[(Crash, Errored)]),
         );
         assert_eq!(
-            rule_of(judge(&suites, &guarded, &failed)),
+            rule_of(judge(&suites, &guarded, &failed, CODE)),
             guard(GuardRule::Crash)
         );
     }
@@ -2680,7 +2724,7 @@ mod tests {
             }
             for run in [red(&cases, 0), red(&cases, 1), ran(false, "unit", &planted)] {
                 let got = with(all.clone(), "unit", pod, selection, run.clone());
-                let unsound = judge(&suites, &guarded, &got).expect_err("no line");
+                let unsound = judge(&suites, &guarded, &got, CODE).expect_err("no line");
                 assert_eq!(
                     unsound.rule,
                     JudgeRule::Guard(rule),
@@ -2689,7 +2733,11 @@ mod tests {
                 assert!(unsound.detail.contains(line.words()), "{unsound:?}");
             }
             let got = with(all.clone(), "unit", pod, selection, stopped(line));
-            assert_eq!(judge(&suites, &guarded, &got), Ok(()), "{selection:?}");
+            assert_eq!(
+                judge(&suites, &guarded, &got, CODE),
+                Ok(()),
+                "{selection:?}"
+            );
         }
     }
 
@@ -2708,7 +2756,7 @@ mod tests {
                 HeldNoFile
             };
             let got = with(all.clone(), "unit", pod, selection, stopped(other));
-            let unsound = judge(&suites, &guarded, &got).expect_err("another line");
+            let unsound = judge(&suites, &guarded, &got, CODE).expect_err("another line");
             assert_eq!(unsound.rule, JudgeRule::Guard(rule), "{selection:?}");
             assert!(unsound.detail.contains(line.words()), "{unsound:?}");
             assert!(unsound.detail.contains(other.words()), "{unsound:?}");
@@ -2724,7 +2772,7 @@ mod tests {
             for line in GuardLine::ALL {
                 let got = with(all.clone(), "unit", pod, selection, stopped(line));
                 assert_eq!(
-                    rule_of(judge(&suites, &guarded, &got)),
+                    rule_of(judge(&suites, &guarded, &got, CODE)),
                     guard(guard_rule_of(arm)),
                     "R{} {line:?}",
                     k + 1
@@ -2734,7 +2782,7 @@ mod tests {
     }
 
     /// The crash runs with every other answer of the sound configuration
-    /// and `exits` in place of the guard's sentence for code 1.
+    /// and `exits` in place of the guard's sentence for `CODE`.
     fn crash_run(selection: PlantSelection, exits: Vec<(PlantCase, u8)>) -> PlantRun {
         match selection {
             Single(_) => PlantRun::FileFailedAlone {
@@ -2774,43 +2822,48 @@ mod tests {
                 selection,
                 crash_run(selection, Vec::new()),
             );
-            let unsound = judge(&suites, &guarded, &got).expect_err("no sentence");
+            let unsound = judge(&suites, &guarded, &got, CODE).expect_err("no sentence");
             assert_eq!(
                 unsound.rule,
                 JudgeRule::Guard(GuardRule::Crash),
                 "{selection:?}"
             );
-            assert!(
-                unsound.detail.contains(&sentence(CRASH_CODE)),
-                "{unsound:?}"
-            );
+            assert!(unsound.detail.contains(&sentence(CODE)), "{unsound:?}");
             assert!(unsound.detail.contains("no such sentence"), "{unsound:?}");
             let got = with(
                 all.clone(),
                 "unit",
                 p3(ArmCrash),
                 selection,
-                crash_run(selection, vec![(Crash, CRASH_CODE)]),
+                crash_run(selection, vec![(Crash, CODE)]),
             );
-            assert_eq!(judge(&suites, &guarded, &got), Ok(()), "{selection:?}");
+            assert_eq!(
+                judge(&suites, &guarded, &got, CODE),
+                Ok(()),
+                "{selection:?}"
+            );
         }
     }
 
     /// The sentence with another code is not the plant's death (ADR-105,
     /// D8): a setup that recodes the death to another code jest-worker
-    /// retries (2), and the codes of no death the plant dies, are refused
-    /// as `Crash`, naming the code found; so is the sentence for another
-    /// guard file only.
+    /// retries (2), a guard that keeps rule (3a) for code 1 alone and
+    /// so answers a death with Node's own code only (review run 1 of
+    /// #466), the codes next to the attempt's and the codes of no death
+    /// the plant dies are refused as `Crash`, naming the code found; so is
+    /// the sentence for another guard file only.
     #[test]
     fn crash_with_another_code_is_refused() {
         let (suites, guarded, all) = guarded_unit();
         for selection in CRASH_RUNS {
             for exits in [
                 vec![(Crash, 0)],
+                vec![(Crash, 1)],
                 vec![(Crash, 2)],
-                vec![(Crash, 42)],
+                vec![(Crash, CODE - 1)],
+                vec![(Crash, CODE + 1)],
                 vec![(Crash, 255)],
-                vec![(Idle, CRASH_CODE)],
+                vec![(Idle, CODE)],
                 vec![(Late, 2)],
             ] {
                 let got = with(
@@ -2820,7 +2873,7 @@ mod tests {
                     selection,
                     crash_run(selection, exits.clone()),
                 );
-                let unsound = judge(&suites, &guarded, &got).expect_err("another code");
+                let unsound = judge(&suites, &guarded, &got, CODE).expect_err("another code");
                 assert_eq!(
                     unsound.rule,
                     JudgeRule::Guard(GuardRule::Crash),
@@ -2837,9 +2890,89 @@ mod tests {
         }
     }
 
+    /// The sound runs of one attempt do not pass under another attempt's
+    /// code (review run 1 of #466): the guard's sentence must give the
+    /// code the judged attempt's plant died with, so a guard that answers
+    /// one code only passes no more than the attempts that drew it.
+    #[test]
+    fn crash_words_need_the_judged_attempts_code() {
+        let (suites, guarded, all) = guarded_unit();
+        assert_eq!(judge(&suites, &guarded, &all, CODE), Ok(()));
+        for other in [
+            1,
+            2,
+            CODE - 1,
+            CODE + 1,
+            *CRASH_CODES.start(),
+            *CRASH_CODES.end(),
+        ] {
+            let unsound = judge(&suites, &guarded, &all, other).expect_err("another code");
+            assert_eq!(unsound.rule, JudgeRule::Guard(GuardRule::Crash), "{other}");
+            assert!(unsound.detail.contains(&sentence(other)), "{unsound:?}");
+            assert!(
+                unsound
+                    .detail
+                    .contains(&format!("code {CODE} for the file of {PLANT_CRASH:?}")),
+                "{unsound:?}"
+            );
+        }
+    }
+
+    /// The crash code (review run 1 of #466): in [`CRASH_CODES`] for every
+    /// build and attempt, 0, 1, Node's own codes, the shell's and the
+    /// signal codes never; the same for the same build and attempt; and
+    /// spread over the range, so the attempts of a build do not share one
+    /// code a guard could be written for.
+    #[test]
+    fn crash_code_is_drawn_per_attempt_from_the_range() {
+        assert_eq!(CRASH_CODES, 14..=125);
+        let mut seen = [0_u32; 256];
+        for build in [
+            "b",
+            "build-1",
+            "build-guarded-ready",
+            "a-much-longer-build-id-0123",
+        ] {
+            for attempt in 0..2_000_u32 {
+                let code = crash_code(build, attempt);
+                assert!(CRASH_CODES.contains(&code), "{build} {attempt}: {code}");
+                assert_eq!(code, crash_code(build, attempt), "{build} {attempt}");
+                seen[usize::from(code)] += 1;
+            }
+        }
+        for code in (0..=13).chain(126..=255) {
+            assert_eq!(seen[code], 0, "{code}");
+        }
+        // 8,000 draws over 112 codes, about 71 each: every code comes,
+        // none more than twice as often as an even draw gives.
+        for code in CRASH_CODES {
+            let n = seen[usize::from(code)];
+            assert!((1..=143).contains(&n), "{code}: {n}");
+        }
+        // Consecutive attempts of one build differ mostly, and the build
+        // id counts.
+        let changes = (1..=16_u32)
+            .filter(|a| crash_code("b", *a) != crash_code("b", a - 1))
+            .count();
+        assert!(changes >= 14, "{changes}");
+        let builds = (1..=16_u32)
+            .filter(|a| crash_code("b", *a) != crash_code("c", *a))
+            .count();
+        assert!(builds >= 14, "{builds}");
+        // The draw is pinned: a change to it changes every attempt's code.
+        assert_eq!(
+            [
+                crash_code("b", 1),
+                crash_code("b", 2),
+                crash_code("build-guarded-ready", 1)
+            ],
+            [76, 107, 83]
+        );
+    }
+
     /// One file, two codes: the builder keeps one entry per (file, code)
     /// pair, so a second entry is a second death or a second sentence,
-    /// and either is refused (ADR-105, D8). So is the crash file's code 1
+    /// and either is refused (ADR-105, D8). So is the crash file's code
     /// beside a code for another guard file, which shows a death that is
     /// not the plant's.
     #[test]
@@ -2847,9 +2980,9 @@ mod tests {
         let (suites, guarded, all) = guarded_unit();
         for selection in CRASH_RUNS {
             for exits in [
-                vec![(Crash, CRASH_CODE), (Crash, 2)],
-                vec![(Crash, 0), (Crash, CRASH_CODE)],
-                vec![(Crash, CRASH_CODE), (Idle, CRASH_CODE)],
+                vec![(Crash, CODE), (Crash, 2)],
+                vec![(Crash, 0), (Crash, CODE)],
+                vec![(Crash, CODE), (Idle, CODE)],
             ] {
                 let got = with(
                     all.clone(),
@@ -2859,7 +2992,7 @@ mod tests {
                     crash_run(selection, exits.clone()),
                 );
                 assert_eq!(
-                    rule_of(judge(&suites, &guarded, &got)),
+                    rule_of(judge(&suites, &guarded, &got, CODE)),
                     guard(GuardRule::Crash),
                     "{selection:?} {exits:?}"
                 );
@@ -2884,10 +3017,14 @@ mod tests {
                     suites: vec![s("unit")],
                     cases,
                     unplanted_failures: 2,
-                    exits: vec![(Crash, CRASH_CODE)],
+                    exits: vec![(Crash, CODE)],
                 },
             );
-            assert_eq!(judge(&suites, &guarded, &got), Ok(()), "{selection:?}");
+            assert_eq!(
+                judge(&suites, &guarded, &got, CODE),
+                Ok(()),
+                "{selection:?}"
+            );
         }
     }
 
@@ -2908,7 +3045,7 @@ mod tests {
             for run in [red(&[], 0), PlantRun::NoReport] {
                 let got = with(all.clone(), "unit", p3(ArmCrash), selection, run.clone());
                 assert_eq!(
-                    rule_of(judge(&suites, &guarded, &got)),
+                    rule_of(judge(&suites, &guarded, &got, CODE)),
                     guard(GuardRule::Crash),
                     "{selection:?} {run:?}"
                 );
@@ -2931,7 +3068,7 @@ mod tests {
                 };
                 let got = with(all.clone(), "unit", p3(ArmCrash), selection, run);
                 assert_eq!(
-                    rule_of(judge(&suites, &guarded, &got)),
+                    rule_of(judge(&suites, &guarded, &got, CODE)),
                     guard(GuardRule::Crash),
                     "{outcome:?} {selection:?}"
                 );
@@ -2949,11 +3086,11 @@ mod tests {
                 suites: vec![s("unit")],
                 cases,
                 unplanted_failures: 1,
-                exits: vec![(Crash, CRASH_CODE)],
+                exits: vec![(Crash, CODE)],
             };
             let got = with(all.clone(), "unit", p3(ArmCrash), selection, run);
             assert_eq!(
-                rule_of(judge(&suites, &guarded, &got)),
+                rule_of(judge(&suites, &guarded, &got, CODE)),
                 guard(GuardRule::Crash),
                 "{selection:?}"
             );
@@ -2972,7 +3109,7 @@ mod tests {
             File,
             crashed("unit", Vec::new(), 1),
         );
-        assert_eq!(judge(&suites, &guarded, &one), Ok(()));
+        assert_eq!(judge(&suites, &guarded, &one, CODE), Ok(()));
         let none = with(
             all,
             "unit",
@@ -2980,7 +3117,7 @@ mod tests {
             File,
             crashed("unit", Vec::new(), 0),
         );
-        let got = judge(&suites, &guarded, &none).expect_err("no failure");
+        let got = judge(&suites, &guarded, &none, CODE).expect_err("no failure");
         assert_eq!(got.rule, JudgeRule::Guard(GuardRule::Crash));
         assert!(got.detail.contains("no failure"), "{got:?}");
     }
@@ -2999,7 +3136,7 @@ mod tests {
                 Suite,
                 crashed("unit", suite_cases(None), unplanted),
             );
-            assert_eq!(judge(&suites, &guarded, &got), Ok(()), "{unplanted}");
+            assert_eq!(judge(&suites, &guarded, &got, CODE), Ok(()), "{unplanted}");
         }
     }
 
@@ -3018,7 +3155,7 @@ mod tests {
             changed[k].1 = if wanted == Skipped { Passed } else { Failed };
             for (what, cases) in [("missing", missing), ("changed", changed)] {
                 let got = with(all.clone(), "unit", p3(ArmCrash), Suite, red(&cases, 1));
-                let unsound = judge(&suites, &guarded, &got).expect_err(what);
+                let unsound = judge(&suites, &guarded, &got, CODE).expect_err(what);
                 assert_eq!(
                     unsound.rule,
                     JudgeRule::Guard(GuardRule::Crash),
@@ -3030,7 +3167,7 @@ mod tests {
             doubled.push((case, wanted));
             let got = with(all.clone(), "unit", p3(ArmCrash), Suite, red(&doubled, 1));
             assert_eq!(
-                rule_of(judge(&suites, &guarded, &got)),
+                rule_of(judge(&suites, &guarded, &got, CODE)),
                 guard(GuardRule::Link),
                 "{case:?} doubled"
             );
@@ -3051,7 +3188,7 @@ mod tests {
                 ran(false, "unit", &[(Crash, Skipped)]),
             );
             assert_eq!(
-                rule_of(judge(&suites, &guarded, &got)),
+                rule_of(judge(&suites, &guarded, &got, CODE)),
                 guard(GuardRule::Crash),
                 "{selection:?}"
             );
@@ -3069,7 +3206,11 @@ mod tests {
                 selection,
                 crashed("unit", cases, 1),
             );
-            assert_eq!(judge(&suites, &guarded, &got), Ok(()), "{selection:?}");
+            assert_eq!(
+                judge(&suites, &guarded, &got, CODE),
+                Ok(()),
+                "{selection:?}"
+            );
         }
         // Twice, as a retry inside the run gives it: refused.
         let twice = with(
@@ -3080,7 +3221,7 @@ mod tests {
             ran(false, "unit", &[(Crash, Errored), (Crash, Passed)]),
         );
         assert_eq!(
-            rule_of(judge(&suites, &guarded, &twice)),
+            rule_of(judge(&suites, &guarded, &twice, CODE)),
             guard(GuardRule::Crash)
         );
     }
@@ -3107,7 +3248,7 @@ mod tests {
                     ran(false, "unit", &cases),
                 );
                 assert_eq!(
-                    rule_of(judge(&suites, &guarded, &got)),
+                    rule_of(judge(&suites, &guarded, &got, CODE)),
                     guard(GuardRule::Link),
                     "{arm:?} {case:?}"
                 );
@@ -3118,7 +3259,7 @@ mod tests {
         cases.extend([(Crash, Errored), (Crash, Errored)]);
         let got = with(all, "unit", p3(ArmCrash), Suite, ran(false, "unit", &cases));
         assert_eq!(
-            rule_of(judge(&suites, &guarded, &got)),
+            rule_of(judge(&suites, &guarded, &got, CODE)),
             guard(GuardRule::Link)
         );
     }
@@ -3141,7 +3282,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            rule_of(judge(&suites, &guarded, &got)),
+            rule_of(judge(&suites, &guarded, &got, CODE)),
             guard(GuardRule::Todo)
         );
     }
@@ -3158,7 +3299,7 @@ mod tests {
             ran(false, "api", &suite_cases(Some(Passed))),
         );
         assert_eq!(
-            rule_of(judge(&suites, &guarded, &got)),
+            rule_of(judge(&suites, &guarded, &got, CODE)),
             Some((JudgeRule::Routing, Some(s("unit"))))
         );
     }
@@ -3176,7 +3317,7 @@ mod tests {
             ran(true, "unit", &[]),
         );
         assert_eq!(
-            rule_of(judge(&suites, &guarded, &got)),
+            rule_of(judge(&suites, &guarded, &got, CODE)),
             guard(GuardRule::Todo)
         );
     }
@@ -3194,7 +3335,7 @@ mod tests {
             PlantRun::NoReport,
         );
         assert_eq!(
-            rule_of(judge(&suites, &guarded, &j5)),
+            rule_of(judge(&suites, &guarded, &j5, CODE)),
             Some((JudgeRule::SingleSurfaces, Some(s("api"))))
         );
         let j6 = with(
@@ -3205,11 +3346,11 @@ mod tests {
             ran(false, "unit", &[(Pass, Passed), (Pass, Passed)]),
         );
         assert_eq!(
-            rule_of(judge(&suites, &guarded, &j6)),
+            rule_of(judge(&suites, &guarded, &j6, CODE)),
             Some((JudgeRule::Routing, Some(s("unit"))))
         );
         assert_eq!(
-            rule_of(judge(&suites, &guarded, &j11)),
+            rule_of(judge(&suites, &guarded, &j11, CODE)),
             guard(GuardRule::Late)
         );
     }
@@ -3674,7 +3815,7 @@ mod tests {
                     ran(false, "api", &cases),
                 );
                 assert_eq!(
-                    judge(&suites, &[], &baseline),
+                    judge(&suites, &[], &baseline, CODE),
                     Err(Unsound {
                         rule: JudgeRule::BaselineSurfaces,
                         suite: Some(s("api")),
@@ -3689,7 +3830,7 @@ mod tests {
                     ran(false, "api", &cases),
                 );
                 assert_eq!(
-                    judge(&suites, &[], &file),
+                    judge(&suites, &[], &file, CODE),
                     Err(Unsound {
                         rule: JudgeRule::SingleSurfaces,
                         suite: Some(s("api")),

@@ -264,8 +264,13 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
   ADR-077 D4's guard writes it:
   - in the failure of the armed crash file, in the crash runs R3, R6
     and R10: `boneli jest guard: the jest worker running this file
-    exited with code 1; the file is not run again (ADR-077, D4)`, with
-    the plant's code 1 and no such sentence for another file or code;
+    exited with code N; the file is not run again (ADR-077, D4)`, N the
+    code the plant died with, and no such sentence for another file or
+    code. The runner draws that code per attempt from 14 to 125, codes
+    neither Node, the shell nor a signal gives, and writes it into the
+    plant's token, so a guard that keeps the rule for Node's code 1
+    alone hands the file back and is refused (review run 1 of #466,
+    ADR-105 D1);
   - in the output of the idle and restart runs R4, R7 and R11, which
     leave no report: `boneli jest guard: N jest worker(s) exited with a
     code while it held no test file (ADR-077, D4)`;

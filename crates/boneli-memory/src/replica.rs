@@ -15,7 +15,7 @@ use boneli_app::{
 use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun, FaultOrigin};
 use boneli_domain::RunId;
 use boneli_domain::build_judge::{
-    CRASH_CODE, GUARD_FORCED_EXIT, GUARD_HELD_NO_FILE, GUARD_LINE_HEAD, GUARD_SENTENCE_HEAD,
+    GUARD_FORCED_EXIT, GUARD_HELD_NO_FILE, GUARD_LINE_HEAD, GUARD_SENTENCE_HEAD,
     GUARD_SENTENCE_TAIL,
 };
 
@@ -65,7 +65,7 @@ pub enum Surface {
 /// `crash`, `idle`, `late` and `restart` lines are armed when they mark
 /// their token as a `flaky` line does. An armed `crash` line leaves no
 /// case and a failed case named after its file, in every selection, whose
-/// failure holds the guard's sentence with [`CRASH_CODE`] (with
+/// failure holds the guard's sentence with the code its token holds (with
 /// [`GuardGaps::silent_death`], a run with no case at all; with
 /// [`GuardGaps::recoded_death`], the failure without the sentence); an
 /// armed `idle`, `late` or `restart` line passes and makes the run
@@ -163,6 +163,10 @@ pub struct GuardGaps {
     pub watchman: bool,
     /// A crashed file is run again and its case passes (rule 3).
     pub reruns_crashed: bool,
+    /// A crashed file is run again unless its worker exited with code 1
+    /// (review run 1 of #466): the crash plant's code of the attempt
+    /// (ADR-105, D8) is never 1, so its case passes.
+    pub code_one_only: bool,
     /// An armed crash leaves no report (#397): the run ends with no case
     /// and an exit that is neither 0 nor the failure exit, as a replaced
     /// exit or a parent that recodes the dead worker's exit gives it, in
@@ -1643,6 +1647,15 @@ fn token_beside(tree: &Tree, file: &str, oldest: bool) -> Option<String> {
     if oldest { names.min() } else { names.max() }
 }
 
+/// The content of the token [`mark_token`] marks beside `file`, as text:
+/// for a crash plant the code it dies with (ADR-105, D8).
+fn token_text(tree: &Tree, file: &str) -> Option<String> {
+    let token = token_beside(tree, file, false)?;
+    let path = TreePath::parse(format!("{}{token}", dir_prefix(file)).as_bytes()).ok()?;
+    tree.get(&path)
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+}
+
 /// What the judge's flaky case does in `tree` (ADR-072, D7): beside
 /// `file`, the token whose name sorts last among those that start with
 /// its name and [`PLANT_TOKEN_RUN`] and do not end with
@@ -1823,8 +1836,9 @@ fn planted_cases(
         // An unhandled error the runner shows as a failure of the file
         // (`UnhandledShape::FileCase`), whatever the name filter.
         let mut file_failed = false;
-        // The armed crash's file failure carries the guard's sentence.
-        let mut crash_words = false;
+        // The armed crash's file failure carries the guard's sentence, with
+        // the code its token holds.
+        let mut crash_words: Option<String> = None;
         // The guard file makes its link when it first runs; a crawl that
         // follows symlinks runs it a second time by that link, under the
         // link's name (ADR-105).
@@ -1855,6 +1869,11 @@ fn planted_cases(
             }
             if GUARD_KINDS.contains(&kind) {
                 let gaps = pipeline.guard_gaps;
+                // The code the armed crash plant dies with: its token's
+                // content, read before the mark (ADR-105, D8).
+                let code = (kind == "crash")
+                    .then(|| tree.as_deref().and_then(|t| token_text(t, file)))
+                    .flatten();
                 let mut armed = || {
                     let marked = tree
                         .as_deref_mut()
@@ -1867,12 +1886,18 @@ fn planted_cases(
                     "todo" => CaseOutcome::Skipped,
                     "worker" if gaps.in_band => CaseOutcome::Failed,
                     "crawler" if gaps.watchman => CaseOutcome::Failed,
-                    "crash" if armed() && !gaps.reruns_crashed => {
+                    "crash"
+                        if armed()
+                            && !gaps.reruns_crashed
+                            && !(gaps.code_one_only && code.as_deref() != Some("1")) =>
+                    {
                         if gaps.silent_death {
                             out.died = true;
                         } else {
                             file_failed = true;
-                            crash_words |= !gaps.recoded_death;
+                            if !gaps.recoded_death {
+                                crash_words = Some(code.unwrap_or_default());
+                            }
                         }
                         continue;
                     }
@@ -1976,8 +2001,8 @@ fn planted_cases(
         }
         if file_failed {
             let mut failures = planted_failures(CaseOutcome::Failed, "testCodeFailure");
-            if crash_words {
-                let sentence = format!("{GUARD_SENTENCE_HEAD}{CRASH_CODE}{GUARD_SENTENCE_TAIL}");
+            if let Some(code) = &crash_words {
+                let sentence = format!("{GUARD_SENTENCE_HEAD}{code}{GUARD_SENTENCE_TAIL}");
                 for failure in &mut failures {
                     failure.message = Some(sentence.clone());
                 }
