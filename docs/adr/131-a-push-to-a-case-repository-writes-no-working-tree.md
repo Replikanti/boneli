@@ -127,7 +127,8 @@ Known limits:
   the push's home: it is asked before that git root is made, and each root has
   a path of its own, to which such a path is relative. Only a line written by
   hand has this form; a clone sets none.
-- A configuration changed after the rule read it is not seen.
+- A configuration changed after the rule read it, or a `HEAD` changed then
+  that decides an `onbranch:` include, is not seen.
 - An include through `/proc/self` can lead elsewhere in each process, as a
   link through it can (ADR-127), so the push may read a value the rule did
   not (by reading).
