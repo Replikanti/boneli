@@ -249,13 +249,16 @@ fn group_kill_origin(
             "{next:?}"
         );
         assert_eq!(host.adapter.destroy(&id), Ok(()));
-        eprintln!(
+        // Reported, not only printed: a green log shows by it that the
+        // pod's own limit was judged the workload's, and not only that
+        // five pods were inconclusive.
+        report(&format!(
             "group_kill_origin: verified after {} inconclusive",
             inconclusive.len()
-        );
+        ));
         return;
     }
-    eprintln!("{}", inconclusive_line(&inconclusive));
+    report(&inconclusive_line(&inconclusive));
 }
 
 /// What one pod of [`group_kill_origin`] showed.
@@ -653,8 +656,12 @@ fn details_come_from_the_products_own_formatter() {
                 max_gap: ms(gap),
                 ..boneli_sys::KeeperReport::default()
             };
-            let kills = Ok(boneli_sys::OomKills { processes, groups });
-            let hit = crate::outcome::oom_hit(kills, &keeper).expect("a kill is a hit");
+            let counts = crate::outcome::Counts {
+                kills: Ok(boneli_sys::OomKills { processes, groups }),
+                own: Ok(1),
+                keeper,
+            };
+            let hit = crate::outcome::oom_hit(&counts).expect("a kill is a hit");
             let settle = groups == 0;
             let (quiet, busy) = if gap > 50 {
                 (
@@ -1059,6 +1066,10 @@ fn an_anchor_ended_beside_a_single_kill_is_the_hosts() {
                     "the records answer during the wait"
                 );
                 assert_failed(&host, &id, "an OOM kill");
+                report(&format!(
+                    "an anchor ended beside a single kill: verified after {} inconclusive",
+                    inconclusive.len()
+                ));
                 return;
             }
             Attempt::Inconclusive { .. } | Attempt::KeeperAlone { .. } => {
@@ -1067,7 +1078,7 @@ fn an_anchor_ended_beside_a_single_kill_is_the_hosts() {
             }
         }
     }
-    eprintln!("{}", inconclusive_line(&inconclusive));
+    report(&inconclusive_line(&inconclusive));
 }
 
 /// A `destroy` made while a check waits for the group count that never

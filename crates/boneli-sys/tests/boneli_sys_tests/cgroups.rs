@@ -142,8 +142,10 @@ fn memory_limit_kills_whole_group() {
     cg.destroy().expect("destroy");
 }
 
-/// `Cgroup::oom_kills` counts the group kill, also after a workload took the
-/// file's mode away (ADR-042, D8): nothing before, both counts after.
+/// `Cgroup::oom_kills` counts the group kill and `Cgroup::memory_oom_events`
+/// the cgroup's own limit that ran out, also after a workload took the
+/// file's mode away (ADR-042, D8; ADR-132): nothing before, all three
+/// counts after.
 #[test]
 #[ignore = "host: cgroup v2 delegation (memory), user namespaces"]
 fn oom_count_survives_chmod() {
@@ -156,6 +158,7 @@ fn oom_count_survives_chmod() {
         groups: 0,
     };
     assert_eq!(cg.oom_kills().expect("read the counts"), none);
+    assert_eq!(cg.memory_oom_events().expect("read oom"), 0);
     std::fs::set_permissions(
         cg.path().join("memory.events"),
         std::fs::Permissions::from_mode(0o000),
@@ -172,6 +175,7 @@ fn oom_count_survives_chmod() {
     let p = run_probe_in("pids", ids(0, 0), &[], fixture.root(), &cg);
     p.assert_ok();
     assert_eq!(cg.oom_kills().expect("read the counts"), none);
+    assert_eq!(cg.memory_oom_events().expect("read oom"), 0);
     let p = run_probe_in(
         "oom",
         ids(0, 0),
@@ -182,6 +186,7 @@ fn oom_count_survives_chmod() {
     assert_eq!(p.status, ExitStatus::Signaled(libc::SIGKILL), "{}", p.raw);
     let first = cg.oom_kills().expect("read the counts");
     assert!(first.groups >= 1 && first.processes >= 2, "{first:?}");
+    assert!(cg.memory_oom_events().expect("read oom") >= 1, "{first:?}");
     let again = cg.oom_kills().expect("read the counts again");
     assert_eq!(again, first, "a read changes nothing");
     cg.destroy().expect("destroy");
