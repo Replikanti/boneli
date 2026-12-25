@@ -4736,16 +4736,16 @@
    "title": "fix(sandbox): origin of an anchor end seen before the OOM group kill is counted",
    "epic": null,
    "order": 187,
-   "state": "pr-review",
-   "owner": "4d2fc0fa",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 465,
    "note": "PR #465 open",
-   "updated_at": "2026-12-24T10:55:38+00:00",
+   "updated_at": "2026-12-25T04:57:37+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -4787,7 +4787,7 @@
    "title": "fix(sandbox): an OOM kill under a limit above the pod is judged Host, not Workload",
    "epic": null,
    "order": 189,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -4796,7 +4796,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-24T00:38:50+00:00",
+   "updated_at": "2026-12-25T04:57:42+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4836,22 +4836,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T23:05:44+00:00",
-   "issue": 455,
-   "from": "ready",
-   "to": "claimed",
-   "by": "ac5e21d6",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-23T23:05:44+00:00",
-   "issue": 456,
-   "from": "ready",
-   "to": "claimed",
-   "by": "4056111e",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-23T23:11:03+00:00",
    "issue": 456,
@@ -5235,6 +5219,22 @@
    "to": "done",
    "by": "4a0cb97d",
    "note": null
+  },
+  {
+   "at": "2026-12-25T04:57:37+00:00",
+   "issue": 457,
+   "from": "pr-review",
+   "to": "done",
+   "by": "4d2fc0fa",
+   "note": null
+  },
+  {
+   "at": "2026-12-25T04:57:42+00:00",
+   "issue": 460,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -5259,13 +5259,12 @@
   438,
   447,
   453,
-  457,
   458,
   460,
   467
  ],
  "xopen": [],
- "updated_at": "2026-12-25T03:16:12+00:00",
+ "updated_at": "2026-12-25T04:57:42+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5287,5 +5286,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-25T03:16:07+00:00"
+ "synced_at": "2026-12-25T04:57:37+00:00"
 }
