@@ -711,6 +711,18 @@ impl Pod {
         guard.as_ref().map(f)
     }
 
+    /// The pod's OOM counts, in the order [`outcome::read_counts`] sets;
+    /// `None` once its cgroup is gone.
+    fn counts(&self) -> Option<Counts> {
+        self.cgroup(|c| {
+            outcome::read_counts(
+                || c.oom_kills(),
+                || c.memory_oom_events(),
+                || c.stats_keeper(),
+            )
+        })
+    }
+
     /// The pod's own limit counts, read before a command's start and
     /// again after it failed (ADR-087, D2).
     fn limit_counts(&self) -> LimitCounts {
@@ -810,12 +822,7 @@ impl Pod {
                 };
                 state.parts.containers.iter().map(look).collect()
             },
-            || {
-                self.cgroup(|c| Counts {
-                    kills: c.oom_kills(),
-                    keeper: c.stats_keeper(),
-                })
-            },
+            || self.counts(),
             || {
                 let now = Instant::now();
                 let deadline = *deadline.get_or_insert(now + outcome::GROUP_COUNT_BOUND);
@@ -825,13 +832,14 @@ impl Pod {
         );
         let mut hits = Vec::new();
         // Whose an anchor's end is: the workload's after a verified group
-        // kill, which takes the anchors too (ADR-087, D2).
+        // kill at the pod's own limit, which takes the anchors too
+        // (ADR-087, D2; ADR-132).
         let mut anchor_end = FaultOrigin::Host;
         match counts {
-            Some(Counts { kills, keeper }) => {
-                anchor_end = outcome::anchor_end_origin(&kills, &keeper);
-                hits.extend(outcome::oom_hit(kills, &keeper));
-                hits.extend(outcome::keeper_hit(&keeper));
+            Some(counts) => {
+                anchor_end = outcome::anchor_end_origin(&counts);
+                hits.extend(outcome::oom_hit(&counts));
+                hits.extend(outcome::keeper_hit(&counts.keeper));
             }
             None => hits.push(Hit::host(String::from("the pod's cgroup is gone"))),
         }
@@ -1194,11 +1202,7 @@ impl Pod {
     /// Whether the pod's counts, read now, are those a check waits beside
     /// once an anchor has ended ([`Counts::group_count_due`]).
     pub(crate) fn group_count_due(&self) -> bool {
-        self.cgroup(|c| Counts {
-            kills: c.oom_kills(),
-            keeper: c.stats_keeper(),
-        })
-        .is_some_and(|counts| counts.group_count_due())
+        self.counts().is_some_and(|counts| counts.group_count_due())
     }
 }
 

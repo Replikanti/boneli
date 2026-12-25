@@ -82,61 +82,70 @@ pub(crate) fn failure(hits: &[Hit], operation: Option<&SandboxError>) -> (Hit, S
 }
 
 /// The OOM killer has killed in the pod, or its counter cannot be read. A
-/// pod starts with both counts at 0. A kill under the pod's memory limit is
-/// the workload's; one beside a keeper gap past [`STALE_PERIODS`] is the
-/// host's, as ADR-007 D8 (4) calls it `KeeperStalled`: a starved keeper,
-/// whose page-cache throttling then failed, is its first suspect. A counter
-/// that cannot be read is the host's.
-pub(crate) fn oom_hit(
-    kills: Result<OomKills, boneli_sys::Error>,
-    keeper: &KeeperReport,
-) -> Option<Hit> {
-    let kills = match kills {
+/// pod starts with every count at 0. A kill is the workload's only at the
+/// pod's own memory limit ([`Counts::by_the_pods_limit`], ADR-132). Where
+/// the pod's `oom` is 0 the memory ran out above it, at a limit of the
+/// runner or an outer cgroup or on the host itself, and where it cannot be
+/// read nothing shows whose limit it was: both are the host's, whatever the
+/// keeper did. A kill at the pod's limit beside a keeper gap past
+/// [`STALE_PERIODS`] is the host's too, as ADR-007 D8 (4) calls it
+/// `KeeperStalled`: a starved keeper, whose page-cache throttling then
+/// failed, is its first suspect. Kills that cannot be read are the host's.
+pub(crate) fn oom_hit(counts: &Counts) -> Option<Hit> {
+    let (processes, groups) = match &counts.kills {
         Ok(OomKills {
             processes: 0,
             groups: 0,
         }) => return None,
-        Ok(kills) => kills,
+        Ok(kills) => (kills.processes, kills.groups),
         Err(e) => {
             return Some(Hit::host(format!(
                 "the pod's OOM kills cannot be read: {e}"
             )));
         }
     };
-    let mut why = format!(
-        "an OOM kill: the pod's memory limit killed {} processes ({} group kills)",
-        kills.processes, kills.groups
+    let at_the_pods = format!(
+        "an OOM kill: the pod's memory limit killed {processes} processes ({groups} group kills)"
     );
-    let mut origin = FaultOrigin::Workload;
-    if keeper.max_gap > STATS_KEEPER_PERIOD * STALE_PERIODS {
-        why.push_str(&format!(
-            "; unverified, the statistics keeper had a gap of {} ms",
-            keeper.max_gap.as_millis()
-        ));
-        origin = FaultOrigin::Host;
+    if counts.by_the_pods_limit() {
+        return Some(Hit {
+            why: at_the_pods,
+            origin: FaultOrigin::Workload,
+        });
     }
-    Some(Hit { why, origin })
+    Some(Hit::host(match &counts.own {
+        Ok(0) => format!(
+            "an OOM kill: memory ran out above the pod, at a limit of the runner or an outer \
+             cgroup or on the host itself, and {processes} processes were killed ({groups} \
+             group kills)"
+        ),
+        Ok(_) => format!(
+            "{at_the_pods}; unverified, the statistics keeper had a gap of {} ms",
+            counts.keeper.max_gap.as_millis()
+        ),
+        Err(e) => format!(
+            "an OOM kill: {processes} processes were killed ({groups} group kills), and whose \
+             limit was reached cannot be read: {e}"
+        ),
+    }))
 }
 
 /// Whose an anchor's end is (ADR-087, D2): the workload's when a verified
-/// OOM group kill of the pod is counted, as a group kill (`memory.oom.group`
-/// is 1 on every pod, ADR-042 D8) takes every process of the pod, its
-/// anchors included, so that kill ended it; else the host's, as an anchor
-/// runs no code of the workload's. A kill beside a keeper gap past
-/// [`STALE_PERIODS`] is unverified and leaves it the host's, as does a kill
-/// of single processes (`oom_group_kill` 0), which says nothing of the
-/// anchor, and a counter that cannot be read. Both are to be read after the
-/// look that found the anchor ended ([`look_then_count`], #457): the kernel
-/// counts the group kill before it kills the group, but after it has killed
-/// the first victim, which may be the anchor.
-pub(crate) fn anchor_end_origin(
-    kills: &Result<OomKills, boneli_sys::Error>,
-    keeper: &KeeperReport,
-) -> FaultOrigin {
-    match kills {
-        Ok(kills) if kills.groups > 0 && keeper.max_gap <= STATS_KEEPER_PERIOD * STALE_PERIODS => {
-            FaultOrigin::Workload
-        }
+/// OOM group kill at the pod's own limit is counted
+/// ([`Counts::by_the_pods_limit`], ADR-132), as a group kill
+/// (`memory.oom.group` is 1 on every pod, ADR-042 D8) takes every process
+/// of the pod, its anchors included, so that kill ended it; else the
+/// host's, as an anchor runs no code of the workload's. A kill at a limit
+/// above the pod leaves it the host's, as does one beside a keeper gap past
+/// [`STALE_PERIODS`], a kill of single processes (`oom_group_kill` 0),
+/// which says nothing of the anchor, and a count that cannot be read. The
+/// counts are to be read after the look that found the anchor ended
+/// ([`look_then_count`], #457): the kernel counts the group kill before it
+/// kills the group, but after it has killed the first victim, which may be
+/// the anchor.
+pub(crate) fn anchor_end_origin(counts: &Counts) -> FaultOrigin {
+    match &counts.kills {
+        Ok(kills) if kills.groups > 0 && counts.by_the_pods_limit() => FaultOrigin::Workload,
         _ => FaultOrigin::Host,
     }
 }
@@ -151,20 +160,58 @@ pub(crate) const GROUP_COUNT_BOUND: Duration = Duration::from_secs(5);
 /// between the two counts on CI (ADR-087, D2).
 const GROUP_COUNT_PAUSE: Duration = Duration::from_millis(1);
 
-/// One read of the pod's OOM counts, and its keeper's report taken after it.
+/// One read of the pod's OOM counts, made by [`read_counts`].
 #[derive(Debug)]
 pub(crate) struct Counts {
+    /// The kills in the pod, at whatever limit.
     pub(crate) kills: Result<OomKills, boneli_sys::Error>,
+    /// How often the pod's own memory limit ran out (`oom`), read after
+    /// `kills`.
+    pub(crate) own: Result<u64, boneli_sys::Error>,
+    /// The keeper's report, taken after both.
     pub(crate) keeper: KeeperReport,
 }
 
+/// Reads the pod's counts, the kills first and its own `oom` second
+/// (ADR-132). For a kill at a cgroup's own limit the kernel counts `oom` on
+/// it, then `oom_kill`, and only then `oom_group_kill`, so once the first
+/// read shows such a kill its `oom` is there for the second. The other way
+/// round, or in one read of the file, which prints `oom` first, a kill can
+/// show without its `oom`, and the workload's own overrun would be the
+/// host's.
+pub(crate) fn read_counts(
+    kills: impl FnOnce() -> Result<OomKills, boneli_sys::Error>,
+    own: impl FnOnce() -> Result<u64, boneli_sys::Error>,
+    keeper: impl FnOnce() -> KeeperReport,
+) -> Counts {
+    let kills = kills();
+    let own = own();
+    let keeper = keeper();
+    Counts { kills, own, keeper }
+}
+
 impl Counts {
-    /// Whether these counts leave open whose an ended anchor is: a kill is
-    /// counted, no group kill is, and the keeper is within its bound. Past
-    /// the bound the end is the host's whatever count follows.
+    /// Whether a kill these counts show is the workload's (ADR-132): the
+    /// pod's own memory limit ran out, and the keeper is within its bound.
+    /// The kernel counts `oom` on the cgroup whose limit ran out and on
+    /// those above it, never below, so a pod killed at a limit above it, or
+    /// because the host has no memory left, reads 0. A pod that reached its
+    /// own limit without a kill and is later killed from above reads as its
+    /// own overrun does, and is the workload's. A count that cannot be read
+    /// shows no limit of the pod's.
+    pub(crate) fn by_the_pods_limit(&self) -> bool {
+        matches!(self.own, Ok(own) if own > 0)
+            && self.keeper.max_gap <= STATS_KEEPER_PERIOD * STALE_PERIODS
+    }
+
+    /// Whether these counts leave open whose an ended anchor is: a kill at
+    /// the pod's own limit is counted and no group kill is. Past the
+    /// keeper's bound, and for a kill from above the pod, whose group kill
+    /// may be counted above it only, the end is the host's whatever count
+    /// follows.
     pub(crate) fn group_count_due(&self) -> bool {
         matches!(&self.kills, Ok(kills) if kills.processes > 0 && kills.groups == 0)
-            && self.keeper.max_gap <= STATS_KEEPER_PERIOD * STALE_PERIODS
+            && self.by_the_pods_limit()
     }
 }
 
@@ -179,8 +226,9 @@ pub(crate) type Looked = Vec<(String, Result<bool, boneli_sys::Error>)>;
 /// counts the group kill (`mm/oom_kill.c`). So an anchor seen ended beside
 /// a kill and no group kill may be that victim: the counts are then read
 /// again, after each `pause` that gives `true`, until the group count
-/// shows. A count that cannot be read, a cgroup that is gone (`None`) and a
-/// keeper past its bound end the wait too. The last read decides.
+/// shows. A count that cannot be read, a kill from above the pod, a cgroup
+/// that is gone (`None`) and a keeper past its bound end the wait too. The last
+/// read decides.
 pub(crate) fn look_then_count(
     look: impl FnOnce() -> Looked,
     mut read: impl FnMut() -> Option<Counts>,
@@ -463,6 +511,26 @@ mod tests {
         Ok(OomKills { processes, groups })
     }
 
+    /// Counts beside a keeper within its bound, or with the gap given.
+    fn counts(
+        kills: Result<OomKills, boneli_sys::Error>,
+        own: Result<u64, boneli_sys::Error>,
+        max_gap: Duration,
+    ) -> Counts {
+        Counts {
+            kills,
+            own,
+            keeper: keeper(max_gap, None),
+        }
+    }
+
+    fn unreadable<T>() -> Result<T, boneli_sys::Error> {
+        Err(boneli_sys::Error::CgroupFile {
+            file: "memory.events",
+            errno: 5,
+        })
+    }
+
     /// The shapes a verified group kill gives an exec (CI of #317 at
     /// 1866e67f): the anchor seen ended, the exec's own setup cut by the
     /// kill before the anchor's end shows, its own error the host's, or the
@@ -471,10 +539,11 @@ mod tests {
     /// failure the host's.
     #[test]
     fn a_group_kill_decides_whatever_the_exec_said() {
-        let fresh = keeper(STATS_KEEPER_PERIOD, None);
-        let stale = keeper(
+        let fresh = counts(kills(3, 1), Ok(1), STATS_KEEPER_PERIOD);
+        let stale = counts(
+            kills(3, 1),
+            Ok(1),
             STATS_KEEPER_PERIOD * STALE_PERIODS + Duration::from_millis(1),
-            None,
         );
         let anchor = "the anchor of container \"app\"";
         let cut = |detail: &str| SandboxError::Failed {
@@ -483,7 +552,7 @@ mod tests {
         };
         let setns = cut("setup step setns (item 0) failed: No such process (os error 3)");
         let report = cut("malformed setup report from the child: no listener message");
-        for (what, keeper, anchor_ended, operation, origin) in [
+        for (what, counts, anchor_ended, operation, origin) in [
             ("setns", &fresh, false, Some(&setns), FaultOrigin::Workload),
             (
                 "report",
@@ -510,8 +579,8 @@ mod tests {
             ),
             ("unverified anchor", &stale, true, None, FaultOrigin::Host),
         ] {
-            let mut hits: Vec<Hit> = oom_hit(kills(3, 1), keeper).into_iter().collect();
-            let ended = anchor_end_origin(&kills(3, 1), keeper);
+            let mut hits: Vec<Hit> = oom_hit(counts).into_iter().collect();
+            let ended = anchor_end_origin(counts);
             hits.extend(exited_hit(anchor, Ok(anchor_ended), ended));
             let (kept, error) = failure(&hits, operation);
             let SandboxError::Failed {
@@ -535,26 +604,22 @@ mod tests {
 
     #[test]
     fn oom_hit_forms() {
-        let fresh = keeper(STATS_KEEPER_PERIOD, None);
-        assert_eq!(oom_hit(kills(0, 0), &fresh), None);
+        let fresh = |kills| counts(kills, Ok(1), STATS_KEEPER_PERIOD);
+        assert_eq!(oom_hit(&fresh(kills(0, 0))), None);
         for (p, g) in [(1, 0), (0, 1), (3, 1)] {
-            let hit = oom_hit(kills(p, g), &fresh).expect("a kill is a hit");
+            let hit = oom_hit(&fresh(kills(p, g))).expect("a kill is a hit");
             assert!(hit.why.starts_with("an OOM kill"), "{hit:?}");
             assert!(!hit.why.contains("unverified"), "{hit:?}");
             assert_eq!(hit.origin, FaultOrigin::Workload, "{hit:?}");
         }
         // A counter that cannot be read is no evidence of no kill.
-        let unreadable = Err(boneli_sys::Error::CgroupFile {
-            file: "memory.events",
-            errno: 5,
-        });
-        let hit = oom_hit(unreadable, &fresh).expect("a hit");
+        let hit = oom_hit(&fresh(unreadable())).expect("a hit");
         assert_eq!(hit.origin, FaultOrigin::Host, "{hit:?}");
     }
 
     #[test]
     fn oom_is_unverified_past_ten_keeper_periods() {
-        let at = |ms| oom_hit(kills(1, 1), &keeper(Duration::from_millis(ms), None));
+        let at = |ms| oom_hit(&counts(kills(1, 1), Ok(1), Duration::from_millis(ms)));
         let ten = u64::try_from((STATS_KEEPER_PERIOD * 10).as_millis()).expect("ms");
         assert_eq!(ten, 50);
         let verified = at(ten).expect("a hit");
@@ -573,8 +638,7 @@ mod tests {
     /// keeper that stopped is the host's, as is any mix with a host hit.
     #[test]
     fn hits_of_the_host_make_the_failure_the_hosts() {
-        let fresh = keeper(STATS_KEEPER_PERIOD, None);
-        let oom = oom_hit(kills(1, 0), &fresh).expect("a hit");
+        let oom = oom_hit(&counts(kills(1, 0), Ok(1), STATS_KEEPER_PERIOD)).expect("a hit");
         let stopped = keeper_hit(&keeper(Duration::ZERO, Some(5))).expect("a hit");
         assert_eq!(origin_of(std::slice::from_ref(&oom)), FaultOrigin::Workload);
         assert_eq!(
@@ -609,29 +673,153 @@ mod tests {
 
     /// QA of #317 at c2149514: the group kill of a workload's memory
     /// overrun takes the anchor too, and that end is the workload's; any
-    /// other end of an anchor stays the host's.
+    /// other end of an anchor stays the host's, a group kill at a limit
+    /// above the pod included (#460).
     #[test]
     fn an_anchor_ended_by_a_verified_group_kill_is_the_workloads() {
-        let fresh = keeper(STATS_KEEPER_PERIOD, None);
-        assert_eq!(
-            anchor_end_origin(&kills(3, 1), &fresh),
-            FaultOrigin::Workload
-        );
-        assert_eq!(anchor_end_origin(&kills(0, 0), &fresh), FaultOrigin::Host);
-        // Single processes killed: nothing says the anchor was one.
-        assert_eq!(anchor_end_origin(&kills(2, 0), &fresh), FaultOrigin::Host);
+        use FaultOrigin::{Host, Workload};
+        let fresh = STATS_KEEPER_PERIOD;
         let ten = STATS_KEEPER_PERIOD * 10;
-        assert_eq!(
-            anchor_end_origin(&kills(3, 1), &keeper(ten, None)),
-            FaultOrigin::Workload
-        );
-        let stale = keeper(ten + Duration::from_millis(1), None);
-        assert_eq!(anchor_end_origin(&kills(3, 1), &stale), FaultOrigin::Host);
-        let unreadable = Err(boneli_sys::Error::CgroupFile {
-            file: "memory.events",
-            errno: 5,
-        });
-        assert_eq!(anchor_end_origin(&unreadable, &fresh), FaultOrigin::Host);
+        let stale = ten + Duration::from_millis(1);
+        for (what, counts, origin) in [
+            ("a group kill", counts(kills(3, 1), Ok(1), fresh), Workload),
+            ("no kill", counts(kills(0, 0), Ok(0), fresh), Host),
+            // Single processes killed: nothing says the anchor was one.
+            ("single kills", counts(kills(2, 0), Ok(1), fresh), Host),
+            ("a gap of 50 ms", counts(kills(3, 1), Ok(1), ten), Workload),
+            ("a gap of 51 ms", counts(kills(3, 1), Ok(1), stale), Host),
+            ("no kill count", counts(unreadable(), Ok(1), fresh), Host),
+            ("from above", counts(kills(3, 1), Ok(0), fresh), Host),
+            (
+                "no own count",
+                counts(kills(3, 1), unreadable(), fresh),
+                Host,
+            ),
+        ] {
+            assert_eq!(anchor_end_origin(&counts), origin, "{what}: {counts:?}");
+        }
+    }
+
+    /// Whose a kill is and what the detail says of it, for every form of
+    /// the three counts (ADR-132, #460): the workload's only where the
+    /// pod's own `oom` is above 0 beside a keeper within its bound.
+    #[test]
+    fn the_origin_of_a_kill_from_the_counts() {
+        let ms = Duration::from_millis;
+        assert_eq!(STATS_KEEPER_PERIOD * STALE_PERIODS, ms(50));
+        let every_kills = [Some((0, 0)), Some((1, 0)), Some((0, 1)), Some((3, 1)), None];
+        let every_own = [Some(0), Some(1), Some(u64::MAX), None];
+        let (mut none, mut workload, mut host) = (0, 0, 0);
+        for read in every_kills {
+            for own in every_own {
+                for gap in [50, 51] {
+                    let what = format!("kills {read:?}, oom {own:?}, gap {gap} ms");
+                    let hit = oom_hit(&counts(
+                        read.map_or_else(unreadable, |(p, g)| kills(p, g)),
+                        own.map_or_else(unreadable, Ok),
+                        ms(gap),
+                    ));
+                    let Some((p, g)) = read else {
+                        host += 1;
+                        let hit = hit.expect("a count that cannot be read is a hit");
+                        assert_eq!(hit.origin, FaultOrigin::Host, "{what}: {hit:?}");
+                        assert!(
+                            hit.why.starts_with("the pod's OOM kills cannot be read: "),
+                            "{what}: {hit:?}"
+                        );
+                        continue;
+                    };
+                    if (p, g) == (0, 0) {
+                        none += 1;
+                        assert_eq!(hit, None, "{what}");
+                        continue;
+                    }
+                    let hit = hit.unwrap_or_else(|| panic!("{what}: a kill is a hit"));
+                    let at_the_pods = format!(
+                        "an OOM kill: the pod's memory limit killed {p} processes ({g} group kills)"
+                    );
+                    let (origin, why) = match own {
+                        Some(0) => (
+                            FaultOrigin::Host,
+                            format!(
+                                "an OOM kill: memory ran out above the pod, at a limit of the \
+                                 runner or an outer cgroup or on the host itself, and {p} \
+                                 processes were killed ({g} group kills)"
+                            ),
+                        ),
+                        Some(_) if gap == 50 => (FaultOrigin::Workload, at_the_pods),
+                        Some(_) => (
+                            FaultOrigin::Host,
+                            format!(
+                                "{at_the_pods}; unverified, the statistics keeper had a gap of \
+                                 51 ms"
+                            ),
+                        ),
+                        None => (
+                            FaultOrigin::Host,
+                            format!(
+                                "an OOM kill: {p} processes were killed ({g} group kills), and \
+                                 whose limit was reached cannot be read: {}",
+                                unreadable::<u64>().expect_err("an error")
+                            ),
+                        ),
+                    };
+                    match origin {
+                        FaultOrigin::Host => host += 1,
+                        FaultOrigin::Workload => workload += 1,
+                    }
+                    assert_eq!(hit, Hit { why, origin }, "{what}");
+                }
+            }
+        }
+        assert_eq!((none, workload, host), (8, 6, 26));
+    }
+
+    /// A model of the kernel at the pod's own limit, in its order: `oom`,
+    /// the victim's kill, the group kill, the rest of the pod. The kills
+    /// are read first ([`read_counts`]), so whatever two moments the reads
+    /// fall on, a kill that shows is the workload's; read the other way
+    /// round, three of the pairs would be the host's.
+    #[test]
+    fn the_own_count_is_read_after_the_kills() {
+        let states = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1), (1, 3, 1)];
+        let (mut none, mut workload) = (0, 0);
+        for first in 0..states.len() {
+            for second in first..states.len() {
+                // The clock of the kernel: `first` at the first read,
+                // whichever it is, `second` at the next.
+                let now = Cell::new(first);
+                let read = || {
+                    let state = states[now.get()];
+                    now.set(second);
+                    state
+                };
+                let counts = read_counts(
+                    || {
+                        let (_, processes, groups) = read();
+                        kills(processes, groups)
+                    },
+                    || Ok(read().0),
+                    || keeper(STATS_KEEPER_PERIOD, None),
+                );
+                let (_, processes, _) = states[first];
+                match oom_hit(&counts) {
+                    None => {
+                        none += 1;
+                        assert_eq!(processes, 0, "states {first} and {second}");
+                    }
+                    Some(hit) => {
+                        workload += 1;
+                        assert_eq!(
+                            hit.origin,
+                            FaultOrigin::Workload,
+                            "states {first} and {second}: {hit:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!((none, workload), (9, 6));
     }
 
     /// What the checks make of the anchors and the counts, as `Pod::check`
@@ -640,10 +828,10 @@ mod tests {
         let mut hits = Vec::new();
         let mut ended = FaultOrigin::Host;
         match counts {
-            Some(Counts { kills, keeper }) => {
-                ended = anchor_end_origin(&kills, &keeper);
-                hits.extend(oom_hit(kills, &keeper));
-                hits.extend(keeper_hit(&keeper));
+            Some(counts) => {
+                ended = anchor_end_origin(&counts);
+                hits.extend(oom_hit(&counts));
+                hits.extend(keeper_hit(&counts.keeper));
             }
             None => hits.push(Hit::host(String::from("the pod's cgroup is gone"))),
         }
@@ -656,18 +844,19 @@ mod tests {
         })
     }
 
+    /// Kills at the pod's own limit, beside a keeper within its bound.
     fn fresh_counts(processes: u64, groups: u64) -> Option<Counts> {
-        Some(Counts {
-            kills: kills(processes, groups),
-            keeper: keeper(STATS_KEEPER_PERIOD, None),
-        })
+        let own = u64::from((processes, groups) != (0, 0));
+        Some(counts(
+            kills(processes, groups),
+            Ok(own),
+            STATS_KEEPER_PERIOD,
+        ))
     }
 
-    fn unreadable_kills() -> Result<OomKills, boneli_sys::Error> {
-        Err(boneli_sys::Error::CgroupFile {
-            file: "memory.events",
-            errno: 5,
-        })
+    /// Kills at a limit above the pod, beside a keeper within its bound.
+    fn from_above(processes: u64, groups: u64) -> Option<Counts> {
+        Some(counts(kills(processes, groups), Ok(0), STATS_KEEPER_PERIOD))
     }
 
     fn one_anchor(ended: bool) -> Looked {
@@ -727,6 +916,49 @@ mod tests {
         assert_eq!(cases, 20);
     }
 
+    /// A kill from a limit above the pod (#460): the kernel writes the same
+    /// counts in the same order but the pod's own `oom`, which stays 0, and
+    /// with `memory.oom.group` set above the pod too it counts the group
+    /// kill there, never on the pod. Whatever two moments the check's look
+    /// and its read fall on, a kill that shows is the host's, at once: a
+    /// wait for the group count would be for nothing.
+    #[test]
+    fn a_kill_from_above_is_the_hosts_at_every_point_of_the_checks() {
+        type State = (u64, u64, bool);
+        let other: &[State] = &[(0, 0, false), (1, 0, false), (1, 1, false), (3, 1, true)];
+        let anchor: &[State] = &[(0, 0, false), (1, 0, false), (1, 0, true), (1, 1, true)];
+        let group_above: &[State] = &[(0, 0, false), (1, 0, false), (3, 0, true)];
+        let mut cases = 0;
+        for (script, states) in [
+            ("another process", other),
+            ("the anchor", anchor),
+            ("the group kill counted above", group_above),
+        ] {
+            for first in 0..states.len() {
+                for second in first..states.len() {
+                    cases += 1;
+                    let what = format!("{script}, states {first} and {second}");
+                    let (_, _, ended) = states[first];
+                    let (processes, groups, _) = states[second];
+                    let (anchors, counts) = look_then_count(
+                        || one_anchor(ended),
+                        || from_above(processes, groups),
+                        || panic!("{what}: waits for nothing"),
+                    );
+                    let got = judged(anchors, counts);
+                    if (processes, groups) == (0, 0) {
+                        assert_eq!(got, None, "{what}");
+                        continue;
+                    }
+                    let (origin, why) = got.expect("a kill is a hit");
+                    assert_eq!(origin, FaultOrigin::Host, "{what}: {why}");
+                    assert!(why.contains("above the pod"), "{what}: {why}");
+                }
+            }
+        }
+        assert_eq!(cases, 26);
+    }
+
     /// A pod whose group kill was switched off never counts one: the wait
     /// ends when `pause` says so and the anchor's end stays the host's
     /// (#457), as nothing shows that the kill took it.
@@ -755,19 +987,14 @@ mod tests {
     }
 
     /// The checks read again only where a group count can still change the
-    /// verdict: an anchor ended, a kill counted, no group kill, a keeper
-    /// within its bound (#457). Every other pod is judged at once.
+    /// verdict: an anchor ended, a kill counted at the pod's own limit
+    /// (#460), no group kill, a keeper within its bound (#457). Every other pod is judged at once.
     #[test]
     fn the_checks_wait_only_where_a_group_count_is_due() {
         use FaultOrigin::{Host, Workload};
         let ten = STATS_KEEPER_PERIOD * STALE_PERIODS;
         assert_eq!(ten, Duration::from_millis(50));
-        let at = |kills, max_gap| {
-            Some(Counts {
-                kills,
-                keeper: keeper(max_gap, None),
-            })
-        };
+        let at = |kills, own, max_gap| Some(counts(kills, own, max_gap));
         let anchors = |ended: &[bool]| -> Looked {
             ended
                 .iter()
@@ -813,7 +1040,7 @@ mod tests {
             (
                 "counts unreadable",
                 anchors(&[true]),
-                at(unreadable_kills(), STATS_KEEPER_PERIOD),
+                at(unreadable(), Ok(1), STATS_KEEPER_PERIOD),
                 false,
                 Some(Host),
             ),
@@ -849,14 +1076,35 @@ mod tests {
             (
                 "a keeper gap of 50 ms",
                 anchors(&[true]),
-                at(kills(1, 0), ten),
+                at(kills(1, 0), Ok(1), ten),
                 true,
                 Some(Host),
             ),
             (
                 "a keeper gap of 51 ms",
                 anchors(&[true]),
-                at(kills(1, 0), ten + Duration::from_millis(1)),
+                at(kills(1, 0), Ok(1), ten + Duration::from_millis(1)),
+                false,
+                Some(Host),
+            ),
+            (
+                "a kill from above",
+                anchors(&[true]),
+                from_above(1, 0),
+                false,
+                Some(Host),
+            ),
+            (
+                "a kill, no own count",
+                anchors(&[true]),
+                at(kills(1, 0), unreadable(), STATS_KEEPER_PERIOD),
+                false,
+                Some(Host),
+            ),
+            (
+                "a kill from above, no anchor ended",
+                anchors(&[false]),
+                from_above(1, 0),
                 false,
                 Some(Host),
             ),
@@ -883,12 +1131,7 @@ mod tests {
     #[test]
     fn the_last_read_decides() {
         let ten = STATS_KEEPER_PERIOD * STALE_PERIODS;
-        let at = |kills, max_gap| {
-            Some(Counts {
-                kills,
-                keeper: keeper(max_gap, None),
-            })
-        };
+        let at = |kills, own, max_gap| Some(counts(kills, own, max_gap));
         for (what, reads, origin, words) in [
             (
                 "a group kill",
@@ -900,10 +1143,27 @@ mod tests {
                 "unreadable",
                 [
                     fresh_counts(1, 0),
-                    at(unreadable_kills(), STATS_KEEPER_PERIOD),
+                    at(unreadable(), Ok(1), STATS_KEEPER_PERIOD),
                 ],
                 FaultOrigin::Host,
-                "cannot be read",
+                "the pod's OOM kills cannot be read",
+            ),
+            (
+                "the own count unreadable",
+                [
+                    fresh_counts(1, 0),
+                    at(kills(4, 1), unreadable(), STATS_KEEPER_PERIOD),
+                ],
+                FaultOrigin::Host,
+                "whose limit was reached cannot be read",
+            ),
+            (
+                // Not a kernel's: `oom` never goes down. The last read
+                // decides even so.
+                "the own count 0",
+                [fresh_counts(1, 0), from_above(4, 1)],
+                FaultOrigin::Host,
+                "memory ran out above the pod",
             ),
             (
                 "the cgroup gone",
@@ -914,8 +1174,8 @@ mod tests {
             (
                 "a keeper that stalled meanwhile",
                 [
-                    at(kills(1, 0), ten),
-                    at(kills(4, 1), ten + Duration::from_millis(1)),
+                    at(kills(1, 0), Ok(1), ten),
+                    at(kills(4, 1), Ok(1), ten + Duration::from_millis(1)),
                 ],
                 FaultOrigin::Host,
                 "unverified, the statistics keeper had a gap of 51 ms",

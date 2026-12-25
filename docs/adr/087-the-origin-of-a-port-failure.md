@@ -180,10 +180,12 @@ wherever an error type of a lower layer becomes a port error:
   task of the pod meets the pod's own limit is `Workload`. The pod is
   then at the limit its configuration chose.
 - **The pod's checks** (boneli-sandbox-linux, `outcome.rs`). A verified
-  OOM kill is `Workload`. An OOM kill read across a keeper gap over ten
-  periods, or a counter that cannot be read, is `Host` (finding 3). A
+  OOM kill at the pod's own memory limit is `Workload`: the pod's own
+  `oom` count is above 0 (ADR-132, #460). One at a limit above the pod, one
+  read across a keeper gap over ten periods, and one beside a counter that
+  cannot be read, are `Host` (finding 3). A
   keeper or supervisor that stopped and an anchor that ended are `Host`,
-  except an anchor that a verified OOM group kill ended
+  except an anchor that such a verified OOM group kill ended
   (`anchor_end_origin`): `memory.oom.group` is 1 on every pod, so the
   kill that the workload's memory overrun causes takes every process of
   the pod, the anchors included, and that end is `Workload` too. Without
@@ -228,12 +230,12 @@ wherever an error type of a lower layer becomes a port error:
 
   One case is left: the anchor itself is the kernel's first victim, and
   so ends before the group is counted. So where an anchor has ended, a
-  kill is counted, no group kill is, and the keeper is within its bound,
-  the checks read the counts again until the group kill shows or 5 s
-  have passed (`look_then_count`, `GROUP_COUNT_BOUND`). The last read
-  decides, for the origin and for the numbers in the detail. If the
-  count never comes, the anchor's end stays `Host`: nothing then says
-  that the kernel killed the group.
+  kill at the pod's own limit is counted (ADR-132), no group kill is, and
+  the keeper is within its bound, the checks read the counts again until
+  the group kill shows or 5 s have passed (`look_then_count`,
+  `GROUP_COUNT_BOUND`). The last read decides, for the origin and for the
+  numbers in the detail. If the count never comes, the anchor's end stays
+  `Host`: nothing then says that the kernel killed the group.
   - *The bound* follows ADR-042 D8's hang rule, `max(5 s, 10 × the
     slowest measured)`. The table has the time between the two counts, 50
     group kills per cell, as median / slowest in ms. Each is an upper
@@ -600,12 +602,14 @@ the configuration pinned that does not exist) no longer is.
   `Workload`. Reading the counts after the look adds the time between the
   two, and up to 5 s where a kill is already counted. The anchor's exit
   status would not tell the two apart, as both ends are SIGKILL.
-- **Negative:** an OOM kill does not prove that the pod's own limit was
-  hit. The kernel counts a kill caused by a limit above the pod on the
-  pod as well (a probe with only the parent limited read `oom` 0,
-  `oom_kill` 3, `oom_group_kill` 1 on the pod), and the checks call it
-  the pod's memory limit and `Workload`. That holds for every OOM verdict
-  and is older than #457, whose change does not address it.
+- **Negative, closed by ADR-132 (#460):** an OOM kill alone does not prove
+  that the pod's own limit was hit. The kernel counts a kill caused by a
+  limit above the pod on the pod as well (a probe with only the parent
+  limited read `oom` 0, `oom_kill` 3, `oom_group_kill` 1 on the pod). The
+  checks called it the pod's memory limit and `Workload` until they read
+  the pod's own `oom` too. What is left is ADR-132 D3: a pod that reached
+  its own limit without a kill and is later killed from above is
+  `Workload`.
 
 ## Alternatives considered
 

@@ -994,6 +994,12 @@ impl Cgroup {
     /// one well-formed line of each count is [`Error::CgroupFile`] with
     /// `EBADMSG`, never 0: a count that cannot be read is no evidence that
     /// nothing was killed.
+    ///
+    /// The kills count whichever limit they came from, this cgroup's own,
+    /// one above it or the host's memory. A caller that asks whose limit it
+    /// was reads these first and [`Cgroup::memory_oom_events`] after them:
+    /// the kernel counts `oom` before the kill, so a kill at this cgroup's
+    /// limit then has its `oom` already (ADR-132).
     pub fn oom_kills(&self) -> Result<OomKills> {
         let text = match &self.memory_events {
             Some(fd) => read_fd(fd, MEMORY_EVENTS)?,
@@ -1030,7 +1036,9 @@ impl Cgroup {
     /// and 673 times in two reads of a 200 MiB file under 32 MiB, measured
     /// on 7.3.6; 768 on 6.1), so it is not read. The count goes up only: a caller whose
     /// call failed with `ENOMEM` compares it with what it read before
-    /// (ADR-087). Read as [`Cgroup::oom_kills`] is.
+    /// (ADR-087). Read as [`Cgroup::oom_kills`] is, and after it by a caller
+    /// that asks whose limit killed: 0 beside a kill is a kill from above
+    /// this cgroup (ADR-132).
     pub fn memory_oom_events(&self) -> Result<u64> {
         let text = match &self.memory_events {
             Some(fd) => read_fd(fd, MEMORY_EVENTS)?,

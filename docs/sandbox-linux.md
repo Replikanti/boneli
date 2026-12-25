@@ -249,7 +249,11 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   bytes more for one that lists the nodes it skips (ADR-089, D2), and up to
   736,000,000 bytes of name lists for every seal running at the same time
   (ADR-057). A runner short of memory is OOM-killed with every pod it
-  holds, since it may not swap.
+  holds, since it may not swap. So a memory limit on the runner's cgroup,
+  or on one above it, must exceed the sum of `memory_bytes` over its live
+  pods plus the runner's own needs above. Below that a pod can be killed
+  before it reaches its own limit, and its failure is then the host's, not
+  the workload's: "memory ran out above the pod" (ADR-132).
 - **Tasks.** A pod's `processes` count its anchors, one per container, and
   two for an exec while it starts; an exec through the shim holds one more
   for its life, the shim itself, whose relay is one task (ADR-050 D6).
