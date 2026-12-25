@@ -55,7 +55,7 @@ fn job_failed_line(n: usize) -> String {
 /// The header line `create` writes for [`build_start`], without its `\n`.
 fn header_line(build: &str) -> String {
     format!(
-        "{{\"format\":\"boneli-build-log\",\"version\":4,\"build\":\"{build}\",\"limits\":{{\"attempts\":16,\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}}}}}}"
+        "{{\"format\":\"boneli-build-log\",\"version\":5,\"build\":\"{build}\",\"limits\":{{\"attempts\":16,\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}}}}}}"
     )
 }
 
@@ -201,14 +201,16 @@ fn build_unknown_format_or_version_fails_closed() {
     for header in [
         // Version 1, from before the code-check probe (ADR-080, D8),
         // version 2, from before `FileFailedAlone` (ADR-096, D8), version
-        // 3, from before the guard pod (ADR-105).
-        good.replace("\"version\":4", "\"version\":1"),
-        good.replace("\"version\":4", "\"version\":2"),
-        good.replace("\"version\":4", "\"version\":3"),
-        good.replace("\"version\":4", "\"version\":5"),
-        good.replace("\"version\":4", "\"version\":0"),
-        good.replace("\"version\":4", "\"version\":4.0"),
-        good.replace("\"version\":4", "\"version\":\"4\""),
+        // 3, from before the guard pod (ADR-105), version 4, from before
+        // the guard's words (ADR-105, D8).
+        good.replace("\"version\":5", "\"version\":1"),
+        good.replace("\"version\":5", "\"version\":2"),
+        good.replace("\"version\":5", "\"version\":3"),
+        good.replace("\"version\":5", "\"version\":4"),
+        good.replace("\"version\":5", "\"version\":6"),
+        good.replace("\"version\":5", "\"version\":0"),
+        good.replace("\"version\":5", "\"version\":5.0"),
+        good.replace("\"version\":5", "\"version\":\"5\""),
         good.replace("boneli-build-log", "boneli-run-log"),
         good.replace("boneli-build-log", "boneli-build-log2"),
         good.replace("\"build\":", "\"run\":"),
@@ -337,6 +339,7 @@ fn repeated_cases(suites: usize, cases: usize) -> BuildEvent {
                 suites: vec![String::from("unit"); suites],
                 cases: vec![(PlantCase::Pass, PlantedOutcome::Passed); cases],
                 unplanted_failures: 0,
+                exits: vec![],
             },
         }],
         guarded: vec![],
@@ -346,19 +349,20 @@ fn repeated_cases(suites: usize, cases: usize) -> BuildEvent {
 
 /// An event over the value limit cannot be appended: the append is
 /// `Unavailable` naming the limit, the file is byte for byte as before,
-/// and the log loads as it was. Such an event costs 19 values around its
+/// and the log loads as it was. Such an event costs 20 values around its
 /// suites and cases (version 4: the pod an object, the `guarded` array,
-/// a run's `unplanted_failures`, ADR-105), 1 per suite and 3 per case
-/// (D10): 3 suites and 21,838 cases are exactly `MAX_VALUES`, one suite
-/// more is over.
+/// a run's `unplanted_failures`, ADR-105; version 5: a run's empty
+/// `exits` array, ADR-105 D8), 1 per suite and 3 per case (D10): 5
+/// suites and 21,837 cases are exactly `MAX_VALUES`, one suite more is
+/// over.
 #[test]
 fn build_value_limit_boundary() {
-    assert_eq!(19 + 3 + 3 * 21_838, MAX_VALUES);
+    assert_eq!(20 + 5 + 3 * 21_837, MAX_VALUES);
     let (fresh, build, path) = one_build("build-values");
-    let fits = repeated_cases(3, 21_838);
+    let fits = repeated_cases(5, 21_837);
     BuildStore::append(&fresh, &build, &fits).expect("exactly the limit fits");
     let before = std::fs::read(&path).expect("read");
-    let over = repeated_cases(4, 21_838);
+    let over = repeated_cases(6, 21_837);
     let refused = unwritable_detail(BuildStore::append(&fresh, &build, &over));
     assert!(refused.contains("TooManyValues"), "{refused}");
     assert_eq!(std::fs::read(&path).expect("read"), before);
@@ -463,8 +467,8 @@ fn largest_bounded_events_fit() {
     use boneli_app::{
         MAX_BUILD_NAME_BYTES, MAX_BUILD_SUITES, MAX_CUT_NAME_BYTES, MAX_DETAIL_BYTES,
         MAX_EGRESS_HOSTS, MAX_EXEMPTION_FIELD_BYTES, MAX_EXEMPTIONS, MAX_HOST_BYTES,
-        MAX_PLANT_DETAIL_BYTES, MAX_PLANT_SUITES, MAX_PLANTED_PAIRS, MAX_PROBE_TEXT_BYTES,
-        MAX_REFUSED_HOSTS,
+        MAX_PLANT_DETAIL_BYTES, MAX_PLANT_EXITS, MAX_PLANT_SUITES, MAX_PLANTED_PAIRS,
+        MAX_PROBE_TEXT_BYTES, MAX_REFUSED_HOSTS,
     };
     use boneli_domain::GuardArm;
     use boneli_domain::build_judge::{GUARD_RUNS, PLANT_RUNS};
@@ -607,6 +611,15 @@ fn largest_bounded_events_fit() {
                 suites: vec![escaped(MAX_CUT_NAME_BYTES); MAX_PLANT_SUITES],
                 cases: vec![(PlantCase::Unhandled, PlantedOutcome::Skipped); MAX_PLANTED_PAIRS],
                 unplanted_failures: u64::MAX,
+                exits: vec![(PlantCase::Crash, u8::MAX); MAX_PLANT_EXITS],
+            }),
+            guarded: vec![escaped(MAX_BUILD_NAME_BYTES); MAX_BUILD_SUITES],
+            usage: most_usage(),
+        },
+        BuildEvent::PlantsFinished {
+            observations: observations(PlantRun::FileFailedAlone {
+                detail: escaped(MAX_PLANT_DETAIL_BYTES),
+                exits: vec![(PlantCase::Crash, u8::MAX); MAX_PLANT_EXITS],
             }),
             guarded: vec![escaped(MAX_BUILD_NAME_BYTES); MAX_BUILD_SUITES],
             usage: most_usage(),

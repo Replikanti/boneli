@@ -7,8 +7,8 @@
 //! returns what these functions return.
 
 use boneli_app::{
-    CaseOutcome, ExitStatus, FaultOrigin, Refusals, RelativePath, ReplicaError, SuiteRun, TestCase,
-    TestReport,
+    CaseOutcome, ExitStatus, FaultOrigin, Refusals, RelativePath, ReplicaError, SuiteRun,
+    TAIL_BYTES, TestCase, TestReport,
 };
 
 use crate::config::{Suite, Tests};
@@ -26,10 +26,39 @@ pub struct SuiteOutput {
     pub report: Option<Vec<u8>>,
     /// What the sandbox refused the command.
     pub refusals: Refusals,
+    /// The end of what the command wrote ([`tail`]), which
+    /// [`ReplicaError::NoReport`] carries when the status and the report
+    /// disagree (ADR-105, D8).
+    pub output: String,
 }
 
 fn selection(why: String) -> ReplicaError {
-    ReplicaError::Selection { detail: why }
+    ReplicaError::Selection {
+        detail: why,
+        failures: Vec::new(),
+    }
+}
+
+/// The last [`TAIL_BYTES`] of a command's standard error, or of its
+/// standard output when its standard error is empty (a command that sends
+/// one into the other, `2>&1`), raw (ADR-105, D8). Cut, it starts at the
+/// first line start in what was kept, so it holds whole lines only, and
+/// none at all when no line starts in the kept bytes. Bytes that are no
+/// UTF-8 become U+FFFD.
+pub fn tail(stderr: &[u8], stdout: &[u8]) -> String {
+    let text = if stderr.is_empty() { stdout } else { stderr };
+    let kept = match text.len().checked_sub(TAIL_BYTES) {
+        None | Some(0) => text,
+        Some(cut) if text[cut - 1] == b'\n' => &text[cut..],
+        Some(cut) => {
+            let rest = &text[cut..];
+            match rest.iter().position(|b| *b == b'\n') {
+                Some(end) => &rest[end + 1..],
+                None => &[],
+            }
+        }
+    };
+    String::from_utf8_lossy(kept).into_owned()
 }
 
 /// The suite that runs `file` and the values its `single` command takes:
@@ -161,6 +190,7 @@ fn cases_of(tests: &Tests, out: &SuiteOutput) -> Result<Option<Vec<TestCase>>, R
                 out.status
             ),
             origin: FaultOrigin::Workload,
+            output: String::new(),
         }),
         Err(_) => Ok(None),
     }
@@ -178,6 +208,7 @@ fn agree(tests: &Tests, out: &SuiteOutput, cases: &[TestCase]) -> Result<(), Rep
                 tests.failure_exit
             ),
             origin: FaultOrigin::Workload,
+            output: out.output.clone(),
         });
     }
     Ok(())
@@ -341,11 +372,21 @@ pub fn single(
         } else {
             "only skipped ones"
         };
-        return Err(selection(format!(
-            "the report of {:?} in {:?} holds no case of it, {rest}",
-            escape_for_detail(name),
-            file.as_str()
-        )));
+        // The file's own failures, where a guard says why it failed
+        // (ADR-105, D8).
+        let failures = cases
+            .iter()
+            .filter(|c| file_failure(c))
+            .flat_map(|c| c.failures.iter().cloned())
+            .collect();
+        return Err(ReplicaError::Selection {
+            detail: format!(
+                "the report of {:?} in {:?} holds no case of it, {rest}",
+                escape_for_detail(name),
+                file.as_str()
+            ),
+            failures,
+        });
     }
     agree(tests, &output, &cases)?;
     let green = output.status == ExitStatus::Code(0)

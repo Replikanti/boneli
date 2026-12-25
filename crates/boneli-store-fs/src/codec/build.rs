@@ -1,9 +1,9 @@
-//! The build log format, version 4 (ADR-072, D10; ADR-080, D8; ADR-096, D8; ADR-105): one
+//! The build log format, version 5 (ADR-072, D10; ADR-080, D8; ADR-096, D8; ADR-105): one
 //! JSON object per line under the run log's rules (ADR-012, D3; the parent module), with a
 //! header of its own so that neither kind of log reads as the other.
 //!
 //! Line 1 is the header,
-//! `{"format":"boneli-build-log","version":4,"build":s,"limits":{"attempts":n,"budget":{"cost_micro_usd":n,"duration_ms":n}}}`;
+//! `{"format":"boneli-build-log","version":5,"build":s,"limits":{"attempts":n,"budget":{"cost_micro_usd":n,"duration_ms":n}}}`;
 //! every further line is one event, `{"event":"<BuildEvent variant>", ...}`
 //! with the variant's fields in declaration order and named as in
 //! `boneli_domain`. As in the run log, enums without data are their
@@ -19,8 +19,12 @@
 //! "signal":n}` or `{"kind":"TimedOut"}`, its numbers the domain's `i32`s
 //! (signed lexemes). A planted pod is `{"kind":"PassFail"}`,
 //! `{"kind":"Unhandled"}` or `{"kind":"Guard","arm":s}`. Version 1, without
-//! `ChecksProbed`, version 2, without the planted run `FileFailedAlone`, and
-//! version 3, without the guard pod, are refused.
+//! `ChecksProbed`, version 2, without the planted run `FileFailedAlone`,
+//! version 3, without the guard pod, and version 4, without the guard's
+//! words, are refused. The guard's words of a planted run (ADR-105, D8)
+//! are `{"case":s,"code":n}` for a code the guard's sentence gives, and
+//! `{"kind":"GuardStopped","line":s}` for a run whose output held one of
+//! the guard's lines.
 //!
 //! The run log's limits hold for every line (D10 derives what fits): the
 //! deepest line is a planted case inside a `PlantsFinished` event, event →
@@ -33,7 +37,7 @@ use boneli_app::BuildStart;
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildEventKind, BuildId, BuildSource, CodeCheck,
     CodeCheckOutcome, DeclaredCheck, EgressSummary, ExemptionRecord, ExitStatus, GuardArm,
-    PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome,
+    GuardLine, PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome,
     ProbeObservation, ProbePod, ProbeRun, Proposal, SuitePlan, TrialResult, TrialStep,
 };
 use boneli_json::{Object, Value};
@@ -52,9 +56,10 @@ const FORMAT: &str = "boneli-build-log";
 /// (ADR-080, D8), 3 the planted run `FileFailedAlone` (ADR-096, D8), 4
 /// the guard pod P3 (ADR-105: a pod is an object, `{"kind":"Guard",
 /// "arm":s}` among them, four planted cases more and the
-/// `PlantsFinished` field `guarded`); a version 1, 2 or 3 log is refused
-/// by its version.
-const VERSION: u64 = 4;
+/// `PlantsFinished` field `guarded`), 5 the guard's words (ADR-105, D8:
+/// `exits` on the planted runs `Ran` and `FileFailedAlone`, and the run
+/// `GuardStopped`); a version 1, 2, 3 or 4 log is refused by its version.
+const VERSION: u64 = 5;
 
 /// Every trial step, in declaration order.
 pub(super) const TRIAL_STEPS: [TrialStep; 6] = [
@@ -86,6 +91,9 @@ pub(super) const GUARD_ARMS: [GuardArm; 5] = [
     GuardArm::Late,
     GuardArm::Restart,
 ];
+
+/// Every line of the guard a run can end with, in declaration order.
+pub(super) const GUARD_LINES: [GuardLine; 2] = GuardLine::ALL;
 
 /// Every outcome of a planted case.
 pub(super) const PLANTED_OUTCOMES: [PlantedOutcome; 4] = [
@@ -135,6 +143,13 @@ fn guard_arm_name(arm: GuardArm) -> &'static str {
         GuardArm::Idle => "Idle",
         GuardArm::Late => "Late",
         GuardArm::Restart => "Restart",
+    }
+}
+
+fn guard_line_name(line: GuardLine) -> &'static str {
+    match line {
+        GuardLine::HeldNoFile => "HeldNoFile",
+        GuardLine::ForcedExit => "ForcedExit",
     }
 }
 
@@ -303,15 +318,21 @@ fn plant_run_value(run: &PlantRun) -> Value {
             o.insert("kind", "Refused");
             o.insert("detail", detail.as_str());
         }
-        PlantRun::FileFailedAlone { detail } => {
+        PlantRun::GuardStopped { line } => {
+            o.insert("kind", "GuardStopped");
+            o.insert("line", guard_line_name(*line));
+        }
+        PlantRun::FileFailedAlone { detail, exits } => {
             o.insert("kind", "FileFailedAlone");
             o.insert("detail", detail.as_str());
+            o.insert("exits", exits_value(exits));
         }
         PlantRun::Ran {
             green,
             suites,
             cases,
             unplanted_failures,
+            exits,
         } => {
             o.insert("kind", "Ran");
             o.insert("green", *green);
@@ -331,9 +352,24 @@ fn plant_run_value(run: &PlantRun) -> Value {
                 ),
             );
             o.insert("unplanted_failures", *unplanted_failures);
+            o.insert("exits", exits_value(exits));
         }
     }
     Value::Object(o)
+}
+
+fn exits_value(exits: &[(PlantCase, u8)]) -> Value {
+    Value::Array(
+        exits
+            .iter()
+            .map(|(case, code)| {
+                let mut c = Object::with_capacity(2);
+                c.insert("case", plant_case_name(*case));
+                c.insert("code", u64::from(*code));
+                Value::Object(c)
+            })
+            .collect(),
+    )
 }
 
 fn observation_value(observation: &PlantObservation) -> Value {
@@ -685,9 +721,23 @@ fn planted(value: &Value) -> Decoded<(PlantCase, PlantedOutcome)> {
     ))
 }
 
+fn exit(value: &Value) -> Decoded<(PlantCase, u8)> {
+    let o = object(value, "exits", &["case", "code"])?;
+    Ok((
+        named(o, "case", &PlantCase::ALL, plant_case_name)?,
+        u8::try_from(number(o, "code")?).map_err(|_| Malformed::Field("code", "above u8::MAX"))?,
+    ))
+}
+
 fn plant_run(value: &Value) -> Decoded<PlantRun> {
     match kind_of(value, "run")? {
         "NoReport" => object(value, "run", &["kind"]).map(|_| PlantRun::NoReport),
+        "GuardStopped" => {
+            let o = object(value, "run", &["kind", "line"])?;
+            Ok(PlantRun::GuardStopped {
+                line: named(o, "line", &GUARD_LINES, guard_line_name)?,
+            })
+        }
         "Refused" => {
             let o = object(value, "run", &["kind", "detail"])?;
             Ok(PlantRun::Refused {
@@ -695,22 +745,31 @@ fn plant_run(value: &Value) -> Decoded<PlantRun> {
             })
         }
         "FileFailedAlone" => {
-            let o = object(value, "run", &["kind", "detail"])?;
+            let o = object(value, "run", &["kind", "detail", "exits"])?;
             Ok(PlantRun::FileFailedAlone {
                 detail: string(o, "detail")?,
+                exits: array(o, "exits", exit)?,
             })
         }
         "Ran" => {
             let o = object(
                 value,
                 "run",
-                &["kind", "green", "suites", "cases", "unplanted_failures"],
+                &[
+                    "kind",
+                    "green",
+                    "suites",
+                    "cases",
+                    "unplanted_failures",
+                    "exits",
+                ],
             )?;
             Ok(PlantRun::Ran {
                 green: boolean(o, "green")?,
                 suites: string_list(o, "suites")?,
                 cases: array(o, "cases", planted)?,
                 unplanted_failures: number(o, "unplanted_failures")?,
+                exits: array(o, "exits", exit)?,
             })
         }
         _ => Err(UNKNOWN_KIND),
@@ -789,7 +848,7 @@ fn probe_observation(value: &Value) -> Decoded<ProbeObservation> {
     })
 }
 
-/// The header: the build id and how the build started, in version 4.
+/// The header: the build id and how the build started, in version 5.
 pub(crate) fn decode_header(value: &Value) -> Decoded<(BuildId, BuildStart)> {
     let o = value
         .as_object()
@@ -800,7 +859,7 @@ pub(crate) fn decode_header(value: &Value) -> Decoded<(BuildId, BuildStart)> {
     if o.get("version")
         .and_then(Value::as_number)
         .map(|n| n.as_str())
-        != Some("4")
+        != Some("5")
     {
         return Err(Malformed::Line("an unsupported build log version"));
     }
@@ -1177,10 +1236,19 @@ mod tests {
                 .into_iter()
                 .map(|detail| PlantRun::Refused { detail }),
         );
+        all.extend(texts().into_iter().map(|detail| PlantRun::FileFailedAlone {
+            detail,
+            exits: vec![],
+        }));
+        // The guard's words (ADR-105, D8): every line, and every case
+        // with the codes at both ends and between, a case twice kept.
         all.extend(
-            texts()
-                .into_iter()
-                .map(|detail| PlantRun::FileFailedAlone { detail }),
+            chain(GuardLine::HeldNoFile, |l| match l {
+                GuardLine::HeldNoFile => Some(GuardLine::ForcedExit),
+                GuardLine::ForcedExit => None,
+            })
+            .into_iter()
+            .map(|line| PlantRun::GuardStopped { line }),
         );
         let mut cases = Vec::new();
         for case in every_case() {
@@ -1195,12 +1263,42 @@ mod tests {
                 suites: vec![],
                 cases: vec![],
                 unplanted_failures: 0,
+                exits: vec![],
             });
             all.push(PlantRun::Ran {
                 green,
                 suites: texts(),
                 cases: cases.clone(),
                 unplanted_failures: u64::MAX,
+                exits: vec![],
+            });
+        }
+        all
+    }
+
+    /// Every shape of the guard's codes (ADR-105, D8): every case with the
+    /// codes at both ends and between, a case twice kept, on a file that
+    /// failed alone and on runs green and not. Each run once, in an event
+    /// of its own: under every pod and selection they pass `MAX_VALUES`.
+    fn every_exits_run() -> Vec<PlantRun> {
+        let mut exits = Vec::new();
+        for case in every_case() {
+            for code in [0, 1, 143, u8::MAX] {
+                exits.push((case, code));
+            }
+        }
+        exits.push(exits[0]);
+        let mut all = vec![PlantRun::FileFailedAlone {
+            detail: String::from("d"),
+            exits: exits.clone(),
+        }];
+        for green in [true, false] {
+            all.push(PlantRun::Ran {
+                green,
+                suites: vec![],
+                cases: vec![],
+                unplanted_failures: 0,
+                exits: exits.clone(),
             });
         }
         all
@@ -1338,6 +1436,19 @@ mod tests {
             usage: max,
         });
         events.push(BuildEvent::PlantsFinished {
+            observations: every_exits_run()
+                .into_iter()
+                .map(|run| PlantObservation {
+                    suite: t[0].clone(),
+                    pod: PlantPod::Guard(GuardArm::Crash),
+                    selection: PlantSelection::File,
+                    run,
+                })
+                .collect(),
+            guarded: vec![t[0].clone()],
+            usage: small,
+        });
+        events.push(BuildEvent::PlantsFinished {
             observations: vec![],
             guarded: vec![],
             usage: zero,
@@ -1442,10 +1553,10 @@ mod tests {
         }
     }
 
-    /// The on-disk format of version 4, pinned: a hand-written log of every
+    /// The on-disk format of version 5, pinned: a hand-written log of every
     /// event kind decodes to known events, and encoding them gives the
     /// bytes back exactly.
-    /// QA of #274: every leaf name of version 4, spelled out here and not
+    /// QA of #274: every leaf name of version 5, spelled out here and not
     /// by the codec's own name functions, so a consistent swap of two
     /// names (which a round trip cannot see) fails: each value is written
     /// as these exact bytes and these bytes read as it.
@@ -1577,14 +1688,53 @@ mod tests {
                 PlantSelection::Single(PlantCase::Unhandled),
                 PlantRun::FileFailedAlone {
                     detail: String::from("d"),
+                    exits: vec![],
                 },
             ),
             line(
                 r#"{"kind":"Unhandled"}"#,
                 r#"{"kind":"Single","case":"Unhandled"}"#,
-                r#"{"kind":"FileFailedAlone","detail":"d"}"#,
+                r#"{"kind":"FileFailedAlone","detail":"d","exits":[]}"#,
             ),
         );
+        // The guard's words (ADR-105, D8): both lines, and a code the
+        // guard's sentence gave for each case.
+        for (line_value, said) in [
+            (GuardLine::HeldNoFile, "HeldNoFile"),
+            (GuardLine::ForcedExit, "ForcedExit"),
+        ] {
+            pinned(
+                observed(
+                    PlantPod::Guard(GuardArm::Idle),
+                    PlantSelection::File,
+                    PlantRun::GuardStopped { line: line_value },
+                ),
+                line(
+                    r#"{"kind":"Guard","arm":"Idle"}"#,
+                    r#"{"kind":"File"}"#,
+                    &format!(r#"{{"kind":"GuardStopped","line":"{said}"}}"#),
+                ),
+            );
+        }
+        for (case, name) in cases {
+            pinned(
+                observed(
+                    PlantPod::Guard(GuardArm::Crash),
+                    PlantSelection::Single(PlantCase::Crash),
+                    PlantRun::FileFailedAlone {
+                        detail: String::from("d"),
+                        exits: vec![(case, 255), (case, 0)],
+                    },
+                ),
+                line(
+                    r#"{"kind":"Guard","arm":"Crash"}"#,
+                    r#"{"kind":"Single","case":"Crash"}"#,
+                    &format!(
+                        r#"{{"kind":"FileFailedAlone","detail":"d","exits":[{{"case":"{name}","code":255}},{{"case":"{name}","code":0}}]}}"#
+                    ),
+                ),
+            );
+        }
         for (pod, name) in pods {
             pinned(
                 observed(pod, PlantSelection::Suite, PlantRun::NoReport),
@@ -1614,13 +1764,14 @@ mod tests {
                             suites: vec![String::from("s")],
                             cases: vec![(case, outcome)],
                             unplanted_failures: 0,
+                            exits: vec![(case, 1)],
                         },
                     ),
                     line(
                         r#"{"kind":"PassFail"}"#,
                         r#"{"kind":"File"}"#,
                         &format!(
-                            r#"{{"kind":"Ran","green":false,"suites":["s"],"cases":[{{"case":"{name}","outcome":"{said}"}}],"unplanted_failures":0}}"#
+                            r#"{{"kind":"Ran","green":false,"suites":["s"],"cases":[{{"case":"{name}","outcome":"{said}"}}],"unplanted_failures":0,"exits":[{{"case":"{name}","code":1}}]}}"#
                         ),
                     ),
                 );
@@ -1715,7 +1866,7 @@ mod tests {
     #[test]
     fn golden_build_log() {
         let golden = concat!(
-            r#"{"format":"boneli-build-log","version":4,"build":"build-7","limits":{"attempts":16,"budget":{"cost_micro_usd":1000000,"duration_ms":600000}}}"#,
+            r#"{"format":"boneli-build-log","version":5,"build":"build-7","limits":{"attempts":16,"budget":{"cost_micro_usd":1000000,"duration_ms":600000}}}"#,
             "\n",
             r#"{"event":"Requested","commit":"0123456789abcdef0123456789abcdef01234567","source":{"kind":"Agent"}}"#,
             "\n",
@@ -1729,7 +1880,7 @@ mod tests {
             "\n",
             r#"{"event":"ChecksProbed","declared":[{"check":"Lint","after_setup":false},{"check":"Typecheck","after_setup":true}],"places":["src/a.ts","lib/b.ts"],"skipped_l":["lib/b.ts"],"skipped_t":["lib/b.ts"],"observations":[{"check":"Lint","pod":"L","run":{"kind":"Ran","status":{"kind":"Code","code":1},"outcome":"Findings","tail":"src/a.ts:1 lint"}},{"check":"Lint","pod":"T","run":{"kind":"Ran","status":{"kind":"Code","code":0},"outcome":"Clean","tail":""}},{"check":"Typecheck","pod":"L","run":{"kind":"Ran","status":{"kind":"TimedOut"},"outcome":"Broken","tail":"..."}},{"check":"Typecheck","pod":"T","run":{"kind":"Refused","detail":"no pod T"}}],"usage":{"cost_micro_usd":0,"duration_ms":55}}"#,
             "\n",
-            r#"{"event":"PlantsFinished","observations":[{"suite":"unit","pod":{"kind":"PassFail"},"selection":{"kind":"Single","case":"Flaky"},"run":{"kind":"Ran","green":false,"suites":["unit"],"cases":[{"case":"Flaky","outcome":"Failed"}],"unplanted_failures":0}},{"suite":"unit","pod":{"kind":"Unhandled"},"selection":{"kind":"File"},"run":{"kind":"NoReport"}},{"suite":"unit","pod":{"kind":"PassFail"},"selection":{"kind":"Suite"},"run":{"kind":"Refused","detail":"no pod"}},{"suite":"unit","pod":{"kind":"Unhandled"},"selection":{"kind":"Single","case":"Unhandled"},"run":{"kind":"FileFailedAlone","detail":"the file failed"}},{"suite":"unit","pod":{"kind":"Guard","arm":"Restart"},"selection":{"kind":"Suite"},"run":{"kind":"Ran","green":false,"suites":["unit"],"cases":[{"case":"Todo","outcome":"Skipped"},{"case":"Crash","outcome":"Passed"}],"unplanted_failures":3}}],"guarded":["unit"],"usage":{"cost_micro_usd":0,"duration_ms":60}}"#,
+            r#"{"event":"PlantsFinished","observations":[{"suite":"unit","pod":{"kind":"PassFail"},"selection":{"kind":"Single","case":"Flaky"},"run":{"kind":"Ran","green":false,"suites":["unit"],"cases":[{"case":"Flaky","outcome":"Failed"}],"unplanted_failures":0,"exits":[]}},{"suite":"unit","pod":{"kind":"Unhandled"},"selection":{"kind":"File"},"run":{"kind":"NoReport"}},{"suite":"unit","pod":{"kind":"PassFail"},"selection":{"kind":"Suite"},"run":{"kind":"Refused","detail":"no pod"}},{"suite":"unit","pod":{"kind":"Unhandled"},"selection":{"kind":"Single","case":"Unhandled"},"run":{"kind":"FileFailedAlone","detail":"the file failed","exits":[]}},{"suite":"unit","pod":{"kind":"Guard","arm":"Crash"},"selection":{"kind":"Single","case":"Crash"},"run":{"kind":"FileFailedAlone","detail":"the crash file failed","exits":[{"case":"Crash","code":1}]}},{"suite":"unit","pod":{"kind":"Guard","arm":"Late"},"selection":{"kind":"Suite"},"run":{"kind":"GuardStopped","line":"ForcedExit"}},{"suite":"unit","pod":{"kind":"Guard","arm":"Restart"},"selection":{"kind":"Suite"},"run":{"kind":"Ran","green":false,"suites":["unit"],"cases":[{"case":"Todo","outcome":"Skipped"},{"case":"Crash","outcome":"Passed"}],"unplanted_failures":3,"exits":[{"case":"Crash","code":0}]}}],"guarded":["unit"],"usage":{"cost_micro_usd":0,"duration_ms":60}}"#,
             "\n",
             r#"{"event":"Adopted","config":"sha256:a1","usage":{"cost_micro_usd":0,"duration_ms":0}}"#,
             "\n",
@@ -1856,6 +2007,7 @@ mod tests {
                             suites: vec![String::from("unit")],
                             cases: vec![(PlantCase::Flaky, PlantedOutcome::Failed)],
                             unplanted_failures: 0,
+                            exits: vec![],
                         },
                     },
                     PlantObservation {
@@ -1878,6 +2030,24 @@ mod tests {
                         selection: PlantSelection::Single(PlantCase::Unhandled),
                         run: PlantRun::FileFailedAlone {
                             detail: String::from("the file failed"),
+                            exits: vec![],
+                        },
+                    },
+                    PlantObservation {
+                        suite: String::from("unit"),
+                        pod: PlantPod::Guard(GuardArm::Crash),
+                        selection: PlantSelection::Single(PlantCase::Crash),
+                        run: PlantRun::FileFailedAlone {
+                            detail: String::from("the crash file failed"),
+                            exits: vec![(PlantCase::Crash, 1)],
+                        },
+                    },
+                    PlantObservation {
+                        suite: String::from("unit"),
+                        pod: PlantPod::Guard(GuardArm::Late),
+                        selection: PlantSelection::Suite,
+                        run: PlantRun::GuardStopped {
+                            line: GuardLine::ForcedExit,
                         },
                     },
                     PlantObservation {
@@ -1892,6 +2062,7 @@ mod tests {
                                 (PlantCase::Crash, PlantedOutcome::Passed),
                             ],
                             unplanted_failures: 3,
+                            exits: vec![(PlantCase::Crash, 0)],
                         },
                     },
                 ],
@@ -1977,7 +2148,16 @@ mod tests {
             trial(r#"{"kind":"Green","passed":[{"suite":"s","passed":0}]}"#),
             obs(
                 suite,
-                r#"{"kind":"Ran","green":true,"suites":[],"cases":[],"unplanted_failures":0}"#,
+                r#"{"kind":"Ran","green":true,"suites":[],"cases":[],"unplanted_failures":0,"exits":[]}"#,
+            ),
+            obs(
+                suite,
+                r#"{"kind":"Ran","green":false,"suites":[],"cases":[],"unplanted_failures":0,"exits":[{"case":"Crash","code":255},{"case":"Crash","code":0}]}"#,
+            ),
+            obs(suite, r#"{"kind":"GuardStopped","line":"HeldNoFile"}"#),
+            obs(
+                suite,
+                r#"{"kind":"FileFailedAlone","detail":"d","exits":[{"case":"Late","code":1}]}"#,
             ),
             format!(
                 r#"{{"event":"ConfirmationFinished","run":4294967295,"result":{{"kind":"Green","passed":[]}},{u}}}"#
@@ -2100,6 +2280,58 @@ mod tests {
             plants(
                 r#"{"suite":"s","pod":{"kind":"PassFail","arm":"None"},"selection":{"kind":"Suite"},"run":{"kind":"NoReport"}}"#,
             ),
+            // Version 4's runs, without `exits` (ADR-105, D8), and the
+            // guard's words out of shape: a code past `u8`, negative, a
+            // fraction or text, an unknown case, a key more or less, a
+            // line the domain does not have, and a line with a count.
+            obs(
+                suite,
+                r#"{"kind":"Ran","green":true,"suites":[],"cases":[],"unplanted_failures":0}"#,
+            ),
+            obs(suite, r#"{"kind":"FileFailedAlone","detail":"d"}"#),
+            obs(
+                suite,
+                r#"{"kind":"FileFailedAlone","detail":"d","exits":[{"case":"Crash","code":256}]}"#,
+            ),
+            obs(
+                suite,
+                r#"{"kind":"FileFailedAlone","detail":"d","exits":[{"case":"Crash","code":-1}]}"#,
+            ),
+            obs(
+                suite,
+                r#"{"kind":"FileFailedAlone","detail":"d","exits":[{"case":"Crash","code":1.5}]}"#,
+            ),
+            obs(
+                suite,
+                r#"{"kind":"FileFailedAlone","detail":"d","exits":[{"case":"Crash","code":"1"}]}"#,
+            ),
+            obs(
+                suite,
+                r#"{"kind":"FileFailedAlone","detail":"d","exits":[{"case":"Keeper","code":1}]}"#,
+            ),
+            obs(
+                suite,
+                r#"{"kind":"FileFailedAlone","detail":"d","exits":[{"case":"Crash"}]}"#,
+            ),
+            obs(
+                suite,
+                r#"{"kind":"FileFailedAlone","detail":"d","exits":[{"case":"Crash","code":1,"signal":9}]}"#,
+            ),
+            obs(
+                suite,
+                r#"{"kind":"FileFailedAlone","detail":"d","exits":[["Crash",1]]}"#,
+            ),
+            obs(
+                suite,
+                r#"{"kind":"Ran","green":true,"suites":[],"cases":[],"unplanted_failures":0,"exits":{}}"#,
+            ),
+            obs(suite, r#"{"kind":"GuardStopped"}"#),
+            obs(suite, r#"{"kind":"GuardStopped","line":"Held"}"#),
+            obs(
+                suite,
+                r#"{"kind":"GuardStopped","line":"HeldNoFile","count":1}"#,
+            ),
+            obs(suite, r#"{"kind":"GuardStopped","line":1}"#),
             // Without `guarded`, as version 3 wrote it, and with a number in it.
             format!(r#"{{"event":"PlantsFinished","observations":[],{u}}}"#),
             format!(r#"{{"event":"PlantsFinished","observations":[],"guarded":[1],{u}}}"#),
@@ -2147,7 +2379,7 @@ mod tests {
         for text in &bad {
             assert!(read_event(text.as_bytes()).is_err(), "{text}");
         }
-        let header = r#"{"format":"boneli-build-log","version":4,"build":"b","limits":{"attempts":1,"budget":{"cost_micro_usd":1,"duration_ms":1}}}"#;
+        let header = r#"{"format":"boneli-build-log","version":5,"build":"b","limits":{"attempts":1,"budget":{"cost_micro_usd":1,"duration_ms":1}}}"#;
         assert!(read_header(header.as_bytes()).is_ok());
         for text in [
             header.replace("\"b\"", "\"\""),
@@ -2156,11 +2388,13 @@ mod tests {
             header.replace("\"attempts\":1,", ""),
             // Version 1, from before the probe (ADR-080, D8), version 2, from
             // before `FileFailedAlone` (ADR-096, D8), version 3, from before
-            // the guard pod (ADR-105), and the next.
-            header.replace("\"version\":4", "\"version\":1"),
-            header.replace("\"version\":4", "\"version\":2"),
-            header.replace("\"version\":4", "\"version\":3"),
-            header.replace("\"version\":4", "\"version\":5"),
+            // the guard pod (ADR-105), version 4, from before the guard's
+            // words (ADR-105, D8), and the next.
+            header.replace("\"version\":5", "\"version\":1"),
+            header.replace("\"version\":5", "\"version\":2"),
+            header.replace("\"version\":5", "\"version\":3"),
+            header.replace("\"version\":5", "\"version\":4"),
+            header.replace("\"version\":5", "\"version\":6"),
             header.replace("boneli-build-log", "boneli-run-log"),
         ] {
             assert!(read_header(text.as_bytes()).is_err(), "{text}");
@@ -2244,11 +2478,12 @@ mod tests {
     /// The largest details the use case writes fit a line (ADR-072, D10):
     /// a `JobFailed` or a refused trial with a detail at `cap_detail`'s
     /// bound of every byte escaped to 6, and a `PlantsFinished` of 16
-    /// suites × (9 + 12) planted runs, P3's included (ADR-105), each
-    /// refused with a detail at `MAX_PLANT_DETAIL_BYTES` (3,584 bytes) and a
-    /// suite name at 63 bytes, and 16 guarded suites, all escaped: 3,584 is
-    /// the largest multiple of 512 bytes that fits, 4,096 does not
-    /// (8,436,810 bytes).
+    /// suites × (9 + 12) planted runs, P3's included (ADR-105), each the
+    /// file's own failure alone, the longest run (ADR-105 D8), with a
+    /// detail at `MAX_PLANT_DETAIL_BYTES` (3,584 bytes), `MAX_PLANT_EXITS`
+    /// codes of 255 for the longest case name, and a suite name at 63
+    /// bytes, and 16 guarded suites, all escaped: 3,584 is the largest
+    /// multiple of 512 bytes that fits, 4,096 does not.
     #[test]
     fn capped_details_fit_a_line() {
         let cap = boneli_app::MAX_DETAIL_BYTES;
@@ -2280,8 +2515,9 @@ mod tests {
                     suite: "\u{1}".repeat(boneli_app::MAX_BUILD_NAME_BYTES),
                     pod: PlantPod::Guard(GuardArm::Restart),
                     selection: PlantSelection::Single(PlantCase::Snapshot),
-                    run: PlantRun::Refused {
+                    run: PlantRun::FileFailedAlone {
                         detail: "\u{1}".repeat(detail),
+                        exits: vec![(PlantCase::Unhandled, u8::MAX); boneli_app::MAX_PLANT_EXITS],
                     },
                 })
                 .collect();
@@ -2296,7 +2532,7 @@ mod tests {
         };
         assert_eq!(boneli_app::MAX_PLANT_DETAIL_BYTES, 7 * 512);
         let at = plants(boneli_app::MAX_PLANT_DETAIL_BYTES).expect("fits");
-        assert_eq!(at.len(), 7_404_618);
+        assert_eq!(at.len(), 7_442_922);
         assert!(plants(8 * 512).is_err());
     }
 

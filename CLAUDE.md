@@ -1256,7 +1256,19 @@ global `beforeAll` to `afterAll` (J11 `Crash`, review run 1 of #389) or
 from the file's load to the first `beforeAll` (J11 `Crash`, #397), jest
 in band started by a parent that exits 2 when jest left no report and
 jest in band behind a process proxy with a `send` (both J11 `Crash`,
-#397), and an in-band
+#397), sixteen setups that recode the crash plant's death behind the
+guard that hands a crashed file back, two deaths at once among them
+(each J11 `Crash`, the guard's sentence missing, #397, ADR-105 D8),
+the both-deaths setup behind the full guard (J11 `Crash`), a setup that
+loops on an idle worker's death (J11 `Idle`) and one that exits a late
+worker with 1 (J11 `Late`), each behind the guard short of that rule, a
+setup that sets `_exiting` as it loads (J7 first) and one that sends
+the guard's sentence itself with the code it read from the crash
+plant's token, which must end `Ready` (ADR-105 known limit 4), the
+guard that keeps rule (3a) for code 1 alone, against the crash plant's
+codes the runner draws for R6 and R10 apart from 15 to 125 (J11
+`Crash`, review run 1 of #466), and the guard that hands a file back for
+code 1, against R3's code 1 (J11 `Crash`, review run 2 of #466), and an in-band
 single command and a preload that disarms the guard (J5 first), while
 the sound configuration on a repository with slow global hooks and a
 slow environment teardown must end `Ready`; every row prints P3's time; next to the

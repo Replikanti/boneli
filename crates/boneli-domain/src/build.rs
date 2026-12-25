@@ -27,7 +27,8 @@ use alloc::vec;
 
 use crate::build_event::{BuildCommand, BuildEvent, BuildEventKind, Proposal};
 use crate::build_judge::{
-    CheckVerdict, CodeCheck, JudgeRule, ProbeRun, Unsound, adopted_minimum, judge, judge_checks,
+    CheckVerdict, CodeCheck, CrashCodes, JudgeRule, ProbeRun, Unsound, adopted_minimum, judge,
+    judge_checks,
 };
 use crate::error::DomainError;
 use crate::values::{CommitSha, EvidenceRef, is_blank};
@@ -643,6 +644,7 @@ impl Build {
                     attempt: a.attempt,
                     config: a.config.clone(),
                     plans: a.plans.clone(),
+                    crash_codes: CrashCodes::of(self.id.as_str(), a.attempt),
                 };
                 self.state = State::Waiting(Waiting::Plants(a));
                 vec![command]
@@ -660,7 +662,8 @@ impl Build {
                     .first()
                     .map(|p| p.iter().map(|(name, _)| name.clone()).collect())
                     .unwrap_or_default();
-                if let Err(unsound) = judge(&suites, &guarded, &observations) {
+                let codes = CrashCodes::of(self.id.as_str(), a.attempt);
+                if let Err(unsound) = judge(&suites, &guarded, &observations, codes) {
                     return self.refuse(a, AttemptRefusal::Unsound(unsound));
                 }
                 let minimums = suites
@@ -1013,6 +1016,7 @@ mod tests {
             suites: vec![s(suite)],
             cases: cases.to_vec(),
             unplanted_failures: 0,
+            exits: Vec::new(),
         };
         let obs = |pod, selection, run| PlantObservation {
             suite: s(suite),
@@ -1203,7 +1207,8 @@ mod tests {
             vec![BuildCommand::Plant {
                 attempt: 1,
                 config: config(1),
-                plans: plans()
+                plans: plans(),
+                crash_codes: CrashCodes::of("build-1", 1),
             }]
         );
         let (b, commands) = feed(b, vec![sound_plants()]);
@@ -1522,6 +1527,7 @@ mod tests {
                 (PlantCase::Fail, PlantedOutcome::Passed),
             ],
             unplanted_failures: 0,
+            exits: Vec::new(),
         };
         events.extend([probed(), planted(observations, JOB)]);
         let (b, commands) = feed(build(2), events);
@@ -1847,7 +1853,8 @@ mod tests {
             vec![BuildCommand::Plant {
                 attempt: 2,
                 config: config(2),
-                plans: plans()
+                plans: plans(),
+                crash_codes: CrashCodes::of("build-1", 2),
             }]
         );
     }

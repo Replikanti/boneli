@@ -13,7 +13,9 @@ use crate::budget::Usage;
 use crate::build::{
     AttemptFeedback, BuildSource, EgressSummary, ExemptionRecord, SuitePlan, TrialResult,
 };
-use crate::build_judge::{CodeCheck, DeclaredCheck, PlantObservation, ProbeObservation};
+use crate::build_judge::{
+    CodeCheck, CrashCodes, DeclaredCheck, PlantObservation, ProbeObservation,
+};
 use crate::values::{CommitSha, EvidenceRef, Transcript};
 
 /// What the environment agent answered.
@@ -250,6 +252,11 @@ pub enum BuildCommand {
         config: EvidenceRef,
         /// One plan per suite, as the proposal gave them.
         plans: Vec<SuitePlan>,
+        /// The codes P3's armed crash plant dies with in the attempt's
+        /// crash runs, [`crate::build_judge::CrashCodes::of`] (ADR-105,
+        /// D8): the runner writes each into the plant's token of its run,
+        /// and J11 wants it in the guard's sentence of that run.
+        crash_codes: CrashCodes,
     },
     /// Write the configuration the runner keeps (ADR-072, D5). Only an
     /// `Agent` source gets it.

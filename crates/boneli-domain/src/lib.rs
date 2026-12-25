@@ -84,10 +84,10 @@ pub use build::{
 };
 pub use build_event::{BuildCommand, BuildEvent, BuildEventKind, Proposal};
 pub use build_judge::{
-    CheckVerdict, CodeCheck, CodeCheckOutcome, DeclaredCheck, GUARD_RUNS, GuardArm, GuardRule,
-    JudgeRule, PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome,
-    ProbeObservation, ProbePod, ProbeRule, ProbeRun, REQUIRED_GUARD, Unsound, adopted_minimum,
-    judge, judge_checks,
+    CheckVerdict, CodeCheck, CodeCheckOutcome, DeclaredCheck, GUARD_RUNS, GuardArm, GuardLine,
+    GuardRule, JudgeRule, PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection,
+    PlantedOutcome, ProbeObservation, ProbePod, ProbeRule, ProbeRun, REQUIRED_GUARD, Unsound,
+    adopted_minimum, judge, judge_checks,
 };
 pub use case::{
     CaseError, CaseId, CaseKind, CaseSet, Category, CommitText, Date, Hidden, MAX_BODY,

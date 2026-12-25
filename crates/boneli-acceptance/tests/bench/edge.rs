@@ -2099,6 +2099,7 @@ fn replica_errors_are_told_apart_by_origin() {
                 ReplicaError::NoReport {
                     detail: detail.clone(),
                     origin,
+                    output: String::new(),
                 },
                 ReplicaError::Failed {
                     detail: detail.clone(),
@@ -2125,6 +2126,7 @@ fn replica_errors_are_told_apart_by_origin() {
         },
         ReplicaError::Selection {
             detail: host_words.to_owned(),
+            failures: Vec::new(),
         },
     ] {
         assert!(!replica_is_adapter(&e), "{e:?}");

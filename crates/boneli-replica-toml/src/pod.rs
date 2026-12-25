@@ -1025,12 +1025,18 @@ fn appended(error: ReplicaError, more: &str) -> ReplicaError {
             origin,
             timed_out,
         },
-        ReplicaError::NoReport { detail, origin } => ReplicaError::NoReport {
+        ReplicaError::NoReport {
+            detail,
+            origin,
+            output,
+        } => ReplicaError::NoReport {
             detail: join(detail),
             origin,
+            output,
         },
-        ReplicaError::Selection { detail } => ReplicaError::Selection {
+        ReplicaError::Selection { detail, failures } => ReplicaError::Selection {
             detail: join(detail),
+            failures,
         },
         ReplicaError::Failed {
             detail,
@@ -2866,6 +2872,7 @@ where
                                 tests.report_bytes
                             ),
                             origin: FaultOrigin::Workload,
+                            output: String::new(),
                         });
                     }
                     return Ok(None);
@@ -2903,6 +2910,7 @@ where
                     tests.report_bytes
                 )),
                 origin: e.origin(),
+                output: String::new(),
             }),
             Err(_) => Ok(None),
         }
@@ -2964,6 +2972,7 @@ where
             status: out.status,
             report,
             refusals: out.refusals,
+            output: verdict::tail(&out.stderr, &out.stdout),
         })
     }
 

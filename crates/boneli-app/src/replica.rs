@@ -530,6 +530,12 @@ pub use boneli_domain::{CodeCheck, CodeCheckOutcome};
 /// their summary and the files it names (ADR-075, D5).
 pub const CODE_CHECK_TAIL_BYTES: usize = 4_096;
 
+/// The most bytes of a suite's output [`ReplicaError::NoReport`] keeps,
+/// from its end: 4 KiB, which holds the jest guard's lines and the
+/// slowest-exit line after them with room to spare (ADR-105, D8). More
+/// than that after the guard's line cuts it off, which refuses the run.
+pub const TAIL_BYTES: usize = 4_096;
+
 /// One run of a code check, as [`Replica::open_checked`] gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeCheckRun {
@@ -610,12 +616,26 @@ pub enum ReplicaError {
         /// Whose the failure is: a report the suite did not write whole is
         /// the workload's; one the sandbox could not read the host's.
         origin: FaultOrigin,
+        /// The last [`TAIL_BYTES`] of the suite's standard error, or of
+        /// its standard output when it wrote no error, raw and cut at the
+        /// start of a line, so its lines stay lines (ADR-105, D8): where
+        /// the env builder reads the jest guard's lines. Empty when the
+        /// suite's command did not end, or the adapter read no output.
+        /// The workload's text: [`fmt::Display`] does not print it, and
+        /// no caller compares it as a detail (ADR-096, D8).
+        output: String,
     },
     /// The selection cannot be run or its report does not hold exactly
     /// what was selected.
     Selection {
         /// Why.
         detail: String,
+        /// The runner's own failures of the selected file, when its
+        /// report held nothing else of that file (ADR-096 D8, ADR-105 D8):
+        /// a run by name whose file failed alone, where the env builder
+        /// reads the jest guard's sentence. Else empty. The workload's
+        /// text, kept out of [`fmt::Display`] as `output` is.
+        failures: Vec<CaseFailure>,
     },
     /// No prepared repository with this handle exists: never prepared, or
     /// released.
@@ -698,7 +718,7 @@ impl fmt::Display for ReplicaError {
             ReplicaError::NoReport { detail, .. } => {
                 write!(f, "no test report could be read whole: {detail}")
             }
-            ReplicaError::Selection { detail } => {
+            ReplicaError::Selection { detail, .. } => {
                 write!(f, "the test selection is refused: {detail}")
             }
             ReplicaError::UnknownPrepared => f.write_str("unknown prepared replica"),
@@ -1387,8 +1407,17 @@ mod tests {
             ReplicaError::NoReport {
                 detail: detail(),
                 origin: FaultOrigin::Host,
+                output: String::from("boneli jest guard: 1 jest worker(s) force-exited"),
             },
-            ReplicaError::Selection { detail: detail() },
+            ReplicaError::Selection {
+                detail: detail(),
+                failures: vec![CaseFailure {
+                    kind: FailureKind::Error,
+                    type_name: None,
+                    message: Some(String::from("boneli jest guard: the jest worker")),
+                    text: String::new(),
+                }],
+            },
             ReplicaError::UnknownPrepared,
             ReplicaError::UnknownPod,
             ReplicaError::Failed {
@@ -1399,6 +1428,8 @@ mod tests {
         ] {
             let text = format!("{error}");
             assert!(!boneli_domain::values::is_blank(&text), "{error:?}");
+            // The workload's output and failures stay out of the text.
+            assert!(!text.contains("boneli jest guard"), "{text}");
             // No clock ended any of these.
             assert!(!error.timed_out(), "{error:?}");
         }
@@ -1467,7 +1498,10 @@ mod tests {
                 FaultOrigin::Workload,
             ),
             (
-                ReplicaError::Selection { detail: x() },
+                ReplicaError::Selection {
+                    detail: x(),
+                    failures: Vec::new(),
+                },
                 FaultOrigin::Workload,
             ),
             (ReplicaError::UnknownPrepared, FaultOrigin::Host),

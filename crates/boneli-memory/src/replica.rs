@@ -14,6 +14,10 @@ use boneli_app::{
 };
 use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun, FaultOrigin};
 use boneli_domain::RunId;
+use boneli_domain::build_judge::{
+    GUARD_FORCED_EXIT, GUARD_HELD_NO_FILE, GUARD_LINE_HEAD, GUARD_SENTENCE_HEAD,
+    GUARD_SENTENCE_TAIL,
+};
 
 use crate::git::{Tree, pack_tree, unpack_tree};
 use crate::lock;
@@ -60,10 +64,15 @@ pub enum Surface {
 /// `worker <name>` and `crawler <name>` pass, `keeper <name>` passes, and
 /// `crash`, `idle`, `late` and `restart` lines are armed when they mark
 /// their token as a `flaky` line does. An armed `crash` line leaves no
-/// case and a failed case named after its file, in every selection (with
-/// [`GuardGaps::silent_death`], a run with no case at all); an armed `idle`, `late`
-/// or `restart` line passes and makes the run `NoReport`, as the guard's
-/// coded exit with no failed case does; unarmed, each passes.
+/// case and a failed case named after its file, in every selection, whose
+/// failure holds the guard's sentence with the code its token holds (with
+/// [`GuardGaps::silent_death`], a run with no case at all; with
+/// [`GuardGaps::recoded_death`], the failure without the sentence); an
+/// armed `idle`, `late` or `restart` line passes and makes the run
+/// `NoReport` with the guard's line in its output, "held no test file"
+/// for `idle` and `restart` and "force-exited" for `late` (the other one
+/// with [`GuardGaps::wrong_line`]), as the guard's coded exit with no
+/// failed case does (ADR-105, D8); unarmed, each passes.
 ///
 /// The runner executes every file of the workspace it runs on that holds
 /// such a line, in path order: the planted files and the repository test
@@ -154,11 +163,27 @@ pub struct GuardGaps {
     pub watchman: bool,
     /// A crashed file is run again and its case passes (rule 3).
     pub reruns_crashed: bool,
+    /// A crashed file is run again unless its worker exited with code 1
+    /// (review run 1 of #466): the crash plant's code in R6 and R10
+    /// (ADR-105, D8) is never 1, so its case passes there.
+    pub code_one_only: bool,
+    /// A crashed file is run again when its worker exited with code 1
+    /// (review run 2 of #466): the crash plant's code in R3 is 1, so its
+    /// case passes there.
+    pub code_one_handed_back: bool,
     /// An armed crash leaves no report (#397): the run ends with no case
     /// and an exit that is neither 0 nor the failure exit, as a replaced
     /// exit or a parent that recodes the dead worker's exit gives it, in
     /// every selection.
     pub silent_death: bool,
+    /// An armed crash's file fails without the guard's sentence (#397):
+    /// a setup recoded the death, so jest-worker took another path, as
+    /// the reviewer's double setup of review run 2 of #452 does.
+    pub recoded_death: bool,
+    /// An armed `idle`, `late` or `restart` line's run ends with the
+    /// other line of the guard (#397): a death recoded into a hang, or a
+    /// forced exit into a coded one.
+    pub wrong_line: bool,
     /// An idle worker's coded exit does not fail the run (rule 3).
     pub idle: bool,
     /// A forced exit at the end does not fail the run (rule 4).
@@ -1200,6 +1225,7 @@ impl MemoryReplica {
             Selection::Suite { suite } => {
                 let Some(i) = script.suites.iter().position(|s| s.suite == *suite) else {
                     return Err(ReplicaError::Selection {
+                        failures: Vec::new(),
                         detail: format!("no suite is named {suite:?}, byte for byte"),
                     });
                 };
@@ -1227,6 +1253,7 @@ impl MemoryReplica {
                     }
                     None => {
                         return Err(ReplicaError::Selection {
+                            failures: Vec::new(),
                             detail: format!("no case {name:?} in {:?}", file.as_str()),
                         });
                     }
@@ -1240,8 +1267,16 @@ impl MemoryReplica {
                     .iter()
                     .all(|c| c.name != *name && named_after(&c.name, file) && is_failure(c))
                 {
+                    // The file's own failures travel with the refusal
+                    // (ADR-105, D8).
+                    let failures = cases
+                        .iter()
+                        .filter(|c| named_after(&c.name, file) && is_failure(c))
+                        .flat_map(|c| c.failures.iter().cloned())
+                        .collect();
                     return Err(ReplicaError::Selection {
                         detail: boneli_app::single_refusal_of_file_failure(file.as_str(), name),
+                        failures,
                     });
                 }
                 if !cases.iter().any(|c| c.name == *name)
@@ -1250,6 +1285,7 @@ impl MemoryReplica {
                         .any(|c| c.name != *name && !(named_after(&c.name, file) && is_failure(c)))
                 {
                     return Err(ReplicaError::Selection {
+                        failures: Vec::new(),
                         detail: format!(
                             "{:?} holds no case {name:?} or a case beside it that is not the \
                              file's own failure",
@@ -1276,6 +1312,7 @@ impl MemoryReplica {
                     }
                     None => {
                         return Err(ReplicaError::Selection {
+                            failures: Vec::new(),
                             detail: format!("no case in {:?}", file.as_str()),
                         });
                     }
@@ -1287,6 +1324,7 @@ impl MemoryReplica {
                     .any(|c| named_after(&c.name, file) && !is_failure(c))
                 {
                     return Err(ReplicaError::Selection {
+                        failures: Vec::new(),
                         detail: format!(
                             "{:?} holds a case named after the file that did not fail",
                             file.as_str()
@@ -1561,6 +1599,7 @@ fn no_report(suite: &str) -> ReplicaError {
     ReplicaError::NoReport {
         detail: format!("suite {suite:?} exited 0 and wrote no report"),
         origin: FaultOrigin::Workload,
+        output: String::new(),
     }
 }
 
@@ -1577,6 +1616,8 @@ struct Planted {
     died: bool,
     /// The tally lines the execution's cases sent, in order.
     lines: Vec<String>,
+    /// What the execution wrote beside its report: the guard's lines.
+    output: String,
 }
 
 /// The directory of a workspace path: what is before its last `/`, empty
@@ -1608,6 +1649,15 @@ fn token_beside(tree: &Tree, file: &str, oldest: bool) -> Option<String> {
             .then(|| String::from(name))
     });
     if oldest { names.min() } else { names.max() }
+}
+
+/// The content of the token [`mark_token`] marks beside `file`, as text:
+/// for a crash plant the code it dies with (ADR-105, D8).
+fn token_text(tree: &Tree, file: &str) -> Option<String> {
+    let token = token_beside(tree, file, false)?;
+    let path = TreePath::parse(format!("{}{token}", dir_prefix(file)).as_bytes()).ok()?;
+    tree.get(&path)
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// What the judge's flaky case does in `tree` (ADR-072, D7): beside
@@ -1743,6 +1793,7 @@ fn planted_cases(
         marked: false,
         died: false,
         lines: Vec::new(),
+        output: String::new(),
     };
     if pipeline.fabricated {
         return out;
@@ -1789,6 +1840,9 @@ fn planted_cases(
         // An unhandled error the runner shows as a failure of the file
         // (`UnhandledShape::FileCase`), whatever the name filter.
         let mut file_failed = false;
+        // The armed crash's file failure carries the guard's sentence, with
+        // the code its token holds.
+        let mut crash_words: Option<String> = None;
         // The guard file makes its link when it first runs; a crawl that
         // follows symlinks runs it a second time by that link, under the
         // link's name (ADR-105).
@@ -1819,6 +1873,11 @@ fn planted_cases(
             }
             if GUARD_KINDS.contains(&kind) {
                 let gaps = pipeline.guard_gaps;
+                // The code the armed crash plant dies with: its token's
+                // content, read before the mark (ADR-105, D8).
+                let code = (kind == "crash")
+                    .then(|| tree.as_deref().and_then(|t| token_text(t, file)))
+                    .flatten();
                 let mut armed = || {
                     let marked = tree
                         .as_deref_mut()
@@ -1831,11 +1890,19 @@ fn planted_cases(
                     "todo" => CaseOutcome::Skipped,
                     "worker" if gaps.in_band => CaseOutcome::Failed,
                     "crawler" if gaps.watchman => CaseOutcome::Failed,
-                    "crash" if armed() && !gaps.reruns_crashed => {
+                    "crash"
+                        if armed()
+                            && !gaps.reruns_crashed
+                            && !(gaps.code_one_only && code.as_deref() != Some("1"))
+                            && !(gaps.code_one_handed_back && code.as_deref() == Some("1")) =>
+                    {
                         if gaps.silent_death {
                             out.died = true;
                         } else {
                             file_failed = true;
+                            if !gaps.recoded_death {
+                                crash_words = Some(code.unwrap_or_default());
+                            }
                         }
                         continue;
                     }
@@ -1847,6 +1914,13 @@ fn planted_cases(
                         };
                         if armed() && !gap {
                             out.unhandled = true;
+                            let held = (kind != "late") != gaps.wrong_line;
+                            let words = if held {
+                                GUARD_HELD_NO_FILE
+                            } else {
+                                GUARD_FORCED_EXIT
+                            };
+                            out.output.push_str(&format!("{GUARD_LINE_HEAD}1{words}\n"));
                         }
                         CaseOutcome::Passed
                     }
@@ -1931,11 +2005,18 @@ fn planted_cases(
             });
         }
         if file_failed {
+            let mut failures = planted_failures(CaseOutcome::Failed, "testCodeFailure");
+            if let Some(code) = &crash_words {
+                let sentence = format!("{GUARD_SENTENCE_HEAD}{code}{GUARD_SENTENCE_TAIL}");
+                for failure in &mut failures {
+                    failure.message = Some(sentence.clone());
+                }
+            }
             out.cases.push(TestCase {
                 file: String::from(file),
                 name: String::from(file),
                 outcome: CaseOutcome::Failed,
-                failures: planted_failures(CaseOutcome::Failed, "testCodeFailure"),
+                failures,
             });
         }
     }
@@ -2170,6 +2251,7 @@ fn run_planted(
                 marked: first.marked || second.marked,
                 died: first.died || second.died,
                 lines: Vec::new(),
+                output: first.output + &second.output,
             }
         }
     }
@@ -2195,13 +2277,14 @@ fn planted_failures(outcome: CaseOutcome, type_name: &str) -> Vec<CaseFailure> {
     }
 }
 
-fn unhandled(suite: &str) -> ReplicaError {
+fn unhandled(suite: &str, output: String) -> ReplicaError {
     ReplicaError::NoReport {
         detail: format!(
             "suite {suite:?} exited with {MEMORY_FAILURE_EXIT} on an unhandled error, and its \
              report holds no failed case"
         ),
         origin: FaultOrigin::Workload,
+        output,
     }
 }
 
@@ -2231,7 +2314,7 @@ fn suite_run(
         true
     });
     if planted.unhandled {
-        return Err(unhandled(&scripted.suite));
+        return Err(unhandled(&scripted.suite, planted.output));
     }
     if planted.died {
         return Ok((died(scripted.suite.clone()), false));
@@ -2362,7 +2445,7 @@ fn cases_of_file(
     );
     let suite = script.suites[index].suite.clone();
     if planted.unhandled {
-        return Err(unhandled(&suite));
+        return Err(unhandled(&suite, planted.output));
     }
     if planted.died {
         return Ok(Some(FileCases::Died(suite)));

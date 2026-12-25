@@ -2136,6 +2136,7 @@ fn rejection_probe(
             status: got.status,
             report: bytes,
             refusals: Refusals::none(),
+            output: String::new(),
         }],
     );
     out.say(format!(

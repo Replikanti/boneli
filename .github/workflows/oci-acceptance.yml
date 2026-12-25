@@ -254,7 +254,13 @@ jobs:
     # second 300 s wait to `single_in_band` (10.5 minutes measured) and a
     # tenth row; about 32 minutes more in all, estimated from those
     # figures, so 53 at most against the 75.
-    timeout-minutes: 75
+    # 90 since the guard's words (#397, ADR-105 D8): the job took 59.9
+    # (x86_64) and 62.0 minutes (arm64) on #452's legs; the twenty-one
+    # setup rows cost about 30 to 55 s each, as like rows measured there
+    # (10.5 to 19.3 minutes), and the in-band rows' 20 s wall limit takes
+    # about 6 minutes out (394 s and 203 s on #452), so about 64 to 75
+    # minutes, estimated from those figures, over 68.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

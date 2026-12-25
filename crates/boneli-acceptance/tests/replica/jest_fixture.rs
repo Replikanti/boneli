@@ -1116,7 +1116,7 @@ pub(super) fn end_to_end() {
             outcome_text(&got)
         );
         assert!(
-            matches!(&got, Err(ReplicaError::Selection { detail })
+            matches!(&got, Err(ReplicaError::Selection { detail, .. })
                 if detail.contains("not selected and not skipped")),
             "{name:?}: {got:?}"
         );
@@ -1146,7 +1146,7 @@ pub(super) fn end_to_end() {
         outcome_text(&got)
     );
     assert!(
-        matches!(&got, Err(ReplicaError::Selection { detail })
+        matches!(&got, Err(ReplicaError::Selection { detail, .. })
             if detail.contains("not selected and not skipped")),
         "{got:?}"
     );
@@ -2030,7 +2030,7 @@ fn worker_exits(pods: &Pods, prepared: &boneli_app::PreparedId, workspace: &Work
         // the port refuses the selection, never green.
         if *what == "single in the flaky file" {
             assert!(
-                matches!(out, Err(ReplicaError::Selection { detail })
+                matches!(out, Err(ReplicaError::Selection { detail, .. })
                     if detail.contains("the runner's own failure of the file")),
                 "{what}: {out:?}"
             );
