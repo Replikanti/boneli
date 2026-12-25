@@ -3044,8 +3044,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 471,
-   "note": "PR 1 of 4 merged (#450); PR 2 = #471 in review; PR 3 in work",
-   "updated_at": "2026-12-25T05:00:01+00:00",
+   "note": "PR 1 of 4 merged (#450); PR 2 = #471 and PR 3 = #472 in review",
+   "updated_at": "2026-12-25T05:28:35+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -4837,14 +4837,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-23T23:26:45+00:00",
-   "issue": 455,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "ac5e21d6",
-   "note": null
-  },
-  {
    "at": "2026-12-23T23:47:00+00:00",
    "issue": 458,
    "from": null,
@@ -5235,6 +5227,14 @@
    "to": "plan-review",
    "by": "a179cf7a",
    "note": null
+  },
+  {
+   "at": "2026-12-25T05:28:35+00:00",
+   "issue": 292,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "d1d8b99a",
+   "note": "PR 1 of 4 merged (#450); PR 2 = #471 and PR 3 = #472 in review"
   }
  ],
  "open": [
@@ -5264,7 +5264,7 @@
   467
  ],
  "xopen": [],
- "updated_at": "2026-12-25T05:24:27+00:00",
+ "updated_at": "2026-12-25T05:28:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
