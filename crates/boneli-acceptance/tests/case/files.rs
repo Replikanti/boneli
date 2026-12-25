@@ -35,6 +35,9 @@
 //! - `a_folder_shown_at_two_places_of_the_case_is_judged_from_both`: a
 //!   folder of the case bound over its own `logs/refs/heads`, whose relative
 //!   link leads elsewhere from there (#445, ADR-127).
+//! - [`a_folder_bound_into_the_cases_own_working_tree_is_refused`]: a folder
+//!   of the checkout in the working tree of a case whose configuration lets
+//!   a push write it (#453, ADR-131), with that push.
 //! - [`vanishing_files_of_this_repository_refuse_no_case`]: files of this
 //!   repository created and removed while the rule reads them (ADR-120),
 //!   on tmpfs, where a strict read met one gone in 27 % of the walks.
@@ -834,6 +837,48 @@ fn a_folder_shown_at_two_places_of_the_case_is_judged_from_both() {
         run("mount", &["--rbind", "/case.git", at]);
     }
     assert_eq!(case_rule(&outside), Ok(()), "a case beneath itself");
+}
+
+/// A case with a folder of the checkout bind-mounted into its own working
+/// tree is refused once a push may write that tree (#453, ADR-131), and
+/// the push then creates a file in the checkout. Without `updateInstead`
+/// it passes: the rule does not look at the case's working tree.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_folder_bound_into_the_cases_own_working_tree_is_refused() {
+    if !in_own_root("case::files::a_folder_bound_into_the_cases_own_working_tree_is_refused") {
+        return;
+    }
+    let outside = two_repositories();
+    let init = ["init", "-q", "--template=", "-b", "boneli/case", "/wcase"];
+    fixture_git(Path::new("/"), &init);
+    for dir in ["/wcase/sub", "/checkout/docs", "/src/sub"] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    run("mount", &["--bind", "/checkout/docs", "/wcase/sub"]);
+    let rule = || {
+        let url = RepoUrl::new(String::from("file:///wcase"));
+        repository_rule(&host_git(), &url, &outside).map(|_| ())
+    };
+    assert_eq!(rule(), Ok(()), "without the value");
+    fixture_git(
+        Path::new("/wcase"),
+        &["config", "receive.denyCurrentBranch", "updateInstead"],
+    );
+    assert_eq!(rule(), Err(RepoRule::PushUpdatesWorkingTree));
+
+    fs::write("/src/sub/case", b"case\n").expect("write");
+    fixture_git(Path::new("/src"), &["add", "sub/case"]);
+    fixture_git(Path::new("/src"), &["commit", "-q", "-m", "case"]);
+    assert!(!Path::new("/checkout/docs/case").exists(), "there before");
+    fixture_git(
+        Path::new("/src"),
+        &["push", "-q", "/wcase", "HEAD:refs/heads/boneli/case"],
+    );
+    assert!(
+        Path::new("/checkout/docs/case").is_file(),
+        "the push wrote into the checkout"
+    );
 }
 
 /// Files of this repository that vanish while the rule reads them refuse

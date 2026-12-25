@@ -208,6 +208,7 @@ fn case_repository_must_be_a_local_file_url() {
     let mut names: Vec<&str> = Vec::new();
     for rule in [
         RepoRule::NotFileUrl,
+        RepoRule::PercentInUrl,
         RepoRule::Missing,
         RepoRule::NotGit,
         RepoRule::OtherOwner,
@@ -218,6 +219,7 @@ fn case_repository_must_be_a_local_file_url() {
         RepoRule::GitDirUnresolved,
         RepoRule::GitDirUnreadable,
         RepoRule::RefStoreNamed,
+        RepoRule::PushUpdatesWorkingTree,
         RepoRule::InsideTarget,
         RepoRule::InsideWorkingTree,
         RepoRule::InsideCaseSet,
@@ -2395,4 +2397,483 @@ fn exported_git_variables_steer_nothing() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// The key whose value `updateInstead` lets a push write a working tree
+/// (#453, ADR-131).
+const DENY: &str = "receive.denyCurrentBranch";
+
+/// The file a push of `src` brings after [`ThisRepo::commit_case_file`].
+const CASE_FILE: &str = "case-file";
+
+impl ThisRepo {
+    /// Commits [`CASE_FILE`] to `src`: `src`'s other commits are empty, so
+    /// without it a push that updates a working tree writes nothing there.
+    fn commit_case_file(&self) {
+        let src = self.path("src");
+        fs::write(src.join(CASE_FILE), b"case\n").expect("write");
+        fixture_git(&src, &["add", CASE_FILE]);
+        fixture_git(&src, &["commit", "-q", "-m", "a case file"]);
+    }
+
+    /// A case at `rel` with a `.git` and [`CASE_BRANCH`] checked out, so a
+    /// push of that branch is one into the current branch.
+    fn checked_out(&self, rel: &str) -> PathBuf {
+        fixture_git(&self.root, &["init", "-q", "-b", CASE_BRANCH, rel]);
+        self.path(rel)
+    }
+
+    /// [`ThisRepo::checked_out`] whose `core.worktree` is `tree`.
+    fn checked_out_at(&self, rel: &str, tree: &Path) -> PathBuf {
+        let case = self.checked_out(rel);
+        fixture_git(
+            &case,
+            &["config", "core.worktree", &tree.display().to_string()],
+        );
+        case
+    }
+
+    /// Whether a push of [`CASE_BRANCH`] to the case `rel` lands, with
+    /// `global` as the user's configuration. One that does not must have
+    /// been refused for the checked-out branch, not for anything else.
+    fn push_lands(&self, rel: &str, global: &Path) -> bool {
+        let out = std::process::Command::new(host_git())
+            .arg("push")
+            .arg(self.path(rel))
+            .arg(format!("HEAD:refs/heads/{CASE_BRANCH}"))
+            .current_dir(self.path("src"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &self.root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", global)
+            .env("LC_ALL", "C")
+            .output()
+            .expect("run git");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() || said.contains("(branch is currently checked out)"),
+            "{rel}: {said}"
+        );
+        out.status.success()
+    }
+
+    /// The case `rel` is refused for its `updateInstead`, and a push to it
+    /// really creates [`CASE_FILE`] in `tree`, which is then removed.
+    fn refused_and_push_writes(&self, rel: &str, tree: &Path) {
+        assert_eq!(
+            self.rule(rel),
+            Err(RepoRule::PushUpdatesWorkingTree),
+            "{rel}"
+        );
+        let file = tree.join(CASE_FILE);
+        self.push_creates(rel, &file);
+        fs::remove_file(file).expect("rm");
+    }
+}
+
+/// A case whose `core.worktree` is a working tree of this repository, the
+/// main checkout or a linked worktree, with `updateInstead`, is refused
+/// (#453, ADR-131): a push writes the case's files there. Both a case with
+/// a `.git` and a bare one made non-bare by `core.bare`.
+#[test]
+fn case_repository_with_update_instead_on_this_working_tree_is_refused() {
+    let mut this = ThisRepo::new("update-instead");
+    let linked = this.worktree("linked");
+    let main = this.path("this");
+    this.commit_case_file();
+    for (rel, tree) in [("on-main", &main), ("on-linked", &linked)] {
+        let case = this.checked_out_at(rel, tree);
+        fixture_git(&case, &["config", DENY, "updateInstead"]);
+        this.refused_and_push_writes(rel, tree);
+    }
+    for (rel, tree) in [("main.git", &main), ("linked.git", &linked)] {
+        fixture_git(
+            &this.root,
+            &["init", "-q", "--bare", "-b", CASE_BRANCH, rel],
+        );
+        for (key, value) in [
+            ("core.bare", "false"),
+            ("core.worktree", &tree.display().to_string()),
+            (DENY, "updateInstead"),
+        ] {
+            fixture_git(&this.path(rel), &["config", key, value]);
+        }
+        this.refused_and_push_writes(rel, tree);
+    }
+}
+
+/// A bare case with a linked worktree of its own in a checkout of this
+/// repository, on the pushed branch, is refused with `updateInstead`
+/// (#453, ADR-131), and the push writes there. No `core.worktree`, link or
+/// mount is needed.
+#[test]
+fn case_repository_with_its_linked_worktree_in_a_checkout_is_refused() {
+    let mut this = ThisRepo::new("scratch-tree");
+    let trees = [this.path("this"), this.worktree("linked")];
+    for rel in ["in-main.git", "in-linked.git"] {
+        this.bare(rel);
+        this.push(rel, "main");
+    }
+    this.commit_case_file();
+    for (rel, tree) in ["in-main.git", "in-linked.git"].into_iter().zip(trees) {
+        let (case, scratch) = (this.path(rel), tree.join("scratch"));
+        fixture_git(
+            &case,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                CASE_BRANCH,
+                &scratch.display().to_string(),
+                "main",
+            ],
+        );
+        assert!(this.rule(rel).is_ok(), "{rel}: without the value");
+        fixture_git(&case, &["config", DENY, "updateInstead"]);
+        this.refused_and_push_writes(rel, &scratch);
+    }
+}
+
+/// `updateInstead` as a configuration file of its own.
+const UPDATE_INSTEAD: &str = "[receive]\n\tdenyCurrentBranch = updateInstead\n";
+
+/// `tree` as the working tree, as a section of a configuration file.
+fn worktree_section(tree: &Path) -> String {
+    format!("[core]\n\tworktree = {}\n", tree.display())
+}
+
+/// The value is read from a file the case's configuration includes (#453,
+/// ADR-131), as the push reads it. git takes no `core.worktree` from an
+/// include: with both values there the case is refused as well, and the
+/// push writes the case's own working tree, not the one named.
+#[test]
+fn case_repository_update_instead_from_include_path_is_refused() {
+    let this = ThisRepo::new("deny-include");
+    this.commit_case_file();
+    let main = this.path("this");
+    let include = |case: &Path, name: &str, text: &str| {
+        let file = this.path(name);
+        fs::write(&file, text).expect("an included file");
+        let name = file.display().to_string();
+        fixture_git(case, &["config", "include.path", &name]);
+    };
+    let case = this.checked_out_at("case", &main);
+    assert!(this.rule("case").is_ok(), "without the include");
+    include(&case, "deny.inc", UPDATE_INSTEAD);
+    this.refused_and_push_writes("case", &main);
+
+    let both = this.checked_out("both");
+    let text = worktree_section(&main) + UPDATE_INSTEAD;
+    include(&both, "both.inc", &text);
+    this.refused_and_push_writes("both", &both);
+    assert!(!main.join(CASE_FILE).exists(), "not the tree it names");
+}
+
+impl ThisRepo {
+    /// Makes the case `rel` include [`UPDATE_INSTEAD`] under `condition`.
+    fn include_if(&self, rel: &str, condition: &str) {
+        let file = self.path("deny.inc");
+        fs::write(&file, UPDATE_INSTEAD).expect("an included file");
+        let key = format!("includeIf.{condition}.path");
+        fixture_git(
+            &self.path(rel),
+            &["config", &key, &file.display().to_string()],
+        );
+    }
+}
+
+/// The same through `includeIf`, on the case's checked-out branch and on
+/// its git directory. The receiving side of a push takes the git directory
+/// as its current directory, so there `<case>/.git/` and `.git/` hold for
+/// a case with a `.git`, which git at the case path says they do not
+/// (review run 1 of PR #470, finding 1).
+#[test]
+fn case_repository_update_instead_from_include_if_is_refused() {
+    let this = ThisRepo::new("deny-include-if");
+    this.commit_case_file();
+    let main = this.path("this");
+    let root = this.root.canonicalize().expect("resolve");
+    let root = root.display();
+    for (rel, condition) in [
+        ("by-branch", format!("onbranch:{CASE_BRANCH}")),
+        ("by-dir", format!("gitdir:{root}/by-dir/")),
+        ("by-git-dir", format!("gitdir:{root}/by-git-dir/.git/")),
+        ("by-name", String::from("gitdir:.git/")),
+        ("by-name-i", String::from("gitdir/i:.GIT/")),
+    ] {
+        this.checked_out_at(rel, &main);
+        this.include_if(rel, &condition);
+        this.refused_and_push_writes(rel, &main);
+    }
+}
+
+/// The same on the other forms of a git directory: a bare one, one a
+/// `.git` file names, and one of a linked worktree that is the case path.
+#[test]
+fn case_repository_include_if_on_any_git_directory_is_refused() {
+    let this = ThisRepo::new("deny-git-dirs");
+    let main = this.path("this");
+    this.bare("own.git");
+    this.push("own.git", "main");
+    this.commit_case_file();
+    let root = this.root.canonicalize().expect("resolve");
+    let (root, tree) = (root.display(), main.display().to_string());
+
+    let bare = ["init", "-q", "--bare", "-b", CASE_BRANCH, "bare.git"];
+    fixture_git(&this.root, &bare);
+    fixture_git(&this.path("bare.git"), &["config", "core.bare", "false"]);
+    let separate = ["init", "-q", "-b", CASE_BRANCH, "--separate-git-dir"];
+    let separate = [&separate[..], &["sep.git", "by-file"]].concat();
+    fixture_git(&this.root, &separate);
+    assert!(this.path("by-file/.git").is_file(), "a .git file");
+    for (rel, condition) in [
+        ("bare.git", format!("gitdir:{root}/bare.git/")),
+        ("by-file", format!("gitdir:{root}/sep.git/")),
+    ] {
+        fixture_git(&this.path(rel), &["config", "core.worktree", &tree]);
+        this.include_if(rel, &condition);
+        this.refused_and_push_writes(rel, &main);
+    }
+
+    let linked = this.path("linked-case");
+    let name = linked.display().to_string();
+    fixture_git(
+        &this.path("own.git"),
+        &["worktree", "add", "-q", "-b", CASE_BRANCH, &name, "main"],
+    );
+    assert!(this.rule("linked-case").is_ok(), "without the include");
+    this.include_if("linked-case", "gitdir:worktrees/linked-case/");
+    this.refused_and_push_writes("linked-case", &linked);
+}
+
+/// A `core.worktree` that holds the case's git directory changes how git
+/// names that directory when it is asked there, and not how the push does:
+/// the include is still seen.
+#[test]
+fn case_repository_include_if_below_its_own_working_tree_is_refused() {
+    let this = ThisRepo::new("deny-above");
+    this.commit_case_file();
+    let holder = this.path("holder");
+    fs::create_dir(&holder).expect("mkdir");
+    let case = this.checked_out("holder/case");
+    fixture_git(&case, &["config", "core.worktree", "../.."]);
+    this.include_if("holder/case", "gitdir:.git/");
+    this.refused_and_push_writes("holder/case", &holder);
+}
+
+/// An include only git at the case path follows refuses the case too: a
+/// `.git` that is a link, and a condition on the folder it is in. The push
+/// resolves the link, does not read the value and is refused.
+#[test]
+fn case_repository_include_only_the_case_path_shows_is_refused() {
+    let this = ThisRepo::new("deny-linked-git");
+    this.commit_case_file();
+    let main = this.path("this");
+    let real = this.checked_out_at("real", &main);
+    let case = this.path("case");
+    fs::create_dir(&case).expect("mkdir");
+    symlink(real.join(".git"), case.join(".git")).expect("link");
+    assert!(this.rule("case").is_ok(), "without the include");
+    let resolved = case.canonicalize().expect("resolve");
+    this.include_if("case", &format!("gitdir:{}/", resolved.display()));
+    assert_eq!(this.rule("case"), Err(RepoRule::PushUpdatesWorkingTree));
+    assert!(!this.push_lands("case", Path::new("/dev/null")));
+    assert!(!main.join(CASE_FILE).exists(), "nothing written");
+}
+
+/// The same from the `config.worktree` of the case's git directory, which
+/// git reads with `extensions.worktreeConfig`, `core.worktree` included:
+/// the value itself, and an include of it that only the push follows.
+#[test]
+fn case_repository_update_instead_from_config_worktree_is_refused() {
+    let this = ThisRepo::new("deny-config-worktree");
+    this.commit_case_file();
+    let main = this.path("this");
+    let deny = this.path("deny.inc");
+    fs::write(&deny, UPDATE_INSTEAD).expect("an included file");
+    let include = format!(
+        "[includeIf \"gitdir:.git/\"]\n\tpath = {}\n",
+        deny.display()
+    );
+    for (rel, section) in [("case", UPDATE_INSTEAD), ("by-name", &include)] {
+        let case = this.checked_out(rel);
+        for (key, value) in [
+            ("core.repositoryformatversion", "1"),
+            ("extensions.worktreeConfig", "true"),
+        ] {
+            fixture_git(&case, &["config", key, value]);
+        }
+        let text = worktree_section(&main) + section;
+        fs::write(case.join(".git/config.worktree"), text).expect("write");
+        this.refused_and_push_writes(rel, &main);
+    }
+}
+
+/// git compares the value without case, so every spelling is refused, and
+/// so is the value with another one after it (#453, ADR-131): the push
+/// takes the last one, but an include may be read differently there. A
+/// bare case with no working tree is refused for the value alone.
+#[test]
+fn case_repository_update_instead_in_any_spelling_and_position_is_refused() {
+    let this = ThisRepo::new("deny-spelling");
+    this.commit_case_file();
+    let main = this.path("this");
+    for value in ["updateInstead", "UpdateInstead", "UPDATEINSTEAD"] {
+        let case = this.checked_out_at(value, &main);
+        fixture_git(&case, &["config", DENY, value]);
+        this.refused_and_push_writes(value, &main);
+    }
+    let refused = Err(RepoRule::PushUpdatesWorkingTree);
+    let case = this.checked_out_at("two-values", &main);
+    fixture_git(&case, &["config", DENY, "updateInstead"]);
+    fixture_git(&case, &["config", "--add", DENY, "refuse"]);
+    assert_eq!(this.rule("two-values"), refused, "refuse after it");
+    assert!(
+        !this.push_lands("two-values", Path::new("/dev/null")),
+        "the push takes the last value"
+    );
+    fixture_git(&this.bare("bare.git"), &["config", DENY, "updateInstead"]);
+    assert_eq!(this.rule("bare.git"), refused, "no working tree at all");
+}
+
+/// Every other value passes, with this checkout as the case's working tree
+/// (#453, ADR-131): a push is refused or lands, and writes no file there.
+#[test]
+fn case_repository_with_another_deny_value_passes() {
+    let this = ThisRepo::new("deny-others");
+    this.commit_case_file();
+    let main = this.path("this");
+    for (rel, section, lands) in [
+        ("unset", "", false),
+        ("refuse", "[receive]\n\tdenyCurrentBranch = refuse\n", false),
+        ("true", "[receive]\n\tdenyCurrentBranch = true\n", false),
+        ("valueless", "[receive]\n\tdenyCurrentBranch\n", false),
+        ("warn", "[receive]\n\tdenyCurrentBranch = warn\n", true),
+        ("ignore", "[receive]\n\tdenyCurrentBranch = ignore\n", true),
+        ("false", "[receive]\n\tdenyCurrentBranch = false\n", true),
+    ] {
+        let config = this.checked_out_at(rel, &main).join(".git/config");
+        let text = fs::read_to_string(&config).expect("read") + section;
+        fs::write(&config, text).expect("write");
+        let rule = this.rule(rel);
+        assert!(rule.is_ok(), "{rel}: {rule:?}");
+        assert_eq!(this.push_lands(rel, Path::new("/dev/null")), lands, "{rel}");
+        assert!(!main.join(CASE_FILE).exists(), "{rel}: nothing written");
+    }
+}
+
+/// A value git cannot tell refuses the case (#453, ADR-131): a git that
+/// fails on this one question, at the case path or in the git directory,
+/// and answers every other.
+#[test]
+fn case_repository_unreadable_deny_current_branch_is_refused() {
+    let this = ThisRepo::new("deny-unreadable");
+    let case = this.bare("case.git");
+    let url = RepoUrl::new(format!("file://{}", case.display()));
+    assert!(this.rule("case.git").is_ok(), "with the host's git");
+    for (stub, in_git_dir, at_case_path) in [
+        ("no-case-path", ":", "exit 128"),
+        ("no-git-dir", "exit 128", ":"),
+    ] {
+        let file = this.path(stub);
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*--git-dir=.*{DENY}*) {in_git_dir} ;;\n\
+             *{DENY}*) {at_case_path} ;;\nesac\nexec '{}' \"$@\"\n",
+            host_git().display()
+        );
+        write_executable(&file, script.as_bytes());
+        assert_eq!(
+            case_repository::repository_rule(&file, &url, &this.outside),
+            Err(RepoRule::GitDirUnreadable),
+            "{stub}"
+        );
+    }
+}
+
+/// A `%` in the URL's path is refused (ADR-131; review run 1 of PR #470,
+/// finding 3): git decodes percent escapes, so the rule would judge the
+/// folder `p%61` and the push go into `pa`, past every check. The premise
+/// is measured. A `%` that begins no escape is refused as well, and a link
+/// without one to such a folder passes and takes the push.
+#[test]
+fn case_repository_url_with_a_percent_sign_is_refused() {
+    let this = ThisRepo::new("percent");
+    this.commit_case_file();
+    let main = this.path("this");
+    let judged = this.checked_out("p%61");
+    let pushed = this.checked_out_at("pa", &main);
+    fixture_git(&pushed, &["config", DENY, "updateInstead"]);
+    this.checked_out("100%");
+    for rel in ["p%61", "100%"] {
+        assert_eq!(this.rule(rel), Err(RepoRule::PercentInUrl), "{rel}");
+    }
+    symlink(this.path("100%"), this.path("alias")).expect("link");
+    assert!(this.rule("alias").is_ok(), "by a link");
+    fixture_git(&this.path("100%"), &["config", DENY, "ignore"]);
+    assert!(this.push_lands("alias", Path::new("/dev/null")));
+    fixture_git(
+        &this.path("src"),
+        &[
+            "push",
+            "-q",
+            &format!("file://{}", judged.display()),
+            &format!("HEAD:refs/heads/{CASE_BRANCH}"),
+        ],
+    );
+    assert!(main.join(CASE_FILE).is_file(), "the push went into pa");
+    assert_eq!(fixture_git(&judged, &["for-each-ref"]), "", "not into p%61");
+}
+
+/// The premise for reading the configuration of the case path only, and of
+/// no linked worktree (#453, ADR-131): `updateInstead` in the `config.worktree` of a linked worktree
+/// of the case is not what a push to the case reads, so the case passes,
+/// the push is refused and nothing is written.
+#[test]
+fn a_linked_worktrees_own_configuration_does_not_set_deny_current_branch() {
+    let this = ThisRepo::new("deny-linked");
+    let case = this.bare("case.git");
+    this.push("case.git", "main");
+    this.commit_case_file();
+    let scratch = this.path("this/scratch");
+    let name = scratch.display().to_string();
+    fixture_git(
+        &case,
+        &["worktree", "add", "-q", "-b", CASE_BRANCH, &name, "main"],
+    );
+    for (key, value) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.worktreeConfig", "true"),
+    ] {
+        fixture_git(&case, &["config", key, value]);
+    }
+    fixture_git(&scratch, &["config", "--worktree", DENY, "updateInstead"]);
+    assert_eq!(
+        fixture_git(&scratch, &["config", "--get", DENY]),
+        "updateInstead",
+        "vacuous: the worktree does not have the value"
+    );
+    let rule = this.rule("case.git");
+    assert!(rule.is_ok(), "{rule:?}");
+    assert!(!this.push_lands("case.git", Path::new("/dev/null")));
+    assert!(!scratch.join(CASE_FILE).exists(), "nothing written");
+}
+
+/// The premise for not reading the user's configuration (#453, ADR-131):
+/// the receiving side of a local push inherits `GIT_CONFIG_GLOBAL`. So
+/// `updateInstead` in the file it names writes the checkout, and the
+/// `/dev/null` the adapter sets on its push keeps the user's own out.
+#[test]
+fn a_push_reads_the_global_configuration_its_environment_names() {
+    let this = ThisRepo::new("deny-global");
+    this.commit_case_file();
+    let main = this.path("this");
+    this.checked_out_at("case", &main);
+    let global = this.path("global");
+    fs::write(&global, UPDATE_INSTEAD).expect("write");
+    assert!(!this.push_lands("case", Path::new("/dev/null")));
+    assert!(!main.join(CASE_FILE).exists(), "nothing written");
+    assert!(this.push_lands("case", &global));
+    assert!(main.join(CASE_FILE).is_file(), "the push wrote");
 }

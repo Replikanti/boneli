@@ -230,7 +230,7 @@ Known limits:
   the case's tree into the checkout (run during planning; git refuses when a
   file would be overwritten). It is neither a link nor a git directory but a
   value in the configuration, as the ref store of ADR-113 D6 is. Tracked in
-  #453.
+  #453. Closed by ADR-131.
 - **The case's own working trees are not read.** With
   `receive.denyCurrentBranch=updateInstead` a push writes them too. Two
   forms are accepted, and the push wrote into the checkout (both run in the
@@ -238,6 +238,7 @@ Known limits:
   working tree, with `HEAD` on the case's branch, and a linked worktree of
   the case, on that branch, that lies in the checkout. The second needs
   neither a link nor a mount. Both are tracked in #453, with the form above.
+  Closed by ADR-131.
 - **A link through `/proc/self`** (`/proc/self/cwd/..`) leads elsewhere in
   each process: the rule judges where it leads in the runner, and git
   follows it in its own process, which runs in the case repository. Such a

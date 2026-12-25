@@ -37,8 +37,8 @@
 //!   scoped to the repository URL, in its environment only (D3).
 //! - [`case_repository`] judges which local repositories a build of
 //!   benchmark cases may push into (ADR-100 D11, ADR-113, ADR-117,
-//!   ADR-120). It is no part of the port: a composition root asks it
-//!   before a case's first fetch.
+//!   ADR-120, ADR-127, ADR-131). It is no part of the port: a composition
+//!   root asks it before a case's first fetch.
 #![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod case_repository;
