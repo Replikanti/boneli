@@ -51,6 +51,7 @@ last component (ADR-013 D4), in any directory, for every kind of change:
 | `pixi.toml`, `mojoproject.toml` | Pixi's own manifest under its two names, with its channels and package indexes |
 | `.pixi/config.toml` | Pixi's settings of one project: mirrors, channels, the certificate check |
 | `environment.yml`, `environment.yaml`, and the same with a part between that begins with `-`, `_` or `.` | conda's manifest, with its channels, and its conventional variants as `environment-dev.yml` |
+| `conda.yaml`, `conda.yml` | the same manifest under its other usual name, given to `conda env create -f` |
 | `uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`, `pixi.lock` | lockfiles: the versions, addresses and hashes that are installed |
 | `pylock.toml`, `pylock.*.toml` | the lockfile format all tools share, whose specification fixes these names |
 | `*conda-lock.yml` | conda-lock's output, whose documentation names `conda-lock.yml` and `superspecial.conda-lock.yml` |
@@ -78,6 +79,12 @@ D8's trees:
   `environment.dev.yml` 73; 98 % of the three hold the word `dependencies`.
   `environment-prod.yml` is weaker, 15 of 25. A word in front
   (`dev-environment.yml`) stays out. No file of the trees matches.
+- `conda.yaml` about 118,300 files, 118,000 of them with the word
+  `dependencies`; `conda.yml` 8,800, of which 5,800 (2026-12-25). The search
+  also counts names that end in these, as `radioconda.yaml`, which the set does
+  not take: of the first 100 results 97 have exactly the name `conda.yaml`. Of
+  the first 100 for `conda.yml` without the word, 10 have exactly that name. No
+  file of the trees has either name.
 - `requirements-dev/` 104 `.txt` files, `requirements.d/` 160. The other
   directory names with the word in them stay out, `requirements_parser/` for
   one: a Python package's name can hold an underscore, but neither a hyphen nor
@@ -157,6 +164,10 @@ that holds a link. The link is refused when a fix adds or changes it, and what
 a link of the base leads to is protected as a whole: with
 `apps/requirements/common -> ../../common`, every fix that edits a file in
 `common/` is refused, while the same link in `apps/billing/` lets it pass.
+`requirements-*` also matches the name of a link that is a file, since the
+policy does not know what a link leads to: with
+`docs/requirements-overview.md -> ../README.md`, every fix that edits
+`README.md` is refused, and with `requirements_overview.md` it passes.
 None of the 87 links in the trees of sample 1, and none of the 25,122 base links
 of its fixes, stands at such a path or points to one.
 
@@ -207,8 +218,11 @@ default limits for the fixes whose reasons differed (2026-12-24):
 | newly refused | 5 (0.6 %): PostHog 147780, paperless-ngx 14656, NetBox 18841, 22389, 22612 |
 | lost a reason, or gained one of another kind | 0 |
 
-#449 says that 2 of the 8 were refused before. That counted the rules of
-ADR-124 only; the CI class takes the third.
+The figures in #449, 864 fixes, 8 that touch these files and 2 of the 8
+refused before, are from the planning script of #69 (ADR-124 D9, "Against
+planning"), which is not in the repository. The run above confirms the 864 and
+the 8. The script's 2 counted the rules of ADR-124 only; the CI class takes the
+third.
 
 Two of the 864, PostHog 148684 and 148716, change no file on GitHub either, so
 862 were judged. From the run with the limit lifted, 45 generated files over
@@ -270,11 +284,13 @@ these files as often as people's do.
    setting itself is refused.
 2. **PEP 723 metadata** in a script, and code that calls an installer (D3).
 3. **Tools outside D1**, and two of D1's readings whose names do not say so:
-   the YAML files of a `condarc.d` directory, which `CONDARC` cannot name, so
-   that conda does not read them from a checkout, and `recipe.yaml`,
-   `recipe.yml` and `package.xml`, which Pixi's newest source accepts as the
-   manifest of a package it builds. The last three are names of other tools'
-   files first.
+   the YAML files of a `condarc.d` directory, which conda reads from a checkout
+   only when `CONDARC` names that directory or an environment's root holds it
+   (where the CI's files set that up, a fix cannot change them); and
+   `recipe.yaml`, `recipe.yml` and `package.xml`, which Pixi's newest source
+   accepts as the manifest of a package it builds. Those three are names of
+   other tools' files first, and `meta.yaml`, the recipe that conda-build reads
+   by name, stays out with them: conda-build is not in D1.
 4. **A link beneath a linked directory**: with `requirements -> deps` and
    `deps/base.txt -> ../lists/base` in the base, an edit of `lists/base` passes.
    This holds for every forbidden class: ADR-013 D6 resolves the links that

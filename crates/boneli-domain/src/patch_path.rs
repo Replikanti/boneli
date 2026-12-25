@@ -155,7 +155,7 @@ const DEPENDENCY_FILES: [&str; 12] = [
 ];
 
 /// Python's dependency files with a fixed name, folded (ADR-130, D2).
-const PYTHON_DEPENDENCY_FILES: [&str; 26] = [
+const PYTHON_DEPENDENCY_FILES: [&str; 28] = [
     // Manifests, three of which hold other settings too (D4).
     "pyproject.toml",
     "setup.py",
@@ -166,6 +166,8 @@ const PYTHON_DEPENDENCY_FILES: [&str; 26] = [
     "pipfile",
     "pixi.toml",
     "mojoproject.toml",
+    "conda.yaml",
+    "conda.yml",
     // Code that the build backends and tox run by its name.
     "hatch_build.py",
     "pdm_build.py",

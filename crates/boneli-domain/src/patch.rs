@@ -4563,7 +4563,7 @@ mod tests {
     }
 
     /// Every file of ADR-130 D2, and every ending of its patterns.
-    const PY_DEPENDENCY_PATHS: [&str; 63] = [
+    const PY_DEPENDENCY_PATHS: [&str; 65] = [
         "pyproject.toml",
         "setup.py",
         "setup.cfg",
@@ -4622,6 +4622,8 @@ mod tests {
         "environment-dev.yml",
         "environment_gpu.yaml",
         "environment.dev.yml",
+        "conda.yaml",
+        "conda.yml",
         // Other conventional spellings of the lists.
         "requirement.txt",
         "requirement-dev.in",
@@ -4724,6 +4726,8 @@ mod tests {
             ".CondaRC",
             "Conda-Linux-64.LOCK",
             "Environment-Dev.YML",
+            "Conda.YAML",
+            "conda.yml.",
             "Requirement.TXT",
             "REQUIREMENTS-Dev/a.txt",
             "requirement\u{17F}.D/a.txt",
@@ -4766,6 +4770,7 @@ mod tests {
             "hatch_build/a.py",
             "pdm_build_test.py",
             "toxfile.md",
+            "\u{2623}.pyi",
             "noxfile.py",
             "mojoproject.toml.md",
             "config.toml",
@@ -4776,6 +4781,11 @@ mod tests {
             "condarc/a.py",
             "conda-linux-64.lock.md",
             "conda.lock",
+            "conda.yaml.md",
+            "conda.yaml/a.py",
+            "conda.json",
+            "conda-build.yml",
+            "miniconda.yaml",
             "miniconda-linux-64.lock",
             "environment-dev.ts",
             "environmental.yml",
