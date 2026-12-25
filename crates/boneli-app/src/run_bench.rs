@@ -60,11 +60,12 @@ use crate::build_case::{Side, Withheld, overlaps};
 use crate::case_rig::{CaseRig, CaseRigs, CaseView, ControlAnswers};
 use crate::cases::{Built, Case, Cases, CasesError, SourceStamp};
 use crate::clock::Clock;
-use crate::debug_ticket::{DebugReport, DebugRequest, DebugTicket, DebugTicketError};
+use crate::debug_ticket::{DebugReport, DebugRequest, DebugTicket, DebugTicketError, base_scope};
 use crate::evidence::Evidence;
 use crate::git::{CheckoutId, Git, GitError, RepoUrl};
 use crate::ids::Ids;
 use crate::path::RelativePath;
+use crate::replica::BaselineScope;
 use crate::sandbox::FaultOrigin;
 use crate::store::EventStore;
 
@@ -252,6 +253,8 @@ pub enum BenchGitCall {
     PlaceOracleOnFix,
     /// The fix with the oracle as a patch.
     PatchValidation,
+    /// Listing the base's files, for the scope of a declared part.
+    ListBase,
     /// Reading a truth file for a control's citations.
     ReadTruth,
     /// Placing the decoy's line end.
@@ -276,6 +279,7 @@ impl BenchGitCall {
             BenchGitCall::PatchOracle => "patch of the oracle",
             BenchGitCall::PlaceOracleOnFix => "place the oracle on the fixed tree",
             BenchGitCall::PatchValidation => "patch of the fix with the oracle",
+            BenchGitCall::ListBase => "list the base's files",
             BenchGitCall::ReadTruth => "read a truth file",
             BenchGitCall::PlaceDecoy => "place the decoy's fix",
             BenchGitCall::SnapshotControlFix => "snapshot of a control's fix",
@@ -418,6 +422,7 @@ pub fn debug_request(
     repo: RepoUrl,
     budget: Budget,
     patch_limits: PatchLimits,
+    baseline_scope: Vec<BaselineScope>,
 ) -> DebugRequest {
     let mut ticket = visible.ticket().clone();
     ticket.key = key;
@@ -427,6 +432,7 @@ pub fn debug_request(
         repo,
         budget,
         patch_limits,
+        baseline_scope,
         previous: None,
     }
 }
@@ -872,6 +878,8 @@ impl RunBench<'_> {
         built: &Built,
         prepared: &Prepared,
     ) -> Result<Attempt, RunBenchError> {
+        let scope = base_scope(self.git, &prepared.base, rig.suites())
+            .map_err(git_error(case, BenchGitCall::ListBase))?;
         let request = debug_request(
             &case.visible,
             neutral_key(position),
@@ -879,6 +887,7 @@ impl RunBench<'_> {
             case.source.repo.clone(),
             round.budget,
             round.patch_limits,
+            scope,
         );
         let debug = DebugTicket {
             agent: rig.agent(),

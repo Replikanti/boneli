@@ -287,6 +287,13 @@ pub fn render(c: &Config) -> String {
                 );
             }
         }
+        if !s.baseline_files.is_empty() {
+            line(
+                &mut out,
+                "baseline_files",
+                strings(s.baseline_files.iter().map(|p| p.as_str())),
+            );
+        }
         line(&mut out, "single", argv(&s.single));
         line(&mut out, "environment", environment(&s.environment));
         line(&mut out, "wall_ms", s.limits.wall_ms);
@@ -323,6 +330,7 @@ pub fn suite_infos(c: &Config) -> Vec<SuiteInfo> {
             name: s.name.clone(),
             suffixes: s.suffixes.clone(),
             min_passed: s.min_passed,
+            baseline_files: s.baseline_files.clone(),
         })
         .collect()
 }

@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use boneli_agent_claude_code::{BINARY_PROGRAM, BinaryLayer, JobKind, JobPod, JobPods, JobRecord};
 use boneli_app::{
-    Agent, Broker, BrokerName, FixRequest, ForgeRef, ImageOrigin, LayerRef, Phase, PullRequest,
-    Refusals, RelativePath, Replica, ReplicaError, ReplicaPodId, ReproductionRequest,
+    Agent, BaselineScope, Broker, BrokerName, FixRequest, ForgeRef, ImageOrigin, LayerRef, Phase,
+    PullRequest, Refusals, RelativePath, Replica, ReplicaError, ReplicaPodId, ReproductionRequest,
     RootCauseReport, RootCauseRequest, RunLog, RunStart, SandboxError, SandboxId, SandboxSpec,
     ServiceRefusals, StoreError, TreePath, TriageReport, TriageRequest, WorkspaceBytes,
     WorkspaceExport, Written,
@@ -623,6 +623,8 @@ struct Knobs {
     previous: Option<RunId>,
     ticket: Ticket,
     dry_run: bool,
+    /// The declared part of the replica's one suite; empty, none.
+    part: Vec<RelativePath>,
 }
 
 impl Default for Knobs {
@@ -644,6 +646,7 @@ impl Default for Knobs {
             previous: None,
             ticket: ticket(),
             dry_run: false,
+            part: Vec::new(),
         }
     }
 }
@@ -766,9 +769,11 @@ fn go_on(knobs: Knobs, shared: Shared) -> Ran {
         }]),
         f: Rc::clone(&f),
     };
+    let mut script = replica_script();
+    script.baseline_files = vec![knobs.part];
     let pods = Rc::new(FakePods {
         replica: Rc::new(FReplica {
-            inner: MemoryReplica::new(vec![(CONFIG.to_vec(), replica_script())]),
+            inner: MemoryReplica::new(vec![(CONFIG.to_vec(), script)]),
             f: Rc::clone(&f),
         }),
         f: Rc::clone(&f),
@@ -990,6 +995,57 @@ fn object<'a>(o: &'a boneli_json::Object, key: &str) -> &'a boneli_json::Object 
         Some(Value::Object(o)) => o,
         other => panic!("{key}: {other:?}"),
     }
+}
+
+/// ADR-125, D1: a declared part reaches the pull request and the summary
+/// as its counts, for one listing of the base; without a part neither
+/// holds a word of it and the base is not listed.
+#[test]
+fn a_part_is_in_the_pull_request_and_the_summary() {
+    let scopes = |ran: &Ran| -> Vec<Vec<BaselineScope>> {
+        ran.forge
+            .iter()
+            .filter_map(|r| match r {
+                ForgeRequest::OpenPullRequest(p) => Some(p.baseline_scope.clone()),
+                ForgeRequest::PostQuestions { .. } => None,
+            })
+            .collect()
+    };
+    let listings = |ran: &Ran| ran.calls.iter().filter(|c| **c == "git.files").count();
+    let whole = go(Knobs::default());
+    assert!(whole.summary.held(), "{:?}", whole.summary.failure);
+    assert_eq!(scopes(&whole), [vec![]]);
+    assert!(whole.json().get("baseline_scope").is_none());
+
+    let part = Knobs {
+        part: vec![RelativePath::parse("test/a.test.js").expect("a path")],
+        ..Knobs::default()
+    };
+    let ran = go(part);
+    assert!(ran.summary.held(), "{:?}", ran.summary.failure);
+    ran.assert_clean("a part");
+    assert_eq!(
+        scopes(&ran),
+        [vec![BaselineScope {
+            suite: String::from("unit"),
+            files: 1,
+            of: 1,
+        }]]
+    );
+    assert_eq!(listings(&ran), listings(&whole) + 1);
+    let json = ran.json();
+    let Some(Value::Array(shown)) = json.get("baseline_scope") else {
+        panic!("no scope: {json:?}");
+    };
+    let [Value::Object(shown)] = shown.as_slice() else {
+        panic!("one suite: {shown:?}");
+    };
+    assert_eq!(text(shown, "suite"), "unit");
+    assert_eq!(
+        text(shown, "note"),
+        "the suite ran 1 of its 1 test files before and after the fix; a test outside them was \
+         not compared"
+    );
 }
 
 /// The plan's edge case: a red base ends the run at the base check, with

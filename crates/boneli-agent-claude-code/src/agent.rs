@@ -1256,6 +1256,7 @@ pub(crate) mod tests {
                 duration_ms: 600_000,
             },
             patch_limits: PatchLimits::DEFAULT,
+            baseline_scope: Vec::new(),
             previous: None,
         })
         .expect("a finished run");

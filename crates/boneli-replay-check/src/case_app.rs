@@ -16,8 +16,8 @@ use boneli_app::{
     Agent, BranchName, BuildCase, BuildCaseError, BuildOutcome, Built, Case, CaseRefusal, CaseRig,
     CaseRigs, CaseText, CaseView, Cases, CasesError, CheckoutId, Clock, CommitInfo, ControlAnswers,
     FaultOrigin, Forge, Git, GitCall, GitError, JobFailure, OracleShape, Part, RelativePath,
-    RepoUrl, RigCall, RigFailure, SourceStamp, TreePath, TruthProblem, TruthText, Verifier,
-    VerifierCall, Withheld, branch_names,
+    RepoUrl, RigCall, RigFailure, SourceStamp, SuiteInfo, TreePath, TruthProblem, TruthText,
+    Verifier, VerifierCall, Withheld, branch_names,
 };
 use boneli_domain::{
     CaseId, Citation, CitationStatus, CommitSha, FixChecks, GateFailure, LeakRefusal, Patch,
@@ -666,6 +666,9 @@ impl CaseRig for Rig<'_, '_> {
             "BuildCase asked the rig for its forge"
         );
         &self.rigs.forge
+    }
+    fn suites(&self) -> &[SuiteInfo] {
+        &[]
     }
 
     /// `BuildCase` never asks it, and the scripted agent reports no usage.

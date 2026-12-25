@@ -9832,6 +9832,103 @@ fn previously_green_needs_green_after() {
     assert_eq!(compare(&base_baseline(), &failing), CheckStatus::Failed);
 }
 
+/// The baseline of a suite whose declared part is `UNIT` and `PART`
+/// (ADR-125, D1), as the adapter judges it: these cases passed, and not
+/// green when a listed file has no passed case.
+fn part_baseline(cases: &[(&str, &str)]) -> TestReport {
+    let mut report = green(cases);
+    report.green = [UNIT, PART]
+        .iter()
+        .all(|listed| cases.iter().any(|(file, _)| file == listed));
+    report
+}
+
+/// The second listed file of [`part_baseline`].
+const PART: &str = "test/part.test.js";
+
+/// The fix deletes or renames a listed file: the runner finds it no more,
+/// so the baseline after the fix is not green and lacks a case the base
+/// passed. That fails the check; it is no failure of the job.
+#[test]
+fn a_removed_listed_file_fails_the_fix() {
+    let gate = Gate::new();
+    let after = |extra: &[(&str, &str)]| {
+        let mut cases = vec![
+            (REPRO, "fails on the bug"),
+            (REPRO, "passes first"),
+            (UNIT, "top level"),
+        ];
+        cases.extend_from_slice(extra);
+        part_baseline(&cases)
+    };
+    for (what, fixed, want) in [
+        ("kept", after(&[(PART, "x")]), CheckStatus::Passed),
+        ("deleted", after(&[]), CheckStatus::Failed),
+        (
+            "renamed",
+            after(&[("test/renamed.test.js", "x")]),
+            CheckStatus::Failed,
+        ),
+    ] {
+        let base = part_baseline(&[(UNIT, "top level"), (PART, "x")]);
+        assert!(base.green);
+        assert_eq!(fixed.green, want == CheckStatus::Passed, "{what}");
+        let replica = gate
+            .replica()
+            .on(&gate.b(), Selection::Baseline, vec![Ok(base)])
+            .on(&gate.f(), Selection::Baseline, vec![Ok(fixed)]);
+        let (got, _) = gate.verify(replica);
+        let checks = got.unwrap_or_else(|e| panic!("{what}: the job failed: {e}"));
+        assert_eq!(checks.previously_green_tests, want, "{what}");
+        assert_eq!(
+            fix_gate(&checks) == GateOutcome::Pass,
+            want == CheckStatus::Passed,
+            "{what}"
+        );
+    }
+}
+
+/// A listed file the base lacks: the base's baseline is not green, so it
+/// is no reference for any fix, and the base check says so before a run.
+#[test]
+fn a_missing_listed_file_is_no_reference() {
+    let gate = Gate::new();
+    let base = part_baseline(&[(UNIT, "top level")]);
+    assert!(!base.green);
+    let on_base = || {
+        gate.replica()
+            .on(&gate.b(), Selection::Baseline, vec![Ok(base.clone())])
+    };
+    let (got, _) = base_check(&gate, on_base());
+    let check = got.expect("observed");
+    assert!(!check.green);
+    assert_eq!(check.problems, vec![BaseProblem::BaselineNotGreen]);
+    // Neither a fix that adds the file nor one that does not.
+    for fixed in [
+        part_baseline(&[(UNIT, "top level"), (PART, "x")]),
+        base.clone(),
+    ] {
+        assert_eq!(compare(&base, &fixed), CheckStatus::Unknown);
+        let replica = on_base().on(&gate.f(), Selection::Baseline, vec![Ok(fixed)]);
+        let (got, _) = gate.verify(replica);
+        let checks = got.expect("observed");
+        assert_eq!(checks.previously_green_tests, CheckStatus::Unknown);
+        assert_ne!(fix_gate(&checks), GateOutcome::Pass);
+    }
+}
+
+/// Two cases of one name in one listed file are counted: 2 on the base and
+/// 1 after the fix fails, although the file still has a passed case.
+#[test]
+fn a_part_counts_equal_names() {
+    let base = part_baseline(&[(UNIT, "top level"), (PART, "x"), (PART, "x")]);
+    let once = part_baseline(&[(UNIT, "top level"), (PART, "x")]);
+    assert!(base.green && once.green);
+    assert_eq!(compare(&base, &once), CheckStatus::Failed);
+    assert_eq!(compare(&base, &base.clone()), CheckStatus::Passed);
+    assert_eq!(compare(&once, &base), CheckStatus::Passed);
+}
+
 #[test]
 fn previously_green_suites_must_match() {
     use CaseOutcome::Passed as P;
@@ -17659,6 +17756,9 @@ fn build_case_inputs_pass_the_real_fix_gate() {
         fn forge(&self) -> &dyn boneli_app::Forge {
             panic!("BuildCase asks no forge")
         }
+        fn suites(&self) -> &[SuiteInfo] {
+            panic!("BuildCase asks no suites")
+        }
         fn reported_models(&self) -> Vec<String> {
             panic!("BuildCase asks no agent")
         }
@@ -17861,6 +17961,9 @@ fn run_bench_scoring_inputs_pass_the_real_verifier() {
         }
         fn forge(&self) -> &dyn boneli_app::Forge {
             &self.0.forge
+        }
+        fn suites(&self) -> &[SuiteInfo] {
+            &[]
         }
         fn reported_models(&self) -> Vec<String> {
             Vec::new()
@@ -21469,6 +21572,9 @@ impl boneli_app::CaseRig for InputsRig<'_> {
     }
     fn forge(&self) -> &dyn boneli_app::Forge {
         panic!("BuildCase asks no forge")
+    }
+    fn suites(&self) -> &[SuiteInfo] {
+        panic!("BuildCase asks no suites")
     }
     fn reported_models(&self) -> Vec<String> {
         panic!("BuildCase asks no agent")

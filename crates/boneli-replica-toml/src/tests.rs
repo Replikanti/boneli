@@ -6,8 +6,8 @@ use boneli_app::{
 };
 
 use crate::config::{
-    Arch, Config, GITHUB_DOMAINS, LoadPolicy, MAX_CONTAINERS, MAX_EGRESS, MAX_EXCLUDED_FILES,
-    MAX_LIVE_COPIES, load,
+    Arch, Config, GITHUB_DOMAINS, LoadPolicy, MAX_BASELINE_FILES, MAX_BASELINE_FILES_BYTES,
+    MAX_CONTAINERS, MAX_EGRESS, MAX_EXCLUDED_FILES, MAX_LIVE_COPIES, load,
 };
 use crate::junit::write_vitest_shape;
 use crate::template::Placeholder;
@@ -4686,6 +4686,329 @@ fn render_round_trips_excluded_files() {
             (String::from("unit"), vec![String::from("src/c.test.ts")]),
         ]
     );
+}
+
+// ---------------------------------------------- the declared part (ADR-125)
+
+/// The `baseline_files` line with `list` between its brackets.
+fn part_key(list: &str) -> String {
+    format!("baseline_files = [{list}]\n")
+}
+
+/// `files` as TOML strings, comma separated.
+fn listing(files: &[String]) -> String {
+    let quoted: Vec<String> = files.iter().map(|f| format!("{f:?}")).collect();
+    quoted.join(", ")
+}
+
+/// [`VALID`] without its exclusion, `unit` declaring the part `list` and
+/// at least `min` passed cases.
+fn with_part(list: &str, min: u64) -> String {
+    edit(
+        &with_excluded(&part_key(list), None, 4),
+        "min_passed = 100\n",
+        &format!("min_passed = {min}\n"),
+    )
+}
+
+/// A suite's key in a refusal.
+const PART: &str = "tests.suite[0].baseline_files";
+
+/// Whether a baseline of `text` with `cases` is green, exit 0; a suite
+/// selection of `unit` says the same.
+#[track_caller]
+fn part_green(text: &str, cases: &[TestCase]) -> bool {
+    let tests = accepted(text).tests;
+    let out = || output("unit", ExitStatus::Code(0), Some(cases));
+    let whole = baseline(&tests, vec![out()]).expect("a report");
+    let one = crate::verdict::suite(&tests, "unit", out()).expect("a report");
+    assert_eq!(whole, one);
+    assert_eq!(whole.runs[0].cases, cases, "the report keeps every case");
+    whole.green
+}
+
+#[test]
+fn baseline_files_refuses_an_empty_list() {
+    let detail = refused_at(&with_part("", 1), PART);
+    assert!(detail.contains("0 entries"), "{detail}");
+    // No list, and no list of strings.
+    refused_at(
+        &with_excluded("baseline_files = \"src/a.test.ts\"\n", None, 4),
+        PART,
+    );
+    refused_at(&with_part("1", 1), &format!("{PART}[0]"));
+}
+
+/// The baseline's command ends with the listed files, after its literal
+/// arguments, on either architecture; the single command is unchanged. A
+/// brace in a file's name is no placeholder.
+#[test]
+fn a_part_of_one_file_is_appended() {
+    let whole = accepted(&with_excluded("", None, 4)).tests;
+    for (list, files) in [
+        (r#""src/a.test.ts""#, vec!["src/a.test.ts"]),
+        (
+            r#""src/a.test.ts", "src/{junit}.test.ts", "src/{{x}}.test.ts""#,
+            vec!["src/a.test.ts", "src/{junit}.test.ts", "src/{{x}}.test.ts"],
+        ),
+    ] {
+        let part = accepted(&with_part(list, 1)).tests;
+        for arch in Arch::ALL {
+            let values = crate::template::Values {
+                junit: Some(String::from("/tmp/junit.xml")),
+                ..Default::default()
+            };
+            let args = |suite: &crate::config::Suite| -> Vec<String> {
+                let argv = suite.baseline_on(arch);
+                argv.args
+                    .iter()
+                    .map(|a| a.render(&values).expect("renders"))
+                    .collect()
+            };
+            let mut wanted = args(&whole.suites[0]);
+            wanted.extend(files.iter().map(|f| String::from(*f)));
+            assert_eq!(args(&part.suites[0]), wanted);
+        }
+        assert_eq!(part.suites[0].single, whole.suites[0].single);
+        assert_eq!(part.suites[0].baseline, whole.suites[0].baseline);
+    }
+}
+
+#[test]
+fn baseline_files_bounds_are_inclusive() {
+    assert_eq!(MAX_BASELINE_FILES, 512);
+    assert_eq!(MAX_BASELINE_FILES_BYTES, 65_536);
+    let short = |n: usize| -> Vec<String> { (0..n).map(|k| format!("f{k:03}.test.ts")).collect() };
+    let c = accepted(&with_part(&listing(&short(512)), 1));
+    assert_eq!(c.tests.suites[0].baseline_files.len(), 512);
+    let detail = refused_at(&with_part(&listing(&short(513)), 1), PART);
+    assert!(detail.contains("513"), "{detail}");
+    // 512 paths of 128 bytes are 65,536 bytes; one byte more is refused.
+    let long = |last: usize| -> Vec<String> {
+        (0..512)
+            .map(|k| {
+                let width = if k == 511 { last } else { 128 };
+                let head = format!("f{k:03}");
+                format!("{head}{}.test.ts", "x".repeat(width - head.len() - 8))
+            })
+            .collect()
+    };
+    let at = long(128);
+    assert_eq!(at.iter().map(String::len).sum::<usize>(), 65_536);
+    accepted(&with_part(&listing(&at), 1));
+    let detail = refused_at(&with_part(&listing(&long(129)), 1), PART);
+    assert!(
+        detail.contains("65537") && detail.contains("65536"),
+        "{detail}"
+    );
+}
+
+/// Strictly ascending by bytes: a repeated entry and one out of order are
+/// each refused at the entry.
+#[test]
+fn baseline_files_are_sorted_and_unique() {
+    // Bytes, not a locale: `B` < `a`, `-` < `/`, and U+00E9 after `z`.
+    accepted(&with_part(
+        r#""B.test.ts", "a-b.test.ts", "a/b.test.ts", "z.test.ts", "é.test.ts""#,
+        1,
+    ));
+    for (list, at, why) in [
+        (r#""a.test.ts", "a.test.ts""#, 1, "twice"),
+        (r#""b.test.ts", "a.test.ts""#, 1, "sorted"),
+        (r#""a.test.ts", "B.test.ts""#, 1, "sorted"),
+        (r#""a/b.test.ts", "a-b.test.ts""#, 1, "sorted"),
+        (r#""a.test.ts", "b.test.ts", "a.test.ts""#, 2, "sorted"),
+    ] {
+        let detail = refused_at(&with_part(list, 1), &format!("{PART}[{at}]"));
+        assert!(detail.contains(why), "{list}: {detail}");
+    }
+}
+
+/// Only canonical relative paths load. `~/a` and `file:a` are plain names
+/// under the workspace: they load, name no file that ran, and the baseline
+/// is not green.
+#[test]
+fn baseline_files_path_forms() {
+    for entry in [
+        r#""./a.test.ts""#,
+        r#""/workspace/a.test.ts""#,
+        r#""a//b.test.ts""#,
+        r#""../a.test.ts""#,
+        r#""b/../a.test.ts""#,
+        r#""a.test.ts/""#,
+        r#""a\u0000.test.ts""#,
+        r#""a\\b.test.ts""#,
+        r#""""#,
+        r#"" ""#,
+    ] {
+        refused_at(&with_part(entry, 1), &format!("{PART}[0]"));
+    }
+    let ran = [tc("a.test.ts", "adds", CaseOutcome::Passed)];
+    assert!(part_green(&with_part(r#""a.test.ts""#, 1), &ran));
+    for entry in ["~/a.test.ts", "file:a.test.ts"] {
+        let text = with_part(&format!("{entry:?}"), 1);
+        assert!(!part_green(&text, &ran), "{entry}");
+        assert!(
+            part_green(&text, &[tc(entry, "adds", CaseOutcome::Passed)]),
+            "{entry}"
+        );
+    }
+}
+
+#[test]
+fn a_listed_file_is_never_an_option() {
+    for entry in ["--config=x.test.ts", "-a.test.ts", "-/a.test.ts"] {
+        let detail = refused_at(&with_part(&format!("{entry:?}"), 1), &format!("{PART}[0]"));
+        assert!(detail.contains("option"), "{entry}: {detail}");
+    }
+}
+
+/// A look-alike in the suffix routes nowhere; one in the name is another
+/// file, which did not run.
+#[test]
+fn look_alike_paths_never_shrink_the_part() {
+    let text = edit(
+        &with_part("\"src/a.integration\u{2011}spec.ts\"", 1),
+        "\".test.ts\"",
+        "\".integration-spec.ts\"",
+    );
+    let detail = refused_at(&text, &format!("{PART}[0]"));
+    assert!(detail.contains("routes to no suite"), "{detail}");
+    accepted(&text.replace('\u{2011}', "-"));
+
+    let ran = [
+        tc("src/a.test.ts", "adds", CaseOutcome::Passed),
+        tc("src/b.test.ts", "adds", CaseOutcome::Passed),
+    ];
+    assert!(part_green(
+        &with_part(r#""src/a.test.ts", "src/b.test.ts""#, 1),
+        &ran
+    ));
+    let alike = with_part("\"src/a.test.ts\", \"src/b\u{200b}.test.ts\"", 1);
+    assert!(!part_green(&alike, &ran));
+    assert!(!part_green(&alike, &ran[..1]));
+}
+
+/// Only the suite a file routes to may list it, by the first suite with a
+/// suffix the file ends with.
+#[test]
+fn a_listed_file_routes_to_its_suite() {
+    let detail = refused_at(
+        &with_excluded(
+            &part_key(r#""src/a.test.ts", "src/x.timezone.test.ts""#),
+            Some(""),
+            4,
+        ),
+        "tests.suite[1].baseline_files[1]",
+    );
+    assert!(
+        detail.contains("routes to the suite \"timezone\", not to \"unit\""),
+        "{detail}"
+    );
+    let detail = refused_at(&with_part(r#""src/a.spec.ts""#, 1), &format!("{PART}[0]"));
+    assert!(detail.contains("routes to no suite"), "{detail}");
+    // Each suite its own part.
+    let c = accepted(&with_excluded(
+        &part_key(r#""src/a.test.ts""#),
+        Some(&part_key(r#""src/x.timezone.test.ts""#)),
+        4,
+    ));
+    let parts: Vec<&str> = c
+        .tests
+        .suites
+        .iter()
+        .flat_map(|s| s.baseline_files.iter().map(RelativePath::as_str))
+        .collect();
+    assert_eq!(parts, ["src/x.timezone.test.ts", "src/a.test.ts"]);
+}
+
+/// A suite with a part excludes nothing on any architecture: what does
+/// not run is what the part does not name. Another suite may.
+#[test]
+fn a_part_excludes_nothing() {
+    let part = part_key(r#""src/a.test.ts""#);
+    for arch in ["amd64", "arm64"] {
+        let excluded = excludes(arch, r#""src/x.test.ts""#);
+        let detail = refused_at(&with_excluded(&(excluded.clone() + &part), None, 4), PART);
+        assert!(detail.contains(&format!("exclude_{arch}")), "{detail}");
+        let tz = excludes(arch, r#""src/x.timezone.test.ts""#);
+        accepted(&with_excluded(&part, Some(&tz), 4));
+    }
+}
+
+/// A fix may change a listed test, as it may change any test: the listed
+/// files are not among the paths the fix must leave alone.
+#[test]
+fn listed_files_are_no_runner_paths() {
+    let whole = runner_paths_of(&with_excluded("", None, 4));
+    let part = runner_paths_of(&with_part(r#""src/a.test.ts", "src/b.test.ts""#, 1));
+    assert_eq!(part, whole);
+    assert!(!part.iter().any(|p| p.contains("src/a.test.ts")));
+}
+
+/// Two listed files, and what a green report of them holds.
+const TWO: &str = r#""src/a.test.ts", "src/b.test.ts""#;
+
+#[test]
+fn a_foreign_file_is_not_the_part() {
+    let text = with_part(TWO, 2);
+    let good = [
+        tc("src/a.test.ts", "one", CaseOutcome::Passed),
+        tc("src/b.test.ts", "two", CaseOutcome::Passed),
+    ];
+    assert!(part_green(&text, &good));
+    // A runner takes a path as a substring: `x/src/a.test.ts` matches
+    // `src/a.test.ts`. A skipped case of another file says it was read
+    // too, and a case that names no file cannot show whose it is.
+    for file in ["src/c.test.ts", "x/src/a.test.ts", "", "SRC/A.test.ts"] {
+        for outcome in [CaseOutcome::Passed, CaseOutcome::Skipped] {
+            let mut cases = good.to_vec();
+            cases.push(tc(file, "three", outcome));
+            assert!(!part_green(&text, &cases), "{file:?} {outcome:?}");
+        }
+    }
+    // Without the part the same report is green.
+    let mut cases = good.to_vec();
+    cases.push(tc("src/c.test.ts", "three", CaseOutcome::Passed));
+    let whole = edit(&text, &part_key(TWO), "");
+    assert!(part_green(&whole, &cases));
+}
+
+#[test]
+fn a_listed_file_without_a_pass_is_not_green() {
+    let text = with_part(TWO, 2);
+    let a = [
+        tc("src/a.test.ts", "one", CaseOutcome::Passed),
+        tc("src/a.test.ts", "two", CaseOutcome::Passed),
+    ];
+    let with = |more: &[TestCase]| [&a[..], more].concat();
+    let skipped = tc("src/b.test.ts", "three", CaseOutcome::Skipped);
+    let passed = tc("src/b.test.ts", "four", CaseOutcome::Passed);
+    let failed = tc("src/b.test.ts", "five", CaseOutcome::Failed);
+    assert!(!part_green(&text, &a), "no case");
+    assert!(!part_green(&text, &with(std::slice::from_ref(&skipped))));
+    assert!(!part_green(&text, &with(&[passed.clone(), failed])));
+    // A skipped case beside a passed one is fine, as in a whole suite.
+    assert!(part_green(&text, &with(&[skipped, passed])));
+}
+
+#[test]
+fn the_part_keeps_min_passed_inclusive() {
+    let cases = |n: usize| -> Vec<TestCase> {
+        (0..n)
+            .map(|k| {
+                let file = ["src/a.test.ts", "src/b.test.ts"][usize::from(k >= n / 2)];
+                tc(file, &format!("case {k}"), CaseOutcome::Passed)
+            })
+            .collect()
+    };
+    let text = with_part(TWO, 5);
+    assert!(part_green(&text, &cases(5)));
+    assert!(!part_green(&text, &cases(4)));
+    // An exit other than 0 is never green, whatever the part says.
+    let tests = accepted(&text).tests;
+    let out = output("unit", ExitStatus::Code(7), Some(&cases(5)));
+    assert!(!baseline(&tests, vec![out]).expect("a report").green);
 }
 
 // ------------------------------------------------- scratch folders (#299)

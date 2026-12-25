@@ -2,6 +2,7 @@
 
 mod support;
 
+use boneli_app::BaselineScope;
 use boneli_domain::{
     Budget, BudgetDimension, CheckStatus, Citation, CodeCheckFailure, CodeCheckStatus, CommitSha,
     EvidenceRef, Misses, NotConfiguredReason, Overrun, RunId, Sample, SwitchBasis, TestStatus,
@@ -142,6 +143,128 @@ fn hostile_text_stays_in_code_blocks() {
     let cut = pull_request_body(&huge, &repository());
     assert_eq!(cut.cut, [1]);
     assert_inert(&cut.text);
+}
+
+fn scope(suite: &str, files: u64, of: u64) -> BaselineScope {
+    BaselineScope {
+        suite: suite.to_owned(),
+        files,
+        of,
+    }
+}
+
+/// A declared part (ADR-125, D1) is stated under the results, with its
+/// counts; one sentence per suite, a part that is the whole suite
+/// included.
+#[test]
+fn scope_text_says_what_ran() {
+    let mut request = request();
+    request.baseline_scope = vec![scope("integration", 193, 1_245), scope("api", 5, 5)];
+    let body = pull_request_body(&request, &repository());
+    let part = "The suite `integration` ran 193 of its 1,245 test files before and after the fix; \
+                a test outside them was not compared.\n\n";
+    let full = "The suite `api` ran 5 of its 5 test files before and after the fix; \
+                a test outside them was not compared.\n\n";
+    let results = body.text.find("### Results").expect("the results");
+    let cost = body.text.find("### Cost").expect("the cost");
+    let under = &body.text[results..cost];
+    assert!(under.ends_with(&format!(" |\n\n{part}{full}")), "{under}");
+    assert_inert(&body.text);
+    assert!(body.cut.is_empty());
+    // The most suites the format holds, with the longest names, beside
+    // agent text that fills the rest: every sentence is there.
+    request.baseline_scope = (0..16)
+        .map(|k| scope(&format!("{k:0>63}"), 512, u64::MAX))
+        .collect();
+    request.analysis.content = vec![b'x'; 200_000];
+    request.test.content = vec![b'x'; 200_000];
+    let full = pull_request_body(&request, &repository());
+    assert!(full.text.len() <= MAX_BODY, "{}", full.text.len());
+    assert!(full.fixed <= MAX_FIXED, "{}", full.fixed);
+    assert_eq!(full.cut, [1, 2], "only agent text is cut");
+    assert_eq!(
+        full.text
+            .matches("512 of its 18,446,744,073,709,551,615 test files")
+            .count(),
+        16
+    );
+}
+
+/// Without a declared part the body is the one of a request that knows
+/// none: the scope adds its sentences and changes nothing else.
+#[test]
+fn no_part_no_text() {
+    for base in [request(), hostile_request()] {
+        let without = pull_request_body(&base, &repository());
+        assert!(!without.text.contains("test files before and after"));
+        assert!(without.text.contains(" |\n\n### Cost\n\nThe run cost "));
+        let mut request = base;
+        request.baseline_scope = vec![scope("integration", 1, 2)];
+        let with = pull_request_body(&request, &repository());
+        let sentence = "The suite `integration` ran 1 of its 2 test files before and after the \
+                        fix; a test outside them was not compared.\n\n";
+        assert_eq!(with.text.replacen(sentence, "", 1), without.text);
+        assert_eq!(with.fixed, without.fixed);
+    }
+}
+
+/// The format's suite names are `[a-z0-9-]`; the port takes any text, so a
+/// name outside the shown form goes into a code block, never into the
+/// sentence.
+#[test]
+fn a_suite_name_is_never_markup() {
+    let mut names: Vec<String> = HOSTILE.iter().map(|t| (*t).to_owned()).collect();
+    names.extend(
+        [
+            "**bold**",
+            "a`b`",
+            "``x``",
+            "two\nlines",
+            "rlo\u{202e}",
+            "",
+            " ",
+            "GH-1",
+            "\u{17e}",
+        ]
+        .map(str::to_owned),
+    );
+    names.push("*".repeat(10_000));
+    for name in names {
+        let mut request = request();
+        request.baseline_scope = vec![scope(&name, 1, 2)];
+        let body = pull_request_body(&request, &repository());
+        assert_inert(&body.text);
+        if name == "GH-1" {
+            assert!(body.text.contains("The suite `GH\u{2011}1` ran 1 of"));
+            continue;
+        }
+        let at = body
+            .text
+            .find("The suite named below ran 1 of its 2 test files")
+            .unwrap_or_else(|| panic!("{name:?}"));
+        let (_, after) = body.text[at..].split_once("\n\n").expect("a block");
+        let line = after.lines().next().expect("a line");
+        if name.is_empty() {
+            assert_eq!(line, "_(empty)_");
+        } else {
+            assert!(line.starts_with("    "), "{name:?}: {line:?}");
+            assert!(line.len() <= 4 + render::MAX_ID, "{name:?}: {line:?}");
+        }
+    }
+}
+
+#[test]
+fn counts_are_grouped() {
+    for (n, shown) in [
+        (0, "0"),
+        (999, "999"),
+        (1_000, "1,000"),
+        (12_345, "12,345"),
+        (1_000_000, "1,000,000"),
+        (u64::MAX, "18,446,744,073,709,551,615"),
+    ] {
+        assert_eq!(render::grouped(n), shown);
+    }
 }
 
 #[test]

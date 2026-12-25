@@ -309,7 +309,7 @@ fn stages(
 
     // 2. The base, at `--base`, from the replica's repository.
     stages::stage(ports.log, STAGE, "fetch");
-    let base = stages::fetch(ports.git, &plan.repo, &plan.base)?;
+    let (checkout, base) = stages::fetch(ports.git, &plan.repo, &plan.base)?;
 
     // 3. The prepare, on the base's own tree.
     stages::stage(ports.log, STAGE, "prepare");
@@ -357,6 +357,15 @@ fn stages(
             ),
         ));
     }
+
+    // What a green gate will have compared (ADR-125, D1): the tree is
+    // listed only when a suite declares a part.
+    let suites = replica
+        .suites(&plan.replica)
+        .map_err(|e| failure("base", e.origin(), e))?;
+    let scope = boneli_app::base_scope(ports.git, &checkout, &suites)
+        .map_err(|e| failure("base", FaultOrigin::Host, e))?;
+    summary.baseline_scope.clone_from(&scope);
 
     // 5. The run.
     stages::stage(ports.log, STAGE, "debug");
@@ -408,6 +417,7 @@ fn stages(
         repo: plan.repo.clone(),
         budget: plan.budget,
         patch_limits: plan.patch_limits,
+        baseline_scope: scope,
         previous: plan.previous.clone(),
     };
     // A `DebugTicketError` is the runner's in every case: the previous run

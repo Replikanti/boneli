@@ -146,6 +146,7 @@ fn script(knobs: &Knobs) -> ReplicaScript {
         excluded: Vec::new(),
         artifacts: false,
         exclusions: false,
+        baseline_files: Vec::new(),
         images: Vec::new(),
         pod: limits,
         command: boneli_app::Limits {

@@ -37,6 +37,7 @@ fn script(egress: Vec<String>) -> ReplicaScript {
         excluded: Vec::new(),
         artifacts: false,
         exclusions: false,
+        baseline_files: Vec::new(),
         images: Vec::new(),
         pod: PodLimits {
             memory_bytes: 1,

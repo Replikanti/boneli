@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use boneli_app::{
     Agent, Built, CaseResult, CaseRig, CaseRigs, CaseView, Cases, ControlAnswers, Forge, Git,
-    GitError, RelativePath, RepoUrl, RigFailure, Round, RoundAgent, RunBench, TriageReport,
-    Validation, Verifier, Written,
+    GitError, RelativePath, RepoUrl, RigFailure, Round, RoundAgent, RunBench, SuiteInfo,
+    TriageReport, Validation, Verifier, Written,
 };
 use boneli_domain::{
     Budget, CommitSha, EventKind, Mark, PatchLimits, RunEnd, TestStatus, Transcript, TriageVerdict,
@@ -123,6 +123,9 @@ impl CaseRig for Rig<'_> {
     }
     fn forge(&self) -> &dyn Forge {
         &self.0.forge
+    }
+    fn suites(&self) -> &[SuiteInfo] {
+        &[]
     }
     fn reported_models(&self) -> Vec<String> {
         Vec::new()

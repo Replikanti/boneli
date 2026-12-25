@@ -3827,6 +3827,7 @@ mod tests {
             name: String::from(name),
             suffixes: suffixes.iter().map(|x| String::from(*x)).collect(),
             min_passed,
+            baseline_files: Vec::new(),
         }
     }
 

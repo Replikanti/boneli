@@ -36,7 +36,7 @@
 
 use std::num::NonZeroU32;
 
-use boneli_app::PullRequest;
+use boneli_app::{BaselineScope, PullRequest};
 use boneli_domain::values::is_default_ignorable;
 use boneli_domain::{
     BudgetDimension, CheckStatus, CodeCheckFailure, CodeCheckStatus, NotConfiguredReason, RunId,
@@ -657,10 +657,53 @@ fn utf8_note(what: &str, content: &[u8]) -> String {
     }
 }
 
+/// `n` in decimal with a comma between groups of three digits: `1,245`.
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (k, digit) in digits.chars().enumerate() {
+        if k > 0 && (digits.len() - k).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// What the baseline of a suite with a declared part compared (ADR-125,
+/// D1), one sentence per suite. A name in the format's own form stands in
+/// inline code; any other, which the format refuses, goes into a code
+/// block under its sentence, cut at [`MAX_ID`] bytes, so no suite name is
+/// ever markup.
+fn scope_block(scopes: &[BaselineScope]) -> Block {
+    let mut units = Vec::new();
+    for s in scopes {
+        let ran = format!(
+            "ran {} of its {} test files before and after the fix; a test outside them was not compared.",
+            grouped(s.files),
+            grouped(s.of)
+        );
+        match shown_id(&s.suite) {
+            Some(name) => units.push(Unit::Generated(format!("The suite `{name}` {ran}"))),
+            None => {
+                units.push(Unit::Generated(format!("The suite named below {ran}")));
+                let name = free(&s.suite, false);
+                units.push(agent_text(cut(&name, MAX_ID)));
+            }
+        }
+    }
+    Block {
+        units,
+        marker: "_Cut here to fit GitHub's limit of 65,536 bytes: more suites ran a part of their test files only._"
+            .to_owned(),
+    }
+}
+
 /// The pull request's body (ADR-014, D8): the ticket line (`Fixes #N` for
 /// a GitHub ticket), the root cause with a permalink per citation, the
-/// analysis, the reproduction test, the results, the cost, the overrun
-/// statement and a footer.
+/// analysis, the reproduction test, the results, how much of a suite they
+/// compared when its configuration declares a part of it (ADR-125, D1),
+/// the cost, the overrun statement and a footer.
 pub fn pull_request_body(request: &PullRequest, repository: &GitHubRepository) -> Rendered {
     let ticket = &request.ticket;
     let source = source_label(ticket.source);
@@ -763,7 +806,7 @@ pub fn pull_request_body(request: &PullRequest, repository: &GitHubRepository) -
     }
     footer.push_str("Boneli never merges; a human reviews and merges this pull request.\n");
 
-    assemble(vec![
+    let mut parts = vec![
         Part::Fixed(format!(
             "{ticket_line}\n\nBoneli reproduced this bug with a failing test, traced it to the cited lines and verified this fix in a clean sandbox. Text written by the agent or the reporter is shown as code; {}.\n\n### Root cause\n\n",
             substitutions_note()
@@ -788,8 +831,13 @@ pub fn pull_request_body(request: &PullRequest, repository: &GitHubRepository) -
             units: vec![agent_text(&test)],
             marker: cut_marker(request.test.reference.as_str()),
         }),
-        Part::Fixed(format!("{results}{cost}{footer}")),
-    ])
+        Part::Fixed(results),
+    ];
+    if !request.baseline_scope.is_empty() {
+        parts.push(Part::Block(scope_block(&request.baseline_scope)));
+    }
+    parts.push(Part::Fixed(format!("{cost}{footer}")));
+    assemble(parts)
 }
 
 /// The questions comment (ADR-014, D8): a generated intro and each

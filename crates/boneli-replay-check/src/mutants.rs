@@ -5350,6 +5350,20 @@ enum ReplicaBug {
     /// The loader never reads an agent's exclusions, so an excluding
     /// configuration passes as an agent's.
     SkipsExclusions,
+    /// The loader never reads a declared part, so an agent's configuration
+    /// with one passes (ADR-125, D1).
+    SkipsParts,
+    /// A suite with a declared part runs every test file of the suite, and
+    /// is green on that (ADR-125, D1).
+    RunsTheWholeSuite,
+    /// A case of a file the part does not list leaves the suite green, as
+    /// when only the listed files are looked at.
+    AcceptsAForeignFile,
+    /// A listed file with no case leaves the suite green, as when only the
+    /// files in the report are looked at.
+    AcceptsAMissingFile,
+    /// A listed file whose cases were all skipped counts as run.
+    CountsASkippedFile,
     /// `runner_paths` drops the last path.
     RunnerPathsDropLast,
     /// `gate_inputs` drops the last runner path (#403).
@@ -5677,6 +5691,35 @@ impl ReplicaMutant {
         }
     }
 
+    /// The report of a suite with the part [`replica_part_files`] as the
+    /// four part mutants give it (ADR-125, D1), each wrong in one way.
+    /// Every run here exits 0 with no failed case and its minimum reached.
+    fn misjudged_part(&self, mut report: TestReport) -> TestReport {
+        let part = replica_part_files();
+        let cases = &mut report.runs[0].cases;
+        if matches!(self.bug, ReplicaBug::RunsTheWholeSuite) {
+            cases.push(replica_case("part/c.test.ts", "adds", CaseOutcome::Passed));
+        }
+        let own = cases
+            .iter()
+            .all(|c| part.iter().any(|f| f.as_str() == c.file));
+        let each = |ok: &dyn Fn(&[&TestCase]) -> bool| {
+            part.iter().all(|f| {
+                let of: Vec<&TestCase> = cases.iter().filter(|c| c.file == f.as_str()).collect();
+                ok(&of)
+            })
+        };
+        let passed = |of: &[&TestCase]| of.iter().any(|c| c.outcome == CaseOutcome::Passed);
+        let green = match self.bug {
+            ReplicaBug::RunsTheWholeSuite => true,
+            ReplicaBug::AcceptsAForeignFile => each(&passed),
+            ReplicaBug::AcceptsAMissingFile => own && each(&|of| of.is_empty() || passed(of)),
+            ReplicaBug::CountsASkippedFile => own && each(&|of| !of.is_empty()),
+            _ => report.green,
+        };
+        TestReport { green, ..report }
+    }
+
     /// A clean run of `check`, as a lying adapter reports one.
     fn clean(check: CodeCheck) -> CodeCheckRun {
         CodeCheckRun {
@@ -5793,7 +5836,8 @@ impl Replica for ReplicaMutant {
             | ReplicaBug::EnforcesAnotherEgress
             | ReplicaBug::SkipsPodMaxima
             | ReplicaBug::SkipsCommandMaxima
-            | ReplicaBug::SkipsExclusions => replica_policy(),
+            | ReplicaBug::SkipsExclusions
+            | ReplicaBug::SkipsParts => replica_policy(),
             _ => self.inner.agent_policy(),
         }
     }
@@ -6323,6 +6367,21 @@ impl Replica for ReplicaMutant {
                     ..report
                 })
             }
+            (
+                ReplicaBug::RunsTheWholeSuite
+                | ReplicaBug::AcceptsAForeignFile
+                | ReplicaBug::AcceptsAMissingFile
+                | ReplicaBug::CountsASkippedFile,
+                Ok(report),
+            ) if matches!(selection, Selection::Baseline | Selection::Suite { .. })
+                && report
+                    .runs
+                    .iter()
+                    .flat_map(|run| &run.cases)
+                    .any(|c| c.file.starts_with("part/")) =>
+            {
+                Ok(self.misjudged_part(report))
+            }
             (ReplicaBug::ToleratesFailedBaseline, Ok(report))
                 if *selection == Selection::Baseline
                     && report.runs.iter().all(|run| {
@@ -6711,6 +6770,7 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         excluded: Vec::new(),
         artifacts: false,
         exclusions: false,
+        baseline_files: Vec::new(),
         images: Vec::new(),
         pod: replica_policy().max_pod,
         command: replica_policy().max_command,
@@ -6994,6 +7054,58 @@ fn replica_stuck_scratch_script() -> ReplicaScript {
     }
 }
 
+/// The files the part of `replica-part` lists.
+fn replica_part_files() -> Vec<RelativePath> {
+    vec![path("part/a.test.ts"), path("part/b.test.ts")]
+}
+
+/// One suite with a declared part and a minimum of 2, whose files hold
+/// `cases`; within the policy otherwise (ADR-125, D1).
+fn replica_part_script(cases: &[(&str, &str, CaseOutcome)]) -> ReplicaScript {
+    ReplicaScript {
+        baseline_files: vec![replica_part_files()],
+        images: vec![replica_node()],
+        suites: vec![replica_suite(
+            "unit",
+            ExitStatus::Code(0),
+            cases
+                .iter()
+                .map(|(file, name, outcome)| replica_case(file, name, *outcome))
+                .collect(),
+        )],
+        ..replica_script(2)
+    }
+}
+
+/// `replica-part` and the three whose report is not the part, by name; the
+/// first declares no part under [`ReplicaBug::SkipsParts`], so an agent's
+/// passes.
+fn replica_part_configs(bug: ReplicaBug) -> Vec<(Vec<u8>, ReplicaScript)> {
+    let a = ("part/a.test.ts", "adds", CaseOutcome::Passed);
+    let more = ("part/a.test.ts", "subtracts", CaseOutcome::Passed);
+    let b = ("part/b.test.ts", "adds", CaseOutcome::Passed);
+    let c = ("part/c.test.ts", "adds", CaseOutcome::Passed);
+    let mut whole = replica_part_script(&[a, b, c]);
+    if matches!(bug, ReplicaBug::SkipsParts) {
+        whole.baseline_files.clear();
+    }
+    vec![
+        (b"replica-part".to_vec(), whole),
+        (
+            b"replica-part-foreign".to_vec(),
+            replica_part_script(&[a, b, ("x/part/a.test.ts", "adds", CaseOutcome::Passed)]),
+        ),
+        (
+            b"replica-part-missing".to_vec(),
+            replica_part_script(&[a, more]),
+        ),
+        (
+            b"replica-part-skipped".to_vec(),
+            replica_part_script(&[a, more, ("part/b.test.ts", "adds", CaseOutcome::Skipped)]),
+        ),
+    ]
+}
+
 fn replica_config(bytes: &[u8]) -> ReplicaConfig {
     ReplicaConfig {
         bytes: bytes.to_vec(),
@@ -7042,153 +7154,157 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
     contract::replica::Replicas {
         adapter: ReplicaMutant {
             bug,
-            inner: MemoryReplica::new(vec![
-                (b"replica".to_vec(), replica_script(3)),
-                (
-                    b"replica-skips".to_vec(),
-                    ReplicaScript {
-                        skipped_nodes: replica_skips_listing(),
-                        ..replica_script(3)
-                    },
-                ),
-                (b"replica-above".to_vec(), replica_script(4)),
-                (b"replica-silent".to_vec(), replica_silent_script()),
-                (
-                    b"replica-empty-suite".to_vec(),
-                    replica_second_suite("integration", Vec::new()),
-                ),
-                (
-                    b"replica-skipped-suite".to_vec(),
-                    replica_second_suite(
-                        "timezone",
-                        vec![replica_case(
-                            "src/t.timezone.test.ts",
-                            "dst",
-                            CaseOutcome::Skipped,
-                        )],
-                    ),
-                ),
-                (b"replica-failing".to_vec(), replica_failing_script()),
-                (b"replica-nonzero".to_vec(), replica_nonzero_script()),
-                (
-                    b"replica-file-failure".to_vec(),
-                    replica_file_failure_script(),
-                ),
-                (
-                    b"replica-artifact".to_vec(),
-                    ReplicaScript {
-                        artifacts: true,
-                        ..replica_script(3)
-                    },
-                ),
-                (
-                    b"replica-agent".to_vec(),
-                    replica_agent_script(replica_node(), false),
-                ),
-                (
-                    b"replica-agent-failing".to_vec(),
-                    replica_agent_script(replica_node(), true),
-                ),
-                (
-                    b"replica-outside".to_vec(),
-                    replica_agent_script(replica_outside(), false),
-                ),
-                (
-                    b"replica-outside-egress".to_vec(),
-                    replica_outside_script(|s| s.egress.push(replica_outside_host())),
-                ),
-                (
-                    b"replica-over-pod".to_vec(),
-                    replica_outside_script(|s| s.pod.memory_bytes += 1),
-                ),
-                (
-                    b"replica-over-command".to_vec(),
-                    replica_outside_script(|s| s.command.output_bytes += 1),
-                ),
-                (b"replica-checks".to_vec(), replica_checks_script()),
-                (
-                    b"replica-setup-failing".to_vec(),
-                    ReplicaScript {
-                        setup_fails_on: vec![String::from("test")],
-                        ..replica_checks_script()
-                    },
-                ),
-                (
-                    b"replica-data-failing".to_vec(),
-                    ReplicaScript {
-                        data_fails: true,
-                        ..replica_checks_script()
-                    },
-                ),
-                (
-                    b"replica-checks-first".to_vec(),
-                    replica_checks_first_script(),
-                ),
-                (b"replica-probe".to_vec(), replica_probe_script()),
-                (
-                    b"replica-open-scratch".to_vec(),
-                    replica_open_scratch_script(),
-                ),
-                (
-                    b"replica-stuck-scratch".to_vec(),
-                    replica_stuck_scratch_script(),
-                ),
-                (
-                    b"replica-probe-after-only".to_vec(),
-                    replica_probe_after_only_script(),
-                ),
-                (
-                    b"replica-probe-unguarded".to_vec(),
-                    replica_probe_unguarded_script(),
-                ),
-                (
-                    b"replica-setup-rewrites".to_vec(),
-                    replica_setup_rewrites_script(),
-                ),
-                (b"replica-probe-naming".to_vec(), replica_naming_script(0)),
-                (
-                    b"replica-probe-naming-long".to_vec(),
-                    replica_naming_script(CODE_CHECK_TAIL_BYTES + 1),
-                ),
-                (
-                    b"replica-before-setup-failing".to_vec(),
-                    replica_before_setup_failing_script(),
-                ),
-                (
-                    b"replica-broken-check".to_vec(),
-                    replica_broken_check_script(),
-                ),
-                (
-                    REPLICA_AGENT_CHECKS.to_vec(),
-                    ReplicaScript {
-                        checks: replica_broken_check_script().checks,
-                        ..replica_agent_script(replica_node(), false)
-                    },
-                ),
-                (REPLICA_AGENT_CHECK_OVER.to_vec(), {
-                    let mut script = ReplicaScript {
-                        checks: replica_broken_check_script().checks,
-                        ..replica_agent_script(replica_node(), false)
-                    };
-                    for check in &mut script.checks {
-                        check.limits.wall_ms = replica_policy().max_command.wall_ms + 1;
-                    }
-                    script
-                }),
-                (b"replica-exclusion".to_vec(), {
-                    // The mutant's loader does not see the keys.
-                    let skips = matches!(bug, ReplicaBug::SkipsExclusions);
-                    ReplicaScript {
-                        exclusions: !skips,
-                        excluded: if skips {
-                            Vec::new()
-                        } else {
-                            replica_excluded()
+            inner: MemoryReplica::new({
+                let mut all = vec![
+                    (b"replica".to_vec(), replica_script(3)),
+                    (
+                        b"replica-skips".to_vec(),
+                        ReplicaScript {
+                            skipped_nodes: replica_skips_listing(),
+                            ..replica_script(3)
                         },
-                        ..replica_agent_script(replica_node(), false)
-                    }
-                }),
-            ])
+                    ),
+                    (b"replica-above".to_vec(), replica_script(4)),
+                    (b"replica-silent".to_vec(), replica_silent_script()),
+                    (
+                        b"replica-empty-suite".to_vec(),
+                        replica_second_suite("integration", Vec::new()),
+                    ),
+                    (
+                        b"replica-skipped-suite".to_vec(),
+                        replica_second_suite(
+                            "timezone",
+                            vec![replica_case(
+                                "src/t.timezone.test.ts",
+                                "dst",
+                                CaseOutcome::Skipped,
+                            )],
+                        ),
+                    ),
+                    (b"replica-failing".to_vec(), replica_failing_script()),
+                    (b"replica-nonzero".to_vec(), replica_nonzero_script()),
+                    (
+                        b"replica-file-failure".to_vec(),
+                        replica_file_failure_script(),
+                    ),
+                    (
+                        b"replica-artifact".to_vec(),
+                        ReplicaScript {
+                            artifacts: true,
+                            ..replica_script(3)
+                        },
+                    ),
+                    (
+                        b"replica-agent".to_vec(),
+                        replica_agent_script(replica_node(), false),
+                    ),
+                    (
+                        b"replica-agent-failing".to_vec(),
+                        replica_agent_script(replica_node(), true),
+                    ),
+                    (
+                        b"replica-outside".to_vec(),
+                        replica_agent_script(replica_outside(), false),
+                    ),
+                    (
+                        b"replica-outside-egress".to_vec(),
+                        replica_outside_script(|s| s.egress.push(replica_outside_host())),
+                    ),
+                    (
+                        b"replica-over-pod".to_vec(),
+                        replica_outside_script(|s| s.pod.memory_bytes += 1),
+                    ),
+                    (
+                        b"replica-over-command".to_vec(),
+                        replica_outside_script(|s| s.command.output_bytes += 1),
+                    ),
+                    (b"replica-checks".to_vec(), replica_checks_script()),
+                    (
+                        b"replica-setup-failing".to_vec(),
+                        ReplicaScript {
+                            setup_fails_on: vec![String::from("test")],
+                            ..replica_checks_script()
+                        },
+                    ),
+                    (
+                        b"replica-data-failing".to_vec(),
+                        ReplicaScript {
+                            data_fails: true,
+                            ..replica_checks_script()
+                        },
+                    ),
+                    (
+                        b"replica-checks-first".to_vec(),
+                        replica_checks_first_script(),
+                    ),
+                    (b"replica-probe".to_vec(), replica_probe_script()),
+                    (
+                        b"replica-open-scratch".to_vec(),
+                        replica_open_scratch_script(),
+                    ),
+                    (
+                        b"replica-stuck-scratch".to_vec(),
+                        replica_stuck_scratch_script(),
+                    ),
+                    (
+                        b"replica-probe-after-only".to_vec(),
+                        replica_probe_after_only_script(),
+                    ),
+                    (
+                        b"replica-probe-unguarded".to_vec(),
+                        replica_probe_unguarded_script(),
+                    ),
+                    (
+                        b"replica-setup-rewrites".to_vec(),
+                        replica_setup_rewrites_script(),
+                    ),
+                    (b"replica-probe-naming".to_vec(), replica_naming_script(0)),
+                    (
+                        b"replica-probe-naming-long".to_vec(),
+                        replica_naming_script(CODE_CHECK_TAIL_BYTES + 1),
+                    ),
+                    (
+                        b"replica-before-setup-failing".to_vec(),
+                        replica_before_setup_failing_script(),
+                    ),
+                    (
+                        b"replica-broken-check".to_vec(),
+                        replica_broken_check_script(),
+                    ),
+                    (
+                        REPLICA_AGENT_CHECKS.to_vec(),
+                        ReplicaScript {
+                            checks: replica_broken_check_script().checks,
+                            ..replica_agent_script(replica_node(), false)
+                        },
+                    ),
+                    (REPLICA_AGENT_CHECK_OVER.to_vec(), {
+                        let mut script = ReplicaScript {
+                            checks: replica_broken_check_script().checks,
+                            ..replica_agent_script(replica_node(), false)
+                        };
+                        for check in &mut script.checks {
+                            check.limits.wall_ms = replica_policy().max_command.wall_ms + 1;
+                        }
+                        script
+                    }),
+                    (b"replica-exclusion".to_vec(), {
+                        // The mutant's loader does not see the keys.
+                        let skips = matches!(bug, ReplicaBug::SkipsExclusions);
+                        ReplicaScript {
+                            exclusions: !skips,
+                            excluded: if skips {
+                                Vec::new()
+                            } else {
+                                replica_excluded()
+                            },
+                            ..replica_agent_script(replica_node(), false)
+                        }
+                    }),
+                ];
+                all.extend(replica_part_configs(bug));
+                all
+            })
             .with_policy(policy)
             .with_scratch_reset(replica_scratch_reset(bug)),
             extra_pods: Mutex::new(0),
@@ -7214,6 +7330,14 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         over_pod: replica_config(b"replica-over-pod"),
         over_command: replica_config(b"replica-over-command"),
         with_exclusion: replica_config(b"replica-exclusion"),
+        with_part: replica_config(b"replica-part"),
+        part_files: replica_part_files(),
+        part_outside: Selection::File {
+            file: path("part/c.test.ts"),
+        },
+        part_foreign: replica_config(b"replica-part-foreign"),
+        part_missing: replica_config(b"replica-part-missing"),
+        part_skipped: replica_config(b"replica-part-skipped"),
         silent: replica_config(b"replica-silent"),
         silent_single: Selection::Single {
             file: path("src/s.test.ts"),
@@ -8248,6 +8372,7 @@ pub fn mutants() -> Vec<Mutant> {
         replica_policy_check("pod-limits", ReplicaBug::SkipsPodMaxima),
         replica_policy_check("command-limits", ReplicaBug::SkipsCommandMaxima),
         replica_policy_check("exclusions", ReplicaBug::SkipsExclusions),
+        replica_policy_check("declared-part", ReplicaBug::SkipsParts),
         replica("runner-paths-are-declared", ReplicaBug::RunnerPathsDropLast),
         replica(
             "excluded-files-are-declared",
@@ -8338,6 +8463,10 @@ pub fn mutants() -> Vec<Mutant> {
         replica(
             "suite-below-min-passed-is-never-green",
             ReplicaBug::GreenWithoutPass,
+        ),
+        replica(
+            "declared-part-is-the-baseline",
+            ReplicaBug::RunsTheWholeSuite,
         ),
         replica(
             "failed-baseline-is-never-green",
@@ -8858,6 +8987,17 @@ pub fn regression_mutants() -> Vec<Mutant> {
                 || replicas(ReplicaBug::ExcludedFilesOfLastPrepared),
                 &ReplicaPods,
             )
+        }),
+        // The other three checks of `declared-part-is-the-baseline`
+        // (ADR-125, D1).
+        mutant("Replica", "declared-part-is-the-baseline", || {
+            contract::replica::run(|| replicas(ReplicaBug::AcceptsAForeignFile), &ReplicaPods)
+        }),
+        mutant("Replica", "declared-part-is-the-baseline", || {
+            contract::replica::run(|| replicas(ReplicaBug::AcceptsAMissingFile), &ReplicaPods)
+        }),
+        mutant("Replica", "declared-part-is-the-baseline", || {
+            contract::replica::run(|| replicas(ReplicaBug::CountsASkippedFile), &ReplicaPods)
         }),
         // QA of #267: a refused host listed once per refused connection.
         mutant("Egress", "close-reports-its-session", || {

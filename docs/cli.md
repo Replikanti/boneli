@@ -732,6 +732,8 @@ summary could not record it. The summary is JSON (ADR-114 D7): the
 outcome, the forge's references, a failure with its stage and whose it
 is (`host` or `workload`; a job that failed without an origin is `host`), the cleanup, the repository, the base and the replica's
 commit, the budget and what was spent, the patch limits, the base check,
+the test files a suite with a `baseline_files` list ran of all it has
+(`baseline_scope`, absent when no suite has one),
 the gates, the declared code checks and who declared them, the egress
 logs, each job's record and transcript, the exemptions and the layers'
 disk. It holds no token, no transcript text and no ticket text. Exit 0

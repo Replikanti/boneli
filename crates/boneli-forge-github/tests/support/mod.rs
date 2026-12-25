@@ -565,6 +565,7 @@ pub fn request() -> PullRequest {
                 places: std::num::NonZeroU32::MIN,
             },
         },
+        baseline_scope: Vec::new(),
         spent: Usage {
             cost_micro_usd: 1_234_567,
             duration_ms: 3_723_456,

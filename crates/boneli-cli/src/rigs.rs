@@ -23,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use boneli_app::{
     Agent, CaseRig, CaseRigs, CaseView, CheckoutId, Clock, ControlAnswers, EgressError,
     EgressSession, Evidence, Forge, Git, JobFailure, PreparedId, Replica, RigFailure,
-    RootCauseReport, TriageReport, Verifier, Written,
+    RootCauseReport, SuiteInfo, TriageReport, Verifier, Written,
 };
 use boneli_domain::{
     CaseId, Citation, CitationStatus, CommitSha, FixChecks, TestStatus, Transcript, TriageVerdict,
@@ -277,7 +277,7 @@ impl<'a> CliCaseRigs<'a> {
         };
         let held = RefCell::new(Held::default());
         let mut record = PrepareRecord::default();
-        let prepared = stages::fetch(self.git, view.repo(), base).and_then(|workspace| {
+        let prepared = stages::fetch(self.git, view.repo(), base).and_then(|(_, workspace)| {
             stages::prepare(&on, view.replica(), &workspace, &held, &mut record)
         });
         prepared.map_err(|failure| {
@@ -333,7 +333,18 @@ impl CaseRigs for CliCaseRigs<'_> {
         control: Option<ControlAnswers>,
     ) -> Result<Box<dyn CaseRig + '_>, RigFailure> {
         let start = self.ports.clock.now_ms();
-        let prepared = self.prepare(view, base);
+        let prepared = self.prepare(view, base).and_then(|prepared| {
+            match self.ports.replica.suites(view.replica()) {
+                Ok(suites) => Ok((prepared, suites)),
+                Err(e) => {
+                    self.release(&prepared);
+                    Err(RigFailure {
+                        detail: format!("suites: {e}"),
+                        origin: e.origin(),
+                    })
+                }
+            }
+        });
         let open_ms = self.since(start);
         let index = {
             let mut entries = self.entries.borrow_mut();
@@ -349,7 +360,7 @@ impl CaseRigs for CliCaseRigs<'_> {
             });
             entries.len() - 1
         };
-        let prepared = prepared?;
+        let (prepared, suites) = prepared?;
         let agent = match self.agents.agent(view, base, &prepared, control) {
             Ok(agent) => agent,
             Err(failure) => {
@@ -371,6 +382,7 @@ impl CaseRigs for CliCaseRigs<'_> {
             },
             agent,
             forge: MemoryForge::new(),
+            suites,
             prepared,
         }))
     }
@@ -381,6 +393,7 @@ struct CliRig<'s> {
     rigs: &'s CliCaseRigs<'s>,
     index: usize,
     prepared: PreparedId,
+    suites: Vec<SuiteInfo>,
     verifier: Timed<'s>,
     agent: Box<dyn RigAgent + 's>,
     forge: MemoryForge,
@@ -397,6 +410,10 @@ impl CaseRig for CliRig<'_> {
 
     fn forge(&self) -> &dyn Forge {
         &self.forge
+    }
+
+    fn suites(&self) -> &[SuiteInfo] {
+        &self.suites
     }
 
     /// What the rig's agent reports ([`RigAgent::reported_models`]).

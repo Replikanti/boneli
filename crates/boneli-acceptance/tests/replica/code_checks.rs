@@ -1082,6 +1082,7 @@ pub(super) fn probe_places(
             name: s.name.clone(),
             suffixes: s.suffixes.clone(),
             min_passed: s.min_passed,
+            baseline_files: s.baseline_files.clone(),
         })
         .collect();
     let runner: Vec<RelativePath> = runner_paths

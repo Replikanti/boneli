@@ -1640,7 +1640,7 @@ fn codes_of_a_fault(calls: &[&'static str]) -> Vec<u8> {
             // runner's own once a model or a control answered: the case is
             // a miss (ADR-100, D8), or it is not calibrated and not run.
             "agent.job" | "egress.open" | "events.load" | "evidence.get" | "evidence.put"
-            | "host.case_pod" | "replica.egress" | "replica.prepare" => EXIT_OK,
+            | "host.case_pod" | "replica.egress" | "replica.prepare" | "replica.suites" => EXIT_OK,
             _ if call.starts_with("git.") || call.starts_with("verifier.") => EXIT_OK,
             _ => panic!("no exit code for a fault at {call}"),
         });
@@ -1672,6 +1672,7 @@ fn bench_fault_at_every_port_call_leaves_nothing() {
         "pods.open_agent",
         "replica.prepare",
         "replica.release",
+        "replica.suites",
         "roots.open",
         "roots.remove",
         "stores.open",

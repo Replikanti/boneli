@@ -2,7 +2,10 @@
 //! edge cases of #16 part 5, each on the in-memory adapters, and the
 //! fault matrix's invariants.
 
-use boneli_app::{CaseResult, FaultOrigin, GitError, RoundAgent, RoundReport, RunBenchError, Side};
+use boneli_app::{
+    BaselineScope, BenchGitCall, CaseResult, FaultOrigin, GitError, RelativePath, RoundAgent,
+    RoundReport, RunBenchError, Side, SuiteInfo,
+};
 use boneli_domain::{CaseScore, EventKind, Exclusion, Mark, PatchLimits, RunEnd, Unscorable};
 use boneli_memory::pack_diff;
 use boneli_replay_check::app::every_git_error;
@@ -621,7 +624,6 @@ fn a_failed_apply_is_named_by_its_variant() {
 
 #[test]
 fn the_fault_matrix_reaches_every_round_agent() {
-    use boneli_app::BenchGitCall;
     let scenarios = fault_scenarios();
     assert_eq!(fault_bases().len(), RoundAgent::ALL.len());
     for agent in RoundAgent::ALL {
@@ -1630,7 +1632,9 @@ fn the_request_is_made_from_the_visible_part() {
         case.source.repo.clone(),
         boneli_replay_check::bench_app::BUDGET,
         PatchLimits::DEFAULT,
+        Vec::new(),
     );
+    assert_eq!(request.baseline_scope, vec![]);
     assert_eq!(request.ticket.key, "CASE-1");
     assert_eq!(request.ticket.title, case.visible.ticket().title);
     assert_eq!(request.ticket.body, case.visible.ticket().body);
@@ -1638,6 +1642,64 @@ fn the_request_is_made_from_the_visible_part() {
     assert_eq!(request.previous, None);
     assert_eq!(neutral_key(1), "CASE-2");
     assert_eq!(neutral_key(usize::MAX), format!("CASE-{}", usize::MAX));
+}
+
+/// ADR-125, D1: a round whose replica declares a part gives its counts to
+/// every pull request, for one listing of each case's base; without a part
+/// the base is not listed for it. A listing that fails fails the round as
+/// a git call, as every other of its own calls does.
+#[test]
+fn a_part_reaches_the_pull_request() {
+    let files = |played: &BenchPlayed| {
+        let listed = |c: &&BenchCall| **c == BenchCall::Files;
+        played.calls.iter().filter(listed).count()
+    };
+    let whole = play(&measured("whole"));
+    assert_eq!(whole.scopes, vec![vec![], vec![]]);
+    let mut s = measured("part");
+    s.measured.suites = vec![SuiteInfo {
+        name: String::from("unit"),
+        suffixes: vec![String::from("lib/sum.js")],
+        min_passed: 1,
+        baseline_files: vec![RelativePath::parse("lib/sum.js").expect("a path")],
+    }];
+    let part = play(&s);
+    let scope = BaselineScope {
+        suite: String::from("unit"),
+        files: 1,
+        of: 1,
+    };
+    assert_eq!(part.scopes, vec![vec![scope.clone()], vec![scope]]);
+    assert_eq!(files(&part), files(&whole) + 2);
+    // The listing is the round's first after the rig opened.
+    let opened = part
+        .calls
+        .iter()
+        .position(|c| *c == BenchCall::RigOpen)
+        .expect("a rig");
+    let before = part.calls[..opened]
+        .iter()
+        .filter(|c| **c == BenchCall::Files)
+        .count();
+    s.faults = vec![BenchFault {
+        call: BenchCall::Files,
+        occurrence: before + 1,
+        kind: BenchFaultKind::Git(GitError::Failed {
+            detail: String::from("no listing"),
+        }),
+    }];
+    let failed = play(&s);
+    assert!(
+        matches!(
+            failed.results.as_slice(),
+            [Err(RunBenchError::Git {
+                call: BenchGitCall::ListBase,
+                ..
+            })]
+        ),
+        "{:?}",
+        failed.results
+    );
 }
 
 /// The run is scored from its stored log (ADR-100, D9): the scoring's

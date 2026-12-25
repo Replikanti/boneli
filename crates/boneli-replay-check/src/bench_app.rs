@@ -24,12 +24,13 @@ use std::fmt::Write as _;
 use std::sync::{Mutex, PoisonError};
 
 use boneli_app::{
-    Agent, BuildCase, Built, Case, CaseRig, CaseRigs, CaseView, Cases, CasesError, CheckoutId,
-    Clock, CommitInfo, ControlAnswers, EventStore, Evidence, EvidenceError, FaultOrigin,
-    FixRequest, Forge, ForgeRef, Git, GitError, Ids, JobFailure, PullRequest, RelativePath,
-    RepoUrl, ReproductionRequest, RigFailure, RootCauseReport, RootCauseRequest, Round, RoundAgent,
-    RoundReport, RunBench, RunBenchError, RunLog, RunStart, SourceStamp, StoreError, TreeFiles,
-    TreePath, TriageReport, TriageRequest, TruthText, Verifier, WorkspaceChanges, Written,
+    Agent, BaselineScope, BuildCase, Built, Case, CaseRig, CaseRigs, CaseView, Cases, CasesError,
+    CheckoutId, Clock, CommitInfo, ControlAnswers, EventStore, Evidence, EvidenceError,
+    FaultOrigin, FixRequest, Forge, ForgeRef, Git, GitError, Ids, JobFailure, PullRequest,
+    RelativePath, RepoUrl, ReproductionRequest, RigFailure, RootCauseReport, RootCauseRequest,
+    Round, RoundAgent, RoundReport, RunBench, RunBenchError, RunLog, RunStart, SourceStamp,
+    StoreError, SuiteInfo, TreeFiles, TreePath, TriageReport, TriageRequest, TruthText, Verifier,
+    WorkspaceChanges, Written,
 };
 use boneli_domain::{
     Budget, CaseId, Citation, CitationStatus, CommitSha, Date, EntryKind, EvidenceRef, FixChecks,
@@ -359,6 +360,9 @@ pub struct Measured {
     /// no model; a test sets them to show that a control round is held
     /// to no model whatever its rig reports (ADR-115, D5).
     pub control_models: Vec<String>,
+    /// The suites of its rig's replica (`CaseRig::suites`): empty, none
+    /// declares a part.
+    pub suites: Vec<SuiteInfo>,
 }
 
 impl Measured {
@@ -376,6 +380,7 @@ impl Measured {
             sum: String::from(CORRECT),
             models: Vec::new(),
             control_models: Vec::new(),
+            suites: Vec::new(),
         }
     }
 
@@ -490,6 +495,8 @@ pub struct BenchPlayed {
     pub verifier_requests: Vec<String>,
     /// Every diff `verify_fix` got.
     pub fix_diffs: Vec<FixDiff>,
+    /// The baseline scope of every pull request, in order.
+    pub scopes: Vec<Vec<BaselineScope>>,
     /// The run logs, in the order the runs were created.
     pub logs: Vec<(RunId, RunLog)>,
 }
@@ -983,6 +990,7 @@ impl Agent for BenchAgent<'_> {
 /// The bench rig's forge: answers every call, in memory.
 struct BenchForge<'a> {
     recorder: &'a Recorder,
+    scopes: &'a Mutex<Vec<Vec<BaselineScope>>>,
 }
 
 impl Forge for BenchForge<'_> {
@@ -996,7 +1004,8 @@ impl Forge for BenchForge<'_> {
         })
     }
 
-    fn open_pull_request(&self, _request: &PullRequest) -> Result<ForgeRef, JobFailure> {
+    fn open_pull_request(&self, request: &PullRequest) -> Result<ForgeRef, JobFailure> {
+        lock(self.scopes).push(request.baseline_scope.clone());
         self.recorder.job(BenchCall::OpenPullRequest, || {
             ForgeRef::parse("pull-1").ok_or_else(|| JobFailure::new("ref", "ref", 0))
         })
@@ -1015,6 +1024,7 @@ struct Rigs<'a> {
     agent_requests: &'a Mutex<Vec<String>>,
     verifier_requests: &'a Mutex<Vec<String>>,
     fix_diffs: &'a Mutex<Vec<FixDiff>>,
+    scopes: &'a Mutex<Vec<Vec<BaselineScope>>>,
     opened: Mutex<Vec<(String, Option<String>)>>,
     closed: Mutex<usize>,
 }
@@ -1035,6 +1045,9 @@ impl CaseRig for Rig<'_, '_> {
     }
     fn forge(&self) -> &dyn Forge {
         &self.forge
+    }
+    fn suites(&self) -> &[SuiteInfo] {
+        &self.rigs.measured.suites
     }
     /// The measured agent's (its answers are rebased on the request's
     /// base; a control's are not), or a control's, none unless a test
@@ -1121,6 +1134,7 @@ impl CaseRigs for Rigs<'_> {
             },
             forge: BenchForge {
                 recorder: self.recorder,
+                scopes: self.scopes,
             },
         }))
     }
@@ -1235,6 +1249,7 @@ pub fn play(scenario: &BenchScenario) -> BenchPlayed {
     let agent_requests = Mutex::new(Vec::new());
     let verifier_requests = Mutex::new(Vec::new());
     let fix_diffs = Mutex::new(Vec::new());
+    let scopes = Mutex::new(Vec::new());
     let rigs = Rigs {
         git: &git.inner,
         recorder: &recorder,
@@ -1242,6 +1257,7 @@ pub fn play(scenario: &BenchScenario) -> BenchPlayed {
         agent_requests: &agent_requests,
         verifier_requests: &verifier_requests,
         fix_diffs: &fix_diffs,
+        scopes: &scopes,
         opened: Mutex::new(Vec::new()),
         closed: Mutex::new(0),
     };
@@ -1337,6 +1353,7 @@ pub fn play(scenario: &BenchScenario) -> BenchPlayed {
     lock(&agent_requests).clear();
     lock(&verifier_requests).clear();
     lock(&fix_diffs).clear();
+    lock(&scopes).clear();
     lock(&rigs.opened).clear();
     *lock(&rigs.closed) = 0;
     *lock(&recorder.active) = true;
@@ -1356,6 +1373,7 @@ pub fn play(scenario: &BenchScenario) -> BenchPlayed {
         agent_requests: lock(&agent_requests).clone(),
         verifier_requests: lock(&verifier_requests).clone(),
         fix_diffs: lock(&fix_diffs).clone(),
+        scopes: lock(&scopes).clone(),
         logs: events.inner.logs().into_iter().skip(setup_logs).collect(),
     }
 }
@@ -1677,6 +1695,7 @@ pub fn built(case: MemoryCase) -> (MemoryGit, Case) {
     };
     let requests = Mutex::new(Vec::new());
     let fix_diffs = Mutex::new(Vec::new());
+    let scopes = Mutex::new(Vec::new());
     let rigs = Rigs {
         git: &git.inner,
         recorder: &recorder,
@@ -1684,6 +1703,7 @@ pub fn built(case: MemoryCase) -> (MemoryGit, Case) {
         agent_requests: &requests,
         verifier_requests: &requests,
         fix_diffs: &fix_diffs,
+        scopes: &scopes,
         opened: Mutex::new(Vec::new()),
         closed: Mutex::new(0),
     };

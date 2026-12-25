@@ -114,6 +114,13 @@ impl Values {
 }
 
 impl Template {
+    /// A template that renders to `text` as it is, its braces included.
+    pub fn text(text: &str) -> Template {
+        Template {
+            pieces: vec![Piece::Text(String::from(text))],
+        }
+    }
+
     /// Parses `text`, allowing only the placeholders in `allowed`. The
     /// error names the problem; the caller adds where it is.
     pub fn parse(text: &str, allowed: &[Placeholder]) -> Result<Template, String> {

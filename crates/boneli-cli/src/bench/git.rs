@@ -25,7 +25,8 @@ use std::rc::Rc;
 use boneli_app::{
     BranchName, Built, Case, CaseRig, CaseRigs, CaseView, Cases, CasesError, CheckoutId,
     CommitInfo, ControlAnswers, FaultOrigin, Forge, Git, GitError, JobFailure, PreparedId,
-    RelativePath, RepoUrl, RigFailure, SourceStamp, TreeFiles, Verifier, WorkspaceChanges,
+    RelativePath, RepoUrl, RigFailure, SourceStamp, SuiteInfo, TreeFiles, Verifier,
+    WorkspaceChanges,
 };
 use boneli_domain::{
     CaseId, Citation, CitationStatus, CommitSha, FixChecks, Patch, Probe, TestStatus,
@@ -462,6 +463,10 @@ impl CaseRig for RootRig<'_> {
 
     fn forge(&self) -> &dyn Forge {
         self.inner.forge()
+    }
+
+    fn suites(&self) -> &[SuiteInfo] {
+        self.inner.suites()
     }
 
     fn reported_models(&self) -> Vec<String> {

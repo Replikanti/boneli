@@ -12,8 +12,8 @@ use std::fmt;
 
 use boneli_agent_claude_code::BinaryLayer;
 use boneli_app::{
-    Evidence, FaultOrigin, Git, PreparedId, PulledExemption, Replica, ReplicaConfig, RepoUrl,
-    Sandbox, WorkspaceBytes,
+    CheckoutId, Evidence, FaultOrigin, Git, PreparedId, PulledExemption, Replica, ReplicaConfig,
+    RepoUrl, Sandbox, WorkspaceBytes,
 };
 use boneli_domain::{CommitSha, EvidenceRef};
 
@@ -102,15 +102,19 @@ pub fn seal(
     Ok(binary)
 }
 
-/// The base: `repo` at `commit`, as a workspace.
-pub fn fetch(git: &dyn Git, repo: &RepoUrl, commit: &CommitSha) -> Result<WorkspaceBytes, Failure> {
+/// The base: `repo` at `commit`, as a checkout of `git` and as a workspace.
+pub fn fetch(
+    git: &dyn Git,
+    repo: &RepoUrl,
+    commit: &CommitSha,
+) -> Result<(CheckoutId, WorkspaceBytes), Failure> {
     let checkout = git
         .fetch_base(repo, commit)
         .map_err(|e| failure("fetch", FaultOrigin::Host, e))?;
     let base = git
         .snapshot(&checkout)
         .map_err(|e| failure("fetch", FaultOrigin::Host, e))?;
-    Ok(WorkspaceBytes::new(base))
+    Ok((checkout, WorkspaceBytes::new(base)))
 }
 
 /// What a prepare left whatever it gave: its egress log and the
