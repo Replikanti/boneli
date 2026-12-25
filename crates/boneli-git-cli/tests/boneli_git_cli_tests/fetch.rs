@@ -33,6 +33,9 @@ fn url_policy() {
         "https://h/a b",
         "https://h/r\u{7f}",
         "",
+        "ext::x",
+        "host:x",
+        "FILE:///x",
     ];
     let https_accepted = [
         "https://github.com/o/r.git",
@@ -46,6 +49,13 @@ fn url_policy() {
         "file:///a/./b",
         "file:///",
         "/abs",
+        "rel",
+        "./rel",
+        "../rel",
+        "~/x",
+        "file:/x",
+        "file:x",
+        "file://~/x",
         "file:///a b",
     ];
     for url in https_refused {

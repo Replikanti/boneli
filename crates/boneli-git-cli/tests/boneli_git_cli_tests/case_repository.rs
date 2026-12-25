@@ -11,15 +11,18 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use boneli_app::RepoUrl;
+use boneli_app::{BranchName, CommitInfo, Git, RepoUrl};
 use boneli_domain::CommitSha;
 use boneli_git_cli::case_repository::{
     self, MAX_WALKED_DIRS, NoAnswer, Outside, RepoRule, Unreadable, WALK_ATTEMPTS, WalkStep,
     WritePaths, directory_ids, tree_has_file,
 };
+use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
 use boneli_sys::places::TABLE_OVERRIDE;
 
-use crate::support::{fgit as fixture_git, host_git, write_executable};
+use crate::support::{
+    failed, fgit as fixture_git, host_git, write_executable, write_receive_pack_filter,
+};
 
 // ------------------------------------------------------------ helpers
 
@@ -2876,4 +2879,75 @@ fn a_push_reads_the_global_configuration_its_environment_names() {
     assert!(!main.join(CASE_FILE).exists(), "nothing written");
     assert!(this.push_lands("case", &global));
     assert!(main.join(CASE_FILE).is_file(), "the push wrote");
+}
+
+/// `updateInstead` in a file that the case includes as `~/../../<file>`
+/// (#467): the rule's home does not exist, so it reads no such file and
+/// accepts the case, while on the push `~` is the `home` of the adapter's
+/// root and the file is read. A plain push writes the case's working tree.
+/// The adapter's own is refused for that branch and writes nothing, and
+/// another new branch still lands.
+#[test]
+fn update_instead_behind_a_home_include_writes_no_working_tree() {
+    let this = ThisRepo::new("deny-home");
+    // A case with its base on `main` and [`CASE_BRANCH`] checked out before
+    // its first commit, with no index and no files: git updates the working
+    // tree only when that changes nothing there.
+    let case = |name: &str| {
+        fixture_git(&this.root, &["init", "-q", "-b", "main", name]);
+        let dir = this.path(name);
+        fs::write(dir.join(CASE_FILE), b"case\n").expect("write");
+        fixture_git(&dir, &["add", CASE_FILE]);
+        fixture_git(&dir, &["commit", "-q", "-m", "base"]);
+        let base = fixture_git(&dir, &["rev-parse", "HEAD"]);
+        let head = format!("refs/heads/{CASE_BRANCH}");
+        fixture_git(&dir, &["symbolic-ref", "HEAD", &head]);
+        fs::remove_file(dir.join(".git/index")).expect("rm index");
+        fs::remove_file(dir.join(CASE_FILE)).expect("rm");
+        fixture_git(&dir, &["config", "include.path", "~/../../outer.inc"]);
+        assert!(this.rule(name).is_ok(), "{name}: the rule accepts it");
+        (dir, CommitSha::parse(&base).expect("a commit"))
+    };
+    // The adapter's root is `<work>/git`, so `~/../../` is `<work>/`.
+    let push = |git: &Path, work: &str, dir: &Path, base: &CommitSha, branch: &str| {
+        let work = this.path(work);
+        fs::create_dir(&work).expect("mkdir");
+        fs::write(work.join("outer.inc"), UPDATE_INSTEAD).expect("write");
+        let git = GitCli::open(GitCliConfig {
+            git: git.to_path_buf(),
+            root: work.join("git"),
+            transports: Transports::HttpsAndFile,
+            max_workspace_nodes: DEFAULT_MAX_NODES,
+            credentials: None,
+        })
+        .expect("open the adapter");
+        let url = RepoUrl::new(format!("file://{}", dir.display()));
+        let base = git.fetch_base(&url, base).expect("fetch the base");
+        let branch = BranchName::parse(branch).expect("a branch name");
+        let info = CommitInfo::new("t", "t@example.invalid", "m\n").expect("an identity");
+        git.push(&base, &branch, &info)
+    };
+    let has = |dir: &Path, branch: &str| {
+        let name = format!("refs/heads/{branch}");
+        !fixture_git(dir, &["for-each-ref", &name]).is_empty()
+    };
+
+    let filtered = this.path("no-receive-pack-git");
+    write_receive_pack_filter(&filtered, &host_git());
+    let (dir, base) = case("plain");
+    push(&filtered, "work-plain", &dir, &base, CASE_BRANCH).expect("a plain push lands");
+    assert!(dir.join(CASE_FILE).is_file(), "the premise: it wrote");
+
+    let (dir, base) = case("case");
+    let detail = failed(push(&host_git(), "work", &dir, &base, CASE_BRANCH));
+    assert!(
+        detail.contains("refusing to update checked out branch"),
+        "{detail}"
+    );
+    assert!(!has(&dir, CASE_BRANCH), "no branch");
+    push(&host_git(), "work-other", &dir, &base, "boneli/other").expect("another branch lands");
+    assert!(has(&dir, "boneli/other"));
+    let mut left: Vec<_> = fs::read_dir(&dir).expect("list").flatten().collect();
+    left.retain(|e| e.file_name() != ".git");
+    assert!(left.is_empty(), "nothing is written: {left:?}");
 }

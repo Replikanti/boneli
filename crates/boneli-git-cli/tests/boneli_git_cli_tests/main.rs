@@ -1,7 +1,8 @@
 //! Integration tests of `boneli-git-cli` (#30, ADR-010; #19, ADR-014): the
 //! `Git` contract on `GitCli` over fixture repositories, the acceptance
 //! tests, the environment and steering tests of the git runner, and branch
-//! push and credentials; and the case repository rule (`case_repository`,
+//! push and credentials; what a push into a local repository runs there
+//! (`receive`, #467); and the case repository rule (`case_repository`,
 //! ADR-100 D11, ADR-113, ADR-117, ADR-120).
 //!
 //! The tests run the first `git` on `PATH`, which must be at least the
@@ -29,5 +30,6 @@ mod open;
 mod patch;
 mod push;
 mod read;
+mod receive;
 mod snapshot;
 mod with_files;

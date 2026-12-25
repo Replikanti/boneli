@@ -367,7 +367,9 @@ runner (`src/run.rs`), so no call can forget a rule.
   obeys:
   - nothing named by config runs: `core.hooksPath=/dev/null`,
     `core.fsmonitor=false`, `core.untrackedCache=false`,
-    `credential.helper=` (empty);
+    `credential.helper=` (empty). It did not hold for the receiving
+    side of a push to a `file://` repository, which git starts without
+    this config; ADR-133 closes that;
   - bytes, modes and links are stored as written: `core.autocrlf=false`,
     `core.symlinks=true`, `core.fileMode=true`, `core.ignoreCase=false`;
   - names that are `.git` on another file system fail:
