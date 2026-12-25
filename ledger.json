@@ -3036,16 +3036,16 @@
    "title": "Twenty replica: services, data and an integration baseline",
    "epic": null,
    "order": 119,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "d1d8b99a",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 450,
-   "note": "PR 1 of 4 merged (#450); PRs 2 and 3 in work",
-   "updated_at": "2026-12-24T18:50:54+00:00",
+   "pr": 471,
+   "note": "PR 1 of 4 merged (#450); PR 2 = #471 in review; PR 3 in work",
+   "updated_at": "2026-12-25T05:00:01+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -4837,14 +4837,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-23T23:17:45+00:00",
-   "issue": 455,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "ac5e21d6",
-   "note": null
-  },
-  {
    "at": "2026-12-23T23:23:16+00:00",
    "issue": 456,
    "from": "plan-review",
@@ -5235,6 +5227,14 @@
    "to": "claimed",
    "by": "a179cf7a",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-25T05:00:01+00:00",
+   "issue": 292,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "d1d8b99a",
+   "note": "PR 1 of 4 merged (#450); PR 2 = #471 in review; PR 3 in work"
   }
  ],
  "open": [
@@ -5264,7 +5264,7 @@
   467
  ],
  "xopen": [],
- "updated_at": "2026-12-25T04:58:28+00:00",
+ "updated_at": "2026-12-25T05:00:01+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
