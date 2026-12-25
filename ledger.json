@@ -4608,16 +4608,16 @@
    "title": "Patch policy: add a Python dependency-file class to the forbidden paths",
    "epic": null,
    "order": 182,
-   "state": "pr-review",
-   "owner": "4a0cb97d",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 468,
    "note": "PR #468 open",
-   "updated_at": "2026-12-24T15:31:19+00:00",
+   "updated_at": "2026-12-25T03:16:07+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -4836,14 +4836,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-23T23:05:33+00:00",
-   "issue": 455,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-23T23:05:44+00:00",
    "issue": 455,
@@ -5235,6 +5227,14 @@
    "to": "done",
    "by": "bd2caf9d",
    "note": null
+  },
+  {
+   "at": "2026-12-25T03:16:07+00:00",
+   "issue": 449,
+   "from": "pr-review",
+   "to": "done",
+   "by": "4a0cb97d",
+   "note": null
   }
  ],
  "open": [
@@ -5258,7 +5258,6 @@
   436,
   438,
   447,
-  449,
   453,
   457,
   458,
@@ -5266,7 +5265,7 @@
   467
  ],
  "xopen": [],
- "updated_at": "2026-12-24T22:25:28+00:00",
+ "updated_at": "2026-12-25T03:16:12+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -5276,7 +5275,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1798140719,
+  "at": 1798168572,
   "private": false
  },
  "schema": 2,
@@ -5288,5 +5287,5 @@
    "small": 10
   }
  },
- "synced_at": "2026-12-24T22:25:24+00:00"
+ "synced_at": "2026-12-25T03:16:07+00:00"
 }
