@@ -364,6 +364,58 @@ only the runner's failure of the file), and ran once each time, so no
 second attempt runs on what a first one left in `/tmp`. A jest-worker of
 another version needs this check redone and the pinned version moved.
 
+**Amendment (#292, part 3): a worker that holds the app gets 10 s to end.**
+Some suites test a running server, which their configuration starts in
+jest's `globalSetup`. jest runs that in the process that writes the
+report, so such a suite starts the server in the test environment instead,
+once, in its single worker (ADR-125, D3). At the end that worker has a
+server to close, and jest's 500 ms were too short for Twenty's in 28 of 60
+baselines (ADR-125, D1). Two things change, and only for a suite whose
+environment sets `BONELI_APP_WORKER = "1"`.
+
+- **The guard waits.** When jest wants to force-exit a worker that ran a
+  file, the guard gives it until 10 s after jest's end message. A worker
+  still there then is force-exited and counted, and the run fails in the
+  same words as before. The 10 s are the grace of a restart for memory
+  above, where the same close runs: with less time here, a close that is
+  fine after a file would fail the run after the last one. The slowest
+  worker measured took 667 ms (ADR-125, D1). A larger value would only make
+  a worker that hangs cost more.
+- **The environment lets the worker end.** On jest's end message it closes
+  the app and then waits for nothing: a worker with nothing left open ends
+  by itself. If something is open, the worker exits 500 ms after the
+  close. A promise rejected in that time ends it with code 1, which fails
+  the run by the rule above. The 500 ms are jest's own delay, so a late
+  rejection has the time it has in every other suite, now counted from the
+  end of the close, however long that took. With less, the suite would be
+  checked less than the others; the 10 s bound the close and the wait
+  together. The measurement's environment exited right after the close and
+  hid such a rejection; the test runs that version too, and it is green
+  where this one is red. A close that fails ends the worker with code 1.
+
+If the worker ends with a code while the guard waits, jest-worker starts a
+new one, which no one tells to end. The guard force-exits it at once and
+reports it as a worker that ran no file.
+
+The guard reads the variable once, in jest's own process, before a worker
+starts, so a test cannot set it. Without it, or with another value,
+nothing changes: the test closes the same app in 3 s, and the run fails
+as before without the word and passes with it. Rejected: 10 s for every
+suite, because a suite that leaves a handle open would then pass or wait
+without having asked for it; and a message from the worker, because the
+code under test could send it.
+
+**Known limit.** Such a suite may leave a handle open. A rejection due more
+than 500 ms after the close is then not seen, where another suite's worker
+would be force-exited and the run fail. Without this, every run of an
+application that keeps a timer or a connection open after its own close
+would fail.
+
+Of the shipped replicas only Twenty's runs under jest and carries the
+guard. Its unit suite does not set the variable. The fixture's suite is in
+`fixtures/replica-jest-app.toml`, and `replica::jest_app_worker` runs these
+cases on both `oci-acceptance` legs.
+
 **What XML 1.0 cannot hold becomes U+FFFD.** jest-junit 17.0.0 writes a
 case name, a class name and a failure text as jest gives them, and the
 `xml` package escapes markup but not characters XML 1.0 has no place for.

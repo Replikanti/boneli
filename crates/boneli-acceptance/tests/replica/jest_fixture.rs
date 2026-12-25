@@ -78,6 +78,8 @@ use crate::support::{fixture_git, host_git};
 use crate::verifier::{GateIds, diff_of};
 use crate::{NODE, Scratch, workspace_plus};
 
+pub(super) mod app;
+
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/replica-jest")
 }

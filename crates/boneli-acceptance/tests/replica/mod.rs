@@ -37,6 +37,10 @@
 //! project under `fixtures/replica-jest/` (#205, ADR-077), with no service
 //! and no data (`jest_fixture.rs`).
 //!
+//! `jest_app_worker` runs the same project's second suite, whose tests
+//! need its running app, with the app inside jest's worker (#292, part 3,
+//! `jest_fixture/app.rs`).
+//!
 //! `server_lock` shows what a fix's setup or data step can make the
 //! fixture's PostgreSQL do in a gate pod and in an agent's pod (#324,
 //! `server_lock.rs`).
@@ -1774,6 +1778,17 @@ fn documenso() {
 #[ignore = "network: pulls node:22 from Docker Hub and jest and jest-junit through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn jest_fixture_end_to_end() {
     jest_fixture::end_to_end();
+}
+
+/// The jest fixture's second suite, whose tests need its running app
+/// (#292, part 3; ADR-077, D4): the app started inside jest's one worker
+/// by the suite's test environment, and how that worker ends, in one
+/// offline `Verify` pod (`jest_fixture/app.rs`). `oci-acceptance` runs it
+/// with the other pod tests.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub and jest and jest-junit through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn jest_app_worker() {
+    jest_fixture::app::worker();
 }
 
 /// Twenty at its pinned commit through the shipped configuration

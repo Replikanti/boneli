@@ -943,7 +943,14 @@ fixture: the fixture's own `snapshotResolver` (a runner path) maps a
 test in `resolved/` onto a base file beside it, the test must reproduce,
 and a fix that rewrites that file and adds a comment to a test file must
 fail the fix gate on `ReproductionTest`; `oci-acceptance`
-runs it too. Its `replica::twenty` runs the shipped
+runs it too. Its `replica::jest_app_worker` runs the same project's second
+suite, `fixtures/replica-jest-app.toml`, whose tests need a running app
+that jest's worker starts and closes (#292, ADR-077 D4): one start per
+worker, also after a crash and a memory restart, a fixed file order, a
+start that fails, a close that is slow, fails or never ends, a handle left
+open, a late rejection after the close, and the same suite without
+`BONELI_APP_WORKER`, judged as before; `oci-acceptance` runs it too. Its
+`replica::twenty` runs the shipped
 `replicas/twenty.toml` (Twenty at a pinned commit, ADR-077) on the same
 driver: node:26.13.1 alone, a `yarn workspaces focus` on the eight
 workspaces the server's tests import and the reporter's tools install
