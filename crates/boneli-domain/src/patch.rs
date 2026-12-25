@@ -23,8 +23,8 @@ use crate::patch_js::{
     Marker, after_declarations, base_declarations, base_marker_counts, has_test_key, marker_counts,
 };
 use crate::patch_path::{
-    ForbiddenClass, alias_key, forbidden_class, is_component_file, is_js_ts, is_py,
-    is_py_test_config, is_py_test_file, is_test_config, is_test_file, is_test_path,
+    ForbiddenClass, alias_key, forbidden_class, forbidden_link_class, is_component_file, is_js_ts,
+    is_py, is_py_test_config, is_py_test_file, is_test_config, is_test_file, is_test_path,
 };
 use crate::patch_py::{
     PyMarker, base_py_declarations, base_py_marker_counts, foreign_encoding, has_pytest_section,
@@ -811,32 +811,29 @@ struct Place {
     beneath: u16,
 }
 
+/// The first bit after those of the forbidden classes. Every other bit
+/// counts from here, so a new class moves them (ADR-130).
+const AFTER_CLASSES: u16 = ForbiddenClass::ALL.len() as u16;
+
 /// The guard bits of a [`Guard`]: one per forbidden class, then test
 /// configuration, then test file and Python test file.
 fn guard_bit(guard: Guard) -> u16 {
     match guard {
         Guard::Class(class) => 1 << (class as u16),
-        Guard::TestConfig => 1 << 6,
-        Guard::TestFile => 1 << 7,
-        Guard::PyTestFile => 1 << 8,
+        Guard::TestConfig => 1 << AFTER_CLASSES,
+        Guard::TestFile => 1 << (AFTER_CLASSES + 1),
+        Guard::PyTestFile => 1 << (AFTER_CLASSES + 2),
     }
 }
 
 /// Marks what a link reaches that lies in a directory which another link at
 /// a test path reaches. It is no guard, it only carries the search for
-/// Python names on (ADR-124, D7).
-const BENEATH_TESTS: u16 = 1 << 9;
+/// Python names on (ADR-124, D7). The last bit: past the 16th this constant
+/// does not compile.
+const BENEATH_TESTS: u16 = 1 << (AFTER_CLASSES + 3);
 
 fn guards_of(bits: u16) -> impl Iterator<Item = Guard> {
-    const CLASSES: [ForbiddenClass; 6] = [
-        ForbiddenClass::RepositoryMetadata,
-        ForbiddenClass::Ci,
-        ForbiddenClass::ContainerBuild,
-        ForbiddenClass::CodeOwners,
-        ForbiddenClass::GitConfig,
-        ForbiddenClass::Dependencies,
-    ];
-    let mut all: Vec<Guard> = CLASSES.into_iter().map(Guard::Class).collect();
+    let mut all: Vec<Guard> = ForbiddenClass::ALL.into_iter().map(Guard::Class).collect();
     all.push(Guard::TestConfig);
     all.push(Guard::TestFile);
     all.push(Guard::PyTestFile);
@@ -1145,7 +1142,7 @@ impl<'a> Context<'a> {
         let py_link = tree.links.iter().any(|(path, _)| is_py(path));
         for &(path, target) in &tree.links {
             let bits = [
-                forbidden_class(path).map(Guard::Class),
+                forbidden_link_class(path).map(Guard::Class),
                 (is_test_config(path, || true) || is_py_test_config(path, || true))
                     .then_some(Guard::TestConfig),
                 is_test_path(path).then_some(Guard::TestFile),
@@ -1166,13 +1163,13 @@ impl<'a> Context<'a> {
         if py_link && !reached.resolve_beneath_tests(&tree) {
             everywhere |= guard_bit(Guard::PyTestFile);
         }
-        for path in patch
-            .changes
-            .iter()
-            .map(|c| c.path.as_str())
-            .chain(tree.links.iter().map(|l| l.0))
+        let changes = patch.changes.iter().map(|c| c.path.as_str());
+        let links = tree.links.iter().map(|l| l.0);
+        for (path, class) in changes
+            .map(|path| (path, forbidden_class(path)))
+            .chain(links.map(|path| (path, forbidden_link_class(path))))
         {
-            if let Some(class) = forbidden_class(path) {
+            if let Some(class) = class {
                 forbidden.push((keys(path), class));
             }
         }
@@ -1267,7 +1264,7 @@ fn symlink_problem(path: &str, target: &[u8], context: &Context<'_>) -> Option<L
         Err(problem) => return Some(problem),
         Ok(resolved) => resolved,
     };
-    if let Some(class) = forbidden_class(&resolved) {
+    if let Some(class) = forbidden_link_class(&resolved) {
         return Some(LinkProblem::Into(class));
     }
     // The root holds `.git`; a directory above a forbidden path holds it.
@@ -1416,7 +1413,12 @@ fn judge_change(
             Guard::TestConfig | Guard::TestFile | Guard::PyTestFile => None,
         })
         .min();
-    if let Some(class) = forbidden_class(&change.path).or(guarded_class) {
+    let own_class = if is_link(before) || is_link(after) {
+        forbidden_link_class(&change.path)
+    } else {
+        forbidden_class(&change.path)
+    };
+    if let Some(class) = own_class.or(guarded_class) {
         out.push(PatchViolation::Forbidden { index, class });
     }
     let gitlink = [before, after]
@@ -4079,6 +4081,16 @@ mod tests {
     #[test]
     fn python_test_config_changes_are_rejected() {
         let changed = one(disables(0, TestDisabling::TestConfigChanged));
+        // `pyproject.toml`, `tox.ini` and `setup.cfg` are refused whole
+        // (ADR-130, D4); the section adds the second reason.
+        let forbidden = PatchViolation::Forbidden {
+            index: 0,
+            class: ForbiddenClass::PythonDependencies,
+        };
+        let both = reject(vec![
+            forbidden.clone(),
+            disables(0, TestDisabling::TestConfigChanged),
+        ]);
         for path in [
             "conftest.py",
             "app/tests/Conftest.py",
@@ -4122,12 +4134,12 @@ mod tests {
         ] {
             let with = format!("a = 1\n{section}b = 1\n");
             let edited = with.replace("a = 1", "a = 2");
-            assert_eq!(py_edit(path, &with, &edited), changed, "{section}");
-            assert_eq!(py_edit(path, "a = 1\n", &with), changed, "{section}");
-            assert_eq!(py_edit(path, &with, "a = 1\n"), changed, "{section}");
+            assert_eq!(py_edit(path, &with, &edited), both, "{section}");
+            assert_eq!(py_edit(path, "a = 1\n", &with), both, "{section}");
+            assert_eq!(py_edit(path, &with, "a = 1\n"), both, "{section}");
             assert_eq!(
                 judge(vec![change(path, file(&with), None)]),
-                changed,
+                both,
                 "{section}"
             );
             // The same text in another file configures nothing.
@@ -4140,8 +4152,9 @@ mod tests {
             "[testenv]\ncommands = pytest {posargs}\n",
         ] {
             for path in ["pyproject.toml", "tox.ini", "setup.cfg"] {
-                assert!(
-                    passes(&py_edit(path, text, &format!("{text}x = 1\n"))),
+                assert_eq!(
+                    py_edit(path, text, &format!("{text}x = 1\n")),
+                    one(forbidden.clone()),
                     "{path}: {text}"
                 );
             }
@@ -4156,7 +4169,7 @@ mod tests {
                 let hidden = format!(
                     "[a]\n# note{end}{section}{end}addopts = --deselect test_a.py::A::test_a\n"
                 );
-                assert_eq!(py_edit(path, "[a]\n", &hidden), changed, "{path} {end:?}");
+                assert_eq!(py_edit(path, "[a]\n", &hidden), both, "{path} {end:?}");
             }
         }
         // A byte order mark at the start is no part of the first line, and
@@ -4205,14 +4218,14 @@ mod tests {
         ] {
             assert_eq!(
                 judge(vec![change(path, before.and_then(file), file(after))]),
-                changed,
+                both,
                 "{path}: {after:?}"
             );
         }
         // A side that is not text may hold the section.
         assert_eq!(
             judge(vec![change("tox.ini", bytes(b"\xFF\n"), file("a\n"))]),
-            changed
+            both
         );
     }
 
@@ -4308,7 +4321,13 @@ mod tests {
                 "pyproject.toml",
                 "shared.toml"
             ),
-            one(disables(0, TestDisabling::TestConfigChanged))
+            reject(vec![
+                PatchViolation::Forbidden {
+                    index: 0,
+                    class: ForbiddenClass::PythonDependencies,
+                },
+                disables(0, TestDisabling::TestConfigChanged),
+            ])
         );
         // A link at an ordinary path protects nothing.
         assert!(passes(&edit(
@@ -4531,6 +4550,432 @@ mod tests {
                 disables(1, TestDisabling::PyMarker(PyMarker::SkipIf)),
                 disables(1, TestDisabling::TestsRemoved),
             ])
+        );
+    }
+
+    // Python dependency files (ADR-130).
+
+    fn py_dependency(index: usize) -> PatchViolation {
+        PatchViolation::Forbidden {
+            index,
+            class: ForbiddenClass::PythonDependencies,
+        }
+    }
+
+    /// Every file of ADR-130 D2, and every ending of its patterns.
+    const PY_DEPENDENCY_PATHS: [&str; 65] = [
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "tox.ini",
+        "tox.toml",
+        "hatch.toml",
+        "Pipfile",
+        "pixi.toml",
+        "environment.yml",
+        "environment.yaml",
+        "uv.lock",
+        "poetry.lock",
+        "pdm.lock",
+        "Pipfile.lock",
+        "pixi.lock",
+        "pylock.toml",
+        "pylock.dev.toml",
+        "conda-lock.yml",
+        "gpu.conda-lock.yml",
+        "report.py.lock",
+        "uv.toml",
+        "poetry.toml",
+        "pdm.toml",
+        ".pdm.toml",
+        "pip.conf",
+        "pip.ini",
+        "requirements.txt",
+        "requirements.in",
+        "requirements.lock",
+        "requirements.pip",
+        "dev-requirements.txt",
+        "requirements_test.in",
+        "constraints.txt",
+        "constraints.in",
+        "constraints.lock",
+        "constraints.pip",
+        "upper-constraints-3.txt",
+        "requirements/base.txt",
+        "requirements/docs.in",
+        "requirements/prod.lock",
+        "requirements/ci/pip.pip",
+        "requirements/a/b/c.txt",
+        // Hooks the installers run by name.
+        "hatch_build.py",
+        "pdm_build.py",
+        "toxfile.py",
+        "\u{2623}.py",
+        // Pixi and conda.
+        "mojoproject.toml",
+        ".pixi/config.toml",
+        ".condarc",
+        "condarc",
+        "conda-linux-64.lock",
+        "conda-osx-arm64.lock",
+        "conda-win-64.lock.yml",
+        "environment-dev.yml",
+        "environment_gpu.yaml",
+        "environment.dev.yml",
+        "conda.yaml",
+        "conda.yml",
+        // Other conventional spellings of the lists.
+        "requirement.txt",
+        "requirement-dev.in",
+        "requirements-dev/base.txt",
+        "requirements-dev/py311/all.lock",
+        "requirements.d/docs.txt",
+        "constraints/py311.txt",
+        "constraints/a/b.pip",
+    ];
+
+    #[test]
+    fn python_dependency_files_are_forbidden() {
+        let refused = one(py_dependency(0));
+        for name in PY_DEPENDENCY_PATHS {
+            for path in [String::from(name), format!("services/api/{name}")] {
+                for (before, after) in [
+                    (None, file("a\n")),
+                    (file("a\n"), file("b\n")),
+                    (file("a\n"), None),
+                    (file("a\n"), exe("a\n")),
+                ] {
+                    assert_eq!(judge(vec![change(&path, before, after)]), refused, "{path}");
+                }
+            }
+        }
+        // UTF-16, which pip reads by its byte order mark, is no text here.
+        assert_eq!(
+            judge(vec![change(
+                "requirements.txt",
+                file("a\n"),
+                bytes(b"\xFF\xFEa\0\n\0")
+            )]),
+            reject(vec![
+                py_dependency(0),
+                PatchViolation::NotText {
+                    index: 0,
+                    reason: NotText::Nul
+                },
+            ])
+        );
+    }
+
+    /// The three files that hold other settings too are refused whatever
+    /// part changes (ADR-130, D4).
+    #[test]
+    fn python_configuration_files_are_forbidden_whole() {
+        for (path, text, pytest) in [
+            (
+                "pyproject.toml",
+                "[tool.ruff]\nline-length = 88\n",
+                "[tool.pytest.ini_options]\n",
+            ),
+            (
+                "setup.cfg",
+                "[flake8]\nmax-line-length = 88\n",
+                "[tool:pytest]\n",
+            ),
+            ("tox.ini", "[flake8]\nmax-line-length = 88\n", "[pytest]\n"),
+        ] {
+            let edited = text.replace("88", "100");
+            assert_eq!(
+                py_edit(path, text, &edited),
+                one(py_dependency(0)),
+                "{path}"
+            );
+            assert_eq!(
+                py_edit(
+                    path,
+                    &format!("{text}{pytest}"),
+                    &format!("{edited}{pytest}")
+                ),
+                reject(vec![
+                    py_dependency(0),
+                    disables(0, TestDisabling::TestConfigChanged),
+                ]),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn python_dependency_names_fold_lookalikes() {
+        for path in [
+            "PyProject.TOML",
+            "setup.py.",
+            "setup.cfg:x",
+            "uv\u{200B}.lock",
+            "p\u{131}pfile",
+            "con\u{17F}traints.txt",
+            "Pip\u{FB01}le",
+            "REQUIREMENTS/Base.TXT",
+            "requirement\u{17F}./base.txt",
+            "Hatch_Build.PY",
+            "pdm_bu\u{131}ld.py",
+            "toxfile.py.",
+            "\u{2623}\u{FE0F}.py",
+            "MojoProject.toml:x",
+            ".Pixi/Config.TOML",
+            ".p\u{131}xi./config.toml",
+            ".CondaRC",
+            "Conda-Linux-64.LOCK",
+            "Environment-Dev.YML",
+            "Conda.YAML",
+            "conda.yml.",
+            "Requirement.TXT",
+            "REQUIREMENTS-Dev/a.txt",
+            "requirement\u{17F}.D/a.txt",
+            "Con\u{17F}traints/Py311.txt",
+        ] {
+            assert_eq!(
+                class_of(path),
+                Some(ForbiddenClass::PythonDependencies),
+                "{path:?}"
+            );
+        }
+        // A fullwidth letter is another name on every file system.
+        assert_eq!(class_of("\u{FF55}v.lock"), None);
+    }
+
+    #[test]
+    fn python_dependency_near_misses_are_content() {
+        for path in [
+            "requirements.md",
+            "requirements",
+            "service_requirements.py",
+            "requirements/README.md",
+            "requirements/models.py",
+            "requirements.txt/a.md",
+            "requirement/base.txt",
+            "my-requirements/base.txt",
+            "notes.txt",
+            "setup.pyi",
+            "mysetup.py",
+            "pyproject.toml.orig",
+            "poetry.py",
+            "uv.lock.md",
+            "environment.ts",
+            "environments.yml",
+            "MANIFEST.in",
+            "Cargo.lock",
+            "a.lock",
+            "hatch_build.pyi",
+            "my_hatch_build.py",
+            "hatch_build/a.py",
+            "pdm_build_test.py",
+            "toxfile.md",
+            "\u{2623}.pyi",
+            "noxfile.py",
+            "mojoproject.toml.md",
+            "config.toml",
+            "pixi/config.toml",
+            ".pixi/a.toml",
+            ".pixi/a/config.toml",
+            ".condarc.md",
+            "condarc/a.py",
+            "conda-linux-64.lock.md",
+            "conda.lock",
+            "conda.yaml.md",
+            "conda.yaml/a.py",
+            "conda.json",
+            "conda-build.yml",
+            "miniconda.yaml",
+            "miniconda-linux-64.lock",
+            "environment-dev.ts",
+            "environmental.yml",
+            "no-environments-api.yaml",
+            "environment-dev/a.yml",
+            "requirement.md",
+            "requirements-dev/README.md",
+            "requirements_parser/a.txt",
+            "requirementsdev/a.txt",
+            "requirements.dev/a.txt",
+            "constraints/unique.py",
+            "constraint/a.txt",
+            "my-constraints/a.txt",
+        ] {
+            assert_eq!(class_of(path), None, "{path:?}");
+        }
+    }
+
+    /// The prefix `pylock.` and the suffix `.toml` share the dot, so one
+    /// test of both covers `pylock.toml` too.
+    #[test]
+    fn pylock_names_are_forbidden() {
+        for path in ["pylock.toml", "pylock.dev.toml", "a/PyLock.Dev.toml"] {
+            assert_eq!(
+                class_of(path),
+                Some(ForbiddenClass::PythonDependencies),
+                "{path}"
+            );
+        }
+        for path in ["pylock.txt", "mypylock.toml", "pylocktoml", "pylock.toml/a"] {
+            assert_eq!(class_of(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn python_dependencies_come_last() {
+        use ForbiddenClass::*;
+        for (path, class) in [
+            (".git/requirements.txt", RepositoryMetadata),
+            (".github/requirements.txt", Ci),
+            ("requirements/Dockerfile", ContainerBuild),
+            ("requirements/CODEOWNERS", CodeOwners),
+            ("requirements/.gitattributes", GitConfig),
+            (".yarn/requirements.txt", Dependencies),
+            ("requirements/package.json", Dependencies),
+        ] {
+            assert_eq!(class_of(path), Some(class), "{path}");
+        }
+        assert_eq!(ForbiddenClass::ALL.last(), Some(&PythonDependencies));
+        assert!(ForbiddenClass::ALL.is_sorted());
+    }
+
+    #[test]
+    fn links_at_python_dependency_paths_protect_their_targets() {
+        let edit = |path: &str| change(path, file("a\n"), file("b\n"));
+        for (edited, links) in [
+            (
+                "deps/prod.txt",
+                vec![base_link("requirements.txt", "deps/prod.txt")],
+            ),
+            ("deps/base.txt", vec![base_link("requirements", "deps")]),
+            (
+                "deps/base.txt",
+                vec![base_link("api/Requirements", "../deps")],
+            ),
+            (
+                "deps/base.txt",
+                vec![base_link("cfg", "deps"), base_link("requirements", "cfg")],
+            ),
+            (
+                "deps/base",
+                vec![base_link("requirements/base", "../deps/base")],
+            ),
+            (
+                "deps/hook.py",
+                vec![base_link("pdm_build.py", "deps/hook.py")],
+            ),
+            ("cfg/config.toml", vec![base_link(".pixi", "cfg")]),
+            ("deps/a.txt", vec![base_link("requirements-dev", "deps")]),
+            ("deps/a.txt", vec![base_link("Requirements.d", "deps")]),
+            ("deps/a.txt", vec![base_link("api/constraints", "../deps")]),
+            // The price of D5: a link inside an application package of that
+            // name protects what it leads to.
+            (
+                "common/util.ts",
+                vec![base_link("apps/requirements/common", "../../common")],
+            ),
+        ] {
+            assert_eq!(
+                judge_with(vec![edit(edited)], links.clone()),
+                one(py_dependency(0)),
+                "{edited} {links:?}"
+            );
+        }
+        // The link that is the directory itself: no change of it passes.
+        let base = || vec![base_link("requirements", "deps")];
+        for after in [None, link("other"), file("a\n")] {
+            assert_eq!(
+                judge_with(vec![change("requirements", link("deps"), after)], base()),
+                one(py_dependency(0))
+            );
+        }
+        for before in [None, file("a\n")] {
+            assert_eq!(
+                judge(vec![change("requirements", before, link("deps"))]),
+                one(py_dependency(0))
+            );
+        }
+        // Another file of the repository stays content, and so does the
+        // target of a link in a package of another name.
+        assert!(passes(&judge_with(vec![edit("src/a.py")], base())));
+        for path in ["apps/billing/common", "apps/requirements_parser/common"] {
+            assert!(passes(&judge_with(
+                vec![edit("common/util.ts")],
+                vec![base_link(path, "../../common")]
+            )));
+        }
+    }
+
+    #[test]
+    fn links_into_python_dependency_paths_are_rejected() {
+        use ForbiddenClass::PythonDependencies;
+        for target in [
+            "uv.lock",
+            "requirements",
+            "api/requirements/sub",
+            "a/../UV.lock",
+            "hatch_build.py",
+            ".pixi",
+            "requirements-dev",
+            "requirements.d",
+            "api/constraints",
+        ] {
+            assert_eq!(
+                judge(vec![add("x", link(target))]),
+                link_problem(0, LinkProblem::Into(PythonDependencies)),
+                "{target}"
+            );
+        }
+        // A directory above a file of the class that the patch names, and
+        // above a link of the base at one.
+        assert_eq!(
+            judge(vec![
+                add("apps/api/uv.lock", file("a\n")),
+                add("x", link("apps/api")),
+            ]),
+            reject(vec![
+                py_dependency(0),
+                PatchViolation::Link {
+                    index: 1,
+                    problem: LinkProblem::Encloses(PythonDependencies),
+                },
+            ])
+        );
+        assert_eq!(
+            judge_with(
+                vec![add("x", link("apps/api"))],
+                vec![base_link("apps/api/requirements", "../../deps")]
+            ),
+            link_problem(0, LinkProblem::Encloses(PythonDependencies))
+        );
+    }
+
+    /// The bits after the classes move with their number, and nothing but
+    /// this test sees two guards on one bit.
+    #[test]
+    fn guard_bits_are_distinct() {
+        let mut guards: Vec<Guard> = ForbiddenClass::ALL.map(Guard::Class).to_vec();
+        guards.extend([Guard::TestConfig, Guard::TestFile, Guard::PyTestFile]);
+        assert_eq!(guards.len(), 10);
+        let mut seen = BENEATH_TESTS;
+        assert_eq!(BENEATH_TESTS.count_ones(), 1);
+        for guard in &guards {
+            let bit = guard_bit(*guard);
+            assert_eq!(bit.count_ones(), 1);
+            assert_eq!(seen & bit, 0, "two guards on bit {bit:#x}");
+            seen |= bit;
+            assert!(guards_of(bit).eq([*guard]), "bit {bit:#x}");
+        }
+        assert!(guards_of(seen).eq(guards));
+        assert_eq!(guards_of(BENEATH_TESTS).count(), 0);
+        let edit =
+            |links: Vec<BaseLink>| judge_with(vec![change("cfg", file("a\n"), file("b\n"))], links);
+        assert_eq!(
+            edit(vec![base_link("pytest.ini", "cfg")]),
+            one(disables(0, TestDisabling::TestConfigChanged))
+        );
+        assert_eq!(
+            edit(vec![base_link("uv.lock", "cfg")]),
+            one(py_dependency(0))
         );
     }
 }

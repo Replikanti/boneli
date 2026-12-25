@@ -227,6 +227,7 @@ pub fn cases() -> Vec<PatchCase> {
                 add("CODEOWNERS", file("x\n")),
                 add("Dockerfile", file("x\n")),
                 add("package.json", file("x\n")),
+                add("uv.lock", file("x\n")),
             ],
             Vec::new(),
         ),
@@ -561,6 +562,7 @@ mod tests {
                     forbidden(3, CodeOwners),
                     forbidden(4, ContainerBuild),
                     forbidden(5, Dependencies),
+                    forbidden(6, PythonDependencies),
                 ]),
             ),
             (
@@ -625,6 +627,7 @@ mod tests {
                 "py-tests-deleted-removed-config",
                 reject(vec![
                     disables(0, TestDisabling::TestConfigChanged),
+                    forbidden(1, PythonDependencies),
                     disables(1, TestDisabling::TestConfigChanged),
                     disables(2, TestDisabling::DeletedTestFile),
                     disables(3, TestDisabling::TestsRemoved),
@@ -764,6 +767,7 @@ mod tests {
             ForbiddenClass::CodeOwners => "code-owners",
             ForbiddenClass::GitConfig => "git-config",
             ForbiddenClass::Dependencies => "dependencies",
+            ForbiddenClass::PythonDependencies => "py-dependencies",
         };
         match violation {
             PatchViolation::TooManyFiles { .. } => vec!["too-many-files"],
@@ -815,7 +819,7 @@ mod tests {
         }
     }
 
-    const EVERY_LABEL: [&str; 39] = [
+    const EVERY_LABEL: [&str; 40] = [
         "too-many-files",
         "empty",
         "malformed",
@@ -835,6 +839,7 @@ mod tests {
         "code-owners",
         "git-config",
         "dependencies",
+        "py-dependencies",
         "gitlink",
         "not-text",
         "nul",
