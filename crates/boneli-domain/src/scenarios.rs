@@ -30,9 +30,9 @@ use crate::build::{
 };
 use crate::build_event::{BuildCommand, BuildEvent, BuildEventKind, Proposal};
 use crate::build_judge::{
-    CodeCheck, CodeCheckOutcome, DeclaredCheck, GuardArm, GuardLine, PlantCase, PlantObservation,
-    PlantPod, PlantRun, PlantSelection, PlantedOutcome, ProbeObservation, ProbePod, ProbeRun,
-    crash_code,
+    CodeCheck, CodeCheckOutcome, CrashCodes, DeclaredCheck, GuardArm, GuardLine, PlantCase,
+    PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome, ProbeObservation,
+    ProbePod, ProbeRun,
 };
 use crate::command::RunCommand;
 use crate::error::DomainError;
@@ -1394,8 +1394,8 @@ fn b_plants(broken: (PlantCase, PlantedOutcome), usage: Usage) -> BuildEvent {
 
 /// The planted runs of a sound configuration whose suite `unit` is
 /// guarded (ADR-105): its nine P1 and P2 runs and its twelve P3 runs, the
-/// crash runs with the guard's sentence for the code of attempt 1 of the
-/// build `build` ([`crash_code`]) and the idle, restart
+/// crash runs with the guard's sentence for each run's code of attempt 1
+/// of the build `build` ([`CrashCodes::of`]) and the idle, restart
 /// and late runs stopped on the guard's line (ADR-105, D8), the restart
 /// run (R7) green when `restart_green`, which J11 refuses.
 fn b_guarded_plants(build: &str, restart_green: bool) -> BuildEvent {
@@ -1424,21 +1424,22 @@ fn b_guarded_plants(build: &str, restart_green: bool) -> BuildEvent {
         unplanted_failures: 0,
         exits: Vec::new(),
     };
-    let file_failed = |cases: Vec<(PlantCase, PlantedOutcome)>| PlantRun::Ran {
+    let codes = CrashCodes::of(build, 1);
+    let file_failed = |selection, cases: Vec<(PlantCase, PlantedOutcome)>| PlantRun::Ran {
         green: false,
         suites: vec![String::from("unit")],
         cases,
         unplanted_failures: 1,
-        exits: vec![(Crash, crash_code(build, 1))],
+        exits: vec![(Crash, codes.at(selection))],
     };
     let stopped = |line| PlantRun::GuardStopped { line };
     let runs = [
         (GuardArm::None, Suite, ran(true, whole.clone())),
         (GuardArm::None, File, ran(false, guard_file.clone())),
-        (GuardArm::Crash, File, file_failed(Vec::new())),
+        (GuardArm::Crash, File, file_failed(File, Vec::new())),
         (GuardArm::Idle, File, stopped(GuardLine::HeldNoFile)),
         (GuardArm::Late, File, stopped(GuardLine::ForcedExit)),
-        (GuardArm::Crash, Suite, file_failed(crashed)),
+        (GuardArm::Crash, Suite, file_failed(Suite, crashed)),
         (
             GuardArm::Restart,
             Suite,
@@ -1462,7 +1463,7 @@ fn b_guarded_plants(build: &str, restart_green: bool) -> BuildEvent {
             Single(Crash),
             PlantRun::FileFailedAlone {
                 detail: String::from("the file failed"),
-                exits: vec![(Crash, crash_code(build, 1))],
+                exits: vec![(Crash, codes.single)],
             },
         ),
         (GuardArm::Idle, Single(Idle), stopped(GuardLine::HeldNoFile)),

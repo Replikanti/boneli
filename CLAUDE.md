@@ -1266,8 +1266,9 @@ setup that sets `_exiting` as it loads (J7 first) and one that sends
 the guard's sentence itself with the code it read from the crash
 plant's token, which must end `Ready` (ADR-105 known limit 4), the
 guard that keeps rule (3a) for code 1 alone, against the crash plant's
-code the runner draws per attempt from 14 to 125 (J11 `Crash`, review
-run 1 of #466), and an in-band
+codes the runner draws for R6 and R10 apart from 15 to 125 (J11
+`Crash`, review run 1 of #466), and the guard that hands a file back for
+code 1, against R3's code 1 (J11 `Crash`, review run 2 of #466), and an in-band
 single command and a preload that disarms the guard (J5 first), while
 the sound configuration on a repository with slow global hooks and a
 slow environment teardown must end `Ready`; every row prints P3's time; next to the

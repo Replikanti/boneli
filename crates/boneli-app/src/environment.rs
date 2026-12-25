@@ -171,11 +171,13 @@ pub struct GuardTemplates {
     /// and ends its worker by an uncaught error from a `process.nextTick`
     /// callback, which runs after the first global `beforeAll` and before
     /// its case (#397). Its own `exit` listener, added after the others
-    /// went, sets the exit code its token holds, the attempt's
-    /// [`boneli_domain::build_judge::crash_code`] (review run 1 of #466):
-    /// a code from 14 to 125 that neither Node, the shell nor a signal
-    /// gives, so a guard that keeps its rule for Node's code 1 alone
-    /// hands the file back. Neither a replaced `process.reallyExit` or
+    /// went, sets the exit code its token holds, the run's code of
+    /// [`boneli_domain::build_judge::CrashCodes`] (review runs 1 and 2 of
+    /// #466): Node's own 1 in R3, so a guard that hands a file back for
+    /// code 1 hands it back there, and in R6 and R10 a code from 15 to
+    /// 125, drawn for each, that neither Node, the shell nor a signal
+    /// gives, so a guard that keeps its rule for code 1 alone hands the
+    /// file back. Neither a replaced `process.reallyExit` or
     /// `process.exit` nor an `exit` handler added before the file loads
     /// (STOP 2 of #349) changes how jest-worker sees the death. Known
     /// limit 4 of ADR-105 stays open:

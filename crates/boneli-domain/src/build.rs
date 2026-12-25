@@ -27,7 +27,7 @@ use alloc::vec;
 
 use crate::build_event::{BuildCommand, BuildEvent, BuildEventKind, Proposal};
 use crate::build_judge::{
-    CheckVerdict, CodeCheck, JudgeRule, ProbeRun, Unsound, adopted_minimum, crash_code, judge,
+    CheckVerdict, CodeCheck, CrashCodes, JudgeRule, ProbeRun, Unsound, adopted_minimum, judge,
     judge_checks,
 };
 use crate::error::DomainError;
@@ -644,7 +644,7 @@ impl Build {
                     attempt: a.attempt,
                     config: a.config.clone(),
                     plans: a.plans.clone(),
-                    crash_code: crash_code(self.id.as_str(), a.attempt),
+                    crash_codes: CrashCodes::of(self.id.as_str(), a.attempt),
                 };
                 self.state = State::Waiting(Waiting::Plants(a));
                 vec![command]
@@ -662,8 +662,8 @@ impl Build {
                     .first()
                     .map(|p| p.iter().map(|(name, _)| name.clone()).collect())
                     .unwrap_or_default();
-                let code = crash_code(self.id.as_str(), a.attempt);
-                if let Err(unsound) = judge(&suites, &guarded, &observations, code) {
+                let codes = CrashCodes::of(self.id.as_str(), a.attempt);
+                if let Err(unsound) = judge(&suites, &guarded, &observations, codes) {
                     return self.refuse(a, AttemptRefusal::Unsound(unsound));
                 }
                 let minimums = suites
@@ -1208,7 +1208,7 @@ mod tests {
                 attempt: 1,
                 config: config(1),
                 plans: plans(),
-                crash_code: crash_code("build-1", 1),
+                crash_codes: CrashCodes::of("build-1", 1),
             }]
         );
         let (b, commands) = feed(b, vec![sound_plants()]);
@@ -1854,7 +1854,7 @@ mod tests {
                 attempt: 2,
                 config: config(2),
                 plans: plans(),
-                crash_code: crash_code("build-1", 2),
+                crash_codes: CrashCodes::of("build-1", 2),
             }]
         );
     }

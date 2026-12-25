@@ -11,7 +11,7 @@ use core::fmt;
 use core::fmt::Write as _;
 
 use boneli_domain::build_judge::{
-    GUARD_FORCED_EXIT, GUARD_HELD_NO_FILE, GUARD_LINE_HEAD, GUARD_SENTENCE_HEAD,
+    CrashCodes, GUARD_FORCED_EXIT, GUARD_HELD_NO_FILE, GUARD_LINE_HEAD, GUARD_SENTENCE_HEAD,
     GUARD_SENTENCE_TAIL, GuardArm, GuardLine, PLANT_CRASH, PLANT_CRAWLER, PLANT_FAIL, PLANT_FLAKY,
     PLANT_GUARD_SUITE, PLANT_IDLE, PLANT_LATE, PLANT_PASS, PLANT_SNAPSHOT, PLANT_TODO,
     PLANT_UNHANDLED, PLANT_WORKER, REQUIRED_GUARD,
@@ -1600,11 +1600,11 @@ impl BuildEnvironment<'_> {
                 attempt,
                 config,
                 plans,
-                crash_code,
+                crash_codes,
             } => self.measured(session, |this, session| {
                 (
                     0,
-                    this.plants(session, attempt, &config, &plans, crash_code),
+                    this.plants(session, attempt, &config, &plans, crash_codes),
                 )
             }),
             BuildCommand::Adopt {
@@ -2612,7 +2612,7 @@ impl BuildEnvironment<'_> {
         attempt: u32,
         reference: &EvidenceRef,
         plans: &[SuitePlan],
-        crash_code: u8,
+        crash_codes: CrashCodes,
     ) -> Result<Produced, String> {
         let config = self.config(session, reference)?;
         let layer = Self::layer(session, attempt)?;
@@ -2845,7 +2845,7 @@ impl BuildEnvironment<'_> {
                 self.guard_pod(
                     session,
                     attempt,
-                    crash_code,
+                    crash_codes,
                     &layer,
                     &workspace,
                     &suites,
@@ -2876,8 +2876,9 @@ impl BuildEnvironment<'_> {
     /// P3 for one spot (ADR-105): a `Verify` pod without a broker, the six
     /// guard files planted once beside the spot's plant file under its
     /// suffix, then the twelve runs of [`REQUIRED_GUARD`] in order, each
-    /// armed run after the token of its armed file, which holds
-    /// `crash_code`, the code the crash plant dies with. Every run's
+    /// armed run after the token of its armed file, which holds the run's
+    /// code of `crash_codes`, the code the crash plant dies with in it
+    /// ([`CrashCodes::at`]: 1 in R3, drawn in R6 and R10). Every run's
     /// observation is recorded; a place the files cannot take, a pod that
     /// does not open, files or a token that cannot be planted refuse the
     /// runs they keep from running, and a pod that does not close voids
@@ -2887,7 +2888,7 @@ impl BuildEnvironment<'_> {
         &self,
         session: &Session,
         attempt: u32,
-        crash_code: u8,
+        crash_codes: CrashCodes,
         layer: &PreparedId,
         workspace: &[u8],
         suites: &Result<Vec<SuiteInfo>, ReplicaError>,
@@ -2963,9 +2964,14 @@ impl BuildEnvironment<'_> {
                 if let Some(at) = armed {
                     let n = u32::try_from(k).unwrap_or(u32::MAX).saturating_add(1);
                     let unique = hex(self.ids.run_id().as_str().as_bytes());
-                    if let Err(detail) =
-                        self.guard_token(&pod, &files[at], n, &unique, suites, crash_code)
-                    {
+                    if let Err(detail) = self.guard_token(
+                        &pod,
+                        &files[at],
+                        n,
+                        &unique,
+                        suites,
+                        crash_codes.at(selection),
+                    ) {
                         refuse_from(observations, k, &detail);
                         break;
                     }
@@ -3010,9 +3016,9 @@ impl BuildEnvironment<'_> {
     }
 
     /// Plants the token of run `n` beside the guard file `file`
-    /// ([`guard_token_path`]), holding the attempt's crash code in ASCII
-    /// digits: the crash plant dies with that code (ADR-105, D8), and the
-    /// other plants do not read it.
+    /// ([`guard_token_path`]), holding the run's crash code `crash_code` in
+    /// ASCII digits ([`CrashCodes::at`]): the crash plant dies with that
+    /// code (ADR-105, D8), and the other plants do not read it.
     fn guard_token(
         &self,
         pod: &ReplicaPodId,

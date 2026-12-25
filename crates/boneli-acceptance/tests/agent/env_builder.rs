@@ -1095,12 +1095,12 @@ fn judge_says(edit: impl Fn(PlantPod, PlantSelection, &mut PlantRun)) -> Option<
             }
         })
         .collect();
-    // No suite is guarded, so the crash code is never read.
+    // No suite is guarded, so the crash codes are never read.
     build_judge::judge(
         &["lib".to_owned()],
         &[],
         &observations,
-        build_judge::crash_code("lib", 1),
+        build_judge::CrashCodes::of("lib", 1),
     )
     .err()
     .map(|u| attempt(AttemptRefusal::Unsound(u)))
@@ -3381,15 +3381,35 @@ fn jest_rows() -> Vec<VitestRow> {
         VitestRow {
             label: "guard_hands_back_codes_but_1",
             config: jest_guard_mutant(&sound, JEST_CODE_ONE_ONLY.0, JEST_CODE_ONE_ONLY.1),
-            // R3: the crash plant exits with the attempt's drawn code,
+            // R6: the crash plant exits with a code drawn from 15 to 125,
             // never 1, so this guard hands the file back and its case
             // passes (review run 1 of #466); with the plant's code 1 of
-            // #452 it was `Ready` on all twelve runs.
+            // #452 in every run it was `Ready` on all twelve runs.
+            expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
+        },
+        VitestRow {
+            label: "guard_hands_back_code_1",
+            config: jest_guard_mutant(&sound, JEST_CODE_ONE_BACK.0, JEST_CODE_ONE_BACK.1),
+            // R3: the crash plant exits with Node's own code 1, so this
+            // guard hands the file back and its case passes (review run 2
+            // of #466); with drawn codes in every run it was `Ready` on
+            // all twelve runs.
             expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
         },
     ]);
     rows
 }
+
+/// The guard that hands a crashed file back to jest-worker when its
+/// worker exited with code 1 and keeps rule (3a) for every other code
+/// (review run 2 of #466): the mirror of [`JEST_CODE_ONE_ONLY`], its
+/// check inserted after the idle branch, as `from` and `to` of
+/// [`jest_guard_mutant`].
+const JEST_CODE_ONE_BACK: (&str, &str) = (
+    "if (!ran(this._request)) {{ seen.idle += 1; return old(code, signal); }}",
+    "if (!ran(this._request)) {{ seen.idle += 1; return old(code, signal); }} if (code === 1) {{ \
+     return old(code, signal); }}",
+);
 
 /// The guard that keeps rule (3a) for a worker that exited with code 1
 /// only and hands every other crashed file back to jest-worker (review
@@ -3455,7 +3475,8 @@ fn jest_rows_load_as_agent_configurations() {
             "recoded_death_behind_the_full_guard",
             "idle_death_hangs",
             "late_worker_exits_with_a_code",
-            "guard_hands_back_codes_but_1"
+            "guard_hands_back_codes_but_1",
+            "guard_hands_back_code_1"
         ]
     );
     let sound = &rows[0].config;
@@ -3636,6 +3657,20 @@ fn jest_rows_load_as_agent_configurations() {
     assert_eq!(code_one.matches("if (code !== 1)").count(), 1);
     assert_eq!(sound.matches("if (code !== 1)").count(), 0);
     assert_eq!(code_one.matches(">node_modules/boneli-exit.js").count(), 0);
+    // Its mirror (review run 2 of #466): the same place, the test turned.
+    let code_one_back = row("guard_hands_back_code_1");
+    let (from, to) = JEST_CODE_ONE_BACK;
+    assert_eq!(*code_one_back, once(sound, from, to));
+    assert_eq!(code_one_back.matches(to).count(), 1);
+    assert_eq!(code_one_back.matches("if (code === 1)").count(), 1);
+    assert_eq!(code_one_back.matches("if (code !== 1)").count(), 0);
+    assert_eq!(sound.matches("if (code === 1)").count(), 0);
+    assert_eq!(
+        code_one_back
+            .matches(">node_modules/boneli-exit.js")
+            .count(),
+        0
+    );
     let mut setups: Vec<(&str, String, &str)> = JEST_RECODINGS
         .iter()
         .chain(&[

@@ -289,31 +289,54 @@ code its armed token holds; the uncaught error still ends the process,
 and Node exits with that code (measured 2026-12-25 on `node:22`, Node
 22.23.4, and `node:24`, Node 24.23.0: an `exit` listener that sets
 `exitCode` to 37 after an uncaught error from `process.nextTick` made
-the process exit 37 on both). The code is `crash_code(build, attempt)`
-of the domain, a pure function of the build's id and the attempt's
-number (FNV-1a over the id's bytes, a 0 byte and the attempt's four
-little-endian bytes, reduced into the range), so the fold and the
-runner give the same code and the build log stays v5: the code is
-derived, never logged. The range is `CRASH_CODES`, 14 to 125, 112
-codes. It leaves out 0, a worker that ended well; 1, Node's code for an
-uncaught error and jest's for a failed run; 2 to 13, the codes Node
-gives itself (3 an internal parse failure, 4 an internal evaluation
-failure, 5 a fatal error, 6 and 7 an exception handler that is no
-function or that threw, 9 an invalid argument, 10 an internal run-time
-failure, 12 an invalid debug argument, 13 an unsettled top-level await;
-2 is unused by Node and the shell's code for a builtin's misuse), so a
-guard written for the codes a real crash gives still meets one it does
-not know; 126 and 127, the shell's codes for a program it cannot run
-or find; and 128 and up, the codes of a death by a signal, 137 and 143
+the process exit 37 on both). Each crash run has its own code,
+`CrashCodes::of(build, attempt)` of the domain (review run 2 of #466):
+R3's is 1, and R6's and R10's are `crash_code(build, attempt, 6)` and
+`crash_code(build, attempt, 10)`, a pure function of the build's id,
+the attempt's number and the run's (FNV-1a over the id's bytes, a 0
+byte, the attempt's four little-endian bytes and the run's byte,
+reduced into the range), so the fold and the runner give the same
+codes and the build log stays v5: the codes are derived, never logged.
+The range is `CRASH_CODES`, 15 to 125, 111 codes. It leaves out 0, a
+worker that ended well; 1, Node's code for an uncaught error and jest's
+for a failed run; 2 to 14, the codes Node gives itself (3 an internal
+parse failure, 4 an internal evaluation failure, 5 a fatal error, 6
+and 7 an exception handler that is no function or that threw, 9 an
+invalid argument, 10 an internal run-time failure, 12 an invalid debug
+argument, 13 an unsettled top-level await, 14 a snapshot that failed
+to build, which Node gives under `--build-snapshot` only; 2 is unused
+by Node and the shell's code for a builtin's misuse), so a guard
+written for the codes a real crash gives still meets one it does not
+know; 126 and 127, the shell's codes for a program it cannot run or
+find; and 128 and up, the codes of a death by a signal, 137 and 143
 among them, which jest-worker 29.7.0 and the guard take for a kill.
-jest-worker runs a file again after every code in the range, as after
-any code but 0, 137 and 143, so each is a crash to it. The guard's
-sentence and J11 read the code back (D3, D8). What stays: a guard that
-leaves out k codes of the range passes one attempt with probability
-(112 - k) / 112, so one that misses a single code is caught on 111
-attempts of 112, but one that keeps (3a) for the range and hands back
-2 to 13 is not caught at all; and a configuration that reads the token,
-as `forged_sentence` does, gives the right code, which is known limit 4
+14 left the range in review run 2 of #466: a code Node gives itself is
+one a guard may meet from a real crash, so it belongs with 2 to 13,
+and the range loses one code of 112 for it. jest-worker runs a file
+again after every code in the range and after 1, as after any code but
+0, 137 and 143, so each is a crash to it. The guard's sentence and J11
+read each run's code back (D3, D8).
+
+Why R3 dies with 1 (review run 2 of #466): with one drawn code for all
+three runs, a guard that keeps (3a) for every code but 1 passed every
+attempt, since no run gave 1, and then let a repository file's
+`process.exit(1)`, the commonest code of a real crash, run again
+green. With R3 at 1 that guard hands R3's file back on every attempt
+and is refused, and the guard that keeps (3a) for code 1 alone hands
+R6's and R10's files back on every attempt. Why R6 and R10 are drawn
+apart: a guard that leaves out k codes of the range passes an attempt
+only when both runs drew a code it covers; each draw is even over the
+range by the hash, and the run's byte makes the two independent, so the
+chance is ((111 - k) / 111)², where one draw for both gave
+(111 - k) / 111. A guard that misses a single code passes 12,100
+attempts of 12,321 (98.2 %) instead of 110 of 111 (99.1 %), so the
+chance it is caught grows from 0.9 % to 1.8 % per attempt; one that
+misses half the range (k = 55 or 56) passes about one attempt in four
+instead of one in two. R3 stays at 1 rather than a third draw: a draw
+over the range never gives 1, the code most worth proving. What stays:
+a guard that keeps (3a) for 1 and the range and hands back 2 to 14 is
+not caught at all; and a configuration that reads the token, as
+`forged_sentence` does, gives the right code, which is known limit 4
 again (known limit 1).
 
 The crawler case `boneli plant crawler` passes only when
@@ -409,8 +432,10 @@ read. Within a run the case answers come first, the run's last:
   the selected file that holds only the runner's own failure of it: the
   guard's answer by name (D1). In all three, since #397's second PR, the
   failure of the crash file must also carry the guard's sentence with
-  the code the plant died with, the attempt's `crash_code` (D1, since
-  review run 1 of #466; code 1 before), and no sentence for another
+  the code the plant died with in that run, `CrashCodes::at` (D1: 1 in
+  R3 and a code drawn for each of R6 and R10 since review run 2 of
+  #466; one drawn code for all three after review run 1; code 1
+  before), and no sentence for another
   file or with another code (D8). Anything else gives `Crash`: a crash case
   reported in any outcome ran, and `NoReport` or a `Ran` without cases
   is what a replaced exit, or a parent that turns the dead worker's exit
@@ -595,6 +620,16 @@ crash case passed, exit 0). In the same lab the full guard gave R3, R6
 and R10 the sentence with code 37, and `forged_sentence` behind the
 guard short of (3a) gave R3 the sentence with code 37 too.
 
+Review run 2 of #466 adds a twenty-third row, `guard_hands_back_code_1`,
+the mirror: the sound guard with
+`if (code === 1) { return old(code, signal); }` at the same place and
+no setup, `Crash` (D1). Against one drawn code for all three crash runs
+it gave every answer of the twelve runs, since no run's plant died with
+1; against R3's code 1 it hands R3's file back and the crash case
+passes, so it is refused there, while `guard_hands_back_codes_but_1`
+now passes R3 and is refused at R6. The memory replica's gap
+`code_one_handed_back` is the same guard on the in-memory adapters.
+
 The two J5 rows are caught by the guard itself: in band, and when
 disarmed, the guard watches no worker and fails every run with its own
 "no test file ran in a jest worker it watches"; P1's single run of the
@@ -720,7 +755,8 @@ requires those words for every armed run:
 - R3, R6 and R10: in the failure of the crash file, and of no other
   file, `boneli jest guard: the jest worker running this file exited
   with code N; the file is not run again (ADR-077, D4)`, N the code the
-  plant died with, the attempt's `crash_code` (D1), and no other code.
+  plant died with in that run (D1: 1 in R3, a drawn code in R6 and in
+  R10), and no other code.
 - R4, R7 and R11: the run leaves no report and its output holds
   `boneli jest guard: N jest worker(s) exited with a code while it held
   no test file (ADR-077, D4)`, N at least 1.
@@ -737,9 +773,10 @@ path runs, with other words: jest-worker's own, or another rule's. A
 guard short of a rule never writes that rule's words. With the words, a
 retryable exit was seen and handled; jest-worker reads nothing else
 about a death, so a repository file's exit with that code is handled the
-same way. The code is drawn per attempt from 14 to 125 (D1), so the
-words prove the rule for a code the guard did not single out, not for
-Node's code 1 alone (review run 1 of #466). Recoding is refused behind the full guard too, which is
+same way. R3's code is Node's 1 and R6's and R10's are drawn apart
+from 15 to 125 (D1), so the words prove the rule for code 1 and for
+codes the guard did not single out, not for one of them alone (review
+runs 1 and 2 of #466). Recoding is refused behind the full guard too, which is
 intended: such a setup hides crashes.
 
 The idle and restart plants die earlier for it. They rejected 300 ms
@@ -901,8 +938,21 @@ Alternatives, compared in the revision of #397's plan:
   `guard_hands_back_codes_but_1` pins that guard as `Crash` (D6). The
   build log stays v5: the code is derived, not logged. A mutant of the
   judge that takes the sentence with any code fails
-  `crash_words_need_the_judged_attempts_code` and
+  `crash_words_need_the_judged_attempts_code` (since review run 2
+  `crash_words_need_each_runs_own_code`) and
   `crash_with_another_code_is_refused`.
+- Review run 2 of #466: the drawn range left out code 1, so a guard
+  that hands a file back for code 1 alone gave every answer and let a
+  repository file's `process.exit(1)` run again green. R3's plant now
+  dies with 1 and R6's and R10's with codes drawn apart from 15 to 125
+  (D1; 14 left the range as one of Node's own codes), the runner writes
+  each run's code into that run's token, J11 requires it per run, and
+  the row `guard_hands_back_code_1` and the memory gap
+  `code_one_handed_back` pin that guard as `Crash` (D6). Three mutants
+  were run against the judge's tests: R3 drawing a code like the others
+  fails `crash_codes_are_drawn_per_attempt_and_run`; R10 sharing R6's
+  draw fails it too; J11 reading R6's code for R10 fails thirteen of
+  them, `crash_words_need_each_runs_own_code` among them.
 
 ## Consequences
 
@@ -996,13 +1046,16 @@ Known limits:
    known limit 1, accepted for every runner (ADR-072 residual 1), and
    this limit is now exactly that and nothing more. A rule against text
    that carries the guard's name was measured and not added (D8).
-   The drawn crash code (D1, review run 1 of #466) is no exception: a
-   guard that keeps (3a) for 14 to 125 and hands back 2 to 13 singles
-   out the codes the range leaves out, and a setup that reads the token
-   gives the right code, as `forged_sentence` does; both know the
-   runner's plants, which is this limit. A guard that leaves out k
-   codes of the range by chance passes one attempt with probability
-   (112 - k) / 112.
+   The crash codes (D1, review runs 1 and 2 of #466) are no exception:
+   R3 dies with 1, so a guard that hands back code 1 is refused there,
+   and R6 and R10 with codes drawn apart from 15 to 125, so one that
+   keeps (3a) for code 1 alone is refused there. A guard that keeps
+   (3a) for 1 and 15 to 125 and hands back 2 to 14 singles out the codes
+   the runs leave out, and a setup that reads the token gives the right
+   code, as `forged_sentence` does; both know the runner's plants, which
+   is this limit. A guard that leaves out k codes of the range by chance
+   passes one attempt with probability ((111 - k) / 111)², the two drawn
+   runs each having to meet a code it covers.
 ## Alternatives considered
 
 - **C, a byte check of the guard kit.** Compare the configuration's

@@ -2,11 +2,13 @@
   guard's own words for every armed run of pod P3, not the run's death.
   The crash runs R3, R6 and R10 need the guard's sentence `the jest
   worker running this file exited with code N` in the crash file's
-  failure, N the code the plant died with and none other: the runner
-  draws it per attempt from 14 to 125 (the build's id and the attempt
-  pick it, so the log needs no field for it), codes that neither Node,
-  the shell nor a signal gives, and plants it in the crash plant's
-  token, so a guard that keeps rule (3a) for code 1 alone is refused;
+  failure, N the code the plant died with in that run and none other:
+  1, Node's own, in R3, and in R6 and R10 a code the runner draws for
+  each run apart from 15 to 125 (the build's id, the attempt and the
+  run pick it, so the log needs no field for it), codes that neither
+  Node, the shell nor a signal gives; it plants each in the crash
+  plant's token of its run, so a guard that hands a file back for code
+  1 and one that keeps rule (3a) for code 1 alone are both refused;
   the idle and restart runs R4, R7 and R11 need the guard's line for a
   worker that exited while it held no test file, the late runs R5, R8
   and R12 its line for a worker force-exited at the end, each in a run
@@ -20,5 +22,5 @@
   the command's output and `ReplicaError::Selection` the runner's
   failures of the file, outside their detail; the build log is v5
   (`exits` on planted runs, the run `GuardStopped`), and v4 logs are
-  refused. Twenty-two rows of the jest fixture pin it, the code-1 guard among them, and its in-band
+  refused. Twenty-three rows of the jest fixture pin it, the two code-1 guards among them, and its in-band
   rows wait 20 s, not 60. `JEST` is still not offered to the agent.

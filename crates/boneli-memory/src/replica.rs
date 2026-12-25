@@ -164,9 +164,13 @@ pub struct GuardGaps {
     /// A crashed file is run again and its case passes (rule 3).
     pub reruns_crashed: bool,
     /// A crashed file is run again unless its worker exited with code 1
-    /// (review run 1 of #466): the crash plant's code of the attempt
-    /// (ADR-105, D8) is never 1, so its case passes.
+    /// (review run 1 of #466): the crash plant's code in R6 and R10
+    /// (ADR-105, D8) is never 1, so its case passes there.
     pub code_one_only: bool,
+    /// A crashed file is run again when its worker exited with code 1
+    /// (review run 2 of #466): the crash plant's code in R3 is 1, so its
+    /// case passes there.
+    pub code_one_handed_back: bool,
     /// An armed crash leaves no report (#397): the run ends with no case
     /// and an exit that is neither 0 nor the failure exit, as a replaced
     /// exit or a parent that recodes the dead worker's exit gives it, in
@@ -1889,7 +1893,8 @@ fn planted_cases(
                     "crash"
                         if armed()
                             && !gaps.reruns_crashed
-                            && !(gaps.code_one_only && code.as_deref() != Some("1")) =>
+                            && !(gaps.code_one_only && code.as_deref() != Some("1"))
+                            && !(gaps.code_one_handed_back && code.as_deref() == Some("1")) =>
                     {
                         if gaps.silent_death {
                             out.died = true;
