@@ -8,15 +8,20 @@
   run pick it, so the log needs no field for it), codes that neither
   Node, the shell nor a signal gives; it plants each in the crash
   plant's token of its run, so a guard that hands a file back for code
-  1 and one that keeps rule (3a) for code 1 alone are both refused;
+  1 and one that keeps rule (3a) for code 1 alone are both refused.
+  The draw runs the hash through MurmurHash3's finalizer `fmix64`
+  first, so R10's code no longer follows R6's. No run draws 2 to 14 or
+  126 to 255 but 137 and 143, after each of which jest-worker runs a
+  file again too, so a guard that hands a file back for those codes
+  alone gets `Ready` on every attempt (ADR-105 known limit 4). Further,
   the idle and restart runs R4, R7 and R11 need the guard's line for a
   worker that exited while it held no test file, the late runs R5, R8
   and R12 its line for a worker force-exited at the end, each in a run
   that left no report.
   A setup that recodes a death, by any means, makes jest-worker take
   another path with other words and is refused; this closes known limit
-  4 as it stood, which now names only a configuration that writes the
-  guard's words itself (known limit 1). The idle and restart plants
+  4 as it stood, which now names a configuration that writes the
+  guard's words itself (known limit 1) and the codes no run draws. The idle and restart plants
   reject at jest's end message, so a loaded host no longer turns their
   answer into rule (4)'s. `ReplicaError::NoReport` carries the tail of
   the command's output and `ReplicaError::Selection` the runner's

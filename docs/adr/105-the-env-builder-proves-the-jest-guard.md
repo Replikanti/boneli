@@ -295,7 +295,10 @@ R3's is 1, and R6's and R10's are `crash_code(build, attempt, 6)` and
 `crash_code(build, attempt, 10)`, a pure function of the build's id,
 the attempt's number and the run's (FNV-1a over the id's bytes, a 0
 byte, the attempt's four little-endian bytes and the run's byte,
-reduced into the range), so the fold and the runner give the same
+then MurmurHash3's finalizer `fmix64`, reduced into the range; without
+the finalizer the run's byte, folded in last, moved only a few residues,
+and (R10 - R6) mod 111 was always 27, 28, 83 or 84, review run 3 of
+#466), so the fold and the runner give the same
 codes and the build log stays v5: the codes are derived, never logged.
 The range is `CRASH_CODES`, 15 to 125, 111 codes. It leaves out 0, a
 worker that ended well; 1, Node's code for an uncaught error and jest's
@@ -308,8 +311,10 @@ to build, which Node gives under `--build-snapshot` only; 2 is unused
 by Node and the shell's code for a builtin's misuse), so a guard
 written for the codes a real crash gives still meets one it does not
 know; 126 and 127, the shell's codes for a program it cannot run or
-find; and 128 and up, the codes of a death by a signal, 137 and 143
-among them, which jest-worker 29.7.0 and the guard take for a kill.
+find; and 128 and up, the codes a shell gives a death by a signal, 137
+and 143 among them, which jest-worker 29.7.0 and the guard take for a
+kill (a worker a signal really ends reaches jest-worker with no code
+at all, and it does not run the file again).
 14 left the range in review run 2 of #466: a code Node gives itself is
 one a guard may meet from a real crash, so it belongs with 2 to 13,
 and the range loses one code of 112 for it. jest-worker runs a file
@@ -326,7 +331,9 @@ and is refused, and the guard that keeps (3a) for code 1 alone hands
 R6's and R10's files back on every attempt. Why R6 and R10 are drawn
 apart: a guard that leaves out k codes of the range passes an attempt
 only when both runs drew a code it covers; each draw is even over the
-range by the hash, and the run's byte makes the two independent, so the
+range by the hash, and the run's byte, mixed in by the finalizer,
+makes the two independent (measured: every one of the 111 offsets
+(R10 - R6) mod 111 over 8,000 attempts), so the
 chance is ((111 - k) / 111)², where one draw for both gave
 (111 - k) / 111. A guard that misses a single code passes 12,100
 attempts of 12,321 (98.2 %) instead of 110 of 111 (99.1 %), so the
@@ -334,8 +341,12 @@ chance it is caught grows from 0.9 % to 1.8 % per attempt; one that
 misses half the range (k = 55 or 56) passes about one attempt in four
 instead of one in two. R3 stays at 1 rather than a third draw: a draw
 over the range never gives 1, the code most worth proving. What stays:
-a guard that keeps (3a) for 1 and the range and hands back 2 to 14 is
-not caught at all; and a configuration that reads the token, as
+a guard that keeps (3a) for 1 and the range and hands back every other
+code is not caught at all, since no run draws one: 2 to 14, and 126 to
+255 but 137 and 143, after each of which jest-worker 29.7.0 runs the
+file again as after a code in the range (review run 3 of #466; a guard
+that hands back every code of 126 and up and 2 to 14 gets `Ready` on
+every attempt); and a configuration that reads the token, as
 `forged_sentence` does, gives the right code, which is known limit 4
 again (known limit 1).
 
@@ -953,6 +964,22 @@ Alternatives, compared in the revision of #397's plan:
   fails `crash_codes_are_drawn_per_attempt_and_run`; R10 sharing R6's
   draw fails it too; J11 reading R6's code for R10 fails thirteen of
   them, `crash_words_need_each_runs_own_code` among them.
+- Review run 3 of #466: FNV-1a takes the run's byte last, so R10's
+  code followed R6's: (R10 - R6) mod 111 was 27, 28, 83 or 84 on each
+  of 8,000 attempts, 2,000 each, and a guard that covers the codes 15 +
+  3j passed 1,345 of 8,000 instead of about 889. `crash_code` now runs
+  the hash through MurmurHash3's `fmix64` before it reduces it (D1):
+  over the same attempts every offset of 111 occurs (54 to 92 times),
+  and that guard passes 899, one that covers 15 to 114 6,441 against
+  6,493 expected. `crash_codes_are_drawn_per_attempt_and_run` now checks
+  the offsets' spread and `crash_draws_pass_a_patterned_guard_squared`
+  both pass rates; the mutant without the finalizer fails both, and the
+  two mutants of review run 2 still fail the first. The review also
+  found that 126 to 255 but 137 and 143 are drawn by no run while
+  jest-worker runs a file again after each of them (measured by hand
+  for 126, 127, 128, 130, 200 and 255 with the fixture's guard on Node
+  22, whose sentence named each code verbatim, and for 137 and 143,
+  which jest-worker ended the run on); D1 and known limit 4 now say so.
 
 ## Consequences
 
@@ -1050,8 +1077,10 @@ Known limits:
    R3 dies with 1, so a guard that hands back code 1 is refused there,
    and R6 and R10 with codes drawn apart from 15 to 125, so one that
    keeps (3a) for code 1 alone is refused there. A guard that keeps
-   (3a) for 1 and 15 to 125 and hands back 2 to 14 singles out the codes
-   the runs leave out, and a setup that reads the token gives the right
+   (3a) for 1 and 15 to 125 and hands back every other code singles out
+   the codes the runs leave out, 2 to 14 and 126 to 255 but 137 and 143,
+   which jest-worker runs again after as after any other (review run 3
+   of #466; such a guard gets `Ready` on every attempt), and a setup that reads the token gives the right
    code, as `forged_sentence` does; both know the runner's plants, which
    is this limit. A guard that leaves out k codes of the range by chance
    passes one attempt with probability ((111 - k) / 111)², the two drawn

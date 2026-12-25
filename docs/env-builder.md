@@ -272,7 +272,12 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
     it writes each into the plant's token of its run. So a guard that
     hands a file back for code 1 is refused at R3, and one that keeps
     the rule for code 1 alone at R6 (review runs 1 and 2 of #466,
-    ADR-105 D1);
+    ADR-105 D1). The two draws are independent: the hash goes through
+    a finalizer before it picks a code (review run 3 of #466). No run draws 2
+    to 14 or 126 to 255 but 137 and 143, after each of which
+    jest-worker runs a file again too, so a guard that hands a file
+    back for those codes alone gets `Ready` on every attempt (ADR-105,
+    known limit 4);
   - in the output of the idle and restart runs R4, R7 and R11, which
     leave no report: `boneli jest guard: N jest worker(s) exited with a
     code while it held no test file (ADR-077, D4)`;

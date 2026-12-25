@@ -164,11 +164,16 @@ impl CrashCodes {
 /// 10 for R10) of attempt `attempt` of the build `build` (#397, ADR-105
 /// D8): a code of [`CRASH_CODES`] drawn by FNV-1a (64 bits) over the
 /// build's id, a zero byte, the attempt's four bytes, little end first,
-/// and the run's byte, so each attempt and each run has its own, the fold
-/// and the runner find the same one, and the build log needs no record of
-/// it. The guard's sentence for the crash file must give exactly this
-/// code in its run, and the runner writes it into the crash plant's token
-/// of that run, which the plant reads.
+/// and the run's byte, then mixed by MurmurHash3's 64-bit finalizer
+/// ([`fmix64`]), so each attempt and each run has its own, the fold and
+/// the runner find the same one, and the build log needs no record of
+/// it. FNV-1a takes the run's byte last, and its last step alone leaves
+/// R10's hash a few fixed offsets from R6's: without the finalizer
+/// `(R10 - R6) mod 111` was always one of 27, 28, 83 and 84 (review run
+/// 3 of #466), so R10's code followed from R6's. The guard's sentence
+/// for the crash file must give exactly this code in its run, and the
+/// runner writes it into the crash plant's token of that run, which the
+/// plant reads.
 pub fn crash_code(build: &str, attempt: u32, run: u8) -> u8 {
     let bytes = build
         .bytes()
@@ -181,7 +186,18 @@ pub fn crash_code(build: &str, attempt: u32, run: u8) -> u8 {
     let (low, high) = (*CRASH_CODES.start(), *CRASH_CODES.end());
     let span = u64::from(high - low) + 1;
     // The remainder is below `span`, at most 111, so it fits.
-    low + u8::try_from(hash % span).unwrap_or(0)
+    low + u8::try_from(fmix64(hash) % span).unwrap_or(0)
+}
+
+/// MurmurHash3's 64-bit finalizer (`fmix64`): every input bit reaches
+/// every output bit, so a byte that FNV-1a folded in last moves the
+/// whole remainder [`crash_code`] takes, not only a few residues of it.
+fn fmix64(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^ (h >> 33)
 }
 
 /// The guard's sentence for a file whose jest worker exited with a code
@@ -3031,25 +3047,29 @@ mod tests {
         );
     }
 
-    /// The crash codes of an attempt (review runs 1 and 2 of #466): R3's
+    /// The builds the draw tests draw for, 2,000 attempts each.
+    const DRAW_BUILDS: [&str; 4] = [
+        "b",
+        "build-1",
+        "build-guarded-ready",
+        "a-much-longer-build-id-0123",
+    ];
+
+    /// The crash codes of an attempt (review runs 1 to 3 of #466): R3's
     /// is 1 for every build and attempt; R6's and R10's are in
     /// [`CRASH_CODES`], 0, 1, Node's own codes, the shell's and the signal
     /// codes never, the same for the same build and attempt, spread over
-    /// the range, and drawn apart, so the two share a code no more often
-    /// than two independent draws do and a guard that misses `k` of the
-    /// range's codes passes both with `((111 - k) / 111)²`.
+    /// the range, and drawn apart, so the offset between the two is spread
+    /// over all 111 values as two independent draws spread it and a guard
+    /// that misses `k` of the range's codes passes both with
+    /// `((111 - k) / 111)²` ([`crash_draws_pass_a_patterned_guard_squared`]).
     #[test]
     fn crash_codes_are_drawn_per_attempt_and_run() {
         assert_eq!(CRASH_CODES, 15..=125);
         assert_eq!(FILE_CRASH_CODE, 1);
         let mut seen = [[0_u32; 256]; 2];
-        let mut shared = 0_u32;
-        for build in [
-            "b",
-            "build-1",
-            "build-guarded-ready",
-            "a-much-longer-build-id-0123",
-        ] {
+        let mut offsets = [0_u32; 111];
+        for build in DRAW_BUILDS {
             for attempt in 0..2_000_u32 {
                 let codes = CrashCodes::of(build, attempt);
                 assert_eq!(codes, CrashCodes::of(build, attempt), "{build} {attempt}");
@@ -3060,7 +3080,7 @@ mod tests {
                 }
                 assert_eq!(codes.suite, crash_code(build, attempt, 6));
                 assert_eq!(codes.single, crash_code(build, attempt, 10));
-                shared += u32::from(codes.suite == codes.single);
+                offsets[usize::from((111 + codes.single - codes.suite) % 111)] += 1;
             }
         }
         for run in seen {
@@ -3074,9 +3094,17 @@ mod tests {
                 assert!((1..=144).contains(&n), "{code}: {n}");
             }
         }
-        // Two independent draws share a code in about 1 of 111 attempts,
-        // 72 of 8,000; one draw for both runs would share it in all.
-        assert!(shared <= 144, "{shared}");
+        // R10's code is no function of R6's (review run 3 of #466): over
+        // 8,000 attempts the offset `(R10 - R6) mod 111` of two
+        // independent draws takes every one of the 111 values about 72
+        // times (0 is the two sharing a code): a count of mean 72 is 0 or
+        // above 144 with a chance far below 1 in 10^9 (measured: 54 to
+        // 92). FNV-1a without its finalizer gave 4 offsets, 2,000 times
+        // each, and one draw for both runs gives 1.
+        let distinct = offsets.iter().filter(|n| **n > 0).count();
+        assert_eq!(distinct, 111, "{offsets:?}");
+        let most = offsets.iter().max().copied().unwrap_or(0);
+        assert!(most <= 144, "{most}: {offsets:?}");
         // Consecutive attempts of one build differ mostly, and the build
         // id counts.
         let changes = (1..=16_u32)
@@ -3098,8 +3126,39 @@ mod tests {
                 pinned("b", 2),
                 pinned("build-guarded-ready", 1)
             ],
-            [[1, 47, 19], [1, 69, 41], [1, 101, 74]]
+            [[1, 71, 94], [1, 18, 93], [1, 39, 37]]
         );
+    }
+
+    /// A guard that hands a crashed file back for `k` of the range's codes
+    /// passes an attempt only when R6's code and R10's are both among the
+    /// `111 - k` it covers (review run 3 of #466). The first guard covers
+    /// the codes `15 + 3j`, 37 of them, a pattern FNV-1a without its
+    /// finalizer kept: its offsets 27 and 84 are multiples of 3, so R10's
+    /// code was covered whenever R6's was and the offset was one of those,
+    /// and the guard passed with about `37/111 · p`, `p` the share of
+    /// those two offsets, not `(37/111)² = 1/9`. Over the 8,000 attempts
+    /// of [`DRAW_BUILDS`] 1/9 gives a mean of 889 with a standard
+    /// deviation of 28; the test takes 777 to 1,001, four deviations
+    /// either side. The second covers 100 codes, all but the top 11:
+    /// `(100/111)²`, 6,493 of 8,000 with a deviation of 35, so 6,353 to
+    /// 6,633.
+    #[test]
+    fn crash_draws_pass_a_patterned_guard_squared() {
+        fn passes(covered: impl Fn(u8) -> bool) -> u32 {
+            let mut n = 0_u32;
+            for build in DRAW_BUILDS {
+                for attempt in 0..2_000_u32 {
+                    let codes = CrashCodes::of(build, attempt);
+                    n += u32::from(covered(codes.suite) && covered(codes.single));
+                }
+            }
+            n
+        }
+        let thirds = passes(|code| (code - 15) % 3 == 0);
+        assert!((777..=1_001).contains(&thirds), "{thirds}");
+        let low = passes(|code| code <= 114);
+        assert!((6_353..=6_633).contains(&low), "{low}");
     }
 
     /// One file, two codes: the builder keeps one entry per (file, code)
