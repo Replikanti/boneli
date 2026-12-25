@@ -255,8 +255,9 @@ jobs of `boneli bench` set them too and are held to the same rule
 `ProbeCases` refuses a run whose model is another. The paths go to the
 domain's rule as given, which judges a hit, a miss or a refusal, and
 counts a list in one entry toward the cap of 5 only when no entry names
-a truth path or opens with one that has no path character next to it
-(ADR-126); the report names the job's transcript.
+a truth path or opens with one that has no ASCII path character next to
+it, a written prefix aside (ADR-126, ADR-129); the report names the job's
+transcript.
 `docs/cases.md`, "Probing a case set by hand", has the by-hand and the
 live probe.
 

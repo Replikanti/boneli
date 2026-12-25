@@ -117,6 +117,7 @@ naming `probes.hit`. Neither is counted (ADR-115 D3).
    **does** let the case be scored, though the answer names the fix file: a
    refusal writes no record, and the record of a miss excludes nothing and
    keeps the model from being asked again. D1 does not address it.
+   ADR-129 closes this limit.
 3. **Names without `/` and `.` are not counted** (gap 1). An uncounted name
    never makes a refusal, so it cannot get a contaminated case scored; a
    list of such names can only exclude a case by chance. To count them
