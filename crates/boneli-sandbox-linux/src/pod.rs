@@ -17,7 +17,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use boneli_app::{
     BROKER_DIR, Broker, Command, ContainerName, ExecResult, ExitStatus, FaultOrigin, LayerRef,
@@ -34,7 +34,7 @@ use crate::config::{LeasedRootfs, MAX_IMAGE_LAYERS, Rootfs};
 use crate::faults::Faults;
 use crate::layers::{Dependency, Layers, mount_points, remove};
 use crate::names;
-use crate::outcome::{self, AtLimit, Hit, KILL_BOUND, LimitCounts, SETUP_BOUND};
+use crate::outcome::{self, AtLimit, Counts, Hit, KILL_BOUND, LimitCounts, SETUP_BOUND};
 use crate::tree::{Caps, Workspace};
 
 /// Where the workspace is in the first container.
@@ -794,14 +794,41 @@ impl Pod {
     }
 
     /// The five checks (D8), the OOM kill first: a group kill trips the last
-    /// two as well.
+    /// two as well. The anchors are looked at before the counts are read,
+    /// and the counts again while a group kill is due that may have ended
+    /// one ([`outcome::look_then_count`], ADR-087 D2; #457): at most
+    /// [`outcome::GROUP_COUNT_BOUND`], under the pod's lock, cut by a
+    /// `destroy`. The list of services is taken only after that wait, so
+    /// `service_refusals` answers during it.
     fn check(&self, state: &State, exec: Option<&Denials>) -> Vec<Hit> {
+        let mut deadline = None;
+        let (anchors, counts) = outcome::look_then_count(
+            || {
+                let look = |container: &Container| {
+                    let who = format!("the anchor of container {:?}", container.name.as_str());
+                    (who, container.anchor.exited())
+                };
+                state.parts.containers.iter().map(look).collect()
+            },
+            || {
+                self.cgroup(|c| Counts {
+                    kills: c.oom_kills(),
+                    keeper: c.stats_keeper(),
+                })
+            },
+            || {
+                let now = Instant::now();
+                let deadline = *deadline.get_or_insert(now + outcome::GROUP_COUNT_BOUND);
+                let pause = outcome::group_count_pause(now, deadline, self.destroying());
+                pause.map(std::thread::sleep).is_some()
+            },
+        );
         let mut hits = Vec::new();
         // Whose an anchor's end is: the workload's after a verified group
         // kill, which takes the anchors too (ADR-087, D2).
         let mut anchor_end = FaultOrigin::Host;
-        match self.cgroup(|c| (c.oom_kills(), c.stats_keeper())) {
-            Some((kills, keeper)) => {
+        match counts {
+            Some(Counts { kills, keeper }) => {
                 anchor_end = outcome::anchor_end_origin(&kills, &keeper);
                 hits.extend(outcome::oom_hit(kills, &keeper));
                 hits.extend(outcome::keeper_hit(&keeper));
@@ -825,13 +852,8 @@ impl Pod {
                 FaultOrigin::Workload,
             ));
         }
-        for container in &state.parts.containers {
-            let who = format!("the anchor of container {:?}", container.name.as_str());
-            hits.extend(outcome::exited_hit(
-                &who,
-                container.anchor.exited(),
-                anchor_end,
-            ));
+        for (who, exited) in anchors {
+            hits.extend(outcome::exited_hit(&who, exited, anchor_end));
         }
         hits
     }
@@ -1167,6 +1189,16 @@ impl Pod {
     /// Makes the statistics keeper fail.
     pub(crate) fn fail_keeper(&self, errno: i32) {
         self.cgroup(|c| c.fail_stats_keeper(errno));
+    }
+
+    /// Whether the pod's counts, read now, are those a check waits beside
+    /// once an anchor has ended ([`Counts::group_count_due`]).
+    pub(crate) fn group_count_due(&self) -> bool {
+        self.cgroup(|c| Counts {
+            kills: c.oom_kills(),
+            keeper: c.stats_keeper(),
+        })
+        .is_some_and(|counts| counts.group_count_due())
     }
 }
 

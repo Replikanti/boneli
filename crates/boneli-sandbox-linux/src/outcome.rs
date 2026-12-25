@@ -2,7 +2,7 @@
 //! every operation on a pod, the hang bounds, and the record of refused
 //! calls as the port carries it (D10).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use boneli_app::{ExitStatus, FaultOrigin, Refusal, Refusals, SandboxError};
 use boneli_sys::Step;
@@ -125,7 +125,10 @@ pub(crate) fn oom_hit(
 /// runs no code of the workload's. A kill beside a keeper gap past
 /// [`STALE_PERIODS`] is unverified and leaves it the host's, as does a kill
 /// of single processes (`oom_group_kill` 0), which says nothing of the
-/// anchor, and a counter that cannot be read.
+/// anchor, and a counter that cannot be read. Both are to be read after the
+/// look that found the anchor ended ([`look_then_count`], #457): the kernel
+/// counts the group kill before it kills the group, but after it has killed
+/// the first victim, which may be the anchor.
 pub(crate) fn anchor_end_origin(
     kills: &Result<OomKills, boneli_sys::Error>,
     keeper: &KeeperReport,
@@ -136,6 +139,74 @@ pub(crate) fn anchor_end_origin(
         }
         _ => FaultOrigin::Host,
     }
+}
+
+/// How long a check waits for the pod's group-kill count once an anchor has
+/// ended beside a counted kill (ADR-087, D2): D8's hang rule,
+/// `max(5 s, 10 × the slowest measured)`, over the gap between the kernel's
+/// two counts.
+pub(crate) const GROUP_COUNT_BOUND: Duration = Duration::from_secs(5);
+
+/// How long that wait sleeps between two reads: about the median gap
+/// between the two counts on CI (ADR-087, D2).
+const GROUP_COUNT_PAUSE: Duration = Duration::from_millis(1);
+
+/// One read of the pod's OOM counts, and its keeper's report taken after it.
+#[derive(Debug)]
+pub(crate) struct Counts {
+    pub(crate) kills: Result<OomKills, boneli_sys::Error>,
+    pub(crate) keeper: KeeperReport,
+}
+
+impl Counts {
+    /// Whether these counts leave open whose an ended anchor is: a kill is
+    /// counted, no group kill is, and the keeper is within its bound. Past
+    /// the bound the end is the host's whatever count follows.
+    pub(crate) fn group_count_due(&self) -> bool {
+        matches!(&self.kills, Ok(kills) if kills.processes > 0 && kills.groups == 0)
+            && self.keeper.max_gap <= STATS_KEEPER_PERIOD * STALE_PERIODS
+    }
+}
+
+/// Every anchor of the pod by name, and whether it had ended.
+pub(crate) type Looked = Vec<(String, Result<bool, boneli_sys::Error>)>;
+
+/// Looks at the pod's anchors, then reads its counts, so every count is
+/// read after the end it has to explain (ADR-087, D2; #457): a count read
+/// first can miss the group kill that ended an anchor right after it.
+///
+/// The kernel counts a group kill's first victim, ends it, and only then
+/// counts the group kill (`mm/oom_kill.c`). So an anchor seen ended beside
+/// a kill and no group kill may be that victim: the counts are then read
+/// again, after each `pause` that gives `true`, until the group count
+/// shows. A count that cannot be read, a cgroup that is gone (`None`) and a
+/// keeper past its bound end the wait too. The last read decides.
+pub(crate) fn look_then_count(
+    look: impl FnOnce() -> Looked,
+    mut read: impl FnMut() -> Option<Counts>,
+    mut pause: impl FnMut() -> bool,
+) -> (Looked, Option<Counts>) {
+    let anchors = look();
+    let mut counts = read();
+    let ended = anchors.iter().any(|(_, ended)| matches!(ended, Ok(true)));
+    while ended && counts.as_ref().is_some_and(Counts::group_count_due) && pause() {
+        counts = read();
+    }
+    (anchors, counts)
+}
+
+/// The pause before the next read of [`look_then_count`]: `None` once the
+/// deadline is reached or the pod is being destroyed, whose `destroy` waits
+/// for the lock the check holds.
+pub(crate) fn group_count_pause(
+    now: Instant,
+    deadline: Instant,
+    destroying: bool,
+) -> Option<Duration> {
+    if destroying || now >= deadline {
+        return None;
+    }
+    Some(GROUP_COUNT_PAUSE.min(deadline.duration_since(now)))
 }
 
 /// The pod's statistics keeper has stopped: the host's.
@@ -378,6 +449,7 @@ pub(crate) fn status(ended: boneli_sys::ExitStatus) -> ExitStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     fn keeper(max_gap: Duration, failed: Option<i32>) -> KeeperReport {
         KeeperReport {
@@ -560,6 +632,333 @@ mod tests {
             errno: 5,
         });
         assert_eq!(anchor_end_origin(&unreadable, &fresh), FaultOrigin::Host);
+    }
+
+    /// What the checks make of the anchors and the counts, as `Pod::check`
+    /// does: whose the failure is and its detail, `None` where none hit.
+    fn judged(anchors: Looked, counts: Option<Counts>) -> Option<(FaultOrigin, String)> {
+        let mut hits = Vec::new();
+        let mut ended = FaultOrigin::Host;
+        match counts {
+            Some(Counts { kills, keeper }) => {
+                ended = anchor_end_origin(&kills, &keeper);
+                hits.extend(oom_hit(kills, &keeper));
+                hits.extend(keeper_hit(&keeper));
+            }
+            None => hits.push(Hit::host(String::from("the pod's cgroup is gone"))),
+        }
+        for (who, exited) in anchors {
+            hits.extend(exited_hit(&who, exited, ended));
+        }
+        (!hits.is_empty()).then(|| {
+            let (kept, _) = failure(&hits, None);
+            (kept.origin, kept.why)
+        })
+    }
+
+    fn fresh_counts(processes: u64, groups: u64) -> Option<Counts> {
+        Some(Counts {
+            kills: kills(processes, groups),
+            keeper: keeper(STATS_KEEPER_PERIOD, None),
+        })
+    }
+
+    fn unreadable_kills() -> Result<OomKills, boneli_sys::Error> {
+        Err(boneli_sys::Error::CgroupFile {
+            file: "memory.events",
+            errno: 5,
+        })
+    }
+
+    fn one_anchor(ended: bool) -> Looked {
+        vec![(String::from("the anchor"), Ok(ended))]
+    }
+
+    /// #457: a model of the kernel in its order (`mm/oom_kill.c`): the
+    /// victim's count, its end, the group's count, the rest of the pod.
+    /// Whatever two moments the check's look and its first read fall on, a
+    /// group kill is the workload's; the CI record is a look at the last
+    /// state of the first script with the counts of its second.
+    #[test]
+    fn a_group_kill_is_the_workloads_at_every_point_of_the_checks() {
+        type State = (u64, u64, bool);
+        let other: [State; 4] = [(0, 0, false), (1, 0, false), (1, 1, false), (3, 1, true)];
+        let anchor: [State; 4] = [(0, 0, false), (1, 0, false), (1, 0, true), (1, 1, true)];
+        let mut cases = 0;
+        for (victim, states) in [("another process", other), ("the anchor", anchor)] {
+            for first in 0..states.len() {
+                for second in first..states.len() {
+                    cases += 1;
+                    let what = format!("victim {victim}, states {first} and {second}");
+                    // The clock of the kernel: `first` at the check's first
+                    // access, look or read, `second` at the next; each
+                    // pause lets it do one more step.
+                    let now = Cell::new(first);
+                    let last = Cell::new((0, 0));
+                    let (anchors, counts) = look_then_count(
+                        || {
+                            let (_, _, ended) = states[now.get()];
+                            now.set(now.get().max(second));
+                            one_anchor(ended)
+                        },
+                        || {
+                            let (processes, groups, _) = states[now.get()];
+                            now.set(now.get().max(second));
+                            last.set((processes, groups));
+                            fresh_counts(processes, groups)
+                        },
+                        || {
+                            assert!(now.get() + 1 < states.len(), "{what}: waits for nothing");
+                            now.set(now.get() + 1);
+                            true
+                        },
+                    );
+                    match judged(anchors, counts) {
+                        None => assert_eq!(last.get(), (0, 0), "{what}"),
+                        Some((origin, why)) => {
+                            assert_ne!(last.get(), (0, 0), "{what}: {why}");
+                            assert_eq!(origin, FaultOrigin::Workload, "{what}: {why}");
+                            assert!(why.starts_with("an OOM kill"), "{what}: {why}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 20);
+    }
+
+    /// A pod whose group kill was switched off never counts one: the wait
+    /// ends when `pause` says so and the anchor's end stays the host's
+    /// (#457), as nothing shows that the kill took it.
+    #[test]
+    fn a_count_that_never_comes_leaves_the_anchor_the_hosts() {
+        let (mut reads, mut pauses) = (0, 0);
+        let (anchors, counts) = look_then_count(
+            || one_anchor(true),
+            || {
+                reads += 1;
+                fresh_counts(1, 0)
+            },
+            || {
+                pauses += 1;
+                assert!(pauses <= 4, "a pause after the bound");
+                pauses <= 3
+            },
+        );
+        assert_eq!((reads, pauses), (4, 4));
+        let (origin, why) = judged(anchors, counts).expect("a hit");
+        assert_eq!(origin, FaultOrigin::Host, "{why}");
+        assert!(
+            why.contains("(0 group kills)") && why.contains("the anchor ended"),
+            "{why}"
+        );
+    }
+
+    /// The checks read again only where a group count can still change the
+    /// verdict: an anchor ended, a kill counted, no group kill, a keeper
+    /// within its bound (#457). Every other pod is judged at once.
+    #[test]
+    fn the_checks_wait_only_where_a_group_count_is_due() {
+        use FaultOrigin::{Host, Workload};
+        let ten = STATS_KEEPER_PERIOD * STALE_PERIODS;
+        assert_eq!(ten, Duration::from_millis(50));
+        let at = |kills, max_gap| {
+            Some(Counts {
+                kills,
+                keeper: keeper(max_gap, None),
+            })
+        };
+        let anchors = |ended: &[bool]| -> Looked {
+            ended
+                .iter()
+                .map(|ended| (String::from("the anchor"), Ok(*ended)))
+                .collect()
+        };
+        let no_pidfd = vec![(
+            String::from("the anchor"),
+            Err(boneli_sys::Error::Sys {
+                call: "poll",
+                errno: 12,
+            }),
+        )];
+        let rows = [
+            (
+                "ended, no kill",
+                anchors(&[true]),
+                fresh_counts(0, 0),
+                false,
+                Some(Host),
+            ),
+            (
+                "a kill, no anchor ended",
+                anchors(&[false]),
+                fresh_counts(1, 0),
+                false,
+                Some(Workload),
+            ),
+            (
+                "a group kill counted",
+                anchors(&[true]),
+                fresh_counts(3, 1),
+                false,
+                Some(Workload),
+            ),
+            (
+                "a kill, no pidfd",
+                no_pidfd,
+                fresh_counts(1, 0),
+                false,
+                Some(Host),
+            ),
+            (
+                "counts unreadable",
+                anchors(&[true]),
+                at(unreadable_kills(), STATS_KEEPER_PERIOD),
+                false,
+                Some(Host),
+            ),
+            ("cgroup gone", anchors(&[true]), None, false, Some(Host)),
+            (
+                "no anchor",
+                anchors(&[]),
+                fresh_counts(1, 0),
+                false,
+                Some(Workload),
+            ),
+            (
+                "nothing",
+                anchors(&[false]),
+                fresh_counts(0, 0),
+                false,
+                None,
+            ),
+            (
+                "the second anchor ended",
+                anchors(&[false, true]),
+                fresh_counts(1, 0),
+                true,
+                Some(Host),
+            ),
+            (
+                "the first anchor ended",
+                anchors(&[true, false]),
+                fresh_counts(1, 0),
+                true,
+                Some(Host),
+            ),
+            (
+                "a keeper gap of 50 ms",
+                anchors(&[true]),
+                at(kills(1, 0), ten),
+                true,
+                Some(Host),
+            ),
+            (
+                "a keeper gap of 51 ms",
+                anchors(&[true]),
+                at(kills(1, 0), ten + Duration::from_millis(1)),
+                false,
+                Some(Host),
+            ),
+        ];
+        for (what, anchors, counts, waits, origin) in rows {
+            let mut counts = Some(counts);
+            let mut pauses = 0;
+            let (anchors, counts) = look_then_count(
+                || anchors,
+                || counts.take().expect("one read, as no pause gave true"),
+                || {
+                    pauses += 1;
+                    false
+                },
+            );
+            assert_eq!(pauses, usize::from(waits), "{what}");
+            let got = judged(anchors, counts);
+            assert_eq!(got.as_ref().map(|(o, _)| *o), origin, "{what}: {got:?}");
+        }
+    }
+
+    /// What the wait read last is what the verdict and the detail are made
+    /// of (#457), the keeper's gap included.
+    #[test]
+    fn the_last_read_decides() {
+        let ten = STATS_KEEPER_PERIOD * STALE_PERIODS;
+        let at = |kills, max_gap| {
+            Some(Counts {
+                kills,
+                keeper: keeper(max_gap, None),
+            })
+        };
+        for (what, reads, origin, words) in [
+            (
+                "a group kill",
+                [fresh_counts(1, 0), fresh_counts(4, 1)],
+                FaultOrigin::Workload,
+                "killed 4 processes (1 group kills)",
+            ),
+            (
+                "unreadable",
+                [
+                    fresh_counts(1, 0),
+                    at(unreadable_kills(), STATS_KEEPER_PERIOD),
+                ],
+                FaultOrigin::Host,
+                "cannot be read",
+            ),
+            (
+                "the cgroup gone",
+                [fresh_counts(1, 0), None],
+                FaultOrigin::Host,
+                "cgroup is gone",
+            ),
+            (
+                "a keeper that stalled meanwhile",
+                [
+                    at(kills(1, 0), ten),
+                    at(kills(4, 1), ten + Duration::from_millis(1)),
+                ],
+                FaultOrigin::Host,
+                "unverified, the statistics keeper had a gap of 51 ms",
+            ),
+        ] {
+            let mut reads = reads.into_iter();
+            let (anchors, counts) = look_then_count(
+                || one_anchor(true),
+                || reads.next().expect("no read after the last"),
+                || true,
+            );
+            assert!(reads.next().is_none(), "{what}: both reads are made");
+            let (got, why) = judged(anchors, counts).expect("a hit");
+            assert_eq!(got, origin, "{what}: {why}");
+            assert!(why.contains(words), "{what}: {why}");
+        }
+    }
+
+    #[test]
+    fn the_wait_ends_at_its_bound_and_at_a_destroy() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(5);
+        let before = |left: Duration| deadline.checked_sub(left).expect("after start");
+        let two = Duration::from_millis(2);
+        let short = Duration::from_micros(400);
+        for (what, now, destroying, pause) in [
+            (
+                "2 ms left",
+                before(two),
+                false,
+                Some(Duration::from_millis(1)),
+            ),
+            ("0.4 ms left", before(short), false, Some(short)),
+            ("at the deadline", deadline, false, None),
+            ("after it", deadline + two, false, None),
+            ("a destroy", before(two), true, None),
+        ] {
+            assert_eq!(
+                group_count_pause(now, deadline, destroying),
+                pause,
+                "{what}"
+            );
+        }
     }
 
     #[test]
