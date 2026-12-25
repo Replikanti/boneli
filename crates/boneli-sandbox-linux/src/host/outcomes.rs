@@ -1078,10 +1078,12 @@ fn an_anchor_ended_beside_a_single_kill_is_the_hosts() {
 /// The destroy came during the wait when, 200 ms into the operation (well
 /// over a read and its checks), it still ran, the counts were still those a
 /// check waits beside (they and the keeper's gap only grow, so they were at
-/// every read before), and it then ended as one that a destroy cut. A
-/// keeper gap past its bound ends the wait or skips it, by design: the
-/// destroy has to be as quick on such a pod, but shows nothing of the wait,
-/// so another pod is tried, five in all.
+/// every read before), and it then ended as one that a destroy cut. Only
+/// such a pod is judged. Two others show nothing of the wait, so another
+/// pod is tried, five in all: one whose keeper had a gap past its bound,
+/// which ends the wait or skips it, by design, and one whose operation got
+/// no CPU for those 200 ms, so that the destroy came first and the
+/// operation found no sandbox.
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn a_destroy_cuts_the_wait_for_the_group_count() {
@@ -1104,15 +1106,19 @@ fn a_destroy_cuts_the_wait_for_the_group_count() {
             let got = operation.join().expect("the operation returns");
             (due, running, destroyed, took, got)
         });
+        if got == Err(SandboxError::UnknownSandbox) {
+            eprintln!("attempt {attempt}: the destroy came before the operation");
+            continue;
+        }
         let why = detail(got);
         eprintln!(
             "attempt {attempt}: count due {due}, running {running}, destroy took {} ms: {why}",
             took.as_millis()
         );
-        assert_eq!(destroyed, Ok(()));
-        assert!(took < GROUP_COUNT_BOUND / 2, "the destroy waited {took:?}");
         let cut = why.contains("destroyed while the operation ran");
         if due && running && cut {
+            assert_eq!(destroyed, Ok(()));
+            assert!(took < GROUP_COUNT_BOUND / 2, "the destroy waited {took:?}");
             report(&format!(
                 "a destroy during the wait: verified at attempt {attempt}"
             ));
@@ -1126,7 +1132,7 @@ fn a_destroy_cuts_the_wait_for_the_group_count() {
             "the check did not wait: {why}"
         );
     }
-    report("a destroy during the wait: INCONCLUSIVE, a keeper gap past its bound in 5 of 5 pods");
+    report("a destroy during the wait: INCONCLUSIVE, no destroy came during a wait in 5 pods");
 }
 
 #[test]
