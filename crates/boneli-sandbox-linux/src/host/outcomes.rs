@@ -1734,21 +1734,21 @@ fn a_pod_churning_at_its_limit_is_judged_alike() {
     }
 }
 
-/// A cgroup of this test's own above its pods' parent, with a `pids.max`
-/// of its own: `<name>` and `<name>/pods`. Removed on drop, after the
-/// adapter that uses it.
-struct PidsTree {
+/// A cgroup of this test's own above its pods' parent, with limits of its
+/// own: `<name>` and `<name>/pods`. Removed on drop, after the adapter
+/// that uses it.
+struct LimitTree {
     top: PathBuf,
 }
 
-impl PidsTree {
-    fn new(name: &str) -> PidsTree {
+impl LimitTree {
+    fn new(name: &str) -> LimitTree {
         let top = parent()
             .path()
             .join(format!("{name}-{}", std::process::id()));
         let controllers = "+cpu +io +memory +pids";
         fs::create_dir(&top).expect("a cgroup of the test's own");
-        let tree = PidsTree { top };
+        let tree = LimitTree { top };
         fs::write(tree.top.join("cgroup.subtree_control"), controllers).expect("controllers");
         fs::create_dir(tree.pods()).expect("its pods' parent");
         fs::write(tree.pods().join("cgroup.subtree_control"), controllers).expect("controllers");
@@ -1763,14 +1763,17 @@ impl PidsTree {
         fs::read_to_string(self.top.join(name)).expect("read the tree's file")
     }
 
-    fn limit(&self, max: &str) {
-        fs::write(self.top.join("pids.max"), max).expect("write pids.max");
+    /// Writes `value` to the tree's own `file`, one of its limits.
+    fn limit(&self, file: &str, value: &str) {
+        fs::write(self.top.join(file), value).unwrap_or_else(|e| panic!("write {file}: {e}"));
     }
 }
 
-impl Drop for PidsTree {
+impl Drop for LimitTree {
     fn drop(&mut self) {
-        let _ = fs::write(self.top.join("pids.max"), "max");
+        for file in ["pids.max", "memory.max"] {
+            let _ = fs::write(self.top.join(file), "max");
+        }
         let _ = fs::remove_dir(self.pods());
         let _ = fs::remove_dir(&self.top);
     }
@@ -1787,7 +1790,7 @@ impl Drop for PidsTree {
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn a_limit_above_the_pod_is_the_hosts() {
     let _runs = shared();
-    let tree = PidsTree::new("pids-above");
+    let tree = LimitTree::new("pids-above");
     let parent = Parent::open(&tree.pods()).expect("open the pods' parent");
     let host = Host::under("pids-above", parent, |_, images| images);
     let mut spec = spec();
@@ -1830,7 +1833,7 @@ fn a_limit_above_the_pod_is_the_hosts() {
     // tree's stays 0.
     let pod_refused = || event_count(&host.cgroup_file(&id, "pids.events"), "max");
     let pod_before = pod_refused();
-    tree.limit("1");
+    tree.limit("pids.max", "1");
     until("the limit above refused a fork", || {
         if told {
             event_count(&tree.file("pids.events"), "max") > 0
@@ -1853,9 +1856,122 @@ fn a_limit_above_the_pod_is_the_hosts() {
     if told {
         assert_eq!(local(), before, "the pod's own limit refused nothing");
     }
-    tree.limit("max");
+    tree.limit("pids.max", "max");
     assert_eq!(host.adapter.destroy(&id), Ok(()));
     drop(host);
+}
+
+/// An OOM kill at a limit above the pod is the host's (#460): the pod's
+/// `memory.max` of 512 MiB is never reached, as the exec grows to 256 MiB,
+/// and the tree's of 96 MiB is, so the kernel counts `oom` on the tree and
+/// none on the pod, and the kill on both. With `memory.oom.group` 0 on the
+/// tree the group kill is counted on the pod, with 1 on the tree.
+///
+/// The keeper decides nothing here, so no witness and no second pod. The
+/// origin alone would prove little: beside a keeper gap of a loaded host
+/// the kill is the host's as well, so the detail is judged too. Both pods
+/// are reported before anything is judged.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn an_oom_kill_from_a_limit_above_the_pod_is_the_hosts() {
+    let _runs = shared();
+    let seen = ["0", "1"].map(kill_from_above);
+    for (group, above) in ["0", "1"].into_iter().zip(seen) {
+        let KillFromAbove {
+            detail,
+            origin,
+            later,
+            pod,
+            tree,
+        } = above;
+        let what = format!("memory.oom.group {group} above: {detail}");
+        assert_eq!(event_count(&pod, "oom"), 0, "{what}: {pod}");
+        assert!(event_count(&pod, "oom_kill") >= 1, "{what}: {pod}");
+        assert!(event_count(&tree, "oom") >= 1, "{what}: {tree}");
+        let group_counted_on = if group == "0" { &pod } else { &tree };
+        let groups = event_count(group_counted_on, "oom_group_kill");
+        assert!(groups >= 1, "{what}: {pod}{tree}");
+        assert_eq!(origin, FaultOrigin::Host, "{what}");
+        assert!(
+            detail.starts_with("an OOM kill")
+                && detail.contains("above the pod")
+                && !detail.contains("the pod's memory limit")
+                && !detail.contains("unverified"),
+            "{what}"
+        );
+        assert_eq!(later, FaultOrigin::Host, "{what}");
+    }
+}
+
+/// What [`kill_from_above`] saw.
+struct KillFromAbove {
+    /// The failure of the exec that met the limit.
+    detail: String,
+    origin: FaultOrigin,
+    /// The origin of a later exec's failure.
+    later: FaultOrigin,
+    /// The pod's `memory.events`.
+    pod: String,
+    /// The tree's `memory.events.local`: its own limit's events, not those
+    /// of the pod below it.
+    tree: String,
+}
+
+/// A pod filled past a limit above it, with `group` as the tree's
+/// `memory.oom.group`; reported, not judged.
+fn kill_from_above(group: &str) -> KillFromAbove {
+    let tree = LimitTree::new(&format!("oom-above-{group}"));
+    let parent = Parent::open(&tree.pods()).expect("open the pods' parent");
+    let host = Host::under("oom-above", parent, |_, images| images);
+    let mut spec = spec();
+    spec.limits.memory_bytes = 512 << 20;
+    let id = host.pod(&spec);
+    tree.limit("memory.oom.group", group);
+    tree.limit("memory.max", &(96u64 << 20).to_string());
+    let SandboxError::Failed { detail, origin } = fill_by_exec(&host, &id) else {
+        panic!("expected Failed");
+    };
+    // The kernel counts the group kill after it has killed the victim, so
+    // the check can come before that count. The report shows a count that
+    // never comes, and the caller fails on it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (pod, local) = loop {
+        let pod = host.cgroup_file(&id, "memory.events");
+        let local = tree.file("memory.events.local");
+        let groups = event_count(&pod, "oom_group_kill") + event_count(&local, "oom_group_kill");
+        if groups >= 1 || Instant::now() >= deadline {
+            break (pod, local);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let counts = |text: &str| {
+        ["oom", "oom_kill", "oom_group_kill"]
+            .map(|key| format!("{key} {}", event_count(text, key)))
+            .join(", ")
+    };
+    report(&format!(
+        "a limit above the pod, memory.oom.group {group} there: origin {origin:?}: {detail}"
+    ));
+    report(&format!(
+        "a limit above the pod, memory.oom.group {group} there: the pod's memory.events: {}; \
+         the memory.events.local above: {}",
+        counts(&pod),
+        counts(&local)
+    ));
+    let next = host.adapter.exec(&id, &sh(":"), &limits());
+    let Err(SandboxError::Failed { origin: later, .. }) = next else {
+        panic!("a failed pod runs nothing: {next:?}");
+    };
+    tree.limit("memory.max", "max");
+    assert_eq!(host.adapter.destroy(&id), Ok(()));
+    drop(host);
+    KillFromAbove {
+        detail,
+        origin,
+        later,
+        pod,
+        tree: local,
+    }
 }
 
 /// The count `key` of a cgroup events file.
