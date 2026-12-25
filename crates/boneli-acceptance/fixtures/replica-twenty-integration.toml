@@ -296,36 +296,45 @@ APP = '''
 // (#292, ADR-077 D4), and its globals handed to every test file. In the
 // process that writes the report no code of the repository runs then.
 "use strict";
-const root = "/workspace/packages/twenty-server";
-const {{ createScriptTransformer }} = require("/workspace/node_modules/@jest/transform");
-const Base = require(require.resolve("jest-environment-node", {{ paths: [root] }})).TestEnvironment;
+const ROOT = "/workspace/packages/twenty-server";
+const SETUP = `${{ROOT}}/test/integration/utils/setup-test.ts`;
+const TEARDOWN = `${{ROOT}}/test/integration/utils/teardown-test.ts`;
 const GLOBALS = ["app", "workflowTestServices", "testDataSource", "jobDrainState"];
+// From here on the text is the same in every configuration that has one.
+const {{ createScriptTransformer }} = require("/workspace/node_modules/@jest/transform");
+const Base = require(require.resolve("jest-environment-node", {{ paths: [ROOT] }})).TestEnvironment;
 const END = 2; // jest-worker's CHILD_MESSAGE_END
+const WAIT = 500; // jest's own wait for a worker at the end of a run
 const say = (text) => process.stderr.write(`boneli app: ${{text}}\n`);
 const state = (globalThis[Symbol.for("boneli.app")] ??= {{}});
 // As jest's runGlobalHook runs a globalSetup or globalTeardown.
-async function hook(name, {{ globalConfig, projectConfig }}) {{
+async function hook(file, {{ globalConfig, projectConfig }}) {{
   const transformer = await createScriptTransformer(projectConfig);
-  await transformer.requireAndTranspileModule(`${{root}}/test/integration/utils/${{name}}`, (f) =>
-    f(globalConfig, projectConfig),
-  );
+  await transformer.requireAndTranspileModule(file, (f) => f(globalConfig, projectConfig));
 }}
 async function boot(config) {{
   const start = Date.now();
-  await hook("setup-test.ts", config);
+  await hook(SETUP, config);
   say(`up in ${{Date.now() - start}} ms`);
-  process.on("message", async (m) => {{
+  const last = async (m) => {{
     if (!Array.isArray(m) || m[0] !== END) return;
     const end = Date.now();
     try {{
-      await hook("teardown-test.ts", config);
+      await hook(TEARDOWN, config);
     }} catch {{
       say("the app did not close");
       process.exit(1);
     }}
     say(`closed in ${{Date.now() - end}} ms`);
-    process.exit(0);
-  }});
+    // This listener held the channel to jest open, so that a close that
+    // never comes back is seen. Without it the worker ends by itself when
+    // nothing is left open. If something is, it gets the wait: a promise
+    // rejected in it ends the worker with code 1, and the guard fails the
+    // run. An exit right here would hide it.
+    process.removeListener("message", last);
+    setTimeout(() => process.exit(), WAIT).unref();
+  }};
+  process.on("message", last);
 }}
 module.exports = class extends Base {{
   constructor(config, context) {{

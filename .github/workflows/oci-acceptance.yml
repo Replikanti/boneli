@@ -119,6 +119,11 @@ name: oci-acceptance
 # The test runs `npm ci` through registry.npmjs.org: of jest four times
 # (its prepare, the prepare with a low worker memory limit and two that
 # fail at the tools step) and of the reporter twice.
+# And of the same project's second suite (#292, part 3,
+# `replica::jest_app_worker`), whose tests need its running app: one more
+# pull of node:22 into a store of its own, 2 more Docker Hub requests, so
+# 41 per architecture per run in the main job, read from the test's code
+# as above, and one more `npm ci` of jest and of the reporter.
 # And of ADR-100 (#16, part 6): the `case::files::` tests run the case
 # set's file adapter and the case repository rule in a user and mount
 # namespace of their own (`unshare -Urm`), with no request.
@@ -140,7 +145,7 @@ name: oci-acceptance
 # passed only through the scaled repeat of #221. The main job loses about 2 minutes, and this job takes
 # about 4, so the run's wall time does not grow.
 # The job pulls postgres:17 into a store of its own (index and
-# manifest), 2 more Docker Hub requests, so at most 41 per architecture
+# manifest), 2 more Docker Hub requests, so at most 43 per architecture
 # per run in all, the CLI step's below not counted.
 # The benchmark's screen (#15, ADR-078 D10) is checked on its known
 # answers in the job `screen known answers`: both public rows through

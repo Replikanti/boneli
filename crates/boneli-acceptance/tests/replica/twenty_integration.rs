@@ -484,20 +484,6 @@ const RUN_WORKSPACE: (&str, &str) = (
     "workspace_bytes = 2147483648",
 );
 
-/// The guard gives the worker that holds the app 10 s to close it and end,
-/// where jest force-exits it after 500 ms (ADR-077, D4): the grace the
-/// guard already gives a restart for memory. Still there then, it counts as
-/// force-exited and the run fails, as today. A prototype: the shipped guard
-/// is not changed here.
-const GUARD_WAIT: (&str, &str) = (
-    r#"{{ return; }} seen[this.boneliRan ? "forced" : "fresh"] += 1; return old(); }});"#,
-    r#"{{ return; }} if (process.env.BONELI_APP_WORKER === "1" && this.boneliEnd && !this.boneliLate) {{ this.boneliLate = setTimeout(() => this.forceExit(), 10000); return; }} seen[this.boneliRan ? "forced" : "fresh"] += 1; return old(); }});"#,
-);
-const GUARD_ENDED: (&str, &str) = (
-    "clearTimeout(this.boneliTimer); if (this.boneliEnd)",
-    "clearTimeout(this.boneliTimer); if (a[0] === 0) {{ clearTimeout(this.boneliLate); }} if (this.boneliEnd)",
-);
-
 /// The files a run is given, one path per line, and what the reporter of
 /// the measurement writes about them.
 const LIST: &str = "/tmp/boneli-files.txt";
@@ -519,7 +505,7 @@ const UNRECLAIMABLE: u64 = 10_737_418_240;
 /// `replicas/twenty.toml` with the suite, its servers and its data.
 fn integration_config(out: &Out) -> String {
     let mut text = shipped(out);
-    for change in [RUN_TMP, RUN_WORKSPACE, GUARD_WAIT, GUARD_ENDED] {
+    for change in [RUN_TMP, RUN_WORKSPACE] {
         text = once(out, &text, change);
     }
     format!("{text}\n{}", once(out, &addition(out), LISTED))
@@ -1472,8 +1458,8 @@ fn equal<A: std::fmt::Debug + PartialEq<B>, B: std::fmt::Debug>(out: &Out, got: 
 }
 
 /// The suite's configuration loads, on every `cargo test`: two artifacts,
-/// one declared server, both suites, and the guard with its longer wait
-/// still within one string's bound.
+/// one declared server, both suites, and every string within its
+/// bound.
 #[test]
 fn integration_config_loads() {
     let out = Out::plain();
