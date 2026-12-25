@@ -26,6 +26,10 @@
 //!   `http.<url>.extraHeader`, and the detail of its failure has the value
 //!   redacted (ADR-014, D3). Only `commit-tree` carries an identity, as
 //!   `GIT_AUTHOR_*` and `GIT_COMMITTER_*`.
+//! - git hands none of its command-scope config to the receiving side of a
+//!   push to a local repository, a process of its own that would run what
+//!   that repository names. Such a push therefore carries [`RECEIVE_CONFIG`]
+//!   in the command it starts there, [`local_receive_pack`] (ADR-133).
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
@@ -91,6 +95,43 @@ const CONFIG: &[(&str, &str)] = &[
     ("pack.threads", "1"),
     ("pack.writeReverseIndex", "false"),
 ];
+
+/// The command-scope config of the receiving side of a push to a local
+/// repository (ADR-133), in order: nothing that repository names runs, and
+/// no working tree of it is written. It wins over every file the repository
+/// can name. The keys and values hold only `[A-Za-z0-9./-]`, so the shell
+/// that git starts the command with needs no quoting.
+const RECEIVE_CONFIG: &[(&str, &str)] = &[
+    // No hook in a file, in `hooks` or where the repository names it.
+    ("core.hooksPath", "/dev/null"),
+    // No hook defined by `hook.<name>.command` (git 2.54), which the path
+    // above does not switch off. git 2.54 itself ignores this switch.
+    ("hook.pre-receive.enabled", "false"),
+    ("hook.update.enabled", "false"),
+    ("hook.reference-transaction.enabled", "false"),
+    ("hook.post-receive.enabled", "false"),
+    ("hook.post-update.enabled", "false"),
+    // git's own default, against `updateInstead`, which writes the working
+    // tree of the branch that is checked out.
+    ("receive.denyCurrentBranch", "refuse"),
+    // No gc, which runs `pre-auto-gc` and `gc.recentObjectsHook`.
+    ("receive.autogc", "false"),
+    // The command that lists the tips of an alternate: the program `true`
+    // prints none. An empty value makes git print errors.
+    ("core.alternateRefsCommand", "true"),
+];
+
+/// The `--receive-pack` argument of a push to a local repository: `git` with
+/// [`RECEIVE_CONFIG`]. git starts it through a shell and finds the bare name
+/// in its own exec path first, which holds the same installation.
+pub(crate) fn local_receive_pack() -> String {
+    let mut argument = String::from("--receive-pack=git");
+    for (key, value) in RECEIVE_CONFIG {
+        argument.push_str(&format!(" -c {key}={value}"));
+    }
+    argument.push_str(" receive-pack");
+    argument
+}
 
 /// Where a call runs.
 pub(crate) struct Call<'a> {
@@ -440,5 +481,36 @@ mod tests {
         assert!(!https.iter().any(|(k, _)| k.starts_with("protocol.file")));
         assert_eq!(file.len(), CONFIG.len() + 1);
         assert!(file.contains(&("protocol.file.allow", "always")));
+    }
+
+    /// The whole command, and that no key or value needs quoting for the
+    /// shell git starts it with (ADR-133).
+    #[test]
+    fn receive_pack_command_is_a_fixed_literal() {
+        assert_eq!(
+            local_receive_pack(),
+            "--receive-pack=git \
+             -c core.hooksPath=/dev/null \
+             -c hook.pre-receive.enabled=false \
+             -c hook.update.enabled=false \
+             -c hook.reference-transaction.enabled=false \
+             -c hook.post-receive.enabled=false \
+             -c hook.post-update.enabled=false \
+             -c receive.denyCurrentBranch=refuse \
+             -c receive.autogc=false \
+             -c core.alternateRefsCommand=true \
+             receive-pack"
+        );
+        for (key, value) in RECEIVE_CONFIG {
+            for text in [key, value] {
+                assert!(
+                    !text.is_empty()
+                        && text
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"./-".contains(&b)),
+                    "{text:?}"
+                );
+            }
+        }
     }
 }

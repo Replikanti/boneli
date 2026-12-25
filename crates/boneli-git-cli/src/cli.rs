@@ -27,7 +27,9 @@
 //!   where an existing branch is `BranchExists` and nothing is pushed,
 //!   then a push whose empty lease means "must not exist", so a branch
 //!   created in between is refused by the remote too. The URL is the one
-//!   the base was fetched from.
+//!   the base was fetched from. A push to a `file://` repository also hands
+//!   the receiving side its configuration, so it runs no hook or other
+//!   command that repository names and writes no working tree (ADR-133).
 //! - With [`Credentials`], every network call (`fetch`, `ls-remote`,
 //!   `push`) gets a fresh `Authorization` value, checked before the
 //!   process starts (ADR-014, D3).
@@ -58,8 +60,8 @@ use boneli_domain::{BaseLink, Change, CommitSha, Entry, EntryKind, Patch, Unread
 
 use crate::credentials::{Credentials, refused};
 use crate::lookalike::names_git_elsewhere;
-use crate::run::{Authorization, Call, MIN_GIT_VERSION, Runner, parse_version};
-use crate::url::Transports;
+use crate::run::{Authorization, Call, MIN_GIT_VERSION, Runner, local_receive_pack, parse_version};
+use crate::url::{Remote, Transports};
 use crate::{Kind, Metadata, Workspace, materialize};
 
 /// What `GitCli::open` needs.
@@ -1509,8 +1511,9 @@ impl Git for GitCli {
         let url = repo.as_str();
         // Checked again, as at `fetch_base`: the URL reaches git after `--`
         // only.
-        self.transports
-            .check(url)
+        let remote = self
+            .transports
+            .remote(url)
             .map_err(|problem| failed(format!("the repository URL is refused: {problem}")))?;
         let refname = format!("refs/heads/{}", branch.as_str());
         // Before any process starts: a credentials failure starts none.
@@ -1553,20 +1556,21 @@ impl Git for GitCli {
         let lease = format!("--force-with-lease={refname}:");
         let refspec = format!("{new}:{refname}");
         let value = self.authorization(repo)?;
+        // A local repository runs its receiving side here, as this user;
+        // a server's hooks and settings are its own (ADR-133).
+        let receive_pack = match remote {
+            Remote::File => Some(local_receive_pack()),
+            Remote::Https => None,
+        };
+        let mut args = vec![os("push"), os("--porcelain"), os("--no-verify")];
+        args.extend(receive_pack.as_deref().map(os));
+        args.extend([os(&lease), os("--"), os(url), os(&refspec)]);
         let pushed = self.git(
             Call {
                 authorization: scoped(url, value.as_deref()),
                 ..Call::on(&store.dir)
             },
-            &[
-                os("push"),
-                os("--porcelain"),
-                os("--no-verify"),
-                os(&lease),
-                os("--"),
-                os(url),
-                os(&refspec),
-            ],
+            &args,
         );
         if let Err(error) = pushed {
             // Evidence decides, as in `fetch_base`: the branch now holds

@@ -711,3 +711,30 @@ pub fn tracing_git(tmp: &TempDir, trace: &std::path::Path) -> std::path::PathBuf
     );
     git
 }
+
+/// A git that drops every `--receive-pack=<command>` argument and runs
+/// `real` with the rest: the push as it was before #467. The premise tests
+/// use it, so premise and test differ in that argument only and both run
+/// in the adapter's own environment.
+pub fn without_receive_pack(tmp: &TempDir, real: &Path) -> PathBuf {
+    let git = tmp.path().join("no-receive-pack-git");
+    write_receive_pack_filter(&git, real);
+    git
+}
+
+/// [`without_receive_pack`] at the path `git`.
+pub fn write_receive_pack_filter(git: &Path, real: &Path) {
+    write_executable(
+        git,
+        format!(
+            "#!/bin/sh\n\
+             for a do\n\
+             shift\n\
+             case $a in --receive-pack=*) ;; *) set -- \"$@\" \"$a\" ;; esac\n\
+             done\n\
+             exec '{real}' \"$@\"\n",
+            real = real.display()
+        )
+        .as_bytes(),
+    );
+}

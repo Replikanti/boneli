@@ -552,10 +552,9 @@ directories in them is refused too ("a path git writes in a git
 directory cannot be read"), never skipped, and so is a folder it can list
 but not search once it holds a file outside the case's `objects/`. When a folder or a file vanishes while
 the rule reads it, the rule walks the whole case again, up to 50 times
-100 ms apart (ADR-117): the build's push cannot switch off the case
-repository's own background gc, and a repository over git's `gc.auto`
-(6,700 loose objects) starts one after a push, so a case built right
-after another case pushed into the same repository meets it. A link that
+100 ms apart (ADR-117): another git command there can start a background gc
+once the repository is over git's `gc.auto` (6,700 loose objects), and a case
+built in that moment meets it. A build's own push starts none (ADR-133, below). A link that
 stays dangling is still refused, after all 50 walks: 4.9 s of pauses plus
 the walks, which add little in a small repository, brought one of 20,100
 folders to 42.7 s (measured), and take minutes near the 100,000
@@ -573,6 +572,18 @@ id at depth 1) and no branch `boneli/case-<id>-base` or
 each case that passes every rule of the core (above), create-only
 (ADR-014, D1), and never moves or deletes a ref. Cases may share a
 repository.
+
+A build's push runs no hook of the case repository, neither one in its `hooks`
+nor one its configuration names, and no other command that configuration names
+on the receiving side of a push; it starts no gc there and writes no working tree
+(ADR-133). So a hook that would refuse the push is not asked, and a repository
+that only builds push to is not repacked by them: run `git gc` there yourself. A
+case repository with `receive.procReceiveRefs` on `refs/heads` cannot take a
+build's push, since git then needs the `proc-receive` hook. Known limit: git
+2.54.x still runs a hook that the case's configuration defines by
+`hook.<name>.command`, because that release line cannot switch it off; use
+another git version. Older versions have no such hooks, and from 2.55 on they
+are off.
 
 A case whose original fix changes only data files (files ADR-108 D1
 does not count as code: `.json`, `.sql`, a dump and the like) cannot be

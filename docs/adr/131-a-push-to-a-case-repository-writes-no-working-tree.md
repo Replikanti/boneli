@@ -118,6 +118,7 @@ Known limits:
   runner runs as, and can write anywhere. The adapter sets
   `core.hooksPath=/dev/null` on its own git, and that does not reach the
   `receive-pack` it pushes to (measured during planning). Tracked in #467.
+  Closed by ADR-133.
 - **A path that begins with `~/` in the case's configuration** (`include.path`
   or an `includeIf "gitdir:~/..."`) is resolved against another home here than
   on the push. The rule's home cannot exist (ADR-119), and the push's is the
@@ -126,12 +127,13 @@ Known limits:
   the push reads a file that the rule does not (measured). The rule cannot use
   the push's home: it is asked before that git root is made, and each root has
   a path of its own, to which such a path is relative. Only a line written by
-  hand has this form; a clone sets none.
+  hand has this form; a clone sets none. Closed by ADR-133.
 - A configuration changed after the rule read it, or a `HEAD` changed then
-  that decides an `onbranch:` include, is not seen.
+  that decides an `onbranch:` include, is not seen. Closed by ADR-133 for the
+  working tree.
 - An include through `/proc/self` can lead elsewhere in each process, as a
   link through it can (ADR-127), so the push may read a value the rule did
-  not (by reading).
+  not (by reading). Closed by ADR-133 for the working tree.
 
 ## Alternatives considered
 
